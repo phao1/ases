@@ -1,5 +1,7 @@
 """Deterministic source inspection and visible test execution."""
 
+import ast
+import operator
 import os
 import re
 import subprocess
@@ -79,3 +81,43 @@ def run_tests(workdir: Path, args: tuple[str, ...] = ("tests",), timeout: int = 
 
 def list_files(graph: CodeGraph) -> str:
     return "\n".join(f"{path} ({size} tokens)" for path, size in sorted(graph.files.items()))
+
+
+_BINOPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+           ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod}
+_UNARY = {ast.USub: operator.neg, ast.UAdd: operator.pos}
+_FUNCS = {"max": max, "min": min, "abs": abs}
+
+
+def calc(expr: str) -> str:
+    """Exact integer arithmetic with Python semantics (`//` floors), for the model's working.
+
+    Supports + - * // % unary minus, parentheses and max/min/abs. No names, no floats.
+    """
+    def ev(node: ast.AST) -> int:
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
+            right = ev(node.right)
+            if isinstance(node.op, (ast.FloorDiv, ast.Mod)) and right == 0:
+                raise ValueError("division by zero")
+            return _BINOPS[type(node.op)](ev(node.left), right)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY:
+            return _UNARY[type(node.op)](ev(node.operand))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in _FUNCS and not node.keywords and node.args):
+            return _FUNCS[node.func.id](*(ev(a) for a in node.args))
+        raise ValueError(f"unsupported element {ast.dump(node)[:60]}")
+
+    text = str(expr).strip()
+    if len(text) > 500:
+        return "calc error: expression too long"
+    try:
+        value = ev(ast.parse(text, mode="eval"))
+    except (SyntaxError, ValueError, TypeError, RecursionError) as exc:
+        return f"calc error: {exc}"
+    if abs(value) > 10 ** 30:
+        return "calc error: result too large"
+    return f"{text} = {value}"

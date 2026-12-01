@@ -95,9 +95,12 @@ Tools:
 - read_symbol {"symbol": "pkg.module.func"}  -> exact source + constants used (with values) + callees
 - grep {"pattern": "<python regex>"}           -> matching lines file:line
 - callers {"symbol": "pkg.module.func"}        -> who calls it
+- calc {"expr": "(4480 - 59) * 87 // 100"}      -> exact integer arithmetic (Python semantics: // floors)
 {ask_region}- answer {"value": <integer>, "derivation": "<step-by-step arithmetic with file:line>"}
 Work like a careful interpreter: follow the call chain from the entry point, apply each
 operation in order to the running value, and record intermediate values in the scratchpad.
+Never do arithmetic in your head: compute every intermediate value with calc (you may batch
+the whole chain into one calc expression once you have read all steps).
 """
 
 EDIT_TOOLS = """\
@@ -196,6 +199,8 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         return tools.read_symbol(g, str(a.get("symbol", "")), max_tokens=idx.budgets.obs_max - 100)
     if action.action == "grep":
         return tools.grep(workdir, str(a.get("pattern", "")), max_hits=25)
+    if action.action == "calc":
+        return tools.calc(str(a.get("expr", a.get("expression", ""))))
     if action.action in ("callers", "impact"):
         sym = str(a.get("symbol", ""))
         if sym not in g.symbols:

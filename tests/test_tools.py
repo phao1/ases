@@ -38,3 +38,11 @@ def test_pytest_returns_failure_locations_and_sees_edits(tmp_path):
     file.write_text("def test_total():\n    assert 1 == 1\n")
     passed = tools.run_tests(tmp_path)
     assert passed.ok, passed.raw_tail
+
+
+def test_calc_exact_integer_arithmetic():
+    from ases.core.tools import calc
+    assert calc("(4480 - 59) * 87 // 100") == "(4480 - 59) * 87 // 100 = 3846"
+    assert calc("max(-7 // 2, -10) + abs(-3) % 2").endswith("= -3")
+    for bad in ("__import__('os')", "1.5 * 2", "x + 1", "1 // 0", "2 ** 10"):
+        assert calc(bad).startswith("calc error")
