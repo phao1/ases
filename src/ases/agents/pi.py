@@ -41,6 +41,9 @@ class AgentResult:
 
 def scaled(window: int, **overrides: Any) -> PiConfig:
     values = {
+        # Small windows: one tool call per turn (parallel reads overflow, see experiments/00);
+        # large windows can afford a few parallel calls.
+        "guard_max_calls": 1 if window <= 16000 else 4,
         "max_output": window // 5,
         "reserve_tokens": window * 2500 // 10000,
         "keep_recent_tokens": window * 2000 // 10000,
@@ -96,7 +99,7 @@ def docker_cmd(cfg: PiConfig, *, workdir: Path, home: Path, run_id: str,
 
     script = f'printf "%s" "${{{prompt_env_name}}}" | pi "$@"'
     return [
-        "docker", "run", "-d", "--network", "host",
+        "docker", "run", "-d", "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}",
         "--label", f"ases.run_id={run_id}", "--label", f"ases.base_url={base_url}",
         "-v", f"{workdir}:/work", "-v", f"{home}:/agent", "-w", "/work",
         "-e", prompt_env_name,

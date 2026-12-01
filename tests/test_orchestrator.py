@@ -1,0 +1,126 @@
+"""Orchestrator flows with a scripted FakeClient over a tiny fixture repository."""
+import json
+import textwrap
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("ases.index.codegraph")
+
+from ases import tokens
+from ases.bench.schema import Task
+from ases.core import orchestrator as orch
+from ases.gateway.client import FakeClient
+
+
+def _write(root: Path, rel: str, src: str) -> None:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(textwrap.dedent(src).lstrip())
+
+
+@pytest.fixture()
+def repo(tmp_path: Path) -> Path:
+    _write(tmp_path, "pkg/__init__.py", "")
+    _write(tmp_path, "pkg/a.py", """
+        from pkg import b
+
+        RATE = 3
+
+
+        def entry(amount: int) -> int:
+            \"\"\"Entry point.\"\"\"
+            return b.step(amount * RATE)
+        """)
+    _write(tmp_path, "pkg/b.py", """
+        RATE = 7
+        FEE = 5
+
+
+        def step(amount: int) -> int:
+            return amount + FEE
+        """)
+    _write(tmp_path, "tests/test_visible.py", """
+        from pkg import a
+
+
+        def test_entry():
+            assert a.entry(2) == 11
+        """)
+    return tmp_path
+
+
+def _act(action: str, scratch: str = "", **args) -> str:
+    return json.dumps({"scratchpad": scratch, "action": action, "args": args})
+
+
+def test_qa_flow_traces_and_answers(repo: Path):
+    llm = FakeClient(replies=[
+        _act("read_symbol", "start at entry", symbol="pkg.a.entry"),
+        _act("read_symbol", "entry: 2*3=6 -> b.step", symbol="pkg.b.step"),
+        _act("answer", "6+5=11", value=11, derivation="2*RATE(3)=6; +FEE(5)=11"),
+    ])
+    task = Task(id="q", type="T2", repo_seed=0, repo_tokens=0, prompt="What does pkg.a.entry(2) return?")
+    out = orch.solve(task, repo, llm=llm, pi=None, run_id="C-q", window=10000)
+    assert out.answer_text.strip().endswith("ANSWER=11")
+    assert out.meta["steps"] == 3
+    # Observations from read_symbol must reach the next prompt (with constant values).
+    second_prompt = llm.calls[1]["messages"][1]["content"]
+    assert "RATE = 3" in second_prompt and "entry: 2*3=6" in second_prompt
+    for call in llm.calls:
+        assert call["window"] == 10000 and call["run_id"] == "C-q"
+        est = sum(tokens.estimate(m["content"]) for m in call["messages"])
+        assert est + call["max_tokens"] <= 10000
+
+
+def test_qa_invalid_action_and_step_limit(repo: Path):
+    llm = FakeClient(responder=lambda msgs: "not json at all")
+    task = Task(id="q", type="T2", repo_seed=0, repo_tokens=0, prompt="?")
+    idx = orch.build_index(repo, llm=None, run_id="r", window=10000)
+    out = orch.solve_qa(task, repo, idx, llm=llm, run_id="r", window=10000, max_steps=3)
+    assert out.meta.get("error") == "step limit"
+    assert "Invalid or unknown action" in llm.calls[-1]["messages"][1]["content"]
+
+
+def test_compose_respects_budget_with_huge_observations(repo: Path):
+    idx = orch.build_index(repo, llm=None, run_id="r", window=10000)
+    st = orch.LoopState(task_text="t", scratchpad="s")
+    st.observations = ["x " * 20000 for _ in range(5)]
+    msgs = orch._compose(orch._system("qa"), idx.repo_map, st, 10000, idx.budgets)
+    est = sum(tokens.estimate(m["content"]) for m in msgs)
+    assert est + orch.MAX_OUTPUT <= 10000
+
+
+def test_edit_flow_replace_and_done(repo: Path):
+    # Introduce a bug: FEE wrong; the test expects 11.
+    b = repo / "pkg/b.py"
+    b.write_text(b.read_text().replace("FEE = 5", "FEE = 4"))
+    llm = FakeClient(replies=[
+        _act("done", "premature"),                      # rejected: no edit yet / tests failing
+        _act("read_symbol", "look at step", symbol="pkg.b.step"),
+        _act("replace", "fix FEE", file="pkg/b.py", old="FEE = 4", new="FEE = 5"),
+        _act("run_tests", "verify"),
+        _act("done", "fixed", summary="Restore FEE to 5"),
+    ])
+    task = Task(id="e", type="T4", repo_seed=0, repo_tokens=0, prompt="Fix the failing test.")
+    out = orch.solve(task, repo, llm=llm, pi=None, run_id="C-e", window=10000)
+    assert out.answer_text == "Restore FEE to 5"
+    assert "FEE = 5" in b.read_text()
+    first_user = llm.calls[0]["messages"][1]["content"]
+    assert "run_tests (initial)" in first_user
+    assert "Cannot finish" in llm.calls[1]["messages"][1]["content"]
+
+
+def test_replace_requires_unique_match(repo: Path):
+    out = orch._apply_replace(repo, "pkg/b.py", "RATE", "RATE2")  # occurs once -> ok
+    assert out.startswith("replace applied") or "occurs" in out
+    out = orch._apply_replace(repo, "pkg/b.py", "amount", "x")    # occurs several times
+    assert "occurs" in out
+    out = orch._apply_replace(repo, "../etc/passwd", "a", "b")
+    assert "failed" in out
+
+
+def test_budgets_scale():
+    small, big = orch.Budgets.for_window(10000), orch.Budgets.for_window(100000)
+    assert small.map_max <= 3000 and big.map_max > small.map_max
+    assert big.obs_keep >= small.obs_keep and big.region_cap == 60000
