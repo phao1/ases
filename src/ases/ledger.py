@@ -1,0 +1,49 @@
+"""Append-only JSONL accounting for gateway calls."""
+
+import fcntl
+import json
+from math import fsum
+from pathlib import Path
+
+
+class Ledger:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def record(self, entry: dict) -> None:
+        line = json.dumps(entry, allow_nan=False) + "\n"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            file.write(line)
+            # Closing the file flushes the line before releasing the lock.
+
+    def entries(self, run_id: str | None = None) -> list[dict]:
+        try:
+            file = self.path.open(encoding="utf-8")
+        except FileNotFoundError:
+            return []
+        with file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            entries = [json.loads(line) for line in file if line.strip()]
+        if run_id is None:
+            return entries
+        return [entry for entry in entries if entry.get("run_id") == run_id]
+
+    def summary(self, run_id: str) -> dict:
+        entries = self.entries(run_id)
+        counts = {
+            field: sum(entry.get(field, 0) for entry in entries)
+            for field in ("prompt_tokens", "completion_tokens", "cache_hit", "cache_miss")
+        }
+        return {
+            "n_calls": len(entries),
+            "rejected": sum(bool(entry.get("rejected")) for entry in entries),
+            "max_prompt_tokens": max((entry.get("prompt_tokens", 0) for entry in entries), default=0),
+            **counts,
+            "cost_usd": fsum(entry.get("cost_usd", 0) for entry in entries),
+            "secs": fsum(entry.get("secs", 0) for entry in entries),
+        }
+
+    def total_cost(self) -> float:
+        return fsum(entry.get("cost_usd", 0) for entry in self.entries())
