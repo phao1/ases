@@ -61,6 +61,10 @@ Each task contributes its mean over repetitions. The paired bootstrap uses 2000 
 
 Whole-repo input actually sent to B0: 740278–740328 tokens. Cross-window condition 200000 < input ≤ 1000000: satisfied.
 
+## Infrastructure errors
+
+None.
+
 ## Cost
 
 Total recorded in results: $3.967273.
