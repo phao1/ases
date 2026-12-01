@@ -8,3 +8,4 @@ runs/
 workspaces/
 .DS_Store
 *.log
+scratch/
