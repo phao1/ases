@@ -1,0 +1,38 @@
+"""Argument registration for SynthShop benchmark generation."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from .schema import write_jsonl
+from .synth.generator import generate
+from .synth.tasks import make_tasks
+
+
+def _gen_repo(args: argparse.Namespace) -> int:
+    meta = generate(args.seed, args.tokens, args.out)
+    print(f"Generated {meta.actual_tokens:,} estimated tokens in {args.out}")
+    return 0
+
+
+def _gen_tasks(args: argparse.Namespace) -> int:
+    tasks = make_tasks(args.seed, args.tokens, args.work)
+    write_jsonl(args.out, tasks)
+    print(f"Wrote {len(tasks)} tasks to {args.out}")
+    return 0
+
+
+def register(subparsers: argparse._SubParsersAction) -> None:
+    repo = subparsers.add_parser("gen-repo", help="generate a SynthShop repo")
+    repo.add_argument("--seed", required=True, type=int)
+    repo.add_argument("--tokens", required=True, type=int)
+    repo.add_argument("--out", required=True, type=Path)
+    repo.set_defaults(handler=_gen_repo)
+
+    tasks = subparsers.add_parser("gen-tasks", help="generate the 24 S0 benchmark tasks")
+    tasks.add_argument("--seed", required=True, type=int)
+    tasks.add_argument("--tokens", required=True, type=int)
+    tasks.add_argument("--out", default=Path("bench/data/s0/dev.jsonl"), type=Path)
+    tasks.add_argument("--work", default=Path("runs/work"), type=Path)
+    tasks.set_defaults(handler=_gen_tasks)

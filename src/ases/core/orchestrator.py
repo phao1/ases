@@ -69,7 +69,7 @@ def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: in
     cards: dict[str, str] = {}
     if llm is not None and cards_dir is not None:
         from ases.index.cards import build_cards
-        cards = build_cards(graph, llm, run_id=f"index-{run_id}", window=window, cache_dir=cards_dir)
+        cards = build_cards(graph, llm, run_id=f"{run_id}.index", window=window, cache_dir=cards_dir)
     regions = partition.regions(graph, cap_tokens=b.region_cap)
     return Index(graph=graph, repo_map=repomap.render(graph, cards, budget_tokens=b.map_max),
                  regions=regions, budgets=b)
@@ -95,8 +95,7 @@ Tools:
 - read_symbol {"symbol": "pkg.module.func"}  -> exact source + constants used (with values) + callees
 - grep {"pattern": "<python regex>"}           -> matching lines file:line
 - callers {"symbol": "pkg.module.func"}        -> who calls it
-- ask_region {"region": "r3", "question": "..."} -> a helper that reads that whole region answers (verify its claims with read_symbol)
-- answer {"value": <integer>, "derivation": "<step-by-step arithmetic with file:line>"}
+{ask_region}- answer {"value": <integer>, "derivation": "<step-by-step arithmetic with file:line>"}
 Work like a careful interpreter: follow the call chain from the entry point, apply each
 operation in order to the running value, and record intermediate values in the scratchpad.
 """
@@ -109,17 +108,26 @@ Tools:
 - run_tests {}                                  -> runs the test suite, returns failures
 - replace {"file": "relpath.py", "old": "<exact existing text>", "new": "<replacement>"}
       exact single-occurrence replacement applied by the system (copy `old` verbatim from read_symbol output, including indentation)
-- delegate {"file": "relpath.py", "instruction": "..."}  -> a coding agent edits that one file
-- done {"summary": "..."}                       -> finish (only after run_tests passes)
+{delegate}- done {"summary": "..."}                       -> finish (only after run_tests passes)
 Fix the root cause, not the test. Keep all existing tests passing. Make minimal edits.
 """
 
 
-def _system(kind: str) -> str:
+ASK_REGION_TOOL = ('- ask_region {"region": "r3", "question": "..."} -> a helper that reads that whole '
+                   "region answers (verify its claims with read_symbol)\n")
+DELEGATE_TOOL = ('- delegate {"file": "relpath.py", "instruction": "..."}  -> a coding agent edits '
+                 "that one file\n")
+
+
+def _system(kind: str, multi_agent: bool = True) -> str:
+    """`multi_agent=False` is the C1 ablation: same tools and loop, no helper agents."""
     role = ("You are the orchestrator of ASES, answering questions about a Python repository."
             if kind == "qa" else
             "You are the orchestrator of ASES, changing a Python repository to complete a task.")
-    return f"{role}\n\n{COMMON_RULES}\n{QA_TOOLS if kind == 'qa' else EDIT_TOOLS}"
+    tools_text = (QA_TOOLS if kind == "qa" else EDIT_TOOLS).replace(
+        "{ask_region}", ASK_REGION_TOOL if multi_agent else "").replace(
+        "{delegate}", DELEGATE_TOOL if multi_agent else "")
+    return f"{role}\n\n{COMMON_RULES}\n{tools_text}"
 
 
 # --------------------------------------------------------------------------------------------
@@ -152,25 +160,24 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
         elif len(the_map) > 400:
             the_map = tokens.truncate_to(the_map, max(100, tokens.estimate(the_map) * 2 // 3),
                                          marker="\n[...map truncated]")
-        elif obs:
+        elif obs and tokens.estimate(obs[0]) > 200:
             obs = [tokens.truncate_to(obs[0], max(200, tokens.estimate(obs[0]) // 2))]
+        elif obs:
+            obs = []
         else:
-            return msgs
+            raise ValueError("Task and instructions exceed the available context window")
 
 
-def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int) -> tuple[Action, str]:
+def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int) -> Action:
     try:
         res = llm.chat(msgs, run_id=run_id, window=window, max_tokens=MAX_OUTPUT, json_mode=True)
     except ContextOverflow:
-        return Action("invalid", {"error": "context overflow; observations were trimmed"}), ""
-    return parse_action(res.text), res.text
+        return Action("invalid", {"error": "context overflow; observations were trimmed"})
+    return parse_action(res.text)
 
 
-def _remember(st: LoopState, action: Action, raw: str, b: "Budgets") -> None:
-    try:
-        pad = json.loads(raw).get("scratchpad", "") if raw.strip().startswith("{") else ""
-    except (json.JSONDecodeError, AttributeError):
-        pad = ""
+def _remember(st: LoopState, action: Action, b: "Budgets") -> None:
+    pad = action.scratchpad
     if isinstance(pad, str) and pad.strip():
         st.scratchpad = tokens.truncate_to(pad.strip(), b.scratch_max)
 
@@ -183,7 +190,7 @@ def _observe(st: LoopState, action: Action, text: str, b: "Budgets") -> None:
 
 
 def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_id: str,
-                 window: int) -> str | None:
+                 window: int, multi_agent: bool = True) -> str | None:
     a, g = action.args, idx.graph
     if action.action == "read_symbol":
         return tools.read_symbol(g, str(a.get("symbol", "")), max_tokens=idx.budgets.obs_max - 100)
@@ -199,7 +206,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         ids = g.callers(sym) if action.action == "callers" else g.impact(sym)
         lines = [f"{s} @ {g.symbols[s].file}:{g.symbols[s].lineno}" for s in ids if s in g.symbols]
         return f"{action.action} of {sym}:\n" + ("\n".join(lines) or "(none)")
-    if action.action == "ask_region":
+    if action.action == "ask_region" and multi_agent:
         return ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")),
                           llm=llm, run_id=run_id, window=window)
     return None
@@ -209,20 +216,21 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
 # QA flow
 # --------------------------------------------------------------------------------------------
 def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: str, window: int,
-             max_steps: int = 24) -> SolveOutcome:
-    system = _system("qa")
+             max_steps: int = 20, multi_agent: bool = True) -> SolveOutcome:
+    system = _system("qa", multi_agent)
     region_list = ", ".join(f"{r.id}: {' '.join(r.files)}" for r in idx.regions)
-    st = LoopState(task_text=f"{task.prompt}\n\n(Regions for ask_region — {region_list})")
+    st = LoopState(task_text=f"{task.prompt}\n\n(Regions for ask_region — {region_list})"
+                   if multi_agent else task.prompt)
     while st.steps < max_steps:
         msgs = _compose(system, idx.repo_map, st, window, idx.budgets)
-        action, raw = _llm_action(llm, msgs, run_id=run_id, window=window)
-        _remember(st, action, raw, idx.budgets)
+        action = _llm_action(llm, msgs, run_id=run_id, window=window)
+        _remember(st, action, idx.budgets)
         if action.action == "answer":
             value = action.args.get("value")
             deriv = str(action.args.get("derivation", ""))
             st.trace.append({"step": st.steps, "action": "answer", "value": value})
             return SolveOutcome(f"{deriv}\nANSWER={value}", {"steps": st.steps + 1, "trace": st.trace})
-        out = _common_tool(action, idx, workdir, llm, run_id, window)
+        out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent)
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
                    "Reply with one JSON object using the listed tools.")
@@ -240,7 +248,7 @@ def _git(workdir: Path, *args: str) -> str:
 
 def _apply_replace(workdir: Path, file: str, old: str, new: str) -> str:
     path = (workdir / file).resolve()
-    if not str(path).startswith(str(workdir.resolve())) or not path.is_file():
+    if not path.is_relative_to(workdir.resolve()) or not path.is_file():
         return f"replace failed: no such file {file!r}"
     text = path.read_text()
     n = text.count(old) if old else 0
@@ -253,7 +261,7 @@ def _apply_replace(workdir: Path, file: str, old: str, new: str) -> str:
 
 
 def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, window: int,
-              graph: codegraph.CodeGraph) -> str:
+              graph: codegraph.CodeGraph, n: int = 1) -> str:
     if pi is None:
         return "delegate unavailable in this environment; use replace."
     from ases.agents.pi import scaled
@@ -263,28 +271,29 @@ def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, windo
               f"Symbols in that file:\n{tokens.truncate_to(ctx, 1500)}\n\n"
               "Read the parts of the file you need, make the edit, keep the code style. "
               "Do not modify other files. Reply with a one-line summary.")
-    result = pi.run(workdir, prompt, scaled(window), run_id=run_id)
+    result = pi.run(workdir, prompt, scaled(window), run_id=f"{run_id}.w{n}")
     diff = _git(workdir, "diff", "--", file)
     return (f"worker finished (exit={result.exit_code}): {tokens.truncate_to(result.final_text, 200)}\n"
             f"Diff of {file}:\n{tokens.truncate_to(diff, 900)}")
 
 
 def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run_id: str,
-               window: int, max_steps: int = 30) -> SolveOutcome:
+               window: int, max_steps: int = 30, multi_agent: bool = True) -> SolveOutcome:
     _git(workdir, "init", "-q")
     _git(workdir, "add", "-A")
     _git(workdir, "-c", "user.email=ases@local", "-c", "user.name=ases", "commit", "-qm", "base")
-    system = _system("edit")
+    system = _system("edit", multi_agent)
+    workers = 0
     first = tools.run_tests(workdir)
     st = LoopState(task_text=task.prompt)
     st.observations.append("[run_tests (initial)]\n" + (
-        "All tests pass." if first.ok else tools_summary(first)))
+        "All tests pass." if first.ok else tools_summary(first, idx.budgets)))
     last_ok = first.ok
     edited = False
     while st.steps < max_steps:
         msgs = _compose(system, idx.repo_map, st, window, idx.budgets)
-        action, raw = _llm_action(llm, msgs, run_id=run_id, window=window)
-        _remember(st, action, raw, idx.budgets)
+        action = _llm_action(llm, msgs, run_id=run_id, window=window)
+        _remember(st, action, idx.budgets)
         a = action.args
         if action.action == "done":
             res = tools.run_tests(workdir)
@@ -303,13 +312,14 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
             edited = edited or out.startswith("replace applied")
             if edited:
                 idx.graph = codegraph.build(workdir)
-        elif action.action == "delegate":
+        elif action.action == "delegate" and multi_agent:
+            workers += 1
             out = _delegate(workdir, str(a.get("file", "")), str(a.get("instruction", "")), pi,
-                            run_id, window, idx.graph)
+                            run_id, window, idx.graph, workers)
             edited = edited or bool(_git(workdir, "diff", "--stat").strip())
             idx.graph = codegraph.build(workdir)
         else:
-            out = _common_tool(action, idx, workdir, llm, run_id, window)
+            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent)
             if out is None:
                 out = (f"Invalid or unknown action {action.action!r}: {a.get('error', '')}. "
                        "Reply with one JSON object using the listed tools.")
@@ -327,9 +337,15 @@ def tools_summary(res, b: "Budgets") -> str:
 # Entry point used by the runners
 # --------------------------------------------------------------------------------------------
 def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window: int,
-          cards_dir: Path | None = None) -> SolveOutcome:
+          cards_dir: Path | None = None, multi_agent: bool = True) -> SolveOutcome:
     idx = build_index(workdir, llm=llm if cards_dir else None, run_id=run_id, window=window,
                       cards_dir=cards_dir)
     if task.type == "T2":
-        return solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window)
-    return solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window)
+        out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
+                       multi_agent=multi_agent)
+    else:
+        out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
+                         multi_agent=multi_agent)
+    out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent,
+                    regions=len(idx.regions), map_tokens=tokens.estimate(idx.repo_map))
+    return out

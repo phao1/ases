@@ -1,0 +1,141 @@
+import json
+import shutil
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+from ases.agents.pi import AgentResult
+from ases.bench import runners
+from ases.bench.runners import RunContext, run_many, run_one
+from ases.bench.schema import read_results
+from ases.bench.synth.tasks import make_tasks
+from ases.gateway.client import FakeClient
+from ases.ledger import Ledger
+
+
+@pytest.fixture(scope="module")
+def tasks(tmp_path_factory):
+    return make_tasks(1001, 8000, tmp_path_factory.mktemp("runner-tasks"))
+
+
+@pytest.fixture()
+def ctx(tmp_path, monkeypatch):
+    monkeypatch.setattr(runners, "cleanup", shutil.rmtree)
+    return RunContext(tmp_path, Ledger(tmp_path / "ledger.jsonl"), FakeClient(), None,
+                      small_window=11000, big_window=20000)
+
+
+def test_pi_groups_grade_and_account(ctx, tasks):
+    question = tasks[0]
+    edit = next(task for task in tasks if task.type == "T1")
+
+    class Pi:
+        def run(self, workdir, prompt, cfg, *, run_id):
+            assert not (workdir / ".synth_meta.json").exists()
+            assert not (workdir / "tests/_hidden").exists()
+            if run_id.startswith("A-"):
+                assert cfg.window == 11000 and cfg.tools == "read,grep,find,ls"
+                assert prompt.startswith(question.prompt) and prompt.endswith("ANSWER=<integer>.")
+                answer = f"ANSWER={question.answer}"
+            else:
+                assert cfg.window == 20000 and cfg.tools is None
+                assert prompt.endswith("one-paragraph summary of the change.")
+                for patch in edit.meta["reference_patch"]:
+                    path = workdir / patch["file"]
+                    path.write_text(path.read_text().replace(patch["old"], patch["new"]))
+                answer = "Restored helper."
+            ctx.ledger.record(dict(run_id=run_id, prompt_tokens=20123, rejected=True, cost_usd=.1))
+            ctx.ledger.record(dict(run_id=run_id, prompt_tokens=512, status=200, cost_usd=.2))
+            return AgentResult(answer, 0, .01, workdir / "agent.log", False)
+
+    ctx.pi = Pi()
+    for group, task in [("A", question), ("B", edit)]:
+        result = run_one(group, task, ctx, rep=2)
+        assert result.success, (result.error, result.meta)
+        assert result.run_id == f"{group}-{task.id}-r2"
+        assert result.n_calls == 2 and result.rejected_calls == 1
+        assert result.max_prompt_tokens == 20123 and result.meta["accepted_max_prompt_tokens"] == 512
+        assert result.cost_usd == pytest.approx(.3) and result.secs > 0
+        assert result.meta["grade_detail"]
+        assert not (ctx.exp_dir / "work" / result.run_id).exists()
+
+
+def test_b0_calls_once_and_skips_edits(ctx, tasks):
+    question = tasks[0]
+    ctx.llm = FakeClient([f"ANSWER={question.answer}"])
+    row = run_one("B0", question, ctx)
+    assert row.success
+    call, = ctx.llm.calls
+    assert call["window"] == ctx.big_window and call["max_tokens"] == 2000
+    message, = call["messages"]
+    headers = [line for line in message["content"].splitlines() if line.startswith("### ")]
+    assert headers == sorted(headers) and "### shop/context.py" in headers
+    assert "### tests/" not in message["content"] and question.prompt in message["content"]
+    edit = next(t for t in tasks if t.type == "T3")
+    assert run_one("B0", edit, ctx) is None
+    assert run_many(["B0"], [edit], ctx, results_path=ctx.exp_dir / "results.jsonl") == []
+    overflow = run_one("B0", question, replace(ctx, big_window=5000))
+    assert overflow.error == "repo exceeds window" and not overflow.success
+    assert len(ctx.llm.calls) == 1
+
+
+def test_c_solver_receives_public_task_and_small_window(ctx, tasks, monkeypatch):
+    task = tasks[0]
+    module = ModuleType("ases.core.orchestrator")
+
+    def solve(public, workdir, *, llm, pi, run_id, window, multi_agent):
+        assert multi_agent is True
+        assert public.answer is None and public.meta == {} and public.hidden_tests == {}
+        assert public.prompt.startswith(task.prompt) and public.prompt.endswith("ANSWER=<integer>.")
+        assert workdir.name == run_id and window == ctx.small_window
+        assert llm is ctx.llm and pi is ctx.pi
+        return SimpleNamespace(answer_text=f"ANSWER={task.answer}", meta={"steps": 3})
+
+    module.solve = solve
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    row = run_one("C", task, ctx)
+    assert row.success and row.meta["steps"] == 3
+    ctx.ledger.record(dict(run_id=f"C-{task.id}-r1", status=429, budget_exhausted=True))
+    broken = run_one("C", task, ctx, rep=1)
+    assert not broken.success and broken.error == "budget exhausted"
+    # Usage is available after completion: even a final answer can put the run over budget.
+    ctx.ledger.record(dict(run_id=f"C-{task.id}-r2", status=200, cost_usd=.16))
+    overspent = run_one("C", task, ctx, rep=2)
+    assert not overspent.success and overspent.error == "budget exhausted"
+
+
+def test_concurrent_schedulers_resume_and_recover_partial_line(ctx, tasks):
+    path = ctx.exp_dir / "results.jsonl"
+    path.write_bytes(b'{"run_i')
+    ctx.llm = FakeClient(responder=lambda msgs: next(
+        f"ANSWER={t.answer}" for t in tasks[:2] if t.prompt in msgs[0]["content"]))
+    interrupted = ctx.exp_dir / "work" / f"B0-{tasks[0].id}-r0"
+    interrupted.mkdir(parents=True)
+    (interrupted / "stale").touch()
+
+    def schedule():
+        return run_many(["B0"], tasks[:2], ctx, reps=2, concurrency=2, results_path=path,
+                        keep_workdirs=True)
+
+    with ThreadPoolExecutor(2) as pool:
+        rows = sum(pool.map(lambda _: schedule(), range(2)), [])
+    assert len(rows) == 4 and all(r.success for r in rows)
+    assert len(ctx.llm.calls) == len({r.run_id for r in read_results(path)}) == 4
+    assert schedule() == []
+    assert interrupted.exists() and not (interrupted / "stale").exists()
+
+
+def test_budget_stops_new_jobs(ctx, tasks, caplog):
+    def spend(messages):
+        ctx.ledger.record(dict(run_id=f"B0-{tasks[0].id}-r0", cost_usd=.5))
+        return f"ANSWER={tasks[0].answer}"
+
+    ctx.llm = FakeClient(responder=spend)
+    path = ctx.exp_dir / "results.jsonl"
+    rows = run_many(["B0"], tasks[:3], ctx, concurrency=1, budget_usd=.5, results_path=path)
+    assert len(rows) == 1 and read_results(path) == rows
+    assert "budget exhausted" in caplog.text and len(ctx.llm.calls) == 1

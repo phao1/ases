@@ -157,7 +157,7 @@ def test_over_window_response_is_discarded_and_charged(tmp_path, monkeypatch):
 
     assert json.loads(str(exc.value))["error"] == {
         "message": "This model's maximum context length is 100 tokens. "
-                   "However, you requested 101 tokens in the messages. "
+                   "However, you requested 111 tokens in the messages. "
                    "Please reduce the length of the messages.",
         "type": "invalid_request_error",
         "code": "context_length_exceeded",
@@ -181,9 +181,9 @@ def test_budget_breaker_blocks_post_and_get_without_forwarding(tmp_path, monkeyp
 
     with _running(ledger, upstream, budget=budget) as port:
         client = _client(port)
-        assert client.chat(_MESSAGES, run_id="allowed", window=100).text == "ok"
+        assert client.chat(_MESSAGES, run_id="allowed", window=200).text == "ok"
         with pytest.raises(BudgetExhausted) as exc:
-            client.chat(_MESSAGES, run_id="blocked", window=100)
+            client.chat(_MESSAGES, run_id="blocked", window=200)
         with pytest.raises(urllib.error.HTTPError) as get_exc:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2)
         with get_exc.value as response:
@@ -287,3 +287,64 @@ def test_upstream_exception_does_not_expose_authorization(tmp_path, capsys):
     assert _SERVER_TOKEN not in output.out + output.err + str(exc.value)
     entry, = ledger.entries("unavailable")
     assert (entry["status"], entry["cost_usd"]) == (502, 0.0)
+
+
+@pytest.mark.parametrize("prior", [[{"cost_usd": 0.15}], [{}] * 60], ids=["cost", "calls"])
+def test_c_run_fuse_is_local_to_task(tmp_path, prior):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    for entry in prior:
+        ledger.record({"run_id": "C-first", **entry})
+    forwarded = []
+    def upstream(method, path, body, headers):
+        forwarded.append(path)
+        return _reply(prompt_tokens=5)
+    with _running(ledger, upstream) as port:
+        llm = _client(port)
+        with pytest.raises(BudgetExhausted):
+            llm.chat(_MESSAGES, run_id="C-first", window=10000)
+        llm.chat(_MESSAGES, run_id="C-second", window=10000)
+    assert len(forwarded) == 1
+    assert ledger.entries("C-first")[-1]["budget_exhausted"]
+
+
+def test_window_counts_prompt_plus_completion(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    with _running(ledger, lambda *a: _reply(prompt_tokens=95, completion_tokens=5)) as port:
+        assert _client(port).chat(_MESSAGES, run_id="fits", window=100).text == "ok"
+        with pytest.raises(ContextOverflow):
+            _client(port).chat(_MESSAGES, run_id="over", window=99)
+    assert Ledger(tmp_path / "ledger.jsonl").summary("fits")["max_delivered_tokens"] == 100
+    assert ledger.summary("over")["max_delivered_tokens"] == 0
+
+
+def test_gross_overflow_is_refused_before_upstream(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    forwarded = []
+    def upstream(*args):
+        forwarded.append(args)
+        return _reply(prompt_tokens=1)
+    huge = [{"role": "user", "content": "word " * 5000}]  # >= 2500 tokens by any tokenizer
+    with _running(ledger, upstream) as port:
+        with pytest.raises(ContextOverflow):
+            _client(port).chat(huge, run_id="huge", window=1000)
+    assert forwarded == []
+    entry, = ledger.entries("huge")
+    assert entry["pre_rejected"] and entry["rejected"] and entry["cost_usd"] == 0
+
+
+def test_missing_usage_is_flagged_unmetered(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    with _running(ledger, lambda *a: _reply()) as port:
+        _client(port).chat(_MESSAGES, run_id="nousage", window=1000)
+    assert ledger.summary("nousage")["unmetered"] == 1
+
+
+def test_c_fuse_counts_sub_runs_of_the_same_task(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    ledger.record({"run_id": "C-t-r0.w1", "cost_usd": 0.15})
+    with _running(ledger, lambda *a: _reply(prompt_tokens=5)) as port:
+        with pytest.raises(BudgetExhausted):
+            _client(port).chat(_MESSAGES, run_id="C-t-r0", window=1000)
+        with pytest.raises(BudgetExhausted):
+            _client(port).chat(_MESSAGES, run_id="C-t-r0.expert", window=1000)
+        assert _client(port).chat(_MESSAGES, run_id="C1-t-r0", window=1000).text == "ok"

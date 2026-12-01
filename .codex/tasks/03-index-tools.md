@@ -44,3 +44,14 @@ Create fixture packages in tmp dirs (2–4 modules with cross-module calls via `
 - `tests/test_protocol.py`: parse_action variants.
 
 Do not commit. Run the full suite at the end and report.
+
+## Integration constraints (added by the lead; binding)
+- `src/ases/core/orchestrator.py`, `src/ases/core/experts.py` and `tests/test_orchestrator.py` already exist on main and consume your APIs exactly as specified above
+  (`codegraph.build(root)`, `tools.read_symbol(g, id, max_tokens=)`, `tools.grep(root, pattern, max_hits=)`, `tools.run_tests(workdir)` → `.ok/.summary`,
+  `partition.regions(graph, cap_tokens=)` → `Region.id/.files/.tokens`, `repomap.render(graph, cards, budget_tokens=)`,
+  `build_cards(graph, llm, run_id=, window=, cache_dir=)`, `protocol.parse_action(text) -> Action` with `.action` and `.args`).
+  Do not change those files except to fix a genuine bug (report it). When you are done, `tests/test_orchestrator.py` must run (no longer skipped) and pass.
+- `parse_action` must accept **any** non-empty string action name (the orchestrator also uses `impact`, `run_tests`, `replace`, `delegate`);
+  the orchestrator itself rejects unknown actions. Return `Action("invalid", {"error": ...})` only when no JSON object / no `action` key can be parsed.
+  It should also surface a `scratchpad` string if present (as `Action.scratchpad`, default "").
+- Repos in experiments are ~180K tokens (≈ 60 modules); `build()` on such a repo must take < 2 s.

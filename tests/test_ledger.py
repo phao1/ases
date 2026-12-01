@@ -13,6 +13,8 @@ def test_record_filter_summary_and_total_cost(tmp_path):
         "n_calls": 0,
         "rejected": 0,
         "max_prompt_tokens": 0,
+        "max_delivered_tokens": 0,
+        "unmetered": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "cache_hit": 0,
@@ -35,6 +37,8 @@ def test_record_filter_summary_and_total_cost(tmp_path):
         "n_calls": 2,
         "rejected": 1,
         "max_prompt_tokens": 11,
+        "max_delivered_tokens": 7,
+        "unmetered": 0,
         "prompt_tokens": 16,
         "completion_tokens": 6,
         "cache_hit": 5,
@@ -43,6 +47,12 @@ def test_record_filter_summary_and_total_cost(tmp_path):
         "secs": 0.75,
     }
     assert ledger.total_cost() == pytest.approx(0.6)
+    sub = dict(run_id="run-a.w1", cost_usd=0.05)
+    ledger.record(sub)
+    assert ledger.entries("run-a") == [first, second]
+    assert ledger.entries("run-a", family=True) == [first, second, sub]
+    assert ledger.summary("run-a", family=True)["cost_usd"] == pytest.approx(0.35)
+    assert ledger.entries("run", family=True) == []
 
 
 def test_concurrent_appends_from_threads(tmp_path):

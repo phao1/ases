@@ -4,7 +4,9 @@ import http.client
 import json
 import re
 import time
+from collections import defaultdict
 from collections.abc import Callable
+from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -97,6 +99,31 @@ def _token_count(usage: dict, field: str, default: int = 0) -> int:
     return value if type(value) is int and value >= 0 else default
 
 
+# No tokenizer covers more than this many request bytes per token (long whitespace runs are the
+# worst case), so bytes / this is a safe lower bound used to refuse gross overflows before any
+# upstream cost is incurred. The exact check uses the upstream usage afterwards.
+_MAX_BYTES_PER_TOKEN = 10
+_FUSED_GROUPS = {"C", "C1"}
+
+
+def _family(run_id: str) -> str:
+    """Parent task run of a sub-run (`C-t1-r0.w2` -> `C-t1-r0`)."""
+    return run_id.split(".", 1)[0]
+
+
+def _fused(run_id: str) -> bool:
+    return _family(run_id).split("-", 1)[0] in _FUSED_GROUPS
+
+
+def _overflow(window: int, tokens: int) -> _Response:
+    message = (
+        f"This model's maximum context length is {window} tokens. "
+        f"However, you requested {tokens} tokens in the messages. "
+        "Please reduce the length of the messages."
+    )
+    return _error(400, message, "invalid_request_error", "context_length_exceeded")
+
+
 def _error(status: int, message: str, kind: str, code: str) -> _Response:
     body = json.dumps({"error": {"message": message, "type": kind, "code": code}}).encode()
     return status, [("Content-Type", "application/json")], body
@@ -105,6 +132,10 @@ def _error(status: int, message: str, kind: str, code: str) -> _Response:
 def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                 no_think: bool = True, upstream: Upstream | None = None) -> ThreadingHTTPServer:
     forward = _https_upstream if upstream is None else upstream
+
+    per_run_locks = defaultdict(Lock)
+    locks_guard = Lock()
+    limits = config.Budget()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -154,6 +185,16 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                 self._respond(*_error(404, "Unknown gateway route", "invalid_request_error", "not_found"))
                 return
             run_id, window, path = route
+            if _fused(run_id):
+                # Include worker traffic in the same serial check/charge transaction.
+                with locks_guard:
+                    lock = per_run_locks[_family(run_id)]
+                with lock:
+                    self._forward(run_id, window, path)
+            else:
+                self._forward(run_id, window, path)
+
+        def _forward(self, run_id: str, window: int, path: str) -> None:
             ts = time.time()
             started = time.monotonic()
             post = self.command == "POST"
@@ -168,24 +209,30 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
             request = _json_object(raw) if raw else {}
             raw = _rewrite(raw, request, no_think)
             budget_exhausted = ledger.total_cost() >= budget_usd
+            if not budget_exhausted and _fused(run_id):
+                usage_so_far = ledger.summary(_family(run_id), family=True)
+                budget_exhausted = (usage_so_far["n_calls"] >= limits.per_c_run_calls
+                                    or usage_so_far["cost_usd"] >= limits.per_c_run_usd)
+            lower_bound = len(raw or b"") // _MAX_BYTES_PER_TOKEN
+            pre_rejected = post and 0 < window < lower_bound
             if budget_exhausted:
                 response = _error(429, "ASES budget exhausted", "budget_exhausted", "budget_exhausted")
             elif invalid_body:
                 response = _error(400, "Invalid request body", "invalid_request_error", "invalid_body")
+            elif pre_rejected:
+                response = _overflow(window, lower_bound)
             else:
                 response = self._call_upstream(path, raw)
 
             # Buffer the entire response so even SSE can be rejected before any bytes reach the client.
             usage = _response_usage(response[2])
             prompt_tokens = _token_count(usage, "prompt_tokens")
-            rejected = 0 < window < prompt_tokens
-            if rejected:
-                message = (
-                    f"This model's maximum context length is {window} tokens. "
-                    f"However, you requested {prompt_tokens} tokens in the messages. "
-                    "Please reduce the length of the messages."
-                )
-                response = _error(400, message, "invalid_request_error", "context_length_exceeded")
+            used = prompt_tokens + _token_count(usage, "completion_tokens")
+            # Window invariant: everything the model holds (input + generated output) fits in W.
+            rejected = pre_rejected or 0 < window < used
+            if rejected and not pre_rejected:
+                response = _overflow(window, used)
+            unmetered = post and response[0] == 200 and not usage
 
             if post or budget_exhausted:
                 model = request.get("model")
@@ -224,6 +271,10 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                 }
                 if budget_exhausted:
                     entry["budget_exhausted"] = True
+                if pre_rejected:
+                    entry["pre_rejected"] = True
+                if unmetered:
+                    entry["unmetered"] = True
                 ledger.record(entry)
             self._respond(*response)
 

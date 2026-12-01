@@ -1,0 +1,212 @@
+"""Run benchmark conditions in fresh workdirs and persist each graded attempt."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import re
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass, replace
+from itertools import product
+from pathlib import Path
+from typing import BinaryIO
+
+from ases import config, tokens
+from ases.agents.pi import PiRunner, cleanup, scaled
+from ases.gateway.client import LLMClient
+from ases.ledger import Ledger
+
+from .grade import grade
+from .schema import RunResult, Task
+from .synth.tasks import prepare_workdir
+
+_GROUPS = {"A", "B", "B0", "C", "C1"}  # C1 = C without helper agents (ablation)
+_READ_SUFFIX = "Reply with your reasoning briefly, then a final line ANSWER=<integer>."
+_EDIT_SUFFIX = "When finished, reply with a one-paragraph summary of the change."
+_LOG = logging.getLogger(__name__)
+
+
+@dataclass
+class RunContext:
+    exp_dir: Path
+    ledger: Ledger
+    llm: LLMClient
+    pi: PiRunner | None
+    small_window: int = config.SMALL_WINDOW
+    big_window: int = config.BIG_WINDOW
+    port: int = config.PROXY_PORT
+    keep_workdirs: bool = False
+    git_commit: str = ""
+
+
+def _run_id(group: str, task: Task, rep: int) -> str:
+    if group not in _GROUPS:
+        raise ValueError(f"Unknown benchmark group: {group!r}")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", task.id) or rep < 0:
+        raise ValueError(f"Invalid task id or repetition: {task.id!r}, {rep}")
+    return f"{group}-{task.id}-r{rep}"
+
+
+def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) -> None:
+    group, run_id = result.group, result.run_id
+    window = ctx.big_window if group in {"B", "B0"} else ctx.small_window
+    result.meta["window"] = window
+    prompt = task.prompt + "\n\n" + (_READ_SUFFIX if task.type == "T2" else _EDIT_SUFFIX)
+    if group in {"A", "B"}:
+        if ctx.pi is None:
+            raise ValueError("Pi runner required for group " + group)
+        tools = "read,grep,find,ls" if task.tools_mode == "readonly" else None
+        outcome = ctx.pi.run(workdir, prompt, scaled(window, tools=tools), run_id=run_id)
+        result.answer_text = outcome.final_text
+        if outcome.timed_out or outcome.exit_code:
+            result.error = "Pi timed out" if outcome.timed_out else f"Pi exited {outcome.exit_code}"
+    elif group == "B0":
+        blocks = [
+            f"### {p.relative_to(workdir).as_posix()}\n{p.read_text(encoding='utf-8')}"
+            for p in sorted((workdir / "shop").rglob("*")) if p.is_file()
+        ]
+        content = "\n\n".join([*blocks, prompt])
+        if tokens.estimate(content) + 2000 > window:
+            result.error = "repo exceeds window"
+            return
+        result.answer_text = ctx.llm.chat([{"role": "user", "content": content}],
+                                          run_id=run_id, window=window, max_tokens=2000).text
+    else:
+        try:
+            from ases.core.orchestrator import solve
+        except ImportError:
+            result.error = "C not available"
+            return
+        public_task = replace(task, prompt=prompt, meta={}, hidden_tests={}, answer=None)
+        outcome = solve(public_task, workdir, llm=ctx.llm, pi=ctx.pi, run_id=run_id, window=window,
+                        multi_agent=group == "C")
+        result.answer_text = outcome.answer_text
+        result.meta.update(outcome.meta)
+        result.error = str(outcome.meta.get("error", ""))
+
+
+def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResult | None:
+    """Run and grade one condition. B0 has no edit-task condition."""
+    run_id = _run_id(group, task, rep)
+    if group == "B0" and task.type != "T2":
+        return None
+    workdir = ctx.exp_dir / "work" / run_id
+    started = time.monotonic()
+    row = RunResult(task.id, group, run_id, False)
+    try:
+        # A previous interruption can leave a partially edited worktree.
+        if workdir.is_symlink():
+            raise ValueError("Run directory is a symlink")
+        if workdir.exists():
+            cleanup(workdir)
+        prepare_workdir(task, workdir)
+        _run_agent(ctx, task, workdir, row)
+        if not row.error:
+            row.success, detail = grade(task, row.answer_text, workdir)
+            row.meta["grade_detail"] = detail[-500:]
+    except Exception as exc:
+        row.error = repr(exc)[:500]
+    finally:
+        if not ctx.keep_workdirs and workdir.is_dir() and not workdir.is_symlink():
+            try:
+                cleanup(workdir)
+            except OSError as exc:
+                # Preserve a completed grading decision even if the checkout needs manual cleanup.
+                row.meta["cleanup_error"] = repr(exc)[:500]
+                _LOG.warning("Could not clean run directory %s", workdir)
+
+    # Sub-runs (`<run_id>.w1` workers, `.expert`, `.index`) are charged to the task.
+    summary = ctx.ledger.summary(run_id, family=True)
+    row.n_calls = summary["n_calls"]
+    row.cost_usd = summary["cost_usd"]
+    row.max_prompt_tokens = summary["max_prompt_tokens"]
+    row.rejected_calls = summary["rejected"]
+    entries = ctx.ledger.entries(run_id, family=True)
+    row.meta["accepted_max_prompt_tokens"] = max(
+        (entry.get("prompt_tokens", 0) for entry in entries
+         if not entry.get("rejected") and 200 <= entry.get("status", 200) < 300), default=0)
+    row.meta["max_delivered_tokens"] = summary["max_delivered_tokens"]
+    row.meta["unmetered_calls"] = summary["unmetered"]
+    row.meta["prompt_tokens_total"] = summary["prompt_tokens"]
+    row.meta["cache_hit_total"] = summary["cache_hit"]
+    if ctx.git_commit:
+        row.meta["git_commit"] = ctx.git_commit
+    limits = config.Budget()
+    if group in {"C", "C1"} and (row.cost_usd > limits.per_c_run_usd
+                         or row.n_calls > limits.per_c_run_calls
+                         or any(entry.get("budget_exhausted") for entry in entries)):
+        row.success = False
+        row.error = "budget exhausted"
+    row.secs = time.monotonic() - started
+    return row
+
+
+def _completed(stream: BinaryIO) -> set[str]:
+    """Recover an interrupted final append, preserving all complete records."""
+    stream.seek(0)
+    ids = set()
+    for line in stream:
+        if not line.strip():
+            continue
+        try:
+            ids.add(json.loads(line)["run_id"])
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if line.endswith(b"\n"):
+                raise
+            stream.truncate(stream.tell() - len(line))
+            break
+        if not line.endswith(b"\n"):
+            stream.write(b"\n")
+    return ids
+
+
+def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int = 1,
+             concurrency: int = 2, budget_usd: float = 10.0, results_path: Path,
+             keep_workdirs: bool | None = None) -> list[RunResult]:
+    """Append new results as they finish and return the rows produced by this call."""
+    if concurrency < 1 or reps < 1 or budget_usd < 0:
+        raise ValueError("Expected positive reps and concurrency and nonnegative budget")
+    if keep_workdirs is not None:
+        ctx = replace(ctx, keep_workdirs=keep_workdirs)
+    jobs = product(range(reps), tasks, groups)
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    rows: list[RunResult] = []
+    lock = threading.Lock()
+    with results_path.open("a+b") as stream:
+        # One coordinator per results file, including concurrent invocations of the CLI.
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        claimed = _completed(stream)
+
+        def execute(group: str, task: Task, rep: int) -> None:
+            if ctx.ledger.total_cost() >= budget_usd:
+                _LOG.warning("Experiment budget exhausted before %s-%s-r%s", group, task.id, rep)
+                return
+            row = run_one(group, task, ctx, rep=rep)
+            if row is not None:
+                encoded = (json.dumps(asdict(row), ensure_ascii=False) + "\n").encode("utf-8")
+                with lock:
+                    stream.write(encoded)
+                    stream.flush()
+                    rows.append(row)
+
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            pending = set()
+            for rep, task, group in jobs:
+                run_id = _run_id(group, task, rep)
+                if run_id in claimed or (group == "B0" and task.type != "T2"):
+                    continue
+                if ctx.ledger.total_cost() >= budget_usd:
+                    _LOG.warning("Experiment budget exhausted; stopping scheduling")
+                    break
+                pending.add(pool.submit(execute, group, task, rep))
+                claimed.add(run_id)
+                if len(pending) == concurrency:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for completed in done:
+                        completed.result()
+            for future in pending:
+                future.result()
+    return rows

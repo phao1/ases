@@ -18,7 +18,8 @@ class Ledger:
             file.write(line)
             # Closing the file flushes the line before releasing the lock.
 
-    def entries(self, run_id: str | None = None) -> list[dict]:
+    def entries(self, run_id: str | None = None, *, family: bool = False) -> list[dict]:
+        """Entries for `run_id`; with `family`, also its sub-runs (`<run_id>.<role>`)."""
         try:
             file = self.path.open(encoding="utf-8")
         except FileNotFoundError:
@@ -28,10 +29,13 @@ class Ledger:
             entries = [json.loads(line) for line in file if line.strip()]
         if run_id is None:
             return entries
-        return [entry for entry in entries if entry.get("run_id") == run_id]
+        return [entry for entry in entries if entry.get("run_id") == run_id
+                or (family and str(entry.get("run_id", "")).startswith(run_id + "."))]
 
-    def summary(self, run_id: str) -> dict:
-        entries = self.entries(run_id)
+    def summary(self, run_id: str, *, family: bool = False) -> dict:
+        entries = self.entries(run_id, family=family)
+        delivered = [entry for entry in entries
+                     if not entry.get("rejected") and 200 <= entry.get("status", 200) < 300]
         counts = {
             field: sum(entry.get(field, 0) for entry in entries)
             for field in ("prompt_tokens", "completion_tokens", "cache_hit", "cache_miss")
@@ -40,6 +44,10 @@ class Ledger:
             "n_calls": len(entries),
             "rejected": sum(bool(entry.get("rejected")) for entry in entries),
             "max_prompt_tokens": max((entry.get("prompt_tokens", 0) for entry in entries), default=0),
+            # Largest prompt+completion actually handed back to an agent (the window invariant).
+            "max_delivered_tokens": max((entry.get("prompt_tokens", 0) + entry.get("completion_tokens", 0)
+                                         for entry in delivered), default=0),
+            "unmetered": sum(bool(entry.get("unmetered")) for entry in entries),
             **counts,
             "cost_usd": fsum(entry.get("cost_usd", 0) for entry in entries),
             "secs": fsum(entry.get("secs", 0) for entry in entries),

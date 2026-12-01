@@ -1,0 +1,259 @@
+"""Build the S0 task suite and prepare isolated copies of its starting repo."""
+
+from __future__ import annotations
+
+import errno
+import json
+import shutil
+import subprocess
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from random import Random
+from tempfile import TemporaryDirectory
+from typing import TypedDict
+
+from ..schema import Task
+from ._filler import HelperCheck
+from ._model import EU_REGIONS, Case, Chain, Promotion, Symbol, sample_case
+from .generator import _Repository, _build_repo, _shop_imports, generate
+
+_EDIT_INSTRUCTION = "Edit the code in place. Keep all tests in `tests/` passing."
+_EXECUTE_CASES = '''
+import importlib
+import json
+import sys
+
+from shop.context import Context
+
+answers = []
+for qualified, case in json.load(sys.stdin):
+    module, name = qualified.split(".")
+    entry = getattr(importlib.import_module(f"shop.{module}"), name)
+    answers.append(entry(case["amount"], Context(**case["ctx"])))
+json.dump(answers, sys.stdout)
+'''
+
+
+class _Patch(TypedDict):
+    file: str
+    old: str
+    new: str
+
+
+def _patch(symbol: Symbol, old: str, new: str) -> _Patch:
+    return {"file": symbol.file, "old": old, "new": new}
+
+
+def _bug_patch(symbol: Symbol, source: str, fault: tuple[str, str]) -> dict[str, list[_Patch]]:
+    old, new = fault
+    if source.count(old) != 1:
+        raise ValueError(f"Expected a unique fault location in {symbol.qualified}")
+    broken = source.replace(old, new, 1)
+    return {
+        "patch": [_patch(symbol, source, broken)],
+        "reference_patch": [_patch(symbol, broken, source)],
+    }
+
+
+def _clean_repo(
+    work_dir: Path, seed: int, tokens: int, *, project: _Repository | None = None
+) -> Path:
+    cached = work_dir / "repos" / f"{seed}-{tokens}"
+    manifest = cached / ".synth_meta.json"
+    if manifest.is_file():
+        return cached
+
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".building-", dir=cached.parent) as temp:
+        staged = Path(temp) / "repo"
+        if project is None:
+            generate(seed, tokens, staged)
+        else:
+            project.write(staged)
+        try:
+            staged.rename(cached)
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not manifest.is_file():
+                raise
+    return cached
+
+
+def prepare_workdir(task: Task, dest: Path) -> Path:
+    """Prepare a fresh checkout at dest, using dest.parent as the work directory."""
+    repo = _clean_repo(dest.parent, task.repo_seed, task.repo_tokens)
+    with TemporaryDirectory(prefix=".preparing-", dir=dest.parent) as temp:
+        staged = Path(temp) / "repo"
+        shutil.copytree(repo, staged, ignore=shutil.ignore_patterns(
+            "__pycache__", ".pytest_cache", ".env", ".env.*", "_hidden", ".synth_meta.json",
+        ))
+        for patch in task.meta.get("patch", []):
+            file = Path(patch["file"])
+            if file.is_absolute() or ".." in file.parts:
+                raise ValueError(f"Patch path must be relative to the repo: {file}")
+            source_path = staged / file
+            source = source_path.read_text(encoding="utf-8")
+            if source.count(patch["old"]) != 1:
+                raise ValueError(f"Expected one patch match in {file} for {task.id}")
+            source = source.replace(patch["old"], patch["new"], 1)
+            source_path.write_text(source, encoding="utf-8", newline="\n")
+        staged.rename(dest)
+    return dest
+
+
+def _read_tasks(
+    seed: int, tokens: int, by_size: dict[int, list[Chain]], rng: Random, repo: Path
+) -> list[Task]:
+    tasks: list[Task] = []
+    calls: list[tuple[str, dict]] = []
+    expected: list[int] = []
+    amounts = iter(rng.sample(range(4_000, 9_000), 12))
+    for k in (2, 4, 6, 8):
+        for index in range(3):
+            chain = by_size[k][index % len(by_size[k])]
+            tier = "gold" if index % 2 == 0 else rng.choice(("basic", "silver"))
+            case = sample_case(rng, next(amounts), tier=tier, region=rng.choice(EU_REGIONS))
+            entry = chain.entry.qualified
+            call = f"shop.{entry}(amount={case.amount}, ctx={case.context_source()})"
+            inputs = asdict(case)
+            tasks.append(Task(
+                id=f"s0-t2-k{k}-{index + 1:02}", type="T2", k=k,
+                repo_seed=seed, repo_tokens=tokens, tools_mode="readonly",
+                prompt=(
+                    "In the repository in the current directory (package `shop`), consider calling "
+                    f"`{call}`. You cannot execute code. Determine the result by reading the source. "
+                    "Finish with a final line `ANSWER=<integer>`."
+                ),
+                meta={"chain": chain.metadata(), "input": inputs},
+            ))
+            calls.append((entry, inputs))
+            expected.append(chain.evaluate(case))
+
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", _EXECUTE_CASES], cwd=repo, env={},
+        input=json.dumps(calls), text=True, capture_output=True, check=True, timeout=30,
+    )
+    answers = json.loads(result.stdout)
+    assert answers == expected, "Executed shop disagrees with the chain simulation"
+    for task, answer in zip(tasks, answers, strict=True):
+        task.answer = answer
+    return tasks
+
+
+def _local_task(seed: int, tokens: int, index: int, helper: HelperCheck) -> Task:
+    target = helper.symbol.qualified
+    source = _shop_imports([helper.symbol.module]) + "\n\n" + helper.test_source(visible=False)
+    return Task(
+        id=f"s0-t1-k1-{index:02}", type="T1", k=1, repo_seed=seed, repo_tokens=tokens,
+        prompt=(
+            f"The visible test `tests/test_visible.py::{helper.test_name}` fails for "
+            f"`shop.{target}`. Fix that helper to match its documented behavior. {_EDIT_INSTRUCTION}"
+        ),
+        hidden_tests={"test_helper.py": source},
+        meta={**_bug_patch(helper.symbol, helper.source, helper.fault), "bug_symbol": target},
+    )
+
+
+def _entry_assertions(chain: Chain, cases: tuple[Case, ...], promo: Promotion | None = None) -> str:
+    lines: list[str] = []
+    for case in cases:
+        lines.append(f"    ctx = {case.context_source()}")
+        call = f"{chain.entry.qualified}({case.amount}, ctx"
+        expected = chain.evaluate(case)
+        lines.append(f"    assert {call}) == {expected}")
+        if promo is not None:
+            lines.append(f"    assert {call}, promo={promo.code!r}) == {chain.evaluate(case, promo)}")
+            lines.append(f"    assert {call}, promo='expired') == {expected}")
+    return "\n".join(lines) + "\n"
+
+
+def _deep_bug_task(seed: int, tokens: int, chain: Chain, rng: Random) -> Task:
+    step = chain.steps[-1]
+    fault = step.adjustment.fault
+    assert fault is not None
+    entry_cases = (
+        sample_case(rng, rng.randint(200, 550), tier="gold"),
+        sample_case(rng, rng.randint(900, 1500), tier="silver", region="DE"),
+        sample_case(rng, rng.randint(4700, 5500), tier="basic", region="CA"),
+    )
+    step_case = sample_case(rng, rng.randint(700, 1400))
+    step_expected = step.adjustment.apply(step_case.amount, step_case.ctx)
+    source = (
+        _shop_imports([chain.entry.module, step.symbol.module])
+        + "from shop.context import Context\n\n\n"
+        + "def test_entry_cases() -> None:\n"
+        + _entry_assertions(chain, entry_cases)
+        + "\n\ndef test_step() -> None:\n"
+        + f"    ctx = {step_case.context_source()}\n"
+        + f"    assert {step.symbol.qualified}({step_case.amount}, ctx) == {step_expected}\n"
+    )
+    return Task(
+        id=f"s0-t4-k{chain.k}-01", type="T4", k=chain.k, repo_seed=seed, repo_tokens=tokens,
+        prompt=(
+            f"The visible test `tests/test_visible.py::test_{chain.entry.name}` fails for "
+            f"`shop.{chain.entry.qualified}`. Find and repair the bug in its calculation. "
+            f"{_EDIT_INSTRUCTION}"
+        ),
+        hidden_tests={"test_pipeline.py": source},
+        meta={
+            **_bug_patch(step.symbol, chain.functions()[step.symbol], fault),
+            "chain": chain.metadata(),
+            "bug_symbol": step.symbol.qualified,
+        },
+    )
+
+
+def _feature_task(seed: int, tokens: int, chain: Chain, rng: Random) -> Task:
+    promo = Promotion(chain.k - 2, f"SAVE{rng.randint(10, 99)}", rng.randint(125, 250))
+    target = chain.steps[promo.step_index].symbol.qualified
+    clean = chain.functions()
+    reference = [
+        _patch(symbol, clean[symbol], updated)
+        for symbol, updated in chain.functions(promo).items()
+        if clean[symbol] != updated
+    ]
+    cases = (
+        sample_case(rng, rng.randint(600, 1300), tier="gold"),
+        sample_case(rng, rng.randint(3600, 3900), tier="silver", region="FR"),
+    )
+    source = (
+        "from inspect import Parameter, signature\n\n"
+        + _shop_imports([chain.entry.module])
+        + "from shop.context import Context\n\n\n"
+        + "def test_promo() -> None:\n"
+        + _entry_assertions(chain, cases, promo)
+        + f'    parameter = signature({chain.entry.qualified}).parameters["promo"]\n'
+        + "    assert parameter.kind is Parameter.KEYWORD_ONLY\n"
+    )
+    return Task(
+        id=f"s0-t3-k{chain.k}-01", type="T3", k=chain.k, repo_seed=seed, repo_tokens=tokens,
+        prompt=(
+            "Add a keyword-only parameter `promo: str | None = None` to "
+            f"`shop.{chain.entry.qualified}` and pass it down the call chain to `shop.{target}`. "
+            f'When `promo == "{promo.code}"`, that step must subtract {promo.cents_off} from '
+            "`amount` right before returning, passing the adjusted amount to its successor. "
+            f"Preserve the existing behavior for other promo values. {_EDIT_INSTRUCTION}"
+        ),
+        hidden_tests={"test_promo.py": source},
+        meta={"chain": chain.metadata(), "reference_patch": reference},
+    )
+
+
+def make_tasks(seed: int, target_tokens: int, work_dir: Path) -> list[Task]:
+    """Build the 24 S0 tasks and verify each read-only answer against executable code."""
+    project = _build_repo(seed, target_tokens)
+    repo = _clean_repo(work_dir, seed, target_tokens, project=project)
+    rng = Random(seed)
+    by_size: dict[int, list[Chain]] = {}
+    for chain in project.chains:
+        by_size.setdefault(chain.k, []).append(chain)
+
+    tasks = _read_tasks(seed, target_tokens, by_size, rng, repo)
+    tasks.extend(
+        _local_task(seed, target_tokens, index, helper)
+        for index, helper in enumerate(project.helpers, 1)
+    )
+    tasks.extend(_feature_task(seed, target_tokens, by_size[k][0], rng) for k in (3, 4, 6, 8))
+    bug_chains = (by_size[4][1], by_size[5][0], by_size[6][1], by_size[8][1])
+    tasks.extend(_deep_bug_task(seed, target_tokens, chain, rng) for chain in bug_chains)
+    return tasks

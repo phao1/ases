@@ -5,8 +5,6 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("ases.index.codegraph")
-
 from ases import tokens
 from ases.bench.schema import Task
 from ases.core import orchestrator as orch
@@ -66,7 +64,8 @@ def test_qa_flow_traces_and_answers(repo: Path):
     assert out.meta["steps"] == 3
     # Observations from read_symbol must reach the next prompt (with constant values).
     second_prompt = llm.calls[1]["messages"][1]["content"]
-    assert "RATE = 3" in second_prompt and "entry: 2*3=6" in second_prompt
+    assert "RATE = 3" in second_prompt and "start at entry" in second_prompt
+    assert "entry: 2*3=6" in llm.calls[2]["messages"][1]["content"]
     for call in llm.calls:
         assert call["window"] == 10000 and call["run_id"] == "C-q"
         est = sum(tokens.estimate(m["content"]) for m in call["messages"])
@@ -124,3 +123,24 @@ def test_budgets_scale():
     small, big = orch.Budgets.for_window(10000), orch.Budgets.for_window(100000)
     assert small.map_max <= 3000 and big.map_max > small.map_max
     assert big.obs_keep >= small.obs_keep and big.region_cap == 60000
+
+
+def test_oversized_task_terminates_before_call(repo: Path):
+    idx = orch.build_index(repo, llm=None, run_id="r", window=10000)
+    st = orch.LoopState(task_text="question" * 10000, observations=["tiny"])
+    with pytest.raises(ValueError, match="context window"):
+        orch._compose(orch._system("qa"), idx.repo_map, st, 10000, idx.budgets)
+
+
+def test_single_agent_ablation_has_no_helpers(repo: Path):
+    assert "ask_region" in orch._system("qa") and "ask_region" not in orch._system("qa", False)
+    assert "delegate" in orch._system("edit") and "delegate" not in orch._system("edit", False)
+    llm = FakeClient(replies=[
+        _act("ask_region", "try a helper", region="r0", question="?"),
+        _act("answer", "", value=11, derivation="x"),
+    ])
+    task = Task(id="q", type="T2", repo_seed=0, repo_tokens=0, prompt="What does pkg.a.entry(2) return?")
+    out = orch.solve(task, repo, llm=llm, pi=None, run_id="C1-q", window=10000, multi_agent=False)
+    assert out.meta["multi_agent"] is False and len(llm.calls) == 2   # no expert call was made
+    assert "Invalid or unknown action 'ask_region'" in llm.calls[1]["messages"][1]["content"]
+    assert "Regions for ask_region" not in llm.calls[0]["messages"][1]["content"]

@@ -1,0 +1,329 @@
+"""Deterministic source index for Python repositories. Indexed code is never imported."""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import tokenize
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Iterator
+
+from ases.tokens import estimate
+
+
+@dataclass(frozen=True)
+class Symbol:
+    id: str
+    kind: str
+    file: str
+    lineno: int
+    end_lineno: int
+    signature: str
+    doc: str
+    tokens: int
+    value: str = ""
+
+
+@dataclass
+class CodeGraph:
+    root: Path
+    symbols: dict[str, Symbol] = field(default_factory=dict)
+    imports: dict[str, set[str]] = field(default_factory=dict)
+    calls: dict[str, set[str]] = field(default_factory=dict)
+    unresolved_calls: dict[str, set[str]] = field(default_factory=dict)
+    const_reads: dict[str, set[str]] = field(default_factory=dict)
+    files: dict[str, int] = field(default_factory=dict)
+
+    def definition(self, sym_id: str) -> Symbol | None:
+        return self.symbols.get(sym_id)
+
+    def source(self, sym_id: str) -> str:
+        sym = self.symbols[sym_id]
+        with tokenize.open(self.root / sym.file) as src:
+            return "".join(src.readlines()[sym.lineno - 1:sym.end_lineno])
+
+    def callers(self, sym_id: str) -> list[str]:
+        return sorted(caller for caller, targets in self.calls.items() if sym_id in targets)
+
+    def callees(self, sym_id: str) -> list[str]:
+        return sorted(self.calls.get(sym_id, ()))
+
+    def consts_used(self, sym_id: str) -> list[Symbol]:
+        return [self.symbols[name] for name in sorted(self.const_reads.get(sym_id, ()))]
+
+    def impact(self, sym_id: str) -> list[str]:
+        reverse: dict[str, set[str]] = defaultdict(set)
+        for caller, targets in self.calls.items():
+            for target in targets:
+                reverse[target].add(caller)
+        seen = {sym_id}
+        stack = [sym_id]
+        while stack:
+            parents = reverse[stack.pop()] - seen
+            seen.update(parents)
+            stack.extend(parents)
+        return sorted(seen - {sym_id})
+
+    def resolve(self, name: str) -> list[str]:
+        query = name.strip()
+        if not query:
+            return []
+        matches = [key for key in self.symbols if query.casefold() in key.casefold()]
+        return sorted(matches, key=lambda key: (key != query, not key.endswith("." + query), key))
+
+    def module_symbols(self, module_id: str) -> list[Symbol]:
+        module = self.symbols.get(module_id)
+        if not module or module.kind != "module":
+            return []
+        return sorted((s for s in self.symbols.values() if s.file == module.file and s != module),
+                      key=lambda s: s.id)
+
+    def pagerank(self, iterations: int = 30) -> dict[str, float]:
+        ids = sorted(self.symbols)
+        if not ids:
+            return {}
+        targets = {key: sorted(self.calls.get(key, set()) | self.imports.get(key, set()))
+                   for key in ids}
+        n = len(ids)
+        ranks = dict.fromkeys(ids, 1.0 / n)
+        damping = 0.85
+        for _ in range(iterations):
+            dangling = sum(ranks[key] for key in ids if not targets[key])
+            base = (1 - damping + damping * dangling) / n
+            updated = dict.fromkeys(ids, base)
+            for key in ids:
+                if targets[key]:
+                    weight = damping * ranks[key] / len(targets[key])
+                    for child in targets[key]:
+                        updated[child] += weight
+            ranks = updated
+        return ranks
+
+    def to_json(self) -> str:
+        data = {key: {name: sorted(targets) for name, targets in getattr(self, key).items()}
+                for key in ("imports", "calls", "unresolved_calls", "const_reads")}
+        return json.dumps({**data, "root": str(self.root), "files": self.files,
+                           "symbols": {key: asdict(s) for key, s in self.symbols.items()}},
+                          sort_keys=True, ensure_ascii=False)
+
+    @classmethod
+    def from_json(cls, text: str) -> CodeGraph:
+        data = json.loads(text)
+        for key in ("imports", "calls", "unresolved_calls", "const_reads"):
+            data[key] = {name: set(targets) for name, targets in data[key].items()}
+        data["symbols"] = {key: Symbol(**sym) for key, sym in data["symbols"].items()}
+        data["root"] = Path(data["root"])
+        return cls(**data)
+
+    def save(self, path: Path) -> None:
+        path.write_text(self.to_json(), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> CodeGraph:
+        return cls.from_json(path.read_text(encoding="utf-8"))
+
+
+Function = ast.FunctionDef | ast.AsyncFunctionDef
+_FUNCTION_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    """Traverse this lexical scope, leaving nested scopes to their own analysis."""
+    stack: list[ast.AST] = list(reversed(body))
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, (*_FUNCTION_TYPES, ast.ClassDef, ast.Lambda)):
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def _doc(node: ast.Module | ast.ClassDef | Function) -> str:
+    doc = (ast.get_docstring(node) or "").splitlines()
+    return doc[0] if doc else ""
+
+
+def _signature(node: Function | ast.ClassDef) -> str:
+    params = getattr(node, "type_params", [])
+    type_params = "[" + ", ".join(map(ast.unparse, params)) + "]" if params else ""
+    if isinstance(node, ast.ClassDef):
+        bases = ", ".join(ast.unparse(base) for base in [*node.bases, *node.keywords])
+        return f"class {node.name}{type_params}" + (f"({bases})" if bases else "")
+    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+    return f"{prefix} {node.name}{type_params}({ast.unparse(node.args)}){ret}"
+
+
+def _index_symbols(graph: CodeGraph, module: str, file: str, source: str,
+                   tree: ast.Module) -> dict[str, Function]:
+    lines = source.splitlines(keepends=True)
+    total = estimate(source)
+    graph.files[file] = total
+    graph.symbols[module] = Symbol(module, "module", file, 1, max(1, len(lines)), module,
+                                   _doc(tree), total)
+    functions: dict[str, Function] = {}
+
+    def record(node: Function | ast.ClassDef, parent: str, kind: str) -> None:
+        key = f"{parent}.{node.name}"
+        first, last = node.lineno, node.end_lineno or node.lineno
+        graph.symbols[key] = Symbol(key, kind, file, first, last, _signature(node), _doc(node),
+                                    estimate("".join(lines[first - 1:last])))
+        if isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, _FUNCTION_TYPES):
+                    record(child, key, "method")
+                elif isinstance(child, ast.ClassDef):
+                    record(child, key, "class")
+        else:
+            functions[key] = node
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            record(node, module, "class")
+        elif isinstance(node, _FUNCTION_TYPES):
+            record(node, module, "function")
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    key = f"{module}.{target.id}"
+                    first, last = node.lineno, node.end_lineno or node.lineno
+                    graph.symbols[key] = Symbol(
+                        key, "const", file, first, last, target.id, "",
+                        estimate("".join(lines[first - 1:last])),
+                        ast.unparse(node.value)[:200] if node.value is not None else "",
+                    )
+    return functions
+
+
+def _imports(node: ast.Import | ast.ImportFrom, package: str,
+             modules: set[str]) -> Iterator[tuple[str, str, str]]:
+    """Yield (local name, fully qualified name, module dependency)."""
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            head = alias.name.split(".", 1)[0]
+            yield alias.asname or head, alias.name if alias.asname else head, alias.name
+        return
+
+    base = node.module or ""
+    if node.level:
+        parts = package.split(".")
+        if node.level > len(parts):
+            return
+        base = ".".join(filter(None, [*parts[:len(parts) - node.level + 1], base]))
+    for alias in node.names:
+        full = f"{base}.{alias.name}"
+        yield alias.asname or alias.name, full, full if full in modules else base
+
+
+def _attribute(node: ast.expr) -> str:
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def _function_edges(graph: CodeGraph, module: str, package: str, modules: set[str],
+                    aliases: dict[str, str], key: str, func: Function) -> None:
+    nodes = list(_scope_nodes(func.body))
+    args = func.args
+    local = {arg.arg for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
+    local.update(arg.arg for arg in (args.vararg, args.kwarg) if arg)
+    local.update(node.id for node in nodes if isinstance(node, ast.Name)
+                 and isinstance(node.ctx, (ast.Store, ast.Del)))
+    local.update(node.name for node in nodes if isinstance(node, (*_FUNCTION_TYPES, ast.ClassDef)))
+    local.difference_update(name for node in nodes if isinstance(node, ast.Global)
+                            for name in node.names)
+    bindings = {name: target for name, target in aliases.items() if name not in local}
+    if graph.symbols[key].kind == "method":
+        for receiver in [*args.posonlyargs, *args.args][:1]:
+            if receiver.arg in ("self", "cls"):
+                bindings[receiver.arg] = key.rpartition(".")[0]
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for name, target, dep in _imports(node, package, modules):
+                bindings[name] = target
+                if dep in modules:
+                    graph.imports[module].add(dep)
+
+    def resolve(expr: str) -> Symbol | None:
+        name, sep, tail = expr.partition(".")
+        if name in bindings:
+            base = bindings[name]
+        elif name in local:
+            return None
+        else:
+            base = f"{module}.{name}"
+        return graph.symbols.get(base + sep + tail)
+
+    calls, unresolved, consts = set(), set(), set()
+    for node in nodes:
+        if isinstance(node, ast.Call):
+            expr = _attribute(node.func)
+            target = resolve(expr)
+            if target and target.kind in ("class", "function", "method"):
+                calls.add(target.id)
+            else:
+                unresolved.add(expr or ast.unparse(node.func))
+        elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            target = resolve(_attribute(node))
+            if target and target.kind == "const":
+                consts.add(target.id)
+    graph.calls[key] = calls
+    graph.unresolved_calls[key] = unresolved
+    graph.const_reads[key] = consts
+
+
+def _paths(root: Path, include_tests: bool) -> Iterator[Path]:
+    excluded = {"__pycache__", "venv", "node_modules"}
+    if not include_tests:
+        excluded.update({"test", "tests"})
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in excluded)
+        for name in sorted(files):
+            path = Path(directory, name)
+            if name.startswith(".") or not name.endswith(".py") or path.is_symlink():
+                continue
+            if include_tests or not (name.startswith("test_") or name.endswith("_test.py")):
+                yield path
+
+
+def build(root: Path, include_tests: bool = False) -> CodeGraph:
+    root = root.resolve()
+    graph = CodeGraph(root)
+    package_root = (root / "__init__.py").is_file()
+    pending = []
+    for path in _paths(root, include_tests):
+        rel = path.relative_to(root)
+        parts = list(rel.with_suffix("").parts)
+        if package_root:
+            parts.insert(0, root.name)
+        if parts[-1] == "__init__":
+            parts.pop()
+        module = ".".join(parts)
+        with tokenize.open(path) as src:
+            source = src.read()
+        tree = ast.parse(source, filename=str(rel))
+        functions = _index_symbols(graph, module, rel.as_posix(), source, tree)
+        package = module if path.name == "__init__.py" else module.rpartition(".")[0]
+        imports = [node for node in _scope_nodes(tree.body)
+                   if isinstance(node, (ast.Import, ast.ImportFrom))]
+        pending.append((module, package, imports, functions))
+
+    modules = {module for module, *_ in pending}
+    for module, package, imports, functions in pending:
+        aliases = {}
+        graph.imports[module] = set()
+        for node in imports:
+            for name, target, dep in _imports(node, package, modules):
+                aliases[name] = target
+                if dep in modules:
+                    graph.imports[module].add(dep)
+        for key, func in functions.items():
+            _function_edges(graph, module, package, modules, aliases, key, func)
+    return graph
