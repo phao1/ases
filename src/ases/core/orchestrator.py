@@ -44,7 +44,9 @@ class Budgets:
             return Budgets(obs_keep=2, obs_max=1600, scratch_max=700, map_max=3000,
                            region_cap=max(2000, window // 2))
         usable = window - MAX_OUTPUT - 1000
-        return Budgets(obs_keep=6, obs_max=min(12000, usable // 10), scratch_max=1500,
+        # Large windows keep every observation that fits (the token budget in _compose trims the
+        # oldest first); a count cap of 6 made C forget the start of 8-hop chains and loop (R1).
+        return Budgets(obs_keep=200, obs_max=min(12000, usable // 10), scratch_max=1500,
                        map_max=min(20000, usable // 5), region_cap=int(window * 0.6))
 
 
@@ -162,9 +164,11 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
     obs = st.observations[-b.obs_keep:]
     the_map = repo_map
     while True:
+        # Stable parts first, append-only observations next, the rewritten scratchpad last: this
+        # keeps the provider's prefix cache valid from one step to the next.
         user = (f"# Repository map\n{the_map}\n\n# Task\n{st.task_text}\n\n"
-                f"# SCRATCHPAD (yours, from last turn)\n{st.scratchpad or '(empty)'}\n\n"
                 + "".join(f"# Observation {i + 1} (most recent last)\n{o}\n\n" for i, o in enumerate(obs))
+                + f"# SCRATCHPAD (yours, from last turn)\n{st.scratchpad or '(empty)'}\n\n"
                 + f"# Step {st.steps + 1}. Reply with one JSON object.")
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if tokens.estimate(system) + tokens.estimate(user) <= budget:
