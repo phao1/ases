@@ -81,3 +81,24 @@ def test_write_report_reads_experiment_manifest(tmp_path):
     assert path == tmp_path / "report.md"
     report = path.read_text()
     assert "| A | 5000 |" in report and "$1.250000" in report
+
+
+def test_infra_rows_are_excluded_and_superseded():
+    tasks = [_task("q")]
+    rows = [
+        _row("C", "q", 0, False, error="infra: upstream 402"),
+        _row("B", "q", 0, False, error="infra: upstream 402"),
+        _row("B", "q", 0, True),                     # re-run after top-up supersedes
+    ]
+    report = build_report(tasks, rows, n_boot=10)
+    assert "1 runs failed for provider-side reasons" in report and "C-q-r0 (upstream 402)" in report
+    assert "| B | T2 | 1 | 100.0% |" in report and "| C | T2 |" not in report
+
+
+def test_resume_reruns_infra_rows(tmp_path):
+    import io
+    from ases.bench.runners import _completed, infra_error
+    stream = io.BytesIO(b'{"run_id": "A-q-r0", "error": ""}\n{"run_id": "B-q-r0", "error": "infra: upstream 402"}\n')
+    assert _completed(stream) == {"A-q-r0"}
+    assert infra_error([{"status": 200}, {"status": 402}]) == "infra: upstream 402"
+    assert infra_error([{"status": 200}, {"status": 400}, {"status": 429}]) == ""

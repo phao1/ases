@@ -27,6 +27,14 @@ _GROUPS = {"A", "B", "B0", "C", "C1"}  # C1 = C without helper agents (ablation)
 _READ_SUFFIX = "Reply with your reasoning briefly, then a final line ANSWER={answer_format}."
 _EDIT_SUFFIX = "When finished, reply with a one-paragraph summary of the change."
 _LOG = logging.getLogger(__name__)
+# Upstream statuses that say nothing about the agent (billing, auth, provider outage).
+INFRA_STATUSES = {401, 402, 403, 500, 502, 503, 504}
+
+
+def infra_error(entries: list[dict]) -> str:
+    """`infra: upstream <status>` if any call of the run hit a provider-side failure, else ""."""
+    bad = sorted({e.get("status") for e in entries if e.get("status") in INFRA_STATUSES})
+    return f"infra: upstream {','.join(map(str, bad))}" if bad else ""
 # B0 reasons in its single reply; a short cap truncates it before the ANSWER line (seen in the
 # R2 pilot at 2000), which would handicap the baseline rather than measure it.
 B0_MAX_OUTPUT = 8192
@@ -139,6 +147,10 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     row.meta["accepted_max_prompt_tokens"] = max(
         (entry.get("prompt_tokens", 0) for entry in entries
          if not entry.get("rejected") and 200 <= entry.get("status", 200) < 300), default=0)
+    infra = infra_error(entries)
+    if infra and not row.success:
+        # Not an agent failure: excluded from the statistics and re-run on resume.
+        row.error = infra
     row.meta["max_delivered_tokens"] = summary["max_delivered_tokens"]
     row.meta["unmetered_calls"] = summary["unmetered"]
     row.meta["prompt_tokens_total"] = summary["prompt_tokens"]
@@ -163,7 +175,9 @@ def _completed(stream: BinaryIO) -> set[str]:
         if not line.strip():
             continue
         try:
-            ids.add(json.loads(line)["run_id"])
+            record = json.loads(line)
+            if not str(record.get("error", "")).startswith("infra:"):
+                ids.add(record["run_id"])
         except (json.JSONDecodeError, UnicodeDecodeError):
             if line.endswith(b"\n"):
                 raise

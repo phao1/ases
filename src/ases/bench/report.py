@@ -164,6 +164,9 @@ def build_report(tasks: list[Task], results: list[RunResult], *, eps: float = 0.
     if n_boot < 1 or eps < 0:
         raise ValueError("Expected positive n_boot and nonnegative epsilon")
     task_types = {task.id: task.type for task in tasks}
+    latest = {row.run_id: row for row in results}           # a resumed re-run supersedes
+    infra = sorted((r for r in latest.values() if r.error.startswith("infra:")), key=lambda r: r.run_id)
+    results = [r for r in latest.values() if not r.error.startswith("infra:")]
     grouped: dict[tuple[str, str], list[RunResult]] = defaultdict(list)
     for row in results:
         grouped[row.group, task_types[row.task_id]].append(row)
@@ -179,7 +182,11 @@ def build_report(tasks: list[Task], results: list[RunResult], *, eps: float = 0.
                      f"| {fmean(r.n_calls for r in rows):.2f} | {max(r.max_prompt_tokens for r in rows)} "
                      f"| {sum(r.rejected_calls for r in rows)} |")
     lines += ["", *_comparison_lines(tasks, results, eps, seed, n_boot),
-              "", *_window_lines(results, small_window, big_window), "", "## Cost", "",
+              "", *_window_lines(results, small_window, big_window), "",
+              "## Infrastructure errors", "",
+              (f"{len(infra)} runs failed for provider-side reasons and are excluded from every table "
+               "above (they are re-run on resume): " + ", ".join(f"{r.run_id} ({r.error[7:]})" for r in infra)
+               if infra else "None."), "", "## Cost", "",
               f"Total recorded in results: ${fsum(r.cost_usd for r in results):.6f}.",
               *_cost_lines(results)]
     if ledger is not None:

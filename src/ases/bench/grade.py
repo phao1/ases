@@ -11,8 +11,9 @@ from pathlib import Path
 from .schema import Task
 
 _ANSWER = re.compile(r"\bANSWER\s*=\s*((?:[+-][ \t]*)?[0-9][0-9,_]*)(?!\w|[.,][0-9])")
-_AUDIT_MARKER = re.compile(r"^[ \t]*`?ANSWER[ \t]*=[ \t]*", re.MULTILINE)
-_AUDIT_DELIMITERS = re.compile(r"""[\s,\[\](){}'"`]+""")
+# Markdown emphasis around the answer line (`**ANSWER=...**`) is common in agent output.
+_AUDIT_MARKER = re.compile(r"^[ \t]*[`*_]*ANSWER[ \t]*=[ \t]*", re.MULTILINE)
+_AUDIT_DELIMITERS = re.compile(r"""[\s,\[\](){}'"`*]+""")
 _AUDIT_NAME = re.compile(r"(?:shop\.)?[A-Za-z_]\w*\.[A-Za-z_]\w*")
 _BRACKETS = {"[": "]", "(": ")", "{": "}"}
 _TIMEOUT_S = 180

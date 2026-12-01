@@ -41,6 +41,7 @@ def audit() -> Task:
     "ANSWER=\nshop.risk.format_line\ntax.WeeklyLimit",
     "ANSWER=risk.format_line, tax.WeeklyLimit\nThis text is outside the answer.",
     "ANSWER=shop.format_line,shop.WeeklyLimit",   # names are repo-unique: module part optional
+    "**ANSWER=risk.format_line, tax.WeeklyLimit**",
 ))
 def test_t6_accepts_set_and_formatting_variants(audit: Task, response: str, tmp_path: Path) -> None:
     assert grade(audit, response, tmp_path) == (
