@@ -118,8 +118,15 @@ Fix the root cause, not the test. Keep all existing tests passing. Make minimal 
 
 ASK_REGION_TOOL = ('- ask_region {"region": "r3", "question": "..."} -> a helper that reads that whole '
                    "region answers (verify its claims with read_symbol)\n")
-AUDIT_GUIDANCE = ("For questions about the whole repository (find all X), use ask_region on every "
-                  "region and merge the answers, then verify each candidate with read_symbol before answering.")
+AUDIT_GUIDANCE = (
+    "For questions about the whole repository (find all X): ask_region each region exactly once "
+    "(ask the expert to quote, for every candidate, the deviating line and the corresponding line of "
+    "a sibling of the same kind); record every region's candidates in the scratchpad. An expert "
+    "candidate is only a lead: confirm it with read_symbol on the candidate AND on one sibling of the "
+    "same kind, and keep it only if a concrete line differs in behaviour. When all regions are done "
+    "and the leads are checked, answer.")
+FINAL_STEP_NOTE = ("SYSTEM: this is your last step. Reply now with the answer action, using what your "
+                   "scratchpad and observations already establish.")
 DELEGATE_TOOL = ('- delegate {"file": "relpath.py", "instruction": "..."}  -> a coding agent edits '
                  "that one file\n")
 
@@ -233,6 +240,9 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
     st = LoopState(task_text=f"{task.prompt}\n\n(Regions for ask_region — {region_list})"
                    if multi_agent else task.prompt)
     while st.steps < max_steps:
+        if st.steps == max_steps - 1:
+            # Graceful finish: a run that found the answer must not lose it to the step limit.
+            st.observations.append(FINAL_STEP_NOTE)
         msgs = _compose(system, idx.repo_map, st, window, idx.budgets)
         action = _llm_action(llm, msgs, run_id=run_id, window=window)
         _remember(st, action, idx.budgets)

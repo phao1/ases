@@ -84,9 +84,7 @@ def test_audit_qa_renders_answers_and_guides_multi_agent_only(repo: Path, multi_
     assert out.answer_text.splitlines()[-1] == "ANSWER=risk.format_line, tax.WeeklyLimit"
     [call] = llm.calls
     system = call["messages"][0]["content"]
-    guidance = ("For questions about the whole repository (find all X), use ask_region on every "
-                "region and merge the answers, then verify each candidate with read_symbol before answering.")
-    assert (guidance in system) is multi_agent
+    assert (orch.AUDIT_GUIDANCE in system) is multi_agent
     assert ("ask_region" in system) is multi_agent
 
 
@@ -162,3 +160,13 @@ def test_single_agent_ablation_has_no_helpers(repo: Path):
     assert out.meta["multi_agent"] is False and len(llm.calls) == 2   # no expert call was made
     assert "Invalid or unknown action 'ask_region'" in llm.calls[1]["messages"][1]["content"]
     assert "Regions for ask_region" not in llm.calls[0]["messages"][1]["content"]
+
+
+def test_last_step_demands_an_answer(repo: Path):
+    llm = FakeClient(responder=lambda msgs: (
+        _act("answer", "", value=11, derivation="x") if "last step" in msgs[-1]["content"]
+        else _act("grep", "keep looking", pattern="RATE")))
+    task = Task(id="q", type="T2", repo_seed=0, repo_tokens=0, prompt="What does pkg.a.entry(2) return?")
+    idx = orch.build_index(repo, llm=None, run_id="r", window=10000)
+    out = orch.solve_qa(task, repo, idx, llm=llm, run_id="r", window=10000, max_steps=4)
+    assert out.answer_text.endswith("ANSWER=11") and len(llm.calls) == 4
