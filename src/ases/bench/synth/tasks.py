@@ -25,7 +25,8 @@ _AUDIT_PROMPT = (
     "the filler helpers (`format_*_line`, `validate_*_reference`, `collect_*_quantities`, "
     "`summarize_*`, and `*Limit` classes). You cannot execute code. Find all of them. "
     "Finish with a final line `ANSWER=<comma-separated list of module.name>` "
-    "(use `module.ClassName` for a class)."
+    "(use `module.ClassName` for a class), for example "
+    "`ANSWER=tax.format_daily_tax_record_line, fees.WeeklyChargeLimit`."
 )
 _EXECUTE_CASES = '''
 import importlib

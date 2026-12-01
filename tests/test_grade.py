@@ -40,6 +40,7 @@ def audit() -> Task:
     "ANSWER=shop.risk.format_line,\r\n  tax.WeeklyLimit",
     "ANSWER=\nshop.risk.format_line\ntax.WeeklyLimit",
     "ANSWER=risk.format_line, tax.WeeklyLimit\nThis text is outside the answer.",
+    "ANSWER=shop.format_line,shop.WeeklyLimit",   # names are repo-unique: module part optional
 ))
 def test_t6_accepts_set_and_formatting_variants(audit: Task, response: str, tmp_path: Path) -> None:
     assert grade(audit, response, tmp_path) == (
@@ -48,13 +49,13 @@ def test_t6_accepts_set_and_formatting_variants(audit: Task, response: str, tmp_
 
 
 @pytest.mark.parametrize(("response", "detail"), (
-    ("ANSWER=risk.format_line", "precision=1.000, recall=0.500, F1=0.667, missed=['tax.WeeklyLimit'], extra=[]"),
+    ("ANSWER=risk.format_line", "precision=1.000, recall=0.500, F1=0.667, missed=['WeeklyLimit'], extra=[]"),
     ("ANSWER=risk.format_line, tax.WeeklyLimit, shop.fees.excess",
-     "precision=0.667, recall=1.000, F1=0.800, missed=[], extra=['fees.excess']"),
+     "precision=0.667, recall=1.000, F1=0.800, missed=[], extra=['excess']"),
     ("ANSWER=risk.format_line, tax.WeeklyLimit\nANSWER=fees.excess",
-     "precision=0.000, recall=0.000, F1=0.000, missed=['risk.format_line', 'tax.WeeklyLimit'], extra=['fees.excess']"),
+     "precision=0.000, recall=0.000, F1=0.000, missed=['WeeklyLimit', 'format_line'], extra=['excess']"),
     ("I found risk.format_line and tax.WeeklyLimit.",
-     "precision=0.000, recall=0.000, F1=0.000, missed=['risk.format_line', 'tax.WeeklyLimit'], extra=[]"),
+     "precision=0.000, recall=0.000, F1=0.000, missed=['WeeklyLimit', 'format_line'], extra=[]"),
 ))
 def test_t6_rejects_inexact_and_missing_answers(audit: Task, response: str, detail: str, tmp_path: Path) -> None:
     assert grade(audit, response, tmp_path) == (False, detail)

@@ -54,8 +54,10 @@ def _audit_names(answer_text: str) -> set[str]:
 
 
 def _grade_audit(task: Task, answer_text: str) -> tuple[bool, str]:
-    expected = set(task.meta["violations"])
-    actual = _audit_names(answer_text)
+    # SynthShop helper and class names embed their module's subject, so the final component is
+    # unique across the repository; compare on it so `shop.x`, `module.x` and `x` all count.
+    expected = {name.rsplit(".", 1)[-1] for name in task.meta["violations"]}
+    actual = {name.rsplit(".", 1)[-1] for name in _audit_names(answer_text)}
     matched = len(actual & expected)
     precision = matched / len(actual) if actual else 0.0
     recall = matched / len(expected) if expected else 0.0
