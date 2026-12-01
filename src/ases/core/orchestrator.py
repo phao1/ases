@@ -225,7 +225,9 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
 # QA flow
 # --------------------------------------------------------------------------------------------
 def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: str, window: int,
-             max_steps: int = 20, multi_agent: bool = True) -> SolveOutcome:
+             max_steps: int | None = None, multi_agent: bool = True) -> SolveOutcome:
+    # Whole-repository questions need one ask_region per region plus verification reads.
+    max_steps = max_steps or 20 + len(idx.regions)
     system = _system("qa", multi_agent)
     region_list = ", ".join(f"{r.id}: {' '.join(r.files)}" for r in idx.regions)
     st = LoopState(task_text=f"{task.prompt}\n\n(Regions for ask_region — {region_list})"
