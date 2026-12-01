@@ -73,7 +73,7 @@ def test_b0_calls_once_and_skips_edits(ctx, tasks):
     row = run_one("B0", question, ctx)
     assert row.success
     call, = ctx.llm.calls
-    assert call["window"] == ctx.big_window and call["max_tokens"] == 2000
+    assert call["window"] == ctx.big_window and call["max_tokens"] == 8192
     message, = call["messages"]
     headers = [line for line in message["content"].splitlines() if line.startswith("### ")]
     assert headers == sorted(headers) and "### shop/context.py" in headers

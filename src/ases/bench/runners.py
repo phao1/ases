@@ -27,6 +27,9 @@ _GROUPS = {"A", "B", "B0", "C", "C1"}  # C1 = C without helper agents (ablation)
 _READ_SUFFIX = "Reply with your reasoning briefly, then a final line ANSWER={answer_format}."
 _EDIT_SUFFIX = "When finished, reply with a one-paragraph summary of the change."
 _LOG = logging.getLogger(__name__)
+# B0 reasons in its single reply; a short cap truncates it before the ANSWER line (seen in the
+# R2 pilot at 2000), which would handicap the baseline rather than measure it.
+B0_MAX_OUTPUT = 8192
 
 
 @dataclass
@@ -73,11 +76,15 @@ def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) ->
             for p in sorted((workdir / "shop").rglob("*")) if p.is_file()
         ]
         content = "\n\n".join([*blocks, prompt])
-        if tokens.estimate(content) + 2000 > window:
+        if tokens.estimate(content) + B0_MAX_OUTPUT > window:
             result.error = "repo exceeds window"
             return
-        result.answer_text = ctx.llm.chat([{"role": "user", "content": content}],
-                                          run_id=run_id, window=window, max_tokens=2000).text
+        reply = ctx.llm.chat([{"role": "user", "content": content}],
+                             run_id=run_id, window=window, max_tokens=B0_MAX_OUTPUT)
+        result.answer_text = reply.text
+        choices = reply.raw.get("choices") if isinstance(reply.raw, dict) else None
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            result.meta["finish_reason"] = choices[0].get("finish_reason")
     else:
         try:
             from ases.core.orchestrator import solve
