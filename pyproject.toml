@@ -20,5 +20,5 @@ ases = ["agents/*.ts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q --basetemp=.pytest_tmp"
 pythonpath = ["src"]

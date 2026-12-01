@@ -9,3 +9,6 @@ workspaces/
 .DS_Store
 *.log
 scratch/
+.pytest_tmp/
+.pytest_cache/
+*.egg-info/
