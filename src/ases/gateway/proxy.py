@@ -177,7 +177,10 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                 self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # The agent went away (e.g. its container was killed at the timeout).
 
         def _handle_request(self) -> None:
             route = _route(self.path)

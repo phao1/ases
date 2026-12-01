@@ -18,6 +18,10 @@ SMALL_WINDOW = int(os.environ.get("ASES_SMALL_WINDOW", "100000"))
 BIG_WINDOW = int(os.environ.get("ASES_BIG_WINDOW", "200000"))
 
 PI_IMAGE = os.environ.get("ASES_PI_IMAGE", "sca-sandbox-pi:latest")
+# How Pi containers reach the gateway. Linux: host networking + loopback. Docker Desktop (macOS)
+# without host networking: ASES_DOCKER_NETWORK=bridge, ASES_CONTAINER_GATEWAY_HOST=host.docker.internal.
+DOCKER_NETWORK = os.environ.get("ASES_DOCKER_NETWORK", "host")
+CONTAINER_GATEWAY_HOST = os.environ.get("ASES_CONTAINER_GATEWAY_HOST", "127.0.0.1")
 
 
 @dataclass(frozen=True)

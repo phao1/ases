@@ -99,7 +99,7 @@ def docker_cmd(cfg: PiConfig, *, workdir: Path, home: Path, run_id: str,
 
     script = f'printf "%s" "${{{prompt_env_name}}}" | pi "$@"'
     return [
-        "docker", "run", "-d", "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}",
+        "docker", "run", "-d", "--network", config.DOCKER_NETWORK, "--user", f"{os.getuid()}:{os.getgid()}",
         "--label", f"ases.run_id={run_id}", "--label", f"ases.base_url={base_url}",
         "-v", f"{workdir}:/work", "-v", f"{home}:/agent", "-w", "/work",
         "-e", prompt_env_name,
@@ -169,7 +169,8 @@ class PiRunner:
         pi_dir.mkdir(parents=True)
         log_path = run_dir / "agent.log"
         model = config.MODEL
-        base_url = gateway_base_url(run_id, cfg.window, self.port)
+        base_url = gateway_base_url(run_id, cfg.window, self.port).replace(
+            "//127.0.0.1:", f"//{config.CONTAINER_GATEWAY_HOST}:", 1)
         (pi_dir / "models.json").write_text(models_json(cfg, base_url, model), encoding="utf-8")
         (pi_dir / "settings.json").write_text(settings_json(cfg), encoding="utf-8")
         shutil.copyfile(Path(__file__).with_name("window-guard.ts"), home / "window-guard.ts")
