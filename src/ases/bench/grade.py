@@ -1,4 +1,4 @@
-"""Grade a benchmark response against an integer or the shop's tests."""
+"""Grade benchmark answers or run the shop's tests."""
 
 from __future__ import annotations
 
@@ -11,6 +11,10 @@ from pathlib import Path
 from .schema import Task
 
 _ANSWER = re.compile(r"\bANSWER\s*=\s*((?:[+-][ \t]*)?[0-9][0-9,_]*)(?!\w|[.,][0-9])")
+_AUDIT_MARKER = re.compile(r"^[ \t]*`?ANSWER[ \t]*=[ \t]*", re.MULTILINE)
+_AUDIT_DELIMITERS = re.compile(r"""[\s,\[\](){}'"`]+""")
+_AUDIT_NAME = re.compile(r"(?:shop\.)?[A-Za-z_]\w*\.[A-Za-z_]\w*")
+_BRACKETS = {"[": "]", "(": ")", "{": "}"}
 _TIMEOUT_S = 180
 
 
@@ -27,6 +31,41 @@ def _grade_answer(task: Task, answer_text: str) -> tuple[bool, str]:
     return False, f"Expected {task.answer}, got {answer}"
 
 
+def _audit_names(answer_text: str) -> set[str]:
+    markers = list(_AUDIT_MARKER.finditer(answer_text))
+    if not markers:
+        return set()
+    lines = answer_text[markers[-1].end():].lstrip().splitlines()
+    if not lines:
+        return set()
+
+    names: set[str] = set()
+    closing = _BRACKETS.get(lines[0][:1])
+    for index, line in enumerate(lines):
+        entries = [entry for entry in _AUDIT_DELIMITERS.split(line) if entry]
+        if index and closing is None and not lines[index - 1].rstrip().endswith(","):
+            # A bare list can wrap onto lines containing only qualified names.
+            if not entries or not all(_AUDIT_NAME.fullmatch(entry) for entry in entries):
+                break
+        names.update(entry.removeprefix("shop.") for entry in entries)
+        if closing and closing in line:
+            break
+    return names
+
+
+def _grade_audit(task: Task, answer_text: str) -> tuple[bool, str]:
+    expected = set(task.meta["violations"])
+    actual = _audit_names(answer_text)
+    matched = len(actual & expected)
+    precision = matched / len(actual) if actual else 0.0
+    recall = matched / len(expected) if expected else 0.0
+    total = len(actual) + len(expected)
+    f1 = 2 * matched / total if total else 0.0
+    detail = (f"precision={precision:.3f}, recall={recall:.3f}, F1={f1:.3f}, "
+              f"missed={sorted(expected - actual)}, extra={sorted(actual - expected)}")
+    return actual == expected, detail
+
+
 def _tail(output: str) -> str:
     return "\n".join(output.strip().splitlines()[-12:])[-1500:]
 
@@ -35,6 +74,8 @@ def grade(task: Task, answer_text: str, workdir: Path) -> tuple[bool, str]:
     """Grade a read-only answer or temporarily add and run the hidden tests."""
     if task.type == "T2":
         return _grade_answer(task, answer_text)
+    if task.type == "T6":
+        return _grade_audit(task, answer_text)
 
     hidden = workdir / "tests" / "_hidden"
     try:

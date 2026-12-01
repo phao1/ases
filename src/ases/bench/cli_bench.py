@@ -30,7 +30,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     repo.add_argument("--out", required=True, type=Path)
     repo.set_defaults(handler=_gen_repo)
 
-    tasks = subparsers.add_parser("gen-tasks", help="generate the 24 S0 benchmark tasks")
+    tasks = subparsers.add_parser("gen-tasks", help="generate the 36 S0 benchmark tasks")
     tasks.add_argument("--seed", required=True, type=int)
     tasks.add_argument("--tokens", required=True, type=int)
     tasks.add_argument("--out", default=Path("bench/data/s0/dev.jsonl"), type=Path)

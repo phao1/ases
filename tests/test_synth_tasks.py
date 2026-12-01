@@ -1,13 +1,17 @@
+import ast
 import json
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
+from random import Random
 
 import pytest
 
 from ases.bench.grade import grade
 from ases.bench.schema import Task, read_tasks, write_jsonl
+from ases.bench.synth._filler import _AUDIT_MUTATIONS, _TEMPLATES, FillerBlock
 from ases.bench.synth.tasks import make_tasks, prepare_workdir
 
 _SEED = 1001
@@ -19,6 +23,15 @@ _EDIT_INSTRUCTION = "Edit the code in place. Keep all tests in `tests/` passing.
 def suite(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[Task]]:
     work = tmp_path_factory.mktemp("synth_suite")
     return work, make_tasks(_SEED, _TOKENS, work)
+
+
+@pytest.fixture(scope="module", params=(("s0", 42_000), ("s0-180k", 180_000)), ids=("s0", "s0-180k"))
+def dev_suite(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[Path, Path, list[Task]]:
+    folder, tokens = request.param
+    work = tmp_path_factory.mktemp(folder)
+    return work, Path("bench/data") / folder / "dev.jsonl", make_tasks(_SEED, tokens, work)
 
 
 def _apply_reference(task: Task, repo: Path) -> None:
@@ -39,11 +52,21 @@ def _visible_tests(repo: Path) -> subprocess.CompletedProcess[str]:
 
 def test_s0_task_mix_and_serialization(suite: tuple[Path, list[Task]], tmp_path: Path) -> None:
     _, tasks = suite
-    assert Counter(task.type for task in tasks) == {"T1": 4, "T2": 12, "T3": 4, "T4": 4}
-    assert len({task.id for task in tasks}) == 24
+    assert Counter(task.type for task in tasks) == {"T1": 4, "T2": 12, "T3": 4, "T4": 4, "T6": 12}
+    assert len({task.id for task in tasks}) == 36
     assert Counter(task.k for task in tasks if task.type == "T2") == {2: 3, 4: 3, 6: 3, 8: 3}
+    assert [task.id for task in tasks[24:]] == [
+        f"s0-t6-m{count}-{index:02}" for count in (1, 3, 5) for index in range(1, 5)
+    ]
     for task in tasks:
         assert (task.repo_seed, task.repo_tokens) == (_SEED, _TOKENS)
+        if task.type == "T6":
+            assert task.tools_mode == "readonly"
+            assert task.answer is None and not task.hidden_tests
+            assert len(task.meta["violations"]) == len(task.meta["patch"]) == task.k
+            assert "You cannot execute code." in task.prompt
+            assert "ANSWER=<comma-separated list of module.name>" in task.prompt
+            continue
         if task.type == "T2":
             assert task.tools_mode == "readonly"
             assert isinstance(task.answer, int)
@@ -69,6 +92,87 @@ def test_s0_task_mix_and_serialization(suite: tuple[Path, list[Task]], tmp_path:
     again = tmp_path / "again.jsonl"
     write_jsonl(again, make_tasks(_SEED, _TOKENS, tmp_path / "another_work_dir"))
     assert output.read_bytes() == again.read_bytes()
+
+
+def test_dev_sets_preserve_first_24_tasks(dev_suite: tuple[Path, Path, list[Task]], tmp_path: Path) -> None:
+    _, relpath, tasks = dev_suite
+    root = Path(__file__).resolve().parents[1]
+    committed = subprocess.check_output(["git", "show", f"HEAD:{relpath.as_posix()}"], cwd=root)
+    output = tmp_path / "dev.jsonl"
+    write_jsonl(output, tasks)
+    generated = output.read_bytes()
+    lines = generated.splitlines(keepends=True)
+    assert len(lines) == 36
+    assert lines[:24] == committed.splitlines(keepends=True)[:24]
+    assert generated == (root / relpath).read_bytes()
+
+
+@pytest.mark.parametrize("template", _TEMPLATES, ids=lambda template: template.__name__)
+def test_filler_audit_mutations_change_behavior(template: Callable[[str, Random], str]) -> None:
+    mutations = _AUDIT_MUTATIONS[template]
+    assert len({(mutation.old, mutation.new) for mutation in mutations}) >= 3
+    block = FillerBlock(template("daily_exposure", Random(0)), mutations)
+    for mutation in mutations:
+        symbol, old, new = block.audit_change("risk", mutation)
+        assert block.source.count(old) == 1
+        mutated = block.source.replace(old, new, 1)
+        assert mutation.evaluate(block.source, symbol) != mutation.evaluate(mutated, symbol)
+        assert ast.get_docstring(ast.parse(old).body[0]) == ast.get_docstring(ast.parse(new).body[0])
+
+
+@pytest.mark.parametrize("index", range(12))
+def test_audit_patches_are_spread_and_preserve_visible_tests(
+    dev_suite: tuple[Path, Path, list[Task]], index: int
+) -> None:
+    work, _, tasks = dev_suite
+    task = tasks[24 + index]
+    repo = prepare_workdir(task, work / task.id)
+    cached = work / "repos" / f"{task.repo_seed}-{task.repo_tokens}"
+    manifest = json.loads((cached / ".synth_meta.json").read_text())
+    excluded = {helper["target"] for helper in manifest["filler_tests"]}
+    excluded.update(chain["entry"] for chain in manifest["chains"])
+    excluded.update(step for chain in manifest["chains"] for step in chain["steps"])
+    excluded.update(edit.meta["bug_symbol"] for edit in tasks if edit.type == "T1")
+
+    targets = []
+    modules = []
+    for patch in task.meta["patch"]:
+        file = patch["file"]
+        original = (cached / file).read_text()
+        assert original.count(patch["old"]) == 1
+        assert (repo / file).read_text() == original.replace(patch["old"], patch["new"], 1)
+        old_lines, new_lines = patch["old"].splitlines(), patch["new"].splitlines()
+        assert sum(old != new for old, new in zip(old_lines, new_lines, strict=True)) == 1
+        [definition] = ast.parse(patch["old"]).body
+        assert isinstance(definition, (ast.FunctionDef, ast.ClassDef))
+        module = Path(file).stem
+        modules.append(module)
+        targets.append(f"{module}.{definition.name}")
+    assert len(set(modules)) == task.k
+    assert sorted(targets) == task.meta["violations"]
+    assert excluded.isdisjoint(targets)
+    # Every domain module has filler at the two dev set sizes.
+    domain_modules = [name for name in manifest["modules"] if name not in {"context", "config"}]
+    indices = sorted(domain_modules.index(name) for name in modules)
+    for band, position in enumerate(indices):
+        assert band * len(domain_modules) // task.k <= position < (band + 1) * len(domain_modules) // task.k
+
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", """
+import importlib
+import pkgutil
+
+import pytest
+import shop
+
+for module in pkgutil.iter_modules(shop.__path__):
+    importlib.import_module(f"shop.{module.name}")
+raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", "tests/test_visible.py"]))
+"""],
+        cwd=repo, env={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        text=True, capture_output=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_t2_answers_match_independent_execution(suite: tuple[Path, list[Task]]) -> None:

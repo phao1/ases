@@ -8,7 +8,7 @@ from pathlib import Path
 from random import Random
 from typing import Iterable
 
-from ._filler import FillerTestMeta, HelperCheck, helper_block, helper_checks
+from ._filler import FillerBlock, FillerTestMeta, HelperCheck, helper_block, helper_checks
 from ._model import (
     EU_REGIONS,
     Adjustment,
@@ -228,6 +228,7 @@ class _Repository:
     meta: RepoMeta
     chains: tuple[Chain, ...]
     helpers: tuple[HelperCheck, ...]
+    filler_blocks: dict[str, list[FillerBlock]]
 
     def write(self, out_dir: Path) -> None:
         for relpath, source in self.sources.items():
@@ -303,11 +304,15 @@ def _build_repo(seed: int, target_tokens: int) -> _Repository:
     char_count = sum(map(len, sources.values())) + sum(len(module.source()) for module in modules.values())
     target_chars = target_tokens * 16 // 5
     index = 0
-    domain_modules = list(modules.values())
+    domain_modules = list(modules)
+    filler_blocks: dict[str, list[FillerBlock]] = {}
     while char_count < target_chars:
         ordinal, offset = divmod(index, len(domain_modules))
-        module = domain_modules[offset]
-        helper = helper_block(module.subject, ordinal, offset, rng)
+        name = domain_modules[offset]
+        module = modules[name]
+        block = helper_block(module.subject, ordinal, offset, rng)
+        filler_blocks.setdefault(name, []).append(block)
+        helper = block.source
         module.definitions.append(helper)
         char_count += len(helper) + 2
         if helper.startswith("@dataclass") and not module.uses_dataclass:
@@ -328,7 +333,7 @@ def _build_repo(seed: int, target_tokens: int) -> _Repository:
         ["context", "config", *domains],
         call_graph,
     )
-    return _Repository(sources, meta, chains, helpers)
+    return _Repository(sources, meta, chains, helpers, filler_blocks)
 
 
 def generate(seed: int, target_tokens: int, out_dir: Path) -> RepoMeta:

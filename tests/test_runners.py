@@ -29,8 +29,11 @@ def ctx(tmp_path, monkeypatch):
                       small_window=11000, big_window=20000)
 
 
-def test_pi_groups_grade_and_account(ctx, tasks):
-    question = tasks[0]
+@pytest.mark.parametrize("kind", ("T2", "T6"))
+def test_pi_groups_grade_and_account(ctx, tasks, kind):
+    question = next(task for task in tasks if task.type == kind)
+    answer_format = "<comma-separated list of module.name>" if kind == "T6" else "<integer>"
+    expected = ", ".join(question.meta["violations"]) if kind == "T6" else question.answer
     edit = next(task for task in tasks if task.type == "T1")
 
     class Pi:
@@ -39,8 +42,8 @@ def test_pi_groups_grade_and_account(ctx, tasks):
             assert not (workdir / "tests/_hidden").exists()
             if run_id.startswith("A-"):
                 assert cfg.window == 11000 and cfg.tools == "read,grep,find,ls"
-                assert prompt.startswith(question.prompt) and prompt.endswith("ANSWER=<integer>.")
-                answer = f"ANSWER={question.answer}"
+                assert prompt.startswith(question.prompt) and prompt.endswith(f"ANSWER={answer_format}.")
+                answer = f"ANSWER={expected}"
             else:
                 assert cfg.window == 20000 and cfg.tools is None
                 assert prompt.endswith("one-paragraph summary of the change.")
@@ -81,6 +84,24 @@ def test_b0_calls_once_and_skips_edits(ctx, tasks):
     overflow = run_one("B0", question, replace(ctx, big_window=5000))
     assert overflow.error == "repo exceeds window" and not overflow.success
     assert len(ctx.llm.calls) == 1
+
+
+def test_b0_schedules_t6_with_the_full_patched_shop(ctx, tasks):
+    task = next(task for task in tasks if task.type == "T6" and task.k == 3)
+    ctx.llm = FakeClient(["ANSWER=" + ", ".join(task.meta["violations"])])
+    [result] = run_many(["B0"], [task], ctx, results_path=ctx.exp_dir / "results.jsonl", keep_workdirs=True)
+    assert result.success, (result.error, result.meta)
+    [call] = ctx.llm.calls
+    assert call["window"] == ctx.big_window
+    [message] = call["messages"]
+    content = message["content"]
+    assert task.prompt in content and content.endswith("ANSWER=<comma-separated list of module.name>.")
+    workdir = ctx.exp_dir / "work" / result.run_id
+    assert [line for line in content.splitlines() if line.startswith("### ")] == [
+        f"### {path.relative_to(workdir).as_posix()}" for path in sorted((workdir / "shop").glob("*.py"))
+    ]
+    for patch in task.meta["patch"]:
+        assert patch["new"] in content and patch["old"] not in content
 
 
 def test_c_solver_receives_public_task_and_small_window(ctx, tasks, monkeypatch):
