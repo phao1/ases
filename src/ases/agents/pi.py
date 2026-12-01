@@ -1,0 +1,231 @@
+"""Run Pi in a Docker container with a capped gateway and window guard."""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ases import config
+from ases.gateway.client import gateway_base_url
+
+_PROMPT_ENV = "ASES_PI_PROMPT"
+
+
+@dataclass
+class PiConfig:
+    window: int
+    max_output: int
+    reserve_tokens: int
+    keep_recent_tokens: int
+    guard_max_calls: int = 1
+    guard_result_chars: int = 6000
+    tools: str | None = None
+    system_append: str | None = None
+    timeout_s: int = 600
+
+
+@dataclass
+class AgentResult:
+    final_text: str
+    exit_code: int
+    secs: float
+    log_path: Path
+    timed_out: bool
+
+
+def scaled(window: int, **overrides: Any) -> PiConfig:
+    values = {
+        "max_output": window // 5,
+        "reserve_tokens": window * 2500 // 10000,
+        "keep_recent_tokens": window * 2000 // 10000,
+        "guard_result_chars": window * 6000 // 10000,
+        **overrides,
+    }
+    values["max_output"] = min(values["max_output"], 4096)
+    return PiConfig(window=window, **values)
+
+
+def models_json(cfg: PiConfig, base_url: str, model: str) -> str:
+    return json.dumps({
+        "providers": {
+            "sca": {
+                "baseUrl": base_url,
+                "api": "openai-completions",
+                "apiKey": "$SCA_MODEL_KEY",
+                "models": [{
+                    "id": model,
+                    "contextWindow": cfg.window,
+                    "maxTokens": cfg.max_output,
+                }],
+            },
+        },
+    }, indent=2)
+
+
+def settings_json(cfg: PiConfig) -> str:
+    return json.dumps({
+        "compaction": {
+            "enabled": True,
+            "reserveTokens": cfg.reserve_tokens,
+            "keepRecentTokens": cfg.keep_recent_tokens,
+        },
+    }, indent=2)
+
+
+def docker_cmd(cfg: PiConfig, *, workdir: Path, home: Path, run_id: str,
+               prompt_env_name: str, base_url: str, model: str, image: str) -> list[str]:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prompt_env_name):
+        raise ValueError("Prompt environment variable must be a shell identifier")
+
+    pi_args = [
+        "--print", "--mode", "json", "--offline", "--no-approve", "--no-skills",
+        "--no-prompt-templates", "--no-themes", "--no-mcp", "--no-context-files",
+        "--no-extensions", "-e", "/agent/window-guard.ts", "--provider", "sca",
+        "--model", model,
+    ]
+    if cfg.tools is not None:
+        pi_args.extend(["--tools", cfg.tools])
+    if cfg.system_append is not None:
+        pi_args.extend(["--append-system-prompt", cfg.system_append])
+
+    script = f'printf "%s" "${{{prompt_env_name}}}" | pi "$@"'
+    return [
+        "docker", "run", "-d", "--network", "host",
+        "--label", f"ases.run_id={run_id}", "--label", f"ases.base_url={base_url}",
+        "-v", f"{workdir}:/work", "-v", f"{home}:/agent", "-w", "/work",
+        "-e", prompt_env_name,
+        "-e", "HOME=/agent", "-e", "PI_CODING_AGENT_DIR=/agent/pi",
+        "-e", "PI_OFFLINE=1", "-e", "PI_TELEMETRY=0", "-e", "SCA_MODEL_KEY=dummy",
+        "-e", f"PI_GUARD_MAX_CALLS={cfg.guard_max_calls}",
+        "-e", f"PI_GUARD_RESULT_CHARS={cfg.guard_result_chars}",
+        "--entrypoint", "sh", image, "-c", script, "sh", *pi_args,
+    ]
+
+
+def _container_state(container: str) -> dict:
+    result = subprocess.run(
+        ["docker", "inspect", "--format", "{{json .State}}", container],
+        check=True, capture_output=True, text=True,
+    )
+    return json.loads(result.stdout)
+
+
+def _final_text(log_path: Path) -> str:
+    final_text = ""
+    with log_path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") in ("message_end", "turn_end"):
+                messages = [event.get("message")]
+            elif event.get("type") == "agent_end" and isinstance(event.get("messages"), list):
+                messages = event["messages"]
+            else:
+                continue
+            for message in messages:
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                content = message.get("content")
+                if isinstance(content, str):
+                    final_text = content
+                elif isinstance(content, list):
+                    final_text = "".join(
+                        part["text"] for part in content
+                        if isinstance(part, dict) and part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                    )
+                else:
+                    final_text = ""
+    return final_text
+
+
+class PiRunner:
+    """Store each invocation's Pi home and log in a dedicated run directory."""
+
+    def __init__(self, port: int | None = None, *, runs_dir: Path | None = None,
+                 image: str | None = None) -> None:
+        self.port = port
+        self.runs_dir = config.RUNS_DIR if runs_dir is None else runs_dir
+        self.image = config.PI_IMAGE if image is None else image
+
+    def run(self, workdir: Path, prompt: str, cfg: PiConfig, *, run_id: str) -> AgentResult:
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="pi-", dir=self.runs_dir.resolve()))
+        home = run_dir / "home"
+        pi_dir = home / "pi"
+        pi_dir.mkdir(parents=True)
+        log_path = run_dir / "agent.log"
+        model = config.MODEL
+        base_url = gateway_base_url(run_id, cfg.window, self.port)
+        (pi_dir / "models.json").write_text(models_json(cfg, base_url, model), encoding="utf-8")
+        (pi_dir / "settings.json").write_text(settings_json(cfg), encoding="utf-8")
+        shutil.copyfile(Path(__file__).with_name("window-guard.ts"), home / "window-guard.ts")
+
+        command = docker_cmd(
+            cfg, workdir=workdir.resolve(), home=home, run_id=run_id,
+            prompt_env_name=_PROMPT_ENV, base_url=base_url, model=model, image=self.image,
+        )
+        started = time.monotonic()
+        result = subprocess.run(
+            command, check=True, capture_output=True, text=True,
+            env={**os.environ, _PROMPT_ENV: prompt},
+        )
+        container = result.stdout.strip()
+        if not container:
+            raise RuntimeError("Docker did not return a Pi container ID")
+
+        timed_out = False
+        deadline = started + cfg.timeout_s
+        try:
+            state = _container_state(container)
+            while state["Running"]:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    subprocess.run(["docker", "kill", container], capture_output=True, check=False)
+                    state = _container_state(container)
+                    break
+                time.sleep(min(0.5, remaining))
+                state = _container_state(container)
+        finally:
+            try:
+                with log_path.open("wb") as log:
+                    subprocess.run(["docker", "logs", container], stdout=log,
+                                   stderr=subprocess.STDOUT, check=False)
+            finally:
+                subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False)
+
+        return AgentResult(
+            final_text=_final_text(log_path),
+            exit_code=state["ExitCode"],
+            secs=time.monotonic() - started,
+            log_path=log_path,
+            timed_out=timed_out,
+        )
+
+
+def cleanup(path: Path) -> None:
+    path = path.absolute()
+    if path.name in ("", ".."):
+        raise ValueError("Cleanup requires a named directory")
+    try:
+        subprocess.run(
+            ["docker", "run", "--rm", "-v", f"{path.parent}:/d",
+             "python:3.12-alpine", "rm", "-rf", f"/d/{path.name}"],
+            check=True, capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
