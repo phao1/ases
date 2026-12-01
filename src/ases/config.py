@@ -14,8 +14,8 @@ UPSTREAM_HOST = os.environ.get("ASES_UPSTREAM_HOST", "api.deepseek.com")
 PROXY_PORT = int(os.environ.get("ASES_PROXY_PORT", "18080"))
 
 # Scaled experiment: small agents at SMALL_WINDOW, target equivalence at BIG_WINDOW.
-SMALL_WINDOW = int(os.environ.get("ASES_SMALL_WINDOW", "10000"))
-BIG_WINDOW = int(os.environ.get("ASES_BIG_WINDOW", "50000"))
+SMALL_WINDOW = int(os.environ.get("ASES_SMALL_WINDOW", "100000"))
+BIG_WINDOW = int(os.environ.get("ASES_BIG_WINDOW", "200000"))
 
 PI_IMAGE = os.environ.get("ASES_PI_IMAGE", "sca-sandbox-pi:latest")
 

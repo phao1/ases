@@ -12,3 +12,4 @@ scratch/
 .pytest_tmp/
 .pytest_cache/
 *.egg-info/
+.codex/out/
