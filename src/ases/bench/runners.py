@@ -20,11 +20,11 @@ from ases.gateway.client import LLMClient
 from ases.ledger import Ledger
 
 from .grade import grade
-from .schema import RunResult, Task
+from .schema import QA_TYPES, RunResult, Task
 from .synth.tasks import prepare_workdir
 
 _GROUPS = {"A", "B", "B0", "C", "C1"}  # C1 = C without helper agents (ablation)
-_READ_SUFFIX = "Reply with your reasoning briefly, then a final line ANSWER=<integer>."
+_READ_SUFFIX = "Reply with your reasoning briefly, then a final line ANSWER={answer_format}."
 _EDIT_SUFFIX = "When finished, reply with a one-paragraph summary of the change."
 _LOG = logging.getLogger(__name__)
 
@@ -54,7 +54,11 @@ def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) ->
     group, run_id = result.group, result.run_id
     window = ctx.big_window if group in {"B", "B0"} else ctx.small_window
     result.meta["window"] = window
-    prompt = task.prompt + "\n\n" + (_READ_SUFFIX if task.type == "T2" else _EDIT_SUFFIX)
+    suffix = _EDIT_SUFFIX
+    if task.type in QA_TYPES:
+        answer_format = "<comma-separated list of module.name>" if task.type == "T6" else "<integer>"
+        suffix = _READ_SUFFIX.format(answer_format=answer_format)
+    prompt = task.prompt + "\n\n" + suffix
     if group in {"A", "B"}:
         if ctx.pi is None:
             raise ValueError("Pi runner required for group " + group)
@@ -91,7 +95,7 @@ def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) ->
 def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResult | None:
     """Run and grade one condition. B0 has no edit-task condition."""
     run_id = _run_id(group, task, rep)
-    if group == "B0" and task.type != "T2":
+    if group == "B0" and task.type not in QA_TYPES:
         return None
     workdir = ctx.exp_dir / "work" / run_id
     started = time.monotonic()
@@ -196,7 +200,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
             pending = set()
             for rep, task, group in jobs:
                 run_id = _run_id(group, task, rep)
-                if run_id in claimed or (group == "B0" and task.type != "T2"):
+                if run_id in claimed or (group == "B0" and task.type not in QA_TYPES):
                     continue
                 if ctx.ledger.total_cost() >= budget_usd:
                     _LOG.warning("Experiment budget exhausted; stopping scheduling")

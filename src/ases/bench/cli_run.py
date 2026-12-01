@@ -9,12 +9,13 @@ import sys
 import threading
 from contextlib import ExitStack
 from pathlib import Path
+from typing import get_args
 
 from ases import config
 from ases.agents.pi import PiRunner
 from ases.bench.report import write_report
 from ases.bench.runners import RunContext, run_many
-from ases.bench.schema import read_tasks
+from ases.bench.schema import TaskType, read_tasks
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
 from ases.ledger import Ledger
@@ -78,7 +79,7 @@ def _run(args: argparse.Namespace) -> int:
         tasks = [t for t in tasks if t.id in ids]
     if args.only_types:
         types = set(_csv(args.only_types))
-        if types - {"T1", "T2", "T3", "T4"}:
+        if types.difference(get_args(TaskType)):
             raise ValueError("unknown --only-types value")
         tasks = [t for t in tasks if t.type in types]
     tasks = tasks[:args.limit]

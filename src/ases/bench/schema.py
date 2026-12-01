@@ -6,7 +6,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable, Literal
 
-TaskType = Literal["T1", "T2", "T3", "T4"]
+TaskType = Literal["T1", "T2", "T3", "T4", "T6"]
+QA_TYPES: tuple[TaskType, ...] = ("T2", "T6")
 ToolsMode = Literal["readonly", "full"]
 Group = Literal["A", "B", "B0", "C", "D"]
 

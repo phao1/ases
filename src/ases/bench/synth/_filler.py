@@ -1,10 +1,12 @@
-"""Independent business helpers and the known checks used for local edits."""
+"""Independent business helpers, local edit checks, and audit mutations."""
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from random import Random
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from ._model import Symbol
 
@@ -151,7 +153,79 @@ def _class_name(label: str) -> str:
     return "".join(part.capitalize() for part in label.split("_"))
 
 
+@dataclass(frozen=True)
+class AuditMutation:
+    old: str
+    new: str
+    witness: Callable[[Callable[..., Any]], object]
+
+    def evaluate(self, source: str, symbol: Symbol) -> object:
+        namespace: dict[str, Any] = {"__name__": __name__, "dataclass": dataclass}
+        exec(compile(source, symbol.file, "exec", dont_inherit=True), namespace)
+        return self.witness(namespace[symbol.name])
+
+
+_DEFINITION = re.compile(r"^(?:def|class) (\w+)", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class FillerBlock:
+    source: str
+    mutations: tuple[AuditMutation, ...]
+
+    def audit_change(self, module: str, mutation: AuditMutation) -> tuple[Symbol, str, str]:
+        # Totals blocks define the record type before the helper that is audited.
+        *_, definition = _DEFINITION.finditer(self.source)
+        symbol = Symbol(module, definition[1])
+        prelude, old = self.source[:definition.start()], self.source[definition.start():]
+        if old.count(mutation.old) != 1:
+            raise ValueError(f"Expected a unique audit mutation location in {symbol.qualified}")
+        new = old.replace(mutation.old, mutation.new, 1)
+        if mutation.evaluate(self.source, symbol) == mutation.evaluate(prelude + new, symbol):
+            raise ValueError(f"Audit mutation did not change behavior in {symbol.qualified}")
+        return symbol, old, new
+
+
 _TEMPLATES = (_totals, _validator, _formatter, _limits, _quantities)
+_AUDIT_MUTATIONS = {
+    _totals: (
+        AuditMutation("subtotal += quantity * unit_price", "subtotal += unit_price",
+                      lambda summarize: summarize([(2, 125)]).subtotal_cents),
+        AuditMutation("units += quantity", "units += 1",
+                      lambda summarize: summarize([(2, 125)]).units),
+        AuditMutation("subtotal += quantity * unit_price", "subtotal = quantity * unit_price",
+                      lambda summarize: summarize([(1, 125), (2, 60)]).subtotal_cents),
+    ),
+    _validator: (
+        AuditMutation("3 <= len(compact)", "3 < len(compact)", lambda validate: validate("A-B-C")),
+        AuditMutation("compact.isalnum()", "compact.isalpha()", lambda validate: validate("A1BC")),
+        AuditMutation('replace("-", "")', 'replace("_", "")', lambda validate: validate("AB-12")),
+    ),
+    _formatter: (
+        AuditMutation("divmod(abs(amount_cents), 100)", "divmod(amount_cents, 100)",
+                      lambda format_line: format_line("Ab-1", -125)),
+        AuditMutation("amount_cents < 0", "amount_cents <= 0",
+                      lambda format_line: format_line("Ab-1", 0)),
+        AuditMutation("{cents:02d}", "{cents:d}", lambda format_line: format_line("Ab-1", 105)),
+    ),
+    _limits: (
+        AuditMutation("self.limit_cents - reserved_cents", "reserved_cents - self.limit_cents",
+                      lambda limit: limit(100).remaining_cents(30)),
+        AuditMutation("max(0, self.limit_cents - reserved_cents)", "self.limit_cents - reserved_cents",
+                      lambda limit: limit(100).remaining_cents(140)),
+        AuditMutation("0 <= amount_cents <=", "0 <= amount_cents <",
+                      lambda limit: limit(100).allows(70, reserved_cents=30)),
+    ),
+    _quantities: (
+        AuditMutation("if quantity > 0:", "if quantity >= 0:",
+                      lambda collect: collect([("Ab", 0)])),
+        AuditMutation("key = reference.strip().upper()", "key = reference.strip()",
+                      lambda collect: collect([(" Ab ", 2), ("AB", 3)])),
+        AuditMutation("totals.get(key, 0) + quantity", "quantity",
+                      lambda collect: collect([(" AB ", 2), ("AB", 3)])),
+    ),
+}
+
 _SCOPES = (
     "daily", "weekly", "monthly", "quarterly", "annual", "retail", "wholesale",
     "outlet", "storefront", "member", "partner", "regional", "express", "priority",
@@ -159,8 +233,8 @@ _SCOPES = (
 )
 
 
-def helper_block(subject: str, index: int, offset: int, rng: Random) -> str:
-    group, template = divmod(index, len(_TEMPLATES))
+def helper_block(subject: str, index: int, offset: int, rng: Random) -> FillerBlock:
+    group, template_index = divmod(index, len(_TEMPLATES))
     cycle, scope = divmod(group, len(_SCOPES))
     label = f"{_SCOPES[scope]}_{subject}"
     if cycle:
@@ -168,4 +242,5 @@ def helper_block(subject: str, index: int, offset: int, rng: Random) -> str:
         label = f"{_SCOPES[qualifier]}_{label}"
         if version:
             label += f"_v{version + 1}"
-    return _TEMPLATES[(template + offset) % len(_TEMPLATES)](label, rng)
+    template = _TEMPLATES[(template_index + offset) % len(_TEMPLATES)]
+    return FillerBlock(template(label, rng), _AUDIT_MUTATIONS[template])

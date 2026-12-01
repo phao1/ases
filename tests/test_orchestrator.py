@@ -72,6 +72,24 @@ def test_qa_flow_traces_and_answers(repo: Path):
         assert est + call["max_tokens"] <= 10000
 
 
+@pytest.mark.parametrize(("multi_agent", "value"), (
+    (True, ["risk.format_line", "tax.WeeklyLimit"]),
+    (False, "risk.format_line, tax.WeeklyLimit"),
+))
+def test_audit_qa_renders_answers_and_guides_multi_agent_only(repo: Path, multi_agent: bool,
+                                                              value: list[str] | str) -> None:
+    llm = FakeClient(replies=[_act("answer", value=value, derivation="Compared the helpers.")])
+    task = Task(id="audit", type="T6", repo_seed=0, repo_tokens=0, prompt="Find all audit violations.")
+    out = orch.solve(task, repo, llm=llm, pi=None, run_id="audit-run", window=10000, multi_agent=multi_agent)
+    assert out.answer_text.splitlines()[-1] == "ANSWER=risk.format_line, tax.WeeklyLimit"
+    [call] = llm.calls
+    system = call["messages"][0]["content"]
+    guidance = ("For questions about the whole repository (find all X), use ask_region on every "
+                "region and merge the answers, then verify each candidate with read_symbol before answering.")
+    assert (guidance in system) is multi_agent
+    assert ("ask_region" in system) is multi_agent
+
+
 def test_qa_invalid_action_and_step_limit(repo: Path):
     llm = FakeClient(responder=lambda msgs: "not json at all")
     task = Task(id="q", type="T2", repo_seed=0, repo_tokens=0, prompt="?")

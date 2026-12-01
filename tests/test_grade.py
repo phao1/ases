@@ -26,6 +26,40 @@ def test_t2_grading(answer: int, response: str, success: bool, tmp_path: Path) -
     assert detail
 
 
+@pytest.fixture
+def audit() -> Task:
+    return Task(id="audit", type="T6", repo_seed=0, repo_tokens=8000, prompt="",
+                tools_mode="readonly", meta={"violations": ["risk.format_line", "tax.WeeklyLimit"]})
+
+
+@pytest.mark.parametrize("response", (
+    "ANSWER=risk.format_line, tax.WeeklyLimit",
+    "ANSWER=other.earlier\nAfter checking again\n ANSWER = ('shop.tax.WeeklyLimit' \"risk.format_line\")",
+    "`ANSWER=risk.format_line, shop.risk.format_line, tax.WeeklyLimit`",
+    "ANSWER=[\n  'shop.risk.format_line',\n  \"tax.WeeklyLimit\"\n]\nSearched every module.",
+    "ANSWER=shop.risk.format_line,\r\n  tax.WeeklyLimit",
+    "ANSWER=\nshop.risk.format_line\ntax.WeeklyLimit",
+    "ANSWER=risk.format_line, tax.WeeklyLimit\nThis text is outside the answer.",
+))
+def test_t6_accepts_set_and_formatting_variants(audit: Task, response: str, tmp_path: Path) -> None:
+    assert grade(audit, response, tmp_path) == (
+        True, "precision=1.000, recall=1.000, F1=1.000, missed=[], extra=[]",
+    )
+
+
+@pytest.mark.parametrize(("response", "detail"), (
+    ("ANSWER=risk.format_line", "precision=1.000, recall=0.500, F1=0.667, missed=['tax.WeeklyLimit'], extra=[]"),
+    ("ANSWER=risk.format_line, tax.WeeklyLimit, shop.fees.excess",
+     "precision=0.667, recall=1.000, F1=0.800, missed=[], extra=['fees.excess']"),
+    ("ANSWER=risk.format_line, tax.WeeklyLimit\nANSWER=fees.excess",
+     "precision=0.000, recall=0.000, F1=0.000, missed=['risk.format_line', 'tax.WeeklyLimit'], extra=['fees.excess']"),
+    ("I found risk.format_line and tax.WeeklyLimit.",
+     "precision=0.000, recall=0.000, F1=0.000, missed=['risk.format_line', 'tax.WeeklyLimit'], extra=[]"),
+))
+def test_t6_rejects_inexact_and_missing_answers(audit: Task, response: str, detail: str, tmp_path: Path) -> None:
+    assert grade(audit, response, tmp_path) == (False, detail)
+
+
 def test_edit_grading_with_and_without_reference_patch(tmp_path: Path) -> None:
     task = next(task for task in make_tasks(7, 8000, tmp_path) if task.type == "T1")
     repo = prepare_workdir(task, tmp_path / task.id)

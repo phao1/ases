@@ -19,6 +19,14 @@ from ._model import EU_REGIONS, Case, Chain, Promotion, Symbol, sample_case
 from .generator import _Repository, _build_repo, _shop_imports, generate
 
 _EDIT_INSTRUCTION = "Edit the code in place. Keep all tests in `tests/` passing."
+_AUDIT_PROMPT = (
+    "Some helper functions or classes in package `shop` were changed so their implementation "
+    "no longer matches their docstring or the behavior of their identical siblings. Inspect "
+    "the filler helpers (`format_*_line`, `validate_*_reference`, `collect_*_quantities`, "
+    "`summarize_*`, and `*Limit` classes). You cannot execute code. Find all of them. "
+    "Finish with a final line `ANSWER=<comma-separated list of module.name>` "
+    "(use `module.ClassName` for a class)."
+)
 _EXECUTE_CASES = '''
 import importlib
 import json
@@ -239,8 +247,41 @@ def _feature_task(seed: int, tokens: int, chain: Chain, rng: Random) -> Task:
     )
 
 
+def _audit_tasks(seed: int, tokens: int, project: _Repository, rng: Random) -> list[Task]:
+    modules = [module for module in project.meta.modules if module in project.filler_blocks]
+    if len(modules) < 5:
+        raise ValueError("Audit tasks require filler helpers in at least five modules")
+
+    tasks: list[Task] = []
+    for count in (1, 3, 5):
+        # Each audit takes one module from each equally sized slice of the module list.
+        bands = [
+            modules[i * len(modules) // count : (i + 1) * len(modules) // count]
+            for i in range(count)
+        ]
+        for band in bands:
+            rng.shuffle(band)
+        for index in range(4):
+            patches: list[_Patch] = []
+            violations: list[str] = []
+            for band in bands:
+                module = band[index % len(band)]
+                block = rng.choice(project.filler_blocks[module])
+                symbol, old, new = block.audit_change(module, rng.choice(block.mutations))
+                if project.sources[symbol.file].count(old) != 1:
+                    raise ValueError(f"Expected one audit patch match for {symbol.qualified}")
+                patches.append(_patch(symbol, old, new))
+                violations.append(symbol.qualified)
+            tasks.append(Task(
+                id=f"s0-t6-m{count}-{index + 1:02}", type="T6", k=count,
+                repo_seed=seed, repo_tokens=tokens, tools_mode="readonly", prompt=_AUDIT_PROMPT,
+                meta={"patch": patches, "violations": sorted(violations)},
+            ))
+    return tasks
+
+
 def make_tasks(seed: int, target_tokens: int, work_dir: Path) -> list[Task]:
-    """Build the 24 S0 tasks and verify each read-only answer against executable code."""
+    """Build the S0 tasks and verify each read-only answer against executable code."""
     project = _build_repo(seed, target_tokens)
     repo = _clean_repo(work_dir, seed, target_tokens, project=project)
     rng = Random(seed)
@@ -256,4 +297,5 @@ def make_tasks(seed: int, target_tokens: int, work_dir: Path) -> list[Task]:
     tasks.extend(_feature_task(seed, target_tokens, by_size[k][0], rng) for k in (3, 4, 6, 8))
     bug_chains = (by_size[4][1], by_size[5][0], by_size[6][1], by_size[8][1])
     tasks.extend(_deep_bug_task(seed, target_tokens, chain, rng) for chain in bug_chains)
+    tasks.extend(_audit_tasks(seed, target_tokens, project, Random(seed * 7919 + 6)))
     return tasks

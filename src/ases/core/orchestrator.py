@@ -7,7 +7,7 @@ constants and call edges come from deterministic tools (`read_symbol`, `grep`, `
 so numbers are always read from the code itself, not from paraphrases.
 
 Flows
-- QA (T2): read/trace loop → `answer`.
+- QA (T2/T6): read/trace loop → `answer`.
 - Edit (T1/T3/T4): tests → trace → `replace` (exact edit applied deterministically) or `delegate`
   (a Pi worker edits one file) → `run_tests` → `done`.
 """
@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ases import tokens
-from ases.bench.schema import Task
+from ases.bench.schema import QA_TYPES, Task
 from ases.core import tools
 from ases.core.experts import ask_region
 from ases.core.protocol import Action, parse_action
@@ -95,8 +95,8 @@ Tools:
 - read_symbol {"symbol": "pkg.module.func"}  -> exact source + constants used (with values) + callees
 - grep {"pattern": "<python regex>"}           -> matching lines file:line
 - callers {"symbol": "pkg.module.func"}        -> who calls it
-{ask_region}- answer {"value": <integer>, "derivation": "<step-by-step arithmetic with file:line>"}
-Work like a careful interpreter: follow the call chain from the entry point, apply each
+{ask_region}- answer {"value": <integer, string, or list of strings>, "derivation": "<reasoning with file:line>"}
+For numeric questions, follow the call chain from the entry point, apply each
 operation in order to the running value, and record intermediate values in the scratchpad.
 """
 
@@ -115,6 +115,8 @@ Fix the root cause, not the test. Keep all existing tests passing. Make minimal 
 
 ASK_REGION_TOOL = ('- ask_region {"region": "r3", "question": "..."} -> a helper that reads that whole '
                    "region answers (verify its claims with read_symbol)\n")
+AUDIT_GUIDANCE = ("For questions about the whole repository (find all X), use ask_region on every "
+                  "region and merge the answers, then verify each candidate with read_symbol before answering.")
 DELEGATE_TOOL = ('- delegate {"file": "relpath.py", "instruction": "..."}  -> a coding agent edits '
                  "that one file\n")
 
@@ -127,6 +129,8 @@ def _system(kind: str, multi_agent: bool = True) -> str:
     tools_text = (QA_TOOLS if kind == "qa" else EDIT_TOOLS).replace(
         "{ask_region}", ASK_REGION_TOOL if multi_agent else "").replace(
         "{delegate}", DELEGATE_TOOL if multi_agent else "")
+    if kind == "qa" and multi_agent:
+        tools_text += AUDIT_GUIDANCE + "\n"
     return f"{role}\n\n{COMMON_RULES}\n{tools_text}"
 
 
@@ -229,7 +233,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
             value = action.args.get("value")
             deriv = str(action.args.get("derivation", ""))
             st.trace.append({"step": st.steps, "action": "answer", "value": value})
-            return SolveOutcome(f"{deriv}\nANSWER={value}", {"steps": st.steps + 1, "trace": st.trace})
+            rendered = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
+            return SolveOutcome(f"{deriv}\nANSWER={rendered}", {"steps": st.steps + 1, "trace": st.trace})
         out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent)
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
@@ -340,7 +345,7 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window:
           cards_dir: Path | None = None, multi_agent: bool = True) -> SolveOutcome:
     idx = build_index(workdir, llm=llm if cards_dir else None, run_id=run_id, window=window,
                       cards_dir=cards_dir)
-    if task.type == "T2":
+    if task.type in QA_TYPES:
         out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
                        multi_agent=multi_agent)
     else:

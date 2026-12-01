@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 from ases import config
 from ases.ledger import Ledger
 
-from .schema import RunResult, Task, read_results, read_tasks
+from .schema import QA_TYPES, RunResult, Task, read_results, read_tasks
 
 
 def _interval(deltas: list[float], seed: int, n_boot: int) -> tuple[float, float]:
@@ -77,11 +77,11 @@ def _comparison_lines(tasks: list[Task], results: list[RunResult], eps: float,
     ]
     for scope in [*sorted({t.type for t in tasks}), "Overall"]:
         for first, second in COMPARISONS:
-            if second == "B0" and scope not in ("T2", "Overall"):
+            if second == "B0" and scope != "Overall" and scope not in QA_TYPES:
                 continue
             common = sorted(t.id for t in tasks
                             if (scope == "Overall" or t.type == scope)
-                            and (second != "B0" or t.type == "T2")
+                            and (second != "B0" or t.type in QA_TYPES)
                             and t.id in scores[first] and t.id in scores[second])
             if not common:
                 continue

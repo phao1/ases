@@ -53,6 +53,16 @@ def test_window_compliance_and_legacy_rows():
     assert "| B0 | 600 | 510 | 0 | Within window |" in report
 
 
+def test_report_pairs_b0_for_both_question_types():
+    tasks = [_task("q"), _task("audit", "T6"), _task("edit", "T1")]
+    rows = [_row(group, task.id, 0, group == "C") for group in ("C", "B0") for task in tasks]
+    report = build_report(tasks, rows, n_boot=10)
+    assert "| T2 | C vs B0 | 1 | 100% / 0% |" in report
+    assert "| T6 | C vs B0 | 1 | 100% / 0% |" in report
+    assert "| Overall | C vs B0 | 2 | 100% / 0% |" in report
+    assert "| T1 | C vs B0 |" not in report
+
+
 def test_verdict_rules_need_sample_and_signal():
     from ases.bench.report import _sign_test, _verdict
     assert _verdict("C", "B", 12, 0.0, 0.0, 0.03, 0.0, 0.0) == "uninformative: both at floor"
