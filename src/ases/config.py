@@ -1,0 +1,70 @@
+"""Global configuration: model, windows, budgets, pricing, paths."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RUNS_DIR = Path(os.environ.get("ASES_RUNS_DIR", REPO_ROOT / "runs"))
+
+MODEL = os.environ.get("ASES_MODEL", "deepseek-flash")
+UPSTREAM_HOST = os.environ.get("ASES_UPSTREAM_HOST", "api.deepseek.com")
+PROXY_PORT = int(os.environ.get("ASES_PROXY_PORT", "18080"))
+
+# Scaled experiment: small agents at SMALL_WINDOW, target equivalence at BIG_WINDOW.
+SMALL_WINDOW = int(os.environ.get("ASES_SMALL_WINDOW", "10000"))
+BIG_WINDOW = int(os.environ.get("ASES_BIG_WINDOW", "50000"))
+
+PI_IMAGE = os.environ.get("ASES_PI_IMAGE", "sca-sandbox-pi:latest")
+
+
+@dataclass(frozen=True)
+class Price:
+    """USD per 1M tokens at off-peak; peak is `peak_multiplier` times these."""
+    cache_hit: float
+    cache_miss: float
+    output: float
+    peak_multiplier: float = 2.0
+
+
+PRICING: dict[str, Price] = {
+    "deepseek-flash": Price(cache_hit=0.003, cache_miss=0.15, output=0.6),
+    "deepseek-v4-pro": Price(cache_hit=0.022, cache_miss=0.66, output=1.98),
+}
+
+# Peak hours (UTC), Monday-Friday: 01:00-04:00 and 06:00-10:00.
+PEAK_HOURS_UTC = ((1, 4), (6, 10))
+
+
+def is_peak(ts: datetime | None = None) -> bool:
+    ts = ts or datetime.now(timezone.utc)
+    ts = ts.astimezone(timezone.utc)
+    if ts.weekday() >= 5:
+        return False
+    return any(start <= ts.hour < end for start, end in PEAK_HOURS_UTC)
+
+
+def cost_usd(model: str, cache_hit: int, cache_miss: int, output: int, *, peak: bool) -> float:
+    price = PRICING.get(model, PRICING["deepseek-flash"])
+    mult = price.peak_multiplier if peak else 1.0
+    return mult * (cache_hit * price.cache_hit + cache_miss * price.cache_miss
+                   + output * price.output) / 1_000_000
+
+
+@dataclass
+class Budget:
+    total_usd: float = float(os.environ.get("ASES_BUDGET_USD", "10"))
+    per_c_run_usd: float = 0.15
+    per_c_run_calls: int = 60
+
+
+@dataclass
+class Settings:
+    model: str = MODEL
+    small_window: int = SMALL_WINDOW
+    big_window: int = BIG_WINDOW
+    proxy_port: int = PROXY_PORT
+    runs_dir: Path = RUNS_DIR
+    budget: Budget = field(default_factory=Budget)
