@@ -4,8 +4,10 @@ import http.client
 import json
 import re
 import time
+from _thread import LockType
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
@@ -104,11 +106,13 @@ def _token_count(usage: dict, field: str, default: int = 0) -> int:
 # upstream cost is incurred. The exact check uses the upstream usage afterwards.
 _MAX_BYTES_PER_TOKEN = 10
 _FUSED_GROUPS = {"C", "C1"}
+_TASK_FAMILY = re.compile(r"(C1?-.+-r[0-9]+)(?:\.[A-Za-z0-9_]+)?")
 
 
 def _family(run_id: str) -> str:
     """Parent task run of a sub-run (`C-t1-r0.w2` -> `C-t1-r0`)."""
-    return run_id.split(".", 1)[0]
+    match = _TASK_FAMILY.fullmatch(run_id)
+    return match[1] if match else run_id.split(".", 1)[0]
 
 
 def _fused(run_id: str) -> bool:
@@ -134,8 +138,33 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
     forward = _https_upstream if upstream is None else upstream
 
     per_run_locks = defaultdict(Lock)
+    in_flight: dict[str, int] = defaultdict(int)
     locks_guard = Lock()
     limits = config.Budget()
+
+    @contextmanager
+    def budget_slot(family: str, caps: tuple[int, float] | None, parallel_lock: LockType | None, post: bool
+                    ) -> Iterator[tuple[bool, list[dict]]]:
+        recorded: list[dict] = []
+        with parallel_lock or nullcontext():
+            exhausted = ledger.total_cost() >= budget_usd
+            if not exhausted and family:
+                usage = ledger.summary(family, family=True)
+                calls, usd = caps if caps is not None else limits.c_task_caps(0)
+                exhausted = (usage["n_calls"] + in_flight[family] >= calls
+                             or usage["cost_usd"] >= usd)
+            reserved = parallel_lock is not None and post and not exhausted
+            if reserved:
+                in_flight[family] += 1
+        try:
+            yield exhausted, recorded
+        finally:
+            # Count an admitted parallel call until its usage is in the ledger.
+            with parallel_lock or nullcontext():
+                if reserved:
+                    in_flight[family] -= 1
+                for entry in recorded:
+                    ledger.record(entry)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -189,15 +218,21 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                 return
             run_id, window, path = route
             if _fused(run_id):
-                # Include worker traffic in the same serial check/charge transaction.
+                family = _family(run_id)
                 with locks_guard:
-                    lock = per_run_locks[_family(run_id)]
-                with lock:
-                    self._forward(run_id, window, path)
+                    lock = per_run_locks[family]
+                caps = ledger.run_caps(family)
+                if caps is not None:
+                    self._forward(run_id, window, path, family=family, caps=caps, parallel_lock=lock)
+                else:
+                    # Keep the serial check/charge transaction for existing runs.
+                    with lock:
+                        self._forward(run_id, window, path, family=family)
             else:
                 self._forward(run_id, window, path)
 
-        def _forward(self, run_id: str, window: int, path: str) -> None:
+        def _forward(self, run_id: str, window: int, path: str, *, family: str = "",
+                     caps: tuple[int, float] | None = None, parallel_lock: LockType | None = None) -> None:
             ts = time.time()
             started = time.monotonic()
             post = self.command == "POST"
@@ -211,11 +246,17 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
 
             request = _json_object(raw) if raw else {}
             raw = _rewrite(raw, request, no_think)
-            budget_exhausted = ledger.total_cost() >= budget_usd
-            if not budget_exhausted and _fused(run_id):
-                usage_so_far = ledger.summary(_family(run_id), family=True)
-                budget_exhausted = (usage_so_far["n_calls"] >= limits.per_c_run_calls
-                                    or usage_so_far["cost_usd"] >= limits.per_c_run_usd)
+            with budget_slot(family, caps, parallel_lock, post) as (exhausted, recorded):
+                response, entry = self._meter(run_id, window, path, ts, started, raw, request,
+                                              invalid_body, exhausted)
+                if entry is not None:
+                    recorded.append(entry)
+            self._respond(*response)
+
+        def _meter(self, run_id: str, window: int, path: str, ts: float, started: float,
+                   raw: bytes | None, request: dict, invalid_body: bool,
+                   budget_exhausted: bool) -> tuple[_Response, dict | None]:
+            post = self.command == "POST"
             lower_bound = len(raw or b"") // _MAX_BYTES_PER_TOKEN
             pre_rejected = post and 0 < window < lower_bound
             if budget_exhausted:
@@ -278,8 +319,8 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                     entry["pre_rejected"] = True
                 if unmetered:
                     entry["unmetered"] = True
-                ledger.record(entry)
-            self._respond(*response)
+                return response, entry
+            return response, None
 
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 

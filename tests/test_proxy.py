@@ -5,7 +5,7 @@ import socket
 import threading
 import urllib.error
 import urllib.request
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from queue import SimpleQueue
@@ -348,3 +348,46 @@ def test_c_fuse_counts_sub_runs_of_the_same_task(tmp_path):
         with pytest.raises(BudgetExhausted):
             _client(port).chat(_MESSAGES, run_id="C-t-r0.expert", window=1000)
         assert _client(port).chat(_MESSAGES, run_id="C1-t-r0", window=1000).text == "ok"
+
+
+def test_scaled_fuse_admits_parallel_calls_and_counts_pending_slots(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASES_C_RUN_CALLS", "60")
+    monkeypatch.setenv("ASES_C_RUN_USD", ".15")
+    monkeypatch.setattr(proxy, "ThreadingHTTPServer", lambda address, handler: handler)
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    run_id = "C-t.variant-r0"
+    ledger.set_run_caps(run_id, (130, .6))
+    ledger.record({"run_id": run_id, "cost_usd": .3})
+    for _ in range(127):
+        ledger.record({"run_id": run_id + ".expert"})
+
+    entered = threading.Barrier(3)
+    release = threading.Event()
+
+    def upstream(*args):
+        entered.wait(timeout=5)
+        assert release.wait(timeout=5)
+        return _reply(prompt_tokens=10)
+
+    handler = make_server(0, _SERVER_TOKEN, Ledger(ledger.path), 10, upstream=upstream)
+    body = json.dumps({"messages": _MESSAGES}).encode()
+
+    def call(role: str) -> bytes:
+        request = (f"POST /r/{run_id}.{role}/w/10000/v1/chat/completions HTTP/1.0\r\n"
+                   f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+        response = io.BytesIO()
+        sock = SimpleNamespace(makefile=lambda *_: io.BytesIO(request), sendall=response.write)
+        handler(sock, ("127.0.0.1", 0), None)
+        return response.getvalue().splitlines()[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        expert = pool.submit(call, "expert")
+        lead = pool.submit(call, "lead")
+        try:
+            entered.wait(timeout=5)
+            assert call("expert").split()[1] == b"429"
+        finally:
+            release.set()
+        assert expert.result().split()[1] == lead.result().split()[1] == b"200"
+    entries = ledger.entries(run_id, family=True)
+    assert len(entries) == 131 and sum(e.get("budget_exhausted", False) for e in entries) == 1

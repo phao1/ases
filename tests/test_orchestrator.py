@@ -1,4 +1,5 @@
 """Orchestrator flows with a scripted FakeClient over a tiny fixture repository."""
+import gzip
 import json
 import textwrap
 from pathlib import Path
@@ -7,6 +8,7 @@ import pytest
 
 from ases import tokens
 from ases.bench.schema import Task
+from ases.bench.synth.tasks import make_tasks
 from ases.core import orchestrator as orch
 from ases.gateway.client import FakeClient
 
@@ -50,6 +52,34 @@ def repo(tmp_path: Path) -> Path:
 
 def _act(action: str, scratch: str = "", **args) -> str:
     return json.dumps({"scratchpad": scratch, "action": action, "args": args})
+
+
+def _ecc_prompt_messages(tmp_path: Path) -> bytes:
+    task = make_tasks(1001, 42000, tmp_path)[0]
+    repo = tmp_path / "repos" / "1001-42000"
+    llm = FakeClient(replies=[
+        _act("read_symbol", symbol="shop.inventory.quote_delivery"),
+        _act("ask_region", "quote_delivery calls apply_delivery", region="r7",
+             question="Which modules implement the delivery path?"),
+        json.dumps({"answer": "inventory applies the tier rule and calls risk.apply_delivery.",
+                    "evidence": ["shop/inventory.py:23", "shop/risk.py:12"],
+                    "outside_dependencies": ["shop.config.GOLD_OFF", "shop.config.PERCENT"]}),
+        _act("read_symbol", "verify the gold rule", symbol="shop.inventory.apply_delivery"),
+        _act("read_symbol", "gold subtracts 49", symbol="shop.risk.apply_delivery"),
+        _act("calc", "risk multiplies by 116 and floors by 100", expr="(4480 - 49) * 116 // 100"),
+        _act("answer", value=5139, derivation="Gold rule in inventory.py:18; rate in risk.py:13."),
+    ])
+    outcome = orch.solve(task, repo, llm=llm, pi=None, run_id="prompt-fixture", window=10000)
+    assert outcome.answer_text.endswith(f"ANSWER={task.answer}")
+    assert outcome.meta["regions"] == 11
+    assert len(llm.calls) == 7 and llm.calls[2]["run_id"] == "prompt-fixture.expert"
+    return (json.dumps([call["messages"] for call in llm.calls], ensure_ascii=False) + "\n").encode()
+
+
+def test_ecc_qa_prompts_are_byte_identical(tmp_path: Path):
+    # Captured at fa7431d before the scale changes.
+    fixture = Path(__file__).with_name("fixtures") / "ecc-v1-42k-qa-messages.json.gz"
+    assert _ecc_prompt_messages(tmp_path) == gzip.decompress(fixture.read_bytes())
 
 
 def test_qa_flow_traces_and_answers(repo: Path):
