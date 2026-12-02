@@ -132,7 +132,7 @@ def test_builds_without_runs(portal_status):
     assert {item["id"] for item in data["task_comparisons"]} >= {"R1", "R2", "S1"}
     for name in ("架构图", "关键技术", "任务对比", "设计与进展", "实验数据", "发起对比任务"):
         assert name in document
-    assert "ases portal serve" in document and "分层 sweep" in document
+    assert "ases portal serve" in document and "全仓分头审计" in document
     assert "发起的任务" in document and "暂无已完成的发起任务" in document
 
 
