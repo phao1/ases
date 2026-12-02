@@ -2,7 +2,7 @@
   "_comment": "Hand-maintained by the architect (Claude). Numbers measured elsewhere are rebuilt from runs/ by scripts/build_portal.py.",
   "goal": "用有限上下文 Agent 的组合，达到大窗口的等效能力（ECC）：100K→200K、200K→1M 已验证；目标 10M / 100M / 10000M",
   "budget_usd": 10.0,
-  "tests_passing": 244,
+  "tests_passing": 256,
   "ratios": [
     {
       "id": "R1",
@@ -104,7 +104,8 @@
     },
     {
       "item": "与 SCA 集成",
-      "state": "todo"
+      "state": "running",
+      "note": "P1 完成（ases solve，docs/07）；P2 需要改 SCA 仓库，等你确认；P3 评测需充值"
     },
     {
       "item": "100M / 10000M 外推（§9 两条曲线）",
@@ -160,6 +161,11 @@
     {
       "id": "09",
       "title": "S1 真实仓库题集（docutils）",
+      "state": "merged"
+    },
+    {
+      "id": "10",
+      "title": "ases solve：SCA 后端入口（P1）",
       "state": "merged"
     }
   ],
