@@ -1,0 +1,59 @@
+{
+  "_comment": "Hand-maintained by the architect (Claude). Numbers measured elsewhere are rebuilt from runs/ by scripts/build_portal.py.",
+  "goal": "用有限上下文 Agent 的组合，达到大窗口的等效能力（ECC）：100K→200K、200K→1M 已验证；目标 10M / 100M / 10000M",
+  "budget_usd": 10.0,
+  "tests_passing": 217,
+  "ratios": [
+    {"id": "R1", "label": "100K → 200K", "exp": "runs/s0-180k/r1-final", "small": 100000, "big": 200000, "repo_tokens": 148070},
+    {"id": "R2", "label": "200K → 1M", "exp": "runs/s0-900k/r2-final", "small": 200000, "big": 1000000, "repo_tokens": 740324},
+    {"id": "H", "label": "200K → 1M held-out（seed 3003）", "exp": "runs/heldout/r2-heldout", "small": 200000, "big": 1000000, "repo_tokens": 740324}
+  ],
+  "groups": {
+    "C": "ASES（编排器 + 区域专家 + 工具，所有调用 ≤ 小窗）",
+    "C1": "ASES 去掉区域专家（消融）",
+    "B": "Pi @ 大窗",
+    "B0": "大窗整仓单次调用",
+    "A": "Pi @ 小窗",
+    "Cv1": "ASES v1（迭代前）",
+    "C1v1": "ASES v1 去掉区域专家"
+  },
+  "experiments": [
+    "runs/s0-180k/r1", "runs/s0-180k/r1-t6", "runs/s0-180k/r1-v2",
+    "runs/s0-900k/r2", "runs/s0-900k/r2-v2", "runs/heldout/r2-heldout"
+  ],
+  "watcher_log": "runs/resume_when_funded.log",
+  "roadmap": [
+    {"item": "R1 100K→200K 全量（5 组 × 24 题 + T6）", "state": "done"},
+    {"item": "R2 200K→1M（740K 仓库）", "state": "done"},
+    {"item": "C v2 失败归因迭代（calc、强制作答、线索对照核实、观察按 token 保留）", "state": "done"},
+    {"item": "held-out 防过拟合（seed 3003）剩 7 对 + R1 T6 基线", "state": "running", "cost_usd": 1.5, "note": "非高峰时段自动续跑（scripts/resume_when_funded.sh）"},
+    {"item": "正式验收 ecc-v1（3 seed × 2 次重复，已冻结）", "state": "blocked", "cost_usd": 14, "note": "需要充值约 ¥100 并批准超出 $10 预算"},
+    {"item": "扩展到 10M：分层 sweep、紧凑区域目录、10M 嵌入题集（Codex 07/07b）", "state": "done", "note": "在分支 codex/07 上，补跑结束后合并"},
+    {"item": "10M 抗干扰曲线（只跑 ASES）", "state": "blocked", "cost_usd": 3, "note": "需要再充约 ¥15"},
+    {"item": "可视化门户（Codex 08）", "state": "running"},
+    {"item": "真实仓库题集（S1）", "state": "todo"},
+    {"item": "1M 规模的修改题", "state": "todo"},
+    {"item": "与 SCA 集成", "state": "todo"},
+    {"item": "100M / 10000M 外推（§9 两条曲线）", "state": "todo"}
+  ],
+  "codex_tasks": [
+    {"id": "01", "title": "网关计量 + 账本 + Pi 运行器", "state": "merged"},
+    {"id": "02", "title": "SynthShop 合成仓库 + 题目 + 评分", "state": "merged"},
+    {"id": "03", "title": "AST 索引 + 确定性工具", "state": "merged"},
+    {"id": "04", "title": "对照组运行器 + 报告 + CLI", "state": "merged"},
+    {"id": "05", "title": "T6 全局审计题", "state": "merged"},
+    {"id": "06", "title": "正式 ECC 协议 + 多 seed 报告", "state": "merged"},
+    {"id": "07", "title": "扩展到 10M（分层 sweep）", "state": "review-passed"},
+    {"id": "07b", "title": "sweep 汇总改为只筛不增", "state": "review-passed"},
+    {"id": "08", "title": "可视化门户", "state": "running"}
+  ],
+  "scale_smoke": [
+    {"label": "900K", "tokens": 899006, "files": 33, "regions": 8, "index_s": 2.8, "region_directory_tokens": 182},
+    {"label": "10M", "tokens": 9999160, "files": 2467, "regions": 87, "index_s": 43.9, "region_directory_tokens": 2432}
+  ],
+  "cost_estimates": [
+    {"item": "补跑剩余（held-out + R1 T6 基线）", "usd": 1.5},
+    {"item": "10M 抗干扰曲线", "usd": 3},
+    {"item": "正式验收 ecc-v1", "usd": 14}
+  ]
+}
