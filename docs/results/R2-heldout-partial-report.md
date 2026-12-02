@@ -4,8 +4,8 @@
 
 | Group | Type | Runs | Success | Mean USD | Mean seconds | Mean calls | Max prompt (all calls) | Rejected calls |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| B0 | T6 | 11 | 72.7% | 0.090852 | 19.07 | 1.45 | 740329 | 0 |
-| C | T6 | 11 | 100.0% | 0.046715 | 54.44 | 23.27 | 135242 | 0 |
+| B0 | T6 | 12 | 75.0% | 0.089259 | 18.02 | 1.58 | 740329 | 0 |
+| C | T6 | 12 | 100.0% | 0.049140 | 54.86 | 25.08 | 135256 | 0 |
 
 ## Paired comparisons
 
@@ -13,8 +13,8 @@ Each task contributes its mean over repetitions. The paired bootstrap uses 2000 
 
 | Scope | Comparison | Paired | Rates | Both✓ | Both✗ | First only | Second only | Δ (pp) | 95% CI (pp) | Sign p | Verdict |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
-| T6 | C vs B0 | 10 | 100% / 70% | 7 | 0 | 3 | 0 | +30.0 | [+0.0, +60.0] | 0.25 | non-inferior (ECC holds at this sample) |
-| Overall | C vs B0 | 10 | 100% / 70% | 7 | 0 | 3 | 0 | +30.0 | [+0.0, +60.0] | 0.25 | non-inferior (ECC holds at this sample) |
+| T6 | C vs B0 | 12 | 100% / 75% | 9 | 0 | 3 | 0 | +25.0 | [+0.0, +50.0] | 0.25 | non-inferior (ECC holds at this sample) |
+| Overall | C vs B0 | 12 | 100% / 75% | 9 | 0 | 3 | 0 | +25.0 | [+0.0, +50.0] | 0.25 | non-inferior (ECC holds at this sample) |
 
 ## Window compliance
 
@@ -27,9 +27,9 @@ Whole-repo input actually sent to B0: 740310–740329 tokens. Cross-window condi
 
 ## Infrastructure errors
 
-2 runs failed for provider-side reasons and are excluded from every table above (they are re-run on resume): B0-s0-t6-m3-04-r0 (upstream 402), C-s0-t6-m5-03-r0 (upstream 402)
+None.
 
 ## Cost
 
-Total recorded in results: $1.513241.
-Total recorded in the ledger: $1.646122.
+Total recorded in results: $1.660783.
+Total recorded in the ledger: $1.660783.
