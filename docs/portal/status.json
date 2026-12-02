@@ -96,7 +96,7 @@
       "item": "S1 实验：A/B/B0/C/C1 在 docutils 题集上（200K → 1M）",
       "state": "blocked",
       "cost_usd": 4,
-      "note": "需要充值"
+      "note": "冒烟已通过（C 2/2，B0 0/1）；完整实验需要充值"
     },
     {
       "item": "1M 规模的修改题",
