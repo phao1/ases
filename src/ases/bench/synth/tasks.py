@@ -12,8 +12,9 @@ from dataclasses import asdict
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
-from typing import TypedDict
 
+from .._patches import Patch as _Patch, apply_patches, patched_files
+from ..real import copy_tree, verified_source
 from ..schema import Task
 from ._filler import HelperCheck
 from ._model import EU_REGIONS, Case, Chain, Promotion, Symbol, sample_case
@@ -43,12 +44,6 @@ for qualified, case in json.load(sys.stdin):
     answers.append(entry(case["amount"], Context(**case["ctx"])))
 json.dump(answers, sys.stdout)
 '''
-
-
-class _Patch(TypedDict):
-    file: str
-    old: str
-    new: str
 
 
 def _patch(symbol: Symbol, old: str, new: str) -> _Patch:
@@ -95,32 +90,29 @@ def _patched_files(task: Task, repo: Path, *, include_reference: bool = False) -
     patches = list(task.meta.get("patch", []))
     if include_reference:
         patches.extend(task.meta.get("reference_patch", []))
-    updated: dict[Path, str] = {}
-    for patch in patches:
-        file = Path(patch["file"])
-        if file.is_absolute() or ".." in file.parts:
-            raise ValueError(f"Patch path must be relative to the repo: {file}")
-        source = updated[file] if file in updated else (repo / file).read_text(encoding="utf-8")
-        if not patch["old"] or source.count(patch["old"]) != 1:
-            raise ValueError(f"Expected one patch match in {file} for {task.id}")
-        updated[file] = source.replace(patch["old"], patch["new"], 1)
-    return updated
+    return patched_files(repo, patches, label=task.id)
 
 
 def prepare_workdir(task: Task, dest: Path) -> Path:
     """Prepare a fresh checkout at dest, using dest.parent as the work directory."""
-    if task.embedding is None:
+    is_real = task.repo is not None and task.repo.get("kind") == "real"
+    if is_real:
+        repo = verified_source(task.repo)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    elif task.embedding is None:
         repo = _clean_repo(dest.parent, task.repo_seed, task.repo_tokens)
     else:
         from .embed import embedded_repo
         repo = embedded_repo(dest.parent, task.repo_seed, task.repo_tokens, task.embedding)
     with TemporaryDirectory(prefix=".preparing-", dir=dest.parent) as temp:
         staged = Path(temp) / "repo"
-        shutil.copytree(repo, staged, ignore=shutil.ignore_patterns(
-            "__pycache__", ".pytest_cache", ".env", ".env.*", "_hidden", ".synth_meta.json",
-        ))
-        for file, source in _patched_files(task, staged).items():
-            (staged / file).write_text(source, encoding="utf-8", newline="\n")
+        if is_real:
+            copy_tree(repo, staged)
+        else:
+            shutil.copytree(repo, staged, ignore=shutil.ignore_patterns(
+                "__pycache__", ".pytest_cache", ".env", ".env.*", "_hidden", ".synth_meta.json",
+            ))
+        apply_patches(staged, task.meta.get("patch", []), label=task.id)
         staged.rename(dest)
     return dest
 

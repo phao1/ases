@@ -7,8 +7,8 @@ constants and call edges come from deterministic tools (`read_symbol`, `grep`, `
 so numbers are always read from the code itself, not from paraphrases.
 
 Flows
-- QA (T2/T6): read/trace loop → `answer`.
-- Edit (T1/T3/T4): tests → trace → `replace` (exact edit applied deterministically) or `delegate`
+- QA (T2/T6/R6): read/trace loop → `answer`.
+- Edit (T1/T3/T4/R4): tests → trace → `replace` (exact edit applied deterministically) or `delegate`
   (a Pi worker edits one file) → `run_tests` → `done`.
 """
 from __future__ import annotations
@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ases import tokens
+from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, Task
 from ases.config import SWEEP_MIN_REGIONS
 from ases.core import tools
@@ -69,9 +70,9 @@ class Index:
 
 
 def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: int,
-                cards_dir: Path | None = None) -> Index:
+                cards_dir: Path | None = None, include_tests: bool = False) -> Index:
     b = Budgets.for_window(window)
-    graph = codegraph.build(workdir)
+    graph = codegraph.build(workdir, include_tests=include_tests)
     cards: dict[str, str] = {}
     if llm is not None and cards_dir is not None:
         from ases.index.cards import build_cards
@@ -137,6 +138,11 @@ SWEEP_AUDIT_GUIDANCE = (
     "per region. Ask for the deviating line and the corresponding line of a sibling of the same "
     "kind for each candidate. Then verify each lead with read_symbol on the candidate AND on a "
     "sibling of the same kind. Keep only concrete differences in behaviour, then answer.")
+LOCALISATION_GUIDANCE = (
+    "Include the failing tests and assertion details when asking an expert to search for changed "
+    "functions. Where a function has no comparable sibling, check the suspect line against the "
+    "behavior expected by the reported test."
+)
 FINAL_STEP_NOTE = ("SYSTEM: this is your last step. Reply now with the answer action, using what your "
                    "scratchpad and observations already establish.")
 DELEGATE_TOOL = ('- delegate {"file": "relpath.py", "instruction": "..."}  -> a coding agent edits '
@@ -262,6 +268,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
     step_limit = max_steps or 20 + (0 if sweeping else len(idx.regions))
     region_list, paged = region_directory(idx.regions, idx.budgets.map_max // 2)
     system = _system("qa", multi_agent, sweeping=sweeping, paged_regions=paged)
+    if task.type == "R6" and multi_agent:
+        system += "\n" + LOCALISATION_GUIDANCE
     task_text = task.prompt
     if paged:
         task_text += f"\n\nRegions\n{region_list}"
@@ -341,12 +349,18 @@ def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, windo
 
 def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run_id: str,
                window: int, max_steps: int = 30, multi_agent: bool = True) -> SolveOutcome:
+    def run_tests() -> tools.TestRun:
+        if task.type == "R4":
+            ok, detail = check_repair(task, workdir)
+            return tools.TestRun(ok, detail, detail)
+        return tools.run_tests(workdir)
+
     _git(workdir, "init", "-q")
     _git(workdir, "add", "-A")
     _git(workdir, "-c", "user.email=ases@local", "-c", "user.name=ases", "commit", "-qm", "base")
     system = _system("edit", multi_agent)
     workers = 0
-    first = tools.run_tests(workdir)
+    first = run_tests()
     st = LoopState(task_text=task.prompt)
     st.observations.append("[run_tests (initial)]\n" + (
         "All tests pass." if first.ok else tools_summary(first, idx.budgets)))
@@ -358,14 +372,14 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
         _remember(st, action, idx.budgets)
         a = action.args
         if action.action == "done":
-            res = tools.run_tests(workdir)
+            res = run_tests()
             if res.ok and edited:
                 return SolveOutcome(str(a.get("summary", "done")),
                                     {"steps": st.steps + 1, "trace": st.trace})
             out = ("Cannot finish: " + ("tests are failing.\n" + tools_summary(res, idx.budgets) if not res.ok
                                         else "no edit has been made yet."))
         elif action.action == "run_tests":
-            res = tools.run_tests(workdir)
+            res = run_tests()
             last_ok = res.ok
             out = "All tests pass." if res.ok else tools_summary(res, idx.budgets)
         elif action.action == "replace":
@@ -373,13 +387,13 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
                                  str(a.get("new", "")))
             edited = edited or out.startswith("replace applied")
             if edited:
-                idx.graph = codegraph.build(workdir)
+                idx.graph = codegraph.build(workdir, include_tests=task.type == "R4")
         elif action.action == "delegate" and multi_agent:
             workers += 1
             out = _delegate(workdir, str(a.get("file", "")), str(a.get("instruction", "")), pi,
                             run_id, window, idx.graph, workers)
             edited = edited or bool(_git(workdir, "diff", "--stat").strip())
-            idx.graph = codegraph.build(workdir)
+            idx.graph = codegraph.build(workdir, include_tests=task.type == "R4")
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent)
             if out is None:
@@ -401,8 +415,9 @@ def tools_summary(res, b: "Budgets") -> str:
 def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window: int,
           cards_dir: Path | None = None, multi_agent: bool = True,
           on_region_count: Callable[[int], None] | None = None) -> SolveOutcome:
+    index_options = {"include_tests": True} if task.repo and task.repo.get("kind") == "real" else {}
     idx = build_index(workdir, llm=llm if cards_dir else None, run_id=run_id, window=window,
-                      cards_dir=cards_dir)
+                      cards_dir=cards_dir, **index_options)
     if on_region_count is not None:
         on_region_count(len(idx.regions))
     if task.type in QA_TYPES:

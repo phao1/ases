@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .real.suite import check_repair
 from .schema import Task
 
 _ANSWER = re.compile(r"\bANSWER\s*=\s*((?:[+-][ \t]*)?[0-9][0-9,_]*)(?!\w|[.,][0-9])")
@@ -15,6 +16,7 @@ _ANSWER = re.compile(r"\bANSWER\s*=\s*((?:[+-][ \t]*)?[0-9][0-9,_]*)(?!\w|[.,][0
 _AUDIT_MARKER = re.compile(r"^[ \t]*[`*_]*ANSWER[ \t]*=[ \t]*", re.MULTILINE)
 _AUDIT_DELIMITERS = re.compile(r"""[\s,\[\](){}'"`*]+""")
 _AUDIT_NAME = re.compile(r"(?:shop\.)?[A-Za-z_]\w*\.[A-Za-z_]\w*")
+_DOTTED_NAME = re.compile(r"[^\W\d]\w*(?:\.[^\W\d]\w*)+")
 _BRACKETS = {"[": "]", "(": ")", "{": "}"}
 _TIMEOUT_S = 180
 
@@ -32,23 +34,23 @@ def _grade_answer(task: Task, answer_text: str) -> tuple[bool, str]:
     return False, f"Expected {task.answer}, got {answer}"
 
 
-def _audit_names(answer_text: str) -> set[str]:
+def _audit_entries(answer_text: str, name_pattern: re.Pattern[str]) -> list[str]:
     markers = list(_AUDIT_MARKER.finditer(answer_text))
     if not markers:
-        return set()
+        return []
     lines = answer_text[markers[-1].end():].lstrip().splitlines()
     if not lines:
-        return set()
+        return []
 
-    names: set[str] = set()
+    names: list[str] = []
     closing = _BRACKETS.get(lines[0][:1])
     for index, line in enumerate(lines):
         entries = [entry for entry in _AUDIT_DELIMITERS.split(line) if entry]
         if index and closing is None and not lines[index - 1].rstrip().endswith(","):
             # A bare list can wrap onto lines containing only qualified names.
-            if not entries or not all(_AUDIT_NAME.fullmatch(entry) for entry in entries):
+            if not entries or not all(name_pattern.fullmatch(entry) for entry in entries):
                 break
-        names.update(entry.removeprefix("shop.") for entry in entries)
+        names.extend(entries)
         if closing and closing in line:
             break
     return names
@@ -58,7 +60,8 @@ def _grade_audit(task: Task, answer_text: str) -> tuple[bool, str]:
     # SynthShop helper and class names embed their module's subject, so the final component is
     # unique across the repository; compare on it so `shop.x`, `module.x` and `x` all count.
     expected = {name.rsplit(".", 1)[-1] for name in task.meta["violations"]}
-    actual = {name.rsplit(".", 1)[-1] for name in _audit_names(answer_text)}
+    actual = {name.removeprefix("shop.").rsplit(".", 1)[-1]
+              for name in _audit_entries(answer_text, _AUDIT_NAME)}
     matched = len(actual & expected)
     precision = matched / len(actual) if actual else 0.0
     recall = matched / len(expected) if expected else 0.0
@@ -69,16 +72,39 @@ def _grade_audit(task: Task, answer_text: str) -> tuple[bool, str]:
     return actual == expected, detail
 
 
+def _grade_localisation(task: Task, answer_text: str) -> tuple[bool, str]:
+    missing = sorted(set(task.meta["violations"]))
+    names = _audit_entries(answer_text, _DOTTED_NAME)
+    extra = []
+    seen: set[str] = set()
+    # Longer suffixes have fewer possible matches. Match those first when names overlap.
+    for name in sorted(names, key=lambda name: (-name.count("."), name)):
+        if name in seen or not _DOTTED_NAME.fullmatch(name):
+            extra.append(name)
+            continue
+        seen.add(name)
+        match = next((symbol for symbol in missing if symbol == name or symbol.endswith("." + name)), None)
+        if match is None:
+            extra.append(name)
+        else:
+            missing.remove(match)
+    return not (missing or extra), f"missed={missing}, extra={sorted(extra)}"
+
+
 def _tail(output: str) -> str:
     return "\n".join(output.strip().splitlines()[-12:])[-1500:]
 
 
 def grade(task: Task, answer_text: str, workdir: Path) -> tuple[bool, str]:
-    """Grade a read-only answer or temporarily add and run the hidden tests."""
+    """Grade a read-only answer or run the appropriate test suite."""
     if task.type == "T2":
         return _grade_answer(task, answer_text)
     if task.type == "T6":
         return _grade_audit(task, answer_text)
+    if task.type == "R6":
+        return _grade_localisation(task, answer_text)
+    if task.type == "R4":
+        return check_repair(task, workdir)
 
     hidden = workdir / "tests" / "_hidden"
     try:

@@ -20,6 +20,7 @@ from ases.gateway.client import LLMClient
 from ases.ledger import Ledger
 
 from .grade import grade
+from .real import python_files
 from .schema import QA_TYPES, RunResult, Task
 from .synth.tasks import prepare_workdir
 
@@ -67,7 +68,10 @@ def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) ->
     result.meta["window"] = window
     suffix = _EDIT_SUFFIX
     if task.type in QA_TYPES:
-        answer_format = "<comma-separated list of module.name>" if task.type == "T6" else "<integer>"
+        answer_format = {
+            "T6": "<comma-separated list of module.name>",
+            "R6": "<comma-separated dotted names>",
+        }.get(task.type, "<integer>")
         suffix = _READ_SUFFIX.format(answer_format=answer_format)
     prompt = task.prompt + "\n\n" + suffix
     if group in {"A", "B"}:
@@ -79,9 +83,12 @@ def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) ->
         if outcome.timed_out or outcome.exit_code:
             result.error = "Pi timed out" if outcome.timed_out else f"Pi exited {outcome.exit_code}"
     elif group == "B0":
+        paths = (python_files(workdir, task.repo["name"])
+                 if task.repo and task.repo.get("kind") == "real"
+                 else sorted(p for p in (workdir / "shop").rglob("*") if p.is_file()))
         blocks = [
             f"### {p.relative_to(workdir).as_posix()}\n{p.read_text(encoding='utf-8')}"
-            for p in sorted((workdir / "shop").rglob("*")) if p.is_file()
+            for p in paths
         ]
         content = "\n\n".join([*blocks, prompt])
         if tokens.estimate(content) + B0_MAX_OUTPUT > window:
@@ -108,7 +115,8 @@ def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) ->
                 result.meta.update(max_llm_calls=calls, max_cost_usd=usd)
             ctx.ledger.set_run_caps(run_id, caps)
 
-        public_task = replace(task, prompt=prompt, meta={}, hidden_tests={}, answer=None)
+        edit_meta = {"baseline_failures": task.meta["baseline_failures"]} if task.type == "R4" else {}
+        public_task = replace(task, prompt=prompt, meta=edit_meta, hidden_tests={}, answer=None)
         outcome = solve(public_task, workdir, llm=ctx.llm, pi=ctx.pi, run_id=run_id, window=window,
                         multi_agent=group == "C", on_region_count=set_run_caps)
         result.answer_text = outcome.answer_text

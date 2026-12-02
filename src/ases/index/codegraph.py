@@ -129,7 +129,7 @@ Function = ast.FunctionDef | ast.AsyncFunctionDef
 _FUNCTION_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
-def _scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+def scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
     """Traverse this lexical scope, leaving nested scopes to their own analysis."""
     stack: list[ast.AST] = list(reversed(body))
     while stack:
@@ -169,21 +169,21 @@ def _index_symbols(graph: CodeGraph, module: str, file: str, source: str,
         first, last = node.lineno, node.end_lineno or node.lineno
         graph.symbols[key] = Symbol(key, kind, file, first, last, _signature(node), _doc(node),
                                     estimate("".join(lines[first - 1:last])))
-        if isinstance(node, ast.ClassDef):
-            for child in node.body:
-                if isinstance(child, _FUNCTION_TYPES):
-                    record(child, key, "method")
-                elif isinstance(child, ast.ClassDef):
-                    record(child, key, "class")
-        else:
+        if not isinstance(node, ast.ClassDef):
             functions[key] = node
+        for child in scope_nodes(node.body):
+            if isinstance(child, _FUNCTION_TYPES):
+                record(child, key, "method" if isinstance(node, ast.ClassDef) else "function")
+            elif isinstance(child, ast.ClassDef):
+                record(child, key, "class")
 
-    for node in tree.body:
+    top_level = set(tree.body)
+    for node in scope_nodes(tree.body):
         if isinstance(node, ast.ClassDef):
             record(node, module, "class")
         elif isinstance(node, _FUNCTION_TYPES):
             record(node, module, "function")
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node in top_level:
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
                 if isinstance(target, ast.Name):
@@ -230,7 +230,7 @@ def _attribute(node: ast.expr) -> str:
 
 def _function_edges(graph: CodeGraph, module: str, package: str, modules: set[str],
                     aliases: dict[str, str], key: str, func: Function) -> None:
-    nodes = list(_scope_nodes(func.body))
+    nodes = list(scope_nodes(func.body))
     args = func.args
     local = {arg.arg for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
     local.update(arg.arg for arg in (args.vararg, args.kwarg) if arg)
@@ -311,7 +311,7 @@ def build(root: Path, include_tests: bool = False) -> CodeGraph:
         tree = ast.parse(source, filename=str(rel))
         functions = _index_symbols(graph, module, rel.as_posix(), source, tree)
         package = module if path.name == "__init__.py" else module.rpartition(".")[0]
-        imports = [node for node in _scope_nodes(tree.body)
+        imports = [node for node in scope_nodes(tree.body)
                    if isinstance(node, (ast.Import, ast.ImportFrom))]
         pending.append((module, package, imports, functions))
 

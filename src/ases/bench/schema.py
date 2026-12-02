@@ -6,8 +6,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable, Literal
 
-TaskType = Literal["T1", "T2", "T3", "T4", "T6"]
-QA_TYPES: tuple[TaskType, ...] = ("T2", "T6")
+TaskType = Literal["T1", "T2", "T3", "T4", "T6", "R4", "R6"]
+QA_TYPES: tuple[TaskType, ...] = ("T2", "T6", "R6")
 ToolsMode = Literal["readonly", "full"]
 Group = Literal["A", "B", "B0", "C", "D"]
 
@@ -22,8 +22,8 @@ class Embedding:
 class Task:
     id: str                       # e.g. "s0-t2-k4-01"
     type: TaskType
-    repo_seed: int                # base SynthShop seed
-    repo_tokens: int              # target size used when generating the repo
+    repo_seed: int                # source or mutation seed
+    repo_tokens: int              # SynthShop target or real source estimate
     prompt: str                   # what the agent/system is asked
     tools_mode: ToolsMode = "full"
     k: int = 0                    # number of modules the evidence/bug chain spans
@@ -31,6 +31,7 @@ class Task:
     hidden_tests: dict[str, str] = field(default_factory=dict)  # T1/T3/T4: relpath -> source
     meta: dict = field(default_factory=dict)  # chain, injected bug, target symbols, ...
     embedding: Embedding | None = None  # regenerate a larger repo without changing the base task
+    repo: dict | None = None      # pristine source identity for real-repository tasks
 
 
 @dataclass
@@ -54,8 +55,11 @@ def write_jsonl(path: Path, rows: Iterable[object]) -> None:
     with path.open("w") as f:
         for row in rows:
             data = asdict(row) if hasattr(row, "__dataclass_fields__") else row
-            if isinstance(row, Task) and row.embedding is None:
-                del data["embedding"]
+            if isinstance(row, Task):
+                if row.embedding is None:
+                    del data["embedding"]
+                if row.repo is None:
+                    del data["repo"]
             f.write(json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n")
 
 

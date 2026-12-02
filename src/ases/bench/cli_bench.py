@@ -1,4 +1,4 @@
-"""Argument registration for SynthShop benchmark generation."""
+"""Argument registration for benchmark generation."""
 
 from __future__ import annotations
 
@@ -31,6 +31,19 @@ def _gen_embed(args: argparse.Namespace) -> int:
     return 0
 
 
+def _gen_real(args: argparse.Namespace) -> int:
+    from .real.tasks import make_tasks as make_real_tasks
+
+    if args.out.resolve().is_relative_to(args.src.resolve()):
+        raise ValueError("Real task output must be outside the pristine source tree")
+    generation = make_real_tasks(args.src, args.seed, args.work)
+    write_jsonl(args.out, generation.tasks)
+    print(f"Tried {generation.tried} of {generation.catalogue_size} candidates "
+          f"({generation.cache_hits} cached), kept {generation.kept}")
+    print(f"Wrote {len(generation.tasks)} tasks to {args.out}")
+    return 0
+
+
 def register(subparsers: argparse._SubParsersAction) -> None:
     repo = subparsers.add_parser("gen-repo", help="generate a SynthShop repo")
     repo.add_argument("--seed", required=True, type=int)
@@ -52,3 +65,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     embed.add_argument("--out", required=True, type=Path)
     embed.add_argument("--work", required=True, type=Path)
     embed.set_defaults(handler=_gen_embed)
+
+    real = subparsers.add_parser("gen-real", help="generate S1 tasks from a pristine source tree")
+    real.add_argument("--src", required=True, type=Path)
+    real.add_argument("--seed", required=True, type=int)
+    real.add_argument("--out", required=True, type=Path)
+    real.add_argument("--work", default=Path("runs/s1/work"), type=Path)
+    real.set_defaults(handler=_gen_real)
