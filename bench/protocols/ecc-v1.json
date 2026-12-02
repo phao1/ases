@@ -3,12 +3,42 @@
   "small_window": 200000,
   "big_window": 1000000,
   "repo_tokens": 900000,
-  "seeds": [4004, 5005, 6006],
-  "task_types": ["T2", "T6"],
+  "seeds": [
+    4004,
+    5005,
+    6006
+  ],
+  "task_types": [
+    "T2",
+    "T6"
+  ],
   "reps": 2,
-  "groups": ["C", "B", "B0", "C1"],
-  "primary": [["C", "B"], ["C", "B0"]],
-  "secondary": [["C", "C1"], ["C1", "B"]],
+  "groups": [
+    "C",
+    "B",
+    "B0",
+    "C1"
+  ],
+  "primary": [
+    [
+      "C",
+      "B"
+    ],
+    [
+      "C",
+      "B0"
+    ]
+  ],
+  "secondary": [
+    [
+      "C",
+      "C1"
+    ],
+    [
+      "C1",
+      "B"
+    ]
+  ],
   "epsilon": 0.03,
   "confidence": 0.95,
   "n_boot": 10000,
@@ -16,6 +46,10 @@
   "min_pairs": 30,
   "max_infra_fraction": 0.05,
   "budget_usd": 18.0,
-  "task_sha256": {},
-  "code_commit": ""
+  "task_sha256": {
+    "4004": "c33f27a1270f718bcba7653ad67f2d5337f5c6d0a78dae70983e9f2ab8863333",
+    "5005": "f710063395cbe167e41362f6ee71ab3be1ce96c7879653e9d26b66cebbb6dd91",
+    "6006": "bf265f0d508c96b5334d04d475eba2ca68cac931ec6cb39b1e87c21565708c6f"
+  },
+  "code_commit": "9e415d8e05211816aa1789c30ffcb51693d343eb"
 }
