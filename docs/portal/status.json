@@ -2,7 +2,7 @@
   "_comment": "Hand-maintained by the architect (Claude). Numbers measured elsewhere are rebuilt from runs/ by scripts/build_portal.py.",
   "goal": "用有限上下文 Agent 的组合，达到大窗口的等效能力（ECC）：100K→200K、200K→1M 已验证；目标 10M / 100M / 10000M",
   "budget_usd": 10.0,
-  "tests_passing": 198,
+  "tests_passing": 223,
   "ratios": [
     {
       "id": "R1",
@@ -62,9 +62,8 @@
     },
     {
       "item": "held-out 防过拟合（seed 3003）剩 7 对 + R1 T6 基线",
-      "state": "running",
-      "cost_usd": 1.5,
-      "note": "非高峰时段自动续跑（scripts/resume_when_funded.sh）"
+      "state": "done",
+      "note": "held-out C 12/12 vs B0 9/12（非劣）；R1 C vs B +19.4pp，p=0.02"
     },
     {
       "item": "正式验收 ecc-v1（3 seed × 2 次重复，已冻结）",
@@ -75,7 +74,7 @@
     {
       "item": "扩展到 10M：分层 sweep、紧凑区域目录、10M 嵌入题集（Codex 07/07b）",
       "state": "done",
-      "note": "在分支 codex/07 上，补跑结束后合并"
+      "note": "已合并到 main"
     },
     {
       "item": "10M 抗干扰曲线（只跑 ASES）",
@@ -139,12 +138,12 @@
     {
       "id": "07",
       "title": "扩展到 10M（分层 sweep）",
-      "state": "review-passed"
+      "state": "merged"
     },
     {
       "id": "07b",
       "title": "sweep 汇总改为只筛不增",
-      "state": "review-passed"
+      "state": "merged"
     },
     {
       "id": "08",
@@ -171,10 +170,6 @@
     }
   ],
   "cost_estimates": [
-    {
-      "item": "补跑剩余（held-out + R1 T6 基线）",
-      "usd": 1.5
-    },
     {
       "item": "10M 抗干扰曲线",
       "usd": 3
