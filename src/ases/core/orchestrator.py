@@ -15,14 +15,18 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ases import tokens
 from ases.bench.schema import QA_TYPES, Task
+from ases.config import SWEEP_MIN_REGIONS
 from ases.core import tools
 from ases.core.experts import ask_region
 from ases.core.protocol import Action, parse_action
+from ases.core.region_directory import LIST_REGIONS_TOOL, list_regions, region_directory
+from ases.core.sweep import sweep
 from ases.gateway.client import ContextOverflow, LLMClient
 from ases.index import codegraph, partition, repomap
 
@@ -127,22 +131,34 @@ AUDIT_GUIDANCE = (
     "candidate is only a lead: confirm it with read_symbol on the candidate AND on one sibling of the "
     "same kind, and keep it only if a concrete line differs in behaviour. When all regions are done "
     "and the leads are checked, answer.")
+SWEEP_TOOL = ('- sweep {"question": "..."} -> ask every region and combine their evidence in one observation\n')
+SWEEP_AUDIT_GUIDANCE = (
+    "For questions about the whole repository (find all X): use sweep once instead of ask_region "
+    "per region. Ask for the deviating line and the corresponding line of a sibling of the same "
+    "kind for each candidate. Then verify each lead with read_symbol on the candidate AND on a "
+    "sibling of the same kind. Keep only concrete differences in behaviour, then answer.")
 FINAL_STEP_NOTE = ("SYSTEM: this is your last step. Reply now with the answer action, using what your "
                    "scratchpad and observations already establish.")
 DELEGATE_TOOL = ('- delegate {"file": "relpath.py", "instruction": "..."}  -> a coding agent edits '
                  "that one file\n")
 
 
-def _system(kind: str, multi_agent: bool = True) -> str:
+def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
+            paged_regions: bool = False) -> str:
     """`multi_agent=False` is the C1 ablation: same tools and loop, no helper agents."""
     role = ("You are the orchestrator of ASES, answering questions about a Python repository."
             if kind == "qa" else
             "You are the orchestrator of ASES, changing a Python repository to complete a task.")
+    region_tools = ASK_REGION_TOOL if multi_agent else ""
+    if sweeping and multi_agent:
+        region_tools += SWEEP_TOOL
+    if paged_regions:
+        region_tools += LIST_REGIONS_TOOL
     tools_text = (QA_TOOLS if kind == "qa" else EDIT_TOOLS).replace(
-        "{ask_region}", ASK_REGION_TOOL if multi_agent else "").replace(
+        "{ask_region}", region_tools).replace(
         "{delegate}", DELEGATE_TOOL if multi_agent else "")
     if kind == "qa" and multi_agent:
-        tools_text += AUDIT_GUIDANCE + "\n"
+        tools_text += (SWEEP_AUDIT_GUIDANCE if sweeping else AUDIT_GUIDANCE) + "\n"
     return f"{role}\n\n{COMMON_RULES}\n{tools_text}"
 
 
@@ -200,15 +216,18 @@ def _remember(st: LoopState, action: Action, b: "Budgets") -> None:
         st.scratchpad = tokens.truncate_to(pad.strip(), b.scratch_max)
 
 
+def _observation_head(action: Action) -> str:
+    return f"[{action.action} {json.dumps(action.args, ensure_ascii=False)[:200]}]\n"
+
+
 def _observe(st: LoopState, action: Action, text: str, b: "Budgets") -> None:
-    head = f"[{action.action} {json.dumps(action.args, ensure_ascii=False)[:200]}]\n"
-    st.observations.append(tokens.truncate_to(head + text, b.obs_max))
+    st.observations.append(tokens.truncate_to(_observation_head(action) + text, b.obs_max))
     st.trace.append({"step": st.steps, "action": action.action,
                      "args": {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()}})
 
 
 def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_id: str,
-                 window: int, multi_agent: bool = True) -> str | None:
+                 window: int, multi_agent: bool = True, *, paged_regions: bool = False) -> str | None:
     a, g = action.args, idx.graph
     if action.action == "read_symbol":
         return tools.read_symbol(g, str(a.get("symbol", "")), max_tokens=idx.budgets.obs_max - 100)
@@ -229,6 +248,8 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
     if action.action == "ask_region" and multi_agent:
         return ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")),
                           llm=llm, run_id=run_id, window=window)
+    if action.action == "list_regions" and paged_regions:
+        return list_regions(idx.regions, a.get("page"), idx.budgets.obs_max)
     return None
 
 
@@ -237,14 +258,19 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
 # --------------------------------------------------------------------------------------------
 def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: str, window: int,
              max_steps: int | None = None, multi_agent: bool = True) -> SolveOutcome:
-    # Whole-repository questions need one ask_region per region plus verification reads.
-    max_steps = max_steps or 20 + len(idx.regions)
-    system = _system("qa", multi_agent)
-    region_list = ", ".join(f"{r.id}: {' '.join(r.files)}" for r in idx.regions)
-    st = LoopState(task_text=f"{task.prompt}\n\n(Regions for ask_region — {region_list})"
-                   if multi_agent else task.prompt)
-    while st.steps < max_steps:
-        if st.steps == max_steps - 1:
+    sweeping = multi_agent and len(idx.regions) > SWEEP_MIN_REGIONS
+    step_limit = max_steps or 20 + (0 if sweeping else len(idx.regions))
+    region_list, paged = region_directory(idx.regions, idx.budgets.map_max // 2)
+    system = _system("qa", multi_agent, sweeping=sweeping, paged_regions=paged)
+    task_text = task.prompt
+    if paged:
+        task_text += f"\n\nRegions\n{region_list}"
+    elif multi_agent:
+        task_text += f"\n\n(Regions for ask_region — {region_list})"
+    st = LoopState(task_text=task_text)
+    sweep_meta: dict[str, int] = {}
+    while st.steps < step_limit:
+        if st.steps == step_limit - 1:
             # Graceful finish: a run that found the answer must not lose it to the step limit.
             st.observations.append(FINAL_STEP_NOTE)
         msgs = _compose(system, idx.repo_map, st, window, idx.budgets)
@@ -255,14 +281,24 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
             deriv = str(action.args.get("derivation", ""))
             st.trace.append({"step": st.steps, "action": "answer", "value": value})
             rendered = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
-            return SolveOutcome(f"{deriv}\nANSWER={rendered}", {"steps": st.steps + 1, "trace": st.trace})
-        out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent)
+            return SolveOutcome(f"{deriv}\nANSWER={rendered}",
+                                {"steps": st.steps + 1, "trace": st.trace, **sweep_meta})
+        if action.action == "sweep" and sweeping:
+            result = sweep(idx, workdir, str(action.args.get("question", "")), llm=llm, run_id=run_id,
+                           window=window, observation_budget=idx.budgets.obs_max
+                           - tokens.estimate(_observation_head(action)))
+            out = result.text
+            sweep_meta["sweep_batches"] = max(sweep_meta.get("sweep_batches", 0), result.batches)
+            if not max_steps:
+                step_limit = 20 + 2 * sweep_meta["sweep_batches"]
+        else:
+            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent, paged_regions=paged)
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
                    "Reply with one JSON object using the listed tools.")
         _observe(st, action, out, idx.budgets)
         st.steps += 1
-    return SolveOutcome("ANSWER=none", {"steps": st.steps, "trace": st.trace, "error": "step limit"})
+    return SolveOutcome("ANSWER=none", {"steps": st.steps, "trace": st.trace, "error": "step limit", **sweep_meta})
 
 
 # --------------------------------------------------------------------------------------------
@@ -363,9 +399,12 @@ def tools_summary(res, b: "Budgets") -> str:
 # Entry point used by the runners
 # --------------------------------------------------------------------------------------------
 def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window: int,
-          cards_dir: Path | None = None, multi_agent: bool = True) -> SolveOutcome:
+          cards_dir: Path | None = None, multi_agent: bool = True,
+          on_region_count: Callable[[int], None] | None = None) -> SolveOutcome:
     idx = build_index(workdir, llm=llm if cards_dir else None, run_id=run_id, window=window,
                       cards_dir=cards_dir)
+    if on_region_count is not None:
+        on_region_count(len(idx.regions))
     if task.type in QA_TYPES:
         out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
                        multi_agent=multi_agent)

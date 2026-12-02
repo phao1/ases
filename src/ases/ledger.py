@@ -2,13 +2,37 @@
 
 import fcntl
 import json
+from hashlib import sha256
 from math import fsum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 class Ledger:
     def __init__(self, path: Path) -> None:
         self.path = path
+
+    def _caps_path(self, run_id: str) -> Path:
+        return self.path.with_suffix(self.path.suffix + ".caps") / sha256(run_id.encode()).hexdigest()
+
+    def set_run_caps(self, run_id: str, caps: tuple[int, float] | None) -> None:
+        """Share a scaled task's effective limits with an in-process or standalone gateway."""
+        path = self._caps_path(run_id)
+        if caps is None:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=path.parent) as temp:
+            staged = Path(temp) / "caps"
+            staged.write_text(json.dumps(caps, allow_nan=False), encoding="ascii")
+            staged.replace(path)
+
+    def run_caps(self, run_id: str) -> tuple[int, float] | None:
+        try:
+            calls, usd = json.loads(self._caps_path(run_id).read_text(encoding="ascii"))
+            return calls, usd
+        except FileNotFoundError:
+            return None
 
     def record(self, entry: dict) -> None:
         line = json.dumps(entry, allow_nan=False) + "\n"

@@ -7,8 +7,9 @@ critical facts with `read_symbol` (experts contribute analysis, never writes).
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, overload
 
 from ases import tokens
 from ases.gateway.client import ContextOverflow, LLMClient
@@ -25,21 +26,45 @@ which symbol (module.function) must be read next.
 Reply with one JSON object: {"answer": "...", "evidence": ["file:line", ...],
 "outside_dependencies": ["pkg.module.func", ...]}"""
 
+SWEEP_SYSTEM = SYSTEM + """
+For a sweep, include "candidates": [{"candidate": "pkg.module.name", "evidence": ["file:line", ...]}].
+List each finding separately and cite its supporting lines, including sibling lines when relevant.
+If you have no findings, use "answer": "no findings" and empty evidence and candidates lists."""
+
+
+@dataclass(frozen=True)
+class RegionAnswer:
+    data: dict
+    error: str = ""
+
 
 def _numbered(path: Path, rel: str) -> str:
     lines = path.read_text(errors="replace").splitlines()
     return f"### {rel}\n" + "\n".join(f"{i + 1:4d}| {line}" for i, line in enumerate(lines))
 
 
+@overload
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
-               run_id: str, window: int) -> str:
+               run_id: str, window: int, for_sweep: Literal[False] = False) -> str: ...
+
+
+@overload
+def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
+               run_id: str, window: int, for_sweep: Literal[True]) -> RegionAnswer: ...
+
+
+def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
+               run_id: str, window: int, for_sweep: bool = False) -> str | RegionAnswer:
     region = next((r for r in idx.regions if r.id == region_id), None)
     if region is None:
         known = ", ".join(r.id for r in idx.regions)
-        return f"Unknown region {region_id!r}. Known regions: {known}"
-    budget = window - EXPERT_OUTPUT - tokens.estimate(SYSTEM) - tokens.estimate(question) - 300
+        failure = f"Unknown region {region_id!r}. Known regions: {known}"
+        return RegionAnswer({}, failure) if for_sweep else failure
+    system = SWEEP_SYSTEM if for_sweep else SYSTEM
+    budget = window - EXPERT_OUTPUT - tokens.estimate(system) - tokens.estimate(question) - 300
     if budget < 0:
-        return f"Expert for {region_id} failed: question too large for the window."
+        failure = "question too large for the window"
+        return RegionAnswer({}, failure) if for_sweep else f"Expert for {region_id} failed: {failure}."
     parts, used, skipped = [], 0, []
     for rel in region.files:
         text = _numbered(workdir / rel, rel)
@@ -52,20 +77,29 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     user = "\n\n".join(parts) + f"\n\n# Question\n{question}"
     if skipped:
         suffix = f"\n\n(Files not shown due to size: {', '.join(skipped)})"
-        remaining = window - EXPERT_OUTPUT - tokens.estimate(SYSTEM) - tokens.estimate(user)
+        remaining = window - EXPERT_OUTPUT - tokens.estimate(system) - tokens.estimate(user)
+        if for_sweep:
+            remaining -= 300
         user += tokens.truncate_to(suffix, remaining)
     try:
-        res = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+        res = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
                        run_id=f"{run_id}.expert", window=window, max_tokens=EXPERT_OUTPUT,
                        json_mode=True)
     except ContextOverflow:
-        return f"Expert for {region_id} failed: region too large for the window."
+        failure = "region too large for the window"
+        return RegionAnswer({}, failure) if for_sweep else f"Expert for {region_id} failed: {failure}."
     try:
         data = json.loads(res.text)
+        if for_sweep:
+            if not isinstance(data, dict):
+                return RegionAnswer({}, "unstructured expert response")
+            return RegionAnswer(data, f"{len(skipped)} files omitted for context" if skipped else "")
         ev = ", ".join(map(str, data.get("evidence", [])))
         dep = ", ".join(map(str, data.get("outside_dependencies", [])))
         unseen = f"\nFiles the expert could not see: {', '.join(skipped)}" if skipped else ""
         return (f"Expert {region_id} answer: {data.get('answer', '')}\nEvidence: {ev or '(none — treat as unverified)'}\n"
                 f"Outside dependencies: {dep or '(none)'}{unseen}\n(Verify critical facts with read_symbol.)")
     except (json.JSONDecodeError, AttributeError):
+        if for_sweep:
+            return RegionAnswer({}, "unstructured expert response")
         return f"Expert {region_id} (unstructured): {tokens.truncate_to(res.text, 800)}"

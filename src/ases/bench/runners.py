@@ -99,9 +99,18 @@ def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) ->
         except ImportError:
             result.error = "C not available"
             return
+
+        def set_run_caps(regions: int) -> None:
+            caps = None
+            if regions > config.SWEEP_MIN_REGIONS:
+                calls, usd = config.Budget().c_task_caps(regions)
+                caps = calls, usd
+                result.meta.update(max_llm_calls=calls, max_cost_usd=usd)
+            ctx.ledger.set_run_caps(run_id, caps)
+
         public_task = replace(task, prompt=prompt, meta={}, hidden_tests={}, answer=None)
         outcome = solve(public_task, workdir, llm=ctx.llm, pi=ctx.pi, run_id=run_id, window=window,
-                        multi_agent=group == "C")
+                        multi_agent=group == "C", on_region_count=set_run_caps)
         result.answer_text = outcome.answer_text
         result.meta.update(outcome.meta)
         result.error = str(outcome.meta.get("error", ""))
@@ -137,7 +146,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
                 row.meta["cleanup_error"] = repr(exc)[:500]
                 _LOG.warning("Could not clean run directory %s", workdir)
 
-    # Sub-runs (`<run_id>.w1` workers, `.expert`, `.index`) are charged to the task.
+    # Worker, expert, lead and index calls are charged to the parent task.
     summary = ctx.ledger.summary(run_id, family=True)
     row.n_calls = summary["n_calls"]
     row.cost_usd = summary["cost_usd"]
@@ -157,12 +166,13 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     row.meta["cache_hit_total"] = summary["cache_hit"]
     if ctx.git_commit:
         row.meta["git_commit"] = ctx.git_commit
-    limits = config.Budget()
-    if group in {"C", "C1"} and (row.cost_usd > limits.per_c_run_usd
-                         or row.n_calls > limits.per_c_run_calls
-                         or any(entry.get("budget_exhausted") for entry in entries)):
-        row.success = False
-        row.error = "budget exhausted"
+    if group in {"C", "C1"}:
+        limits = config.Budget()
+        if (row.cost_usd > row.meta.get("max_cost_usd", limits.per_c_run_usd)
+                or row.n_calls > row.meta.get("max_llm_calls", limits.per_c_run_calls)
+                or any(entry.get("budget_exhausted") for entry in entries)):
+            row.success = False
+            row.error = "budget exhausted"
     row.secs = time.monotonic() - started
     return row
 

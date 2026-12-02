@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,7 +35,9 @@ def test_load_protocol():
     assert protocol.groups == ("C", "B", "B0", "C1")
     assert protocol.primary == (("C", "B"), ("C", "B0"))
     assert protocol.secondary == (("C", "C1"), ("C1", "B"))
-    assert protocol.task_sha256 == {} and protocol.code_commit == ""
+    assert set(protocol.task_sha256) == {str(seed) for seed in protocol.seeds}
+    assert all(re.fullmatch("[0-9a-f]{64}", digest) for digest in protocol.task_sha256.values())
+    assert re.fullmatch("[0-9a-f]{40}", protocol.code_commit)
     assert protocol.path == PROTOCOL
     assert protocol.sha256 == sha256(PROTOCOL.read_bytes()).hexdigest()
     with pytest.raises(FrozenInstanceError):
@@ -292,7 +295,7 @@ def runner_checkout(tmp_path):
     shutil.copyfile(REPO / "scripts/formal_ecc.sh", script)
     protocol_path = checkout / "bench/protocols/ecc-v1.json"
     protocol_path.parent.mkdir(parents=True)
-    shutil.copyfile(PROTOCOL, protocol_path)
+    _write_protocol(protocol_path, code_commit="", task_sha256={})
 
     bench = checkout / "src/ases/bench"
     bench.mkdir(parents=True)
@@ -352,7 +355,7 @@ def test_script_rejects_changed_source(runner_checkout, settings, message):
 
 def test_script_verifies_all_seeds_before_running(runner_checkout):
     checkout, script, _, env = runner_checkout
-    protocol_path = _write_protocol(checkout / "custom protocol.json", code_commit=COMMIT)
+    protocol_path = _write_protocol(checkout / "custom protocol.json", code_commit=COMMIT, task_sha256={})
     root = "custom run root"
     cmd = ["bash", script, "--protocol", protocol_path, "--root", root]
     log = checkout / "commands.jsonl"

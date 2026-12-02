@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from random import Random
@@ -69,6 +70,10 @@ def _clean_repo(
     work_dir: Path, seed: int, tokens: int, *, project: _Repository | None = None
 ) -> Path:
     cached = work_dir / "repos" / f"{seed}-{tokens}"
+    return _cache_repo(cached, project.write if project is not None else lambda p: generate(seed, tokens, p))
+
+
+def _cache_repo(cached: Path, write: Callable[[Path], object]) -> Path:
     manifest = cached / ".synth_meta.json"
     if manifest.is_file():
         return cached
@@ -76,10 +81,7 @@ def _clean_repo(
     cached.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".building-", dir=cached.parent) as temp:
         staged = Path(temp) / "repo"
-        if project is None:
-            generate(seed, tokens, staged)
-        else:
-            project.write(staged)
+        write(staged)
         try:
             staged.rename(cached)
         except OSError as exc:
@@ -88,24 +90,37 @@ def _clean_repo(
     return cached
 
 
+def _patched_files(task: Task, repo: Path, *, include_reference: bool = False) -> dict[Path, str]:
+    """Evaluate each exact replacement in sequence, without writing the source files."""
+    patches = list(task.meta.get("patch", []))
+    if include_reference:
+        patches.extend(task.meta.get("reference_patch", []))
+    updated: dict[Path, str] = {}
+    for patch in patches:
+        file = Path(patch["file"])
+        if file.is_absolute() or ".." in file.parts:
+            raise ValueError(f"Patch path must be relative to the repo: {file}")
+        source = updated[file] if file in updated else (repo / file).read_text(encoding="utf-8")
+        if not patch["old"] or source.count(patch["old"]) != 1:
+            raise ValueError(f"Expected one patch match in {file} for {task.id}")
+        updated[file] = source.replace(patch["old"], patch["new"], 1)
+    return updated
+
+
 def prepare_workdir(task: Task, dest: Path) -> Path:
     """Prepare a fresh checkout at dest, using dest.parent as the work directory."""
-    repo = _clean_repo(dest.parent, task.repo_seed, task.repo_tokens)
+    if task.embedding is None:
+        repo = _clean_repo(dest.parent, task.repo_seed, task.repo_tokens)
+    else:
+        from .embed import embedded_repo
+        repo = embedded_repo(dest.parent, task.repo_seed, task.repo_tokens, task.embedding)
     with TemporaryDirectory(prefix=".preparing-", dir=dest.parent) as temp:
         staged = Path(temp) / "repo"
         shutil.copytree(repo, staged, ignore=shutil.ignore_patterns(
             "__pycache__", ".pytest_cache", ".env", ".env.*", "_hidden", ".synth_meta.json",
         ))
-        for patch in task.meta.get("patch", []):
-            file = Path(patch["file"])
-            if file.is_absolute() or ".." in file.parts:
-                raise ValueError(f"Patch path must be relative to the repo: {file}")
-            source_path = staged / file
-            source = source_path.read_text(encoding="utf-8")
-            if source.count(patch["old"]) != 1:
-                raise ValueError(f"Expected one patch match in {file} for {task.id}")
-            source = source.replace(patch["old"], patch["new"], 1)
-            source_path.write_text(source, encoding="utf-8", newline="\n")
+        for file, source in _patched_files(task, staged).items():
+            (staged / file).write_text(source, encoding="utf-8", newline="\n")
         staged.rename(dest)
     return dest
 

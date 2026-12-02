@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from .schema import write_jsonl
+from .schema import read_tasks, write_jsonl
+from .synth.embed import embed_tasks
 from .synth.generator import generate
 from .synth.tasks import make_tasks
 
@@ -23,6 +24,13 @@ def _gen_tasks(args: argparse.Namespace) -> int:
     return 0
 
 
+def _gen_embed(args: argparse.Namespace) -> int:
+    tasks = embed_tasks(read_tasks(args.tasks), args.tokens, args.seed, args.work)
+    write_jsonl(args.out, tasks)
+    print(f"Wrote {len(tasks)} embedded tasks to {args.out}")
+    return 0
+
+
 def register(subparsers: argparse._SubParsersAction) -> None:
     repo = subparsers.add_parser("gen-repo", help="generate a SynthShop repo")
     repo.add_argument("--seed", required=True, type=int)
@@ -36,3 +44,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     tasks.add_argument("--out", default=Path("bench/data/s0/dev.jsonl"), type=Path)
     tasks.add_argument("--work", default=Path("runs/work"), type=Path)
     tasks.set_defaults(handler=_gen_tasks)
+
+    embed = subparsers.add_parser("gen-embed", help="embed existing SynthShop tasks in a larger repo")
+    embed.add_argument("--tasks", required=True, type=Path)
+    embed.add_argument("--tokens", required=True, type=int)
+    embed.add_argument("--seed", required=True, type=int)
+    embed.add_argument("--out", required=True, type=Path)
+    embed.add_argument("--work", required=True, type=Path)
+    embed.set_defaults(handler=_gen_embed)

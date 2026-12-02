@@ -1,7 +1,7 @@
 """Partition related files under a code token budget."""
 
-from collections import Counter
 from dataclasses import dataclass
+from heapq import heapify, heappop, heappush
 
 from ases.index.codegraph import CodeGraph
 
@@ -19,28 +19,39 @@ def regions(graph: CodeGraph, cap_tokens: int = 5500) -> list[Region]:
         raise ValueError("cap_tokens must be positive")
     clusters = {p: [p] for p in graph.files}
     sizes = graph.files.copy()
-    weights: Counter[tuple[str, str]] = Counter()
+    neighbors: dict[str, dict[str, int]] = {p: {} for p in graph.files}
     for edges in (graph.imports, graph.calls, graph.const_reads):
         for src, targets in edges.items():
             for target in targets:
                 if src not in graph.symbols or target not in graph.symbols:
                     continue
-                a, b = sorted((graph.symbols[src].file, graph.symbols[target].file))
-                if a != b:
-                    weights[a, b] += 1
-    while weights:
-        feasible = (edge for edge in weights if sizes[edge[0]] + sizes[edge[1]] <= cap_tokens)
-        pair = min(feasible, key=lambda edge: (-weights[edge], edge), default=None)
-        if pair is None:
-            break
-        a, b = pair
+                a, b = graph.symbols[src].file, graph.symbols[target].file
+                if a != b and sizes[a] + sizes[b] <= cap_tokens:
+                    weight = neighbors[a].get(b, 0) + 1
+                    neighbors[a][b] = neighbors[b][a] = weight
+    heap = [(-weight, (a, b)) for a, edges in neighbors.items()
+            for b, weight in edges.items() if a < b]
+    heapify(heap)
+    while heap:
+        neg_weight, (a, b) = heappop(heap)
+        if a not in neighbors or neighbors[a].get(b) != -neg_weight:
+            continue
+        del neighbors[a][b], neighbors[b][a]
+        if sizes[a] + sizes[b] > cap_tokens:
+            continue
         clusters[a].extend(clusters.pop(b))
         sizes[a] += sizes.pop(b)
-        del weights[pair]
-        for edge in list(weights):
-            if b in edge:
-                other = edge[0] if edge[1] == b else edge[1]
-                weights[tuple(sorted((a, other)))] += weights.pop(edge)
+        for other, weight in neighbors.pop(b).items():
+            del neighbors[other][b]
+            # Either cluster can only grow. A discarded edge can never affect a later merge.
+            if sizes[a] + sizes[other] > cap_tokens:
+                if neighbors[a].pop(other, None) is not None:
+                    del neighbors[other][a]
+                continue
+            weight += neighbors[a].get(other, 0)
+            neighbors[a][other] = neighbors[other][a] = weight
+            edge = (a, other) if a < other else (other, a)
+            heappush(heap, (-weight, edge))
     bins: list[Region] = []
     for key in sorted(clusters, key=lambda k: (-sizes[k], k)):
         size = sizes[key]

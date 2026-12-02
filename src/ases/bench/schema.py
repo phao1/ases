@@ -12,11 +12,17 @@ ToolsMode = Literal["readonly", "full"]
 Group = Literal["A", "B", "B0", "C", "D"]
 
 
+@dataclass(frozen=True)
+class Embedding:
+    base_tokens: int
+    seed: int
+
+
 @dataclass
 class Task:
     id: str                       # e.g. "s0-t2-k4-01"
     type: TaskType
-    repo_seed: int                # SynthShop seed; repo is regenerated from it
+    repo_seed: int                # base SynthShop seed
     repo_tokens: int              # target size used when generating the repo
     prompt: str                   # what the agent/system is asked
     tools_mode: ToolsMode = "full"
@@ -24,6 +30,7 @@ class Task:
     answer: int | None = None     # T2: exact integer answer
     hidden_tests: dict[str, str] = field(default_factory=dict)  # T1/T3/T4: relpath -> source
     meta: dict = field(default_factory=dict)  # chain, injected bug, target symbols, ...
+    embedding: Embedding | None = None  # regenerate a larger repo without changing the base task
 
 
 @dataclass
@@ -46,12 +53,21 @@ def write_jsonl(path: Path, rows: Iterable[object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w") as f:
         for row in rows:
-            f.write(json.dumps(asdict(row) if hasattr(row, "__dataclass_fields__") else row,
-                               ensure_ascii=False, sort_keys=True) + "\n")
+            data = asdict(row) if hasattr(row, "__dataclass_fields__") else row
+            if isinstance(row, Task) and row.embedding is None:
+                del data["embedding"]
+            f.write(json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n")
 
 
 def read_tasks(path: Path) -> list[Task]:
-    return [Task(**json.loads(line)) for line in path.read_text().splitlines() if line.strip()]
+    tasks = []
+    for line in path.read_text().splitlines():
+        if line.strip():
+            data = json.loads(line)
+            if data.get("embedding") is not None:
+                data["embedding"] = Embedding(**data["embedding"])
+            tasks.append(Task(**data))
+    return tasks
 
 
 def read_results(path: Path) -> list[RunResult]:

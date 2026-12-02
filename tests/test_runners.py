@@ -13,7 +13,10 @@ from ases.bench import runners
 from ases.bench.runners import RunContext, run_many, run_one
 from ases.bench.schema import read_results
 from ases.bench.synth.tasks import make_tasks
+from ases.core import orchestrator
 from ases.gateway.client import FakeClient
+from ases.index.codegraph import CodeGraph
+from ases.index.partition import Region
 from ases.ledger import Ledger
 
 
@@ -108,12 +111,13 @@ def test_c_solver_receives_public_task_and_small_window(ctx, tasks, monkeypatch)
     task = tasks[0]
     module = ModuleType("ases.core.orchestrator")
 
-    def solve(public, workdir, *, llm, pi, run_id, window, multi_agent):
+    def solve(public, workdir, *, llm, pi, run_id, window, multi_agent, on_region_count):
         assert multi_agent is True
         assert public.answer is None and public.meta == {} and public.hidden_tests == {}
         assert public.prompt.startswith(task.prompt) and public.prompt.endswith("ANSWER=<integer>.")
         assert workdir.name == run_id and window == ctx.small_window
         assert llm is ctx.llm and pi is ctx.pi
+        on_region_count(2)
         return SimpleNamespace(answer_text=f"ANSWER={task.answer}", meta={"steps": 3})
 
     module.solve = solve
@@ -127,6 +131,43 @@ def test_c_solver_receives_public_task_and_small_window(ctx, tasks, monkeypatch)
     ctx.ledger.record(dict(run_id=f"C-{task.id}-r2", status=200, cost_usd=.16))
     overspent = run_one("C", task, ctx, rep=2)
     assert not overspent.success and overspent.error == "budget exhausted"
+
+
+@pytest.mark.parametrize(
+    ("group", "regions", "configured", "spent", "caps", "success"),
+    [
+        ("C", 30, (60, .15), (65, .3), (130, .6), True),
+        ("C1", 30, (60, .15), (131, .3), (130, .6), False),
+        ("C", 30, (60, .15), (65, .61), (130, .6), False),
+        ("C1", 30, (200, .8), (143, .7), (200, .8), True),
+        ("C", 12, (60, .15), (61, .1), (None, None), False),
+    ],
+)
+def test_c_task_fuse_uses_regional_limits(ctx, tasks, monkeypatch, group, regions, configured,
+                                        spent, caps, success):
+    monkeypatch.setenv("ASES_C_RUN_CALLS", str(configured[0]))
+    monkeypatch.setenv("ASES_C_RUN_USD", str(configured[1]))
+    task = tasks[0]
+    run_id = f"{group}-{task.id}-r0"
+
+    def index(workdir, *, llm, run_id, window, cards_dir):
+        directory = [Region(f"r{i}", [f"m{i}.py"], 4) for i in range(regions)]
+        return orchestrator.Index(CodeGraph(workdir), "map", directory, orchestrator.Budgets.for_window(window))
+
+    def respond(messages):
+        assert Ledger(ctx.ledger.path).run_caps(run_id) == (caps if regions > 12 else None)
+        calls, usd = spent
+        ctx.ledger.record(dict(run_id=run_id + ".expert", cost_usd=usd, status=200))
+        for _ in range(calls - 1):
+            ctx.ledger.record(dict(run_id=run_id + ".lead", status=200))
+        return json.dumps({"action": "answer", "args": {"value": task.answer}})
+
+    monkeypatch.setattr(orchestrator, "build_index", index)
+    ctx.llm = FakeClient(responder=respond)
+    row = run_one(group, task, ctx)
+    assert (row.n_calls, row.cost_usd) == spent
+    assert (row.meta.get("max_llm_calls"), row.meta.get("max_cost_usd")) == caps
+    assert row.success is success and row.error == ("" if success else "budget exhausted")
 
 
 def test_concurrent_schedulers_resume_and_recover_partial_line(ctx, tasks):
