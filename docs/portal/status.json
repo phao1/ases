@@ -105,7 +105,7 @@
     {
       "item": "与 SCA 集成",
       "state": "running",
-      "note": "P1 已合并；P2 在 SCA 本地分支 ases-backend（待你决定是否合并）；P3 评测需充值"
+      "note": "P1、P2 已合并（SCA evolve d86f751）；P3 评测需充值"
     },
     {
       "item": "100M / 10000M 外推（§9 两条曲线）",
@@ -171,7 +171,7 @@
     {
       "id": "11",
       "title": "SCA 侧 ases 后端（P2，本地分支）",
-      "state": "review-passed"
+      "state": "merged"
     }
   ],
   "scale_smoke": [

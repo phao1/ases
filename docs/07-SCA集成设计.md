@@ -75,3 +75,6 @@ SCA 侧的后端已经在 SCA 仓库的**本地分支 `ases-backend`** 上实现
 - 在 `config.py` 新增 `ases_src_dir` / `ases_mode` / `ases_window`，在 `worker.py` 中注册。SCA 的默认行为不变；不配置 `ases_src_dir` 时，选用这个后端会给出明确的错误。
 - `tests/unit/test_ases_backend.py` 加上原有的 `test_pi.py` 共 32 个测试全部通过，ruff 检查通过。
 - **没有合并到 `evolve`，也没有推送。** 你看过后可以执行 `git -C ~/projects/SuperCLoudAgent merge ases-backend`；不要的话，删除分支和工作目录即可。
+
+**更新（2026-12-02）：按你的指示，已把 `ases-backend` 快进合并到 SCA 的 `evolve` 分支，并推送到 GitHub（`d86f751`）。** 本地的 `ases-backend` 分支和工作目录已删除。
+SCA 单元测试结果：1500 个通过，3 个失败。重跑后只剩 1 个失败，是 Portal 浏览器布局测试 `test_portal_browser_task_chat_layout`（输入框高 107px，上限 100px）。这个测试在合并前的提交 `cf39c9b` 上同样失败，是原有问题，与本次合并无关。另外 2 个失败当时正好遇到磁盘写满，重跑后通过。
