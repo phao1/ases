@@ -104,8 +104,8 @@
     },
     {
       "item": "与 SCA 集成",
-      "state": "running",
-      "note": "P1、P2 已合并（SCA evolve d86f751）；P3 评测需充值"
+      "state": "done",
+      "note": "ASES 侧 P1 已完成；SCA 侧不再跟进（按你的指示，只做 ASES）"
     },
     {
       "item": "100M / 10000M 外推（§9 两条曲线）",
