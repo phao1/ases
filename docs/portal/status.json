@@ -29,6 +29,15 @@
       "repo_tokens": 740324
     }
   ],
+  "task_comparisons": [
+    {
+      "id": "S1",
+      "label": "docutils 冒烟 · 200K → 1M",
+      "exp": "runs/s1/smoke",
+      "small": 200000,
+      "big": 1000000
+    }
+  ],
   "groups": {
     "C": "ASES（编排器 + 区域专家 + 工具，所有调用 ≤ 小窗）",
     "C1": "ASES 去掉区域专家（消融）",

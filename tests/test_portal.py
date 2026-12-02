@@ -3,7 +3,7 @@ import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unicodedata import east_asian_width
 
 import pytest
@@ -119,11 +119,16 @@ def test_builds_without_runs(portal_status):
     assert path == portal_status / "docs/portal/index.html"
     document = path.read_text(encoding="utf-8")
     data = json.loads(payload(document))
-    assert "ASES 进展门户" in document and "2026-12-02 12:30:45+08:00" in document
+    assert "ASES 技术门户" in document and "2026-12-02 12:30:45+08:00" in document
     assert EMPTY in document and "续跑监控" in document and "规模冒烟测试" in document
     assert data["spend_usd"] is data["watcher"] is None
     assert all(not ratio["groups"] for ratio in data["ratios"])
     assert all(exp["rows"] is None and exp["ledger_usd"] is None for exp in data["experiments"])
+    assert all(not ratio["tasks"] for ratio in data["task_comparisons"])
+    assert {item["id"] for item in data["task_comparisons"]} >= {"R1", "R2", "S1"}
+    for name in ("架构图", "关键技术", "任务对比", "设计与进展", "实验数据", "发起对比任务"):
+        assert name in document
+    assert "ases portal serve" in document and "分层 sweep" in document
 
 
 def test_portal_metrics_match_report(synthetic):
@@ -227,6 +232,219 @@ def test_figures_have_tables_and_bounded_svg_labels(synthetic):
             assert hit.attrib["tabindex"] == "0" and hit.attrib["role"] == "img" and hit.attrib["aria-label"]
     assert not re.search(r'<(?:script|img|link)\b[^>]*\b(?:src|href)=', document)
     assert "innerHTML" not in document
+
+
+def test_content_schema_sources_and_generated_design(portal_status):
+    design_out = portal_status / "design.md"
+    document = run_portal(portal_status, "--design-out", str(design_out)).read_text(encoding="utf-8")
+    snapshot = json.loads(payload(document))
+    content = json.loads((REPO / "docs/portal/content.json").read_text(encoding="utf-8"))
+    assert snapshot["content"] == content
+
+    def nonempty_text(value):
+        assert isinstance(value, str) and value.strip()
+
+    def text_list(values, minimum=1, maximum=None):
+        assert isinstance(values, list) and len(values) >= minimum
+        assert maximum is None or len(values) <= maximum
+        for value in values:
+            nonempty_text(value)
+
+    def paths_exist(paths):
+        for path in paths:
+            relative = PurePosixPath(path.split("#", 1)[0])
+            assert not relative.is_absolute() and ".." not in relative.parts
+            assert (REPO / relative).is_file(), path
+
+    def check_evidence(references):
+        assert isinstance(references, list) and references
+        for evidence in references:
+            text_list(list(evidence.values()), 2, 2)
+            ref = evidence["ref"]
+            if ref.startswith("snapshot:"):
+                metric = snapshot
+                for key in ref.removeprefix("snapshot:").split("/"):
+                    if isinstance(metric, list):
+                        metric = next(item for item in metric
+                                      if key in (item.get("id"), item.get("label"), item.get("group"), item.get("second")))
+                    else:
+                        metric = metric[key]
+                assert type(metric) in (int, float)
+            else:
+                assert ref.startswith("docs/")
+                paths_exist([ref])
+
+    layers = {layer["id"] for layer in content["layers"]}
+    modules = {module["id"]: module for module in content["modules"]}
+    techniques = {tech["id"]: tech for tech in content["techniques"]}
+    assert len(layers) == len(content["layers"]) == 7
+    assert len(modules) == len(content["modules"])
+    assert len(techniques) == len(content["techniques"]) and 10 <= len(techniques) <= 14
+    assert {module["status"] for module in modules.values()} == {"done", "partial", "todo"}
+    assert {tech["verification"] for tech in techniques.values()} == {"verified", "implemented"}
+    for module in modules.values():
+        assert module["layer"] in layers and module["kind"] in layers
+        for field in ("title", "subtitle"):
+            nonempty_text(module[field])
+        text_list(module["what"], 2, 4)
+        text_list(module["why"], 1, 2)
+        text_list(module["algorithm"], 0)
+        text_list(module["code"])
+        paths_exist(module["code"])
+        check_evidence(module["evidence"])
+        text_list(module["techniques"])
+        for key in module["techniques"]:
+            assert module["id"] in techniques[key]["modules"]
+    for tech in techniques.values():
+        for field in ("title", "subtitle", "scope", "problem", "why", "limitation"):
+            nonempty_text(tech[field])
+        text_list(tech["algorithm"])
+        text_list(tech["code"])
+        paths_exist(tech["code"])
+        check_evidence(tech["evidence"])
+        text_list(tech["modules"])
+        for key in tech["modules"]:
+            assert tech["id"] in modules[key]["techniques"]
+        diagram = tech["diagram"]
+        nonempty_text(diagram["caption"])
+        if diagram["kind"] == "flow":
+            text_list(diagram["labels"], 3, 3)
+        else:
+            assert diagram["kind"] == "bars"
+            text_list(diagram["labels"], 2, 2)
+            assert len(diagram["values"]) == len(diagram["totals"]) == 2
+            assert all(0 <= n <= total and total > 0
+                       for n, total in zip(diagram["values"], diagram["totals"], strict=True))
+    for flow in content["flows"].values():
+        assert len(flow) > 3
+        for step in flow:
+            assert step["module"] in modules
+            nonempty_text(step["caption"])
+    design = content["design"]
+    for key in ("overview", "milestones", "findings", "next"):
+        for item in design[key]:
+            check_evidence(item["evidence"])
+            fields = ("goal", "method", "acceptance", "dependency") if key == "next" else ("text",)
+            for field in ("title", *fields):
+                nonempty_text(item[field])
+    text_list(design["snapshot"])
+    assert design_out.read_bytes() == (REPO / "docs/08-ASES总体设计与路线.md").read_bytes()
+
+
+@pytest.fixture
+def comparisons(portal_status):
+    root = portal_status
+    exp, origin = root / "runs/r2-final", root / "runs/r2"
+    private = f'{KEY_MARKER} {EMAIL_MARKER} {HOME_MARKER} "available_balance": "{BALANCE_MARKER}"'
+    task = Task("qa.with-dot", "T6", 100, 740_000, f"Relate both symbols </script>. {private}",
+                k=2, meta={"violations": ["shop.tax.changed", "shop.fees.changed"],
+                           "patch": [{"old": "RAW_PATCH_MARKER"}]},
+                hidden_tests={"untouched.py": "HIDDEN_TEST_MARKER"})
+    private_task = Task("formal-task", "T2", 4004, 740_000, "FORMAL_PROMPT_MARKER", answer=91919)
+    write_jsonl(root / "bench/tasks.jsonl", [task, private_task])
+    write_json(exp / "exp.json", {"tasks": "bench/tasks.jsonl", "combined_from": ["runs/r2:C"]})
+    parent = "C-qa.with-dot-r0"
+    control = "B-qa.with-dot-r0"
+    c_final = RunResult(task.id, "C", parent, True, f"Rechecked the source. {private}\n"
+                        "**ANSWER=shop.tax.changed,\nshop.fees.changed**", secs=7.5, cost_usd=.0042, n_calls=4,
+                        meta={"window": 200_000, "source_exp": str(origin), "map_tokens": 596, "trace": [
+                            {"step": 0, "action": "ask_region", "args": {"region": "r1", "question": f"Read <b> {private}"}},
+                            {"step": 1, "action": "read_symbol", "args": {"symbol": "shop.tax.changed"}},
+                            {"step": 2, "action": "answer", "value": ["shop.tax.changed", "shop.fees.changed"]},
+                        ]})
+    write_jsonl(exp / "results.jsonl", [
+        RunResult(task.id, "C", parent, False, "OLD_ATTEMPT_MARKER", error="infra: upstream"),
+        RunResult(task.id, "B", control, False, "ANSWER=shop.tax.changed", secs=10, cost_usd=.05, n_calls=451,
+                  meta={"grade_detail": "precision=1.000, recall=0.500, F1=0.667, missed=['fees'], extra=[]"}),
+        c_final, RunResult(private_task.id, "C", "C-formal-task-r0", True, "FORMAL_ANSWER_MARKER"),
+    ])
+    ledger = Ledger(origin / "ledger.jsonl")
+    ledger.set_attempt_start(parent, 10)
+    ledger.record({"run_id": parent, "ts": 1, "prompt_tokens": 594_991, "status": 402})
+    # Log completion order differs from call order for parallel workers.
+    ledger.record({"run_id": parent + ".expert", "ts": 11, "prompt_tokens": 139_980, "completion_tokens": 10})
+    ledger.record({"run_id": parent, "ts": 10, "prompt_tokens": 31, "completion_tokens": 2})
+    ledger.record({"run_id": parent + ".w1", "ts": 12, "prompt_tokens": 200_001, "completion_tokens": 97,
+                   "status": 400, "rejected": True})
+    ledger.record({"run_id": parent + ".lead", "ts": 13, "status": 200, "unmetered": True})
+    ledger.record({"run_id": parent + "0.expert", "ts": 14, "prompt_tokens": 111_111})
+    merged = Ledger(exp / "ledger.jsonl")
+    merged.record({"run_id": parent, "ts": 1, "prompt_tokens": 594_991, "status": 402})
+    for index in range(451):
+        merged.record({"run_id": control, "ts": 10 + index, "prompt_tokens": 740_120 if index == 300 else 800,
+                       "completion_tokens": 5, "provider_message": "RAW_LEDGER_MARKER"})
+    return root
+
+
+def test_same_task_comparison_is_attempt_scoped_bounded_and_public(comparisons):
+    document = run_portal(comparisons).read_text(encoding="utf-8")
+    block = payload(document)
+    data = json.loads(block)
+    r2 = next(ratio for ratio in data["task_comparisons"] if ratio["id"] == "R2")
+    assert len(r2["tasks"]) == 1
+    case = r2["tasks"][0]
+    assert (case["id"], case["type"], case["k"]) == ("qa.with-dot", "T6", 2)
+    assert "Relate both symbols </script>" in case["prompt"]
+    assert case["truth"] == ["shop.tax.changed", "shop.fees.changed"]
+    c, b = sorted(case["attempts"], key=lambda row: row["group"], reverse=True)
+    assert c["status"] == "pass" and b["status"] == "fail"
+    assert b["audit_counts"] == [1, 0]
+    assert c["answer"] == "ANSWER=shop.tax.changed, shop.fees.changed"
+    assert (c["calls"], c["usd"], c["seconds"], c["window"]) == (4, .0042, 7.5, 200_000)
+    assert (c["call_count"], c["max_delivered"], c["unmetered"], c["map_tokens"]) == (4, 139_990, 1, 596)
+    assert c["series"] == [[1, 33, "delivered"], [2, 139_990, "delivered"], [3, 200_098, "rejected"],
+                           [4, None, "unmetered"]]
+    assert [(item["step"], item["action"]) for item in c["trace"]] == [
+        (1, "ask_region"), (2, "read_symbol"), (3, "answer")]
+    assert "Read <b>" in c["trace"][0]["detail"]
+    assert b["call_count"] == 451 and len(b["series"]) == 400 and b["max_delivered"] == 740_125
+    assert {1, 301, 451} <= {call[0] for call in b["series"]}
+    assert '<section id="comparison" role="tabpanel"' in document
+    assert "账本调用明细" in document and "C 的步骤轨迹" in document
+
+    chart_guides = []
+    for run in (c, b):
+        svg = ET.fromstring(run["chart"])
+        _, _, width, height = map(float, svg.attrib["viewBox"].split())
+        bars = []
+        guides = {p.attrib["class"]: p.attrib["d"] for p in svg.findall(f"{SVG}path")}
+        for mark in svg.findall(f"{SVG}path"):
+            if not mark.attrib["class"].startswith("call-bar "):
+                continue
+            stroke = float(mark.attrib["stroke-width"])
+            for x, y, top in re.findall(r"M([\d.]+) ([\d.]+)(?:V([\d.]+)|v-3)", mark.attrib["d"]):
+                xx, bottom = float(x), float(y)
+                yy = float(top) if top else bottom - 3
+                assert 0 <= xx - stroke / 2 <= xx + stroke / 2 <= width
+                assert 0 <= yy <= bottom <= height
+                bars.append((x, y, top))
+        assert len(bars) == len(run["series"])
+        assert "stroke-dasharray" not in run["chart"]
+        chart_guides.append((guides["call-small"], guides["call-window"]))
+    assert chart_guides[0][0] == chart_guides[0][1] == chart_guides[1][0] != chart_guides[1][1]
+    assert len(block.encode("utf-8")) <= 1_500_000 and "<" not in block
+    for marker in (KEY_MARKER, EMAIL_MARKER, HOME_MARKER, BALANCE_MARKER, "RAW_PATCH_MARKER",
+                   "RAW_LEDGER_MARKER", "HIDDEN_TEST_MARKER", "OLD_ATTEMPT_MARKER", "FORMAL_PROMPT_MARKER",
+                   "FORMAL_ANSWER_MARKER", "formal-task"):
+        assert marker not in document
+
+
+def test_comparison_export_reduces_large_snapshot(portal_status):
+    root = portal_status
+    exp = root / "runs/r2-final"
+    tasks = [Task(f"sample{i:03}", "T2", 101, 740_000, "分析输入与输出" * 800, answer=34) for i in range(120)]
+    write_jsonl(root / "bench/tasks.jsonl", tasks)
+    write_json(exp / "exp.json", {"tasks": "bench/tasks.jsonl"})
+    write_jsonl(exp / "results.jsonl", [
+        RunResult(task.id, "C", f"C-{task.id}-r0", True, "ANSWER=34") for task in tasks
+    ])
+    block = payload(run_portal(root).read_text(encoding="utf-8"))
+    data = json.loads(block)
+    assert data["comparison_export"] is True
+    assert len(block.encode("utf-8")) <= 1_500_000
+    exported = next(item for item in data["task_comparisons"] if item["id"] == "R2")
+    assert len(exported["tasks"]) == exported["task_count"] == len(tasks)
+    assert all(0 < len(case["prompt"]) < 4500 and case["truth"] == 34 for case in exported["tasks"])
 
 
 def test_rebuild_reports_bash_syntax():
