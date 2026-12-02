@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from math import comb, fsum
 from pathlib import Path
 from random import Random
@@ -16,17 +18,21 @@ from ases.ledger import Ledger
 from .schema import QA_TYPES, RunResult, Task, read_results, read_tasks
 
 
-def _interval(deltas: list[float], seed: int, n_boot: int) -> tuple[float, float]:
-    """Percentile interval for the mean of the paired, task-level differences."""
+def bootstrap_interval(strata: Sequence[Sequence[float]], seed: int, n_boot: int, *,
+                       percentiles: tuple[float, float] = (0.025, 0.975)) -> tuple[float, float]:
+    """Percentile interval for paired differences, resampling within each stratum."""
     rng = Random(seed)
-    sampled = sorted(fmean(rng.choices(deltas, k=len(deltas))) for _ in range(n_boot))
+    sampled = sorted(
+        fmean(delta for stratum in strata for delta in rng.choices(stratum, k=len(stratum)))
+        for _ in range(n_boot)
+    )
 
     def quantile(q: float) -> float:
         position = (n_boot - 1) * q
         i = int(position)
         return sampled[i] + (sampled[min(i + 1, n_boot - 1)] - sampled[i]) * (position - i)
 
-    return quantile(0.025), quantile(0.975)
+    return quantile(percentiles[0]), quantile(percentiles[1])
 
 
 MIN_PAIRS = 10  # below this a comparison is reported as a pilot, never as an ECC verdict
@@ -43,19 +49,31 @@ def _sign_test(first_only: int, second_only: int) -> float:
     return min(1.0, 2 * tail)
 
 
-def _verdict(first: str, second: str, n: int, lo: float, hi: float, eps: float,
-             rate_first: float, rate_second: float) -> str:
-    if n < MIN_PAIRS:
-        return f"pilot (n<{MIN_PAIRS}): no verdict"
-    if rate_first == rate_second == 0:
-        return "uninformative: both at floor"
-    if rate_first == rate_second == 1:
-        return "uninformative: both at ceiling"
+def comparison_verdict(n: int, min_pairs: int, lo: float, hi: float, eps: float,
+                       rate_first: float, rate_second: float) -> str:
+    if n < min_pairs:
+        return "insufficient pairs"
+    if rate_first == rate_second and rate_first in (0, 1):
+        return "uninformative"
     if lo >= -eps:
-        return "non-inferior" + (" (ECC holds at this sample)" if second in {"B", "B0"} else "")
+        return "non-inferior"
     if hi < -eps:
         return "inferior"
-    return "inconclusive (CI crosses margin)"
+    return "inconclusive"
+
+
+def _verdict(first: str, second: str, n: int, lo: float, hi: float, eps: float,
+             rate_first: float, rate_second: float) -> str:
+    verdict = comparison_verdict(n, MIN_PAIRS, lo, hi, eps, rate_first, rate_second)
+    if verdict == "insufficient pairs":
+        return f"pilot (n<{MIN_PAIRS}): no verdict"
+    if verdict == "uninformative":
+        return "uninformative: both at floor" if rate_first == 0 else "uninformative: both at ceiling"
+    if verdict == "non-inferior" and second in {"B", "B0"}:
+        return "non-inferior (ECC holds at this sample)"
+    if verdict == "inconclusive":
+        return "inconclusive (CI crosses margin)"
+    return verdict
 
 
 def _comparison_lines(tasks: list[Task], results: list[RunResult], eps: float,
@@ -89,7 +107,7 @@ def _comparison_lines(tasks: list[Task], results: list[RunResult], eps: float,
             a = [fmean(scores[first][key]) for key in common]
             b = [fmean(scores[second][key]) for key in common]
             deltas = [x - y for x, y in zip(a, b)]
-            lo, hi = _interval(deltas, seed, n_boot)
+            lo, hi = bootstrap_interval([deltas], seed, n_boot)
             both = sum(x >= 0.5 and y >= 0.5 for x, y in zip(a, b))
             neither = sum(x < 0.5 and y < 0.5 for x, y in zip(a, b))
             only_a = sum(x >= 0.5 > y for x, y in zip(a, b))
@@ -102,6 +120,53 @@ def _comparison_lines(tasks: list[Task], results: list[RunResult], eps: float,
     return lines
 
 
+def latest_results(results: Iterable[RunResult]) -> dict[str, RunResult]:
+    """The last row for a run ID supersedes earlier attempts."""
+    return {row.run_id: row for row in results}
+
+
+def split_infra(results: Iterable[RunResult]) -> tuple[list[RunResult], list[RunResult]]:
+    valid, infra = [], []
+    for row in results:
+        (infra if row.error.startswith("infra:") else valid).append(row)
+    return valid, sorted(infra, key=lambda row: row.run_id)
+
+
+def group_window(group: str, small: int, big: int) -> int:
+    return big if group in {"B", "B0"} else small
+
+
+@dataclass(frozen=True)
+class WindowUsage:
+    maximum: int | None
+    unknown_rows: int
+    over_window_rows: int
+    unmetered_calls: int
+
+
+def window_usage(rows: Iterable[RunResult], window: int) -> WindowUsage:
+    maxima = []
+    unknown = unmetered = 0
+    for row in rows:
+        accepted = row.meta.get("max_delivered_tokens", row.meta.get("accepted_max_prompt_tokens"))
+        if accepted is not None:
+            maxima.append(accepted)
+        elif not row.rejected_calls:
+            maxima.append(row.max_prompt_tokens)
+        else:
+            unknown += 1  # Legacy records only kept the combined maximum.
+        unmetered += int(row.meta.get("unmetered_calls", 0))
+    return WindowUsage(max(maxima, default=None), unknown, sum(n > window for n in maxima), unmetered)
+
+
+def cross_window(results: Iterable[RunResult], small: int, big: int) -> tuple[tuple[int, int] | None, bool]:
+    whole = [row.max_prompt_tokens for row in results if row.group == "B0" and row.max_prompt_tokens]
+    if not whole:
+        return None, False
+    lo, hi = min(whole), max(whole)
+    return (lo, hi), small < lo and hi <= big
+
+
 def _window_lines(results: list[RunResult], small: int, big: int) -> list[str]:
     lines = [
         "## Window compliance", "",
@@ -110,35 +175,24 @@ def _window_lines(results: list[RunResult], small: int, big: int) -> list[str]:
     ]
     grouped: dict[tuple[str, int], list[RunResult]] = defaultdict(list)
     for row in results:
-        window = int(row.meta.get("window", big if row.group in {"B", "B0"} else small))
+        window = int(row.meta.get("window", group_window(row.group, small, big)))
         grouped[row.group, window].append(row)
     for (group, window), rows in sorted(grouped.items()):
-        maxima = []
-        unknown = False
-        for row in rows:
-            accepted = row.meta.get("max_delivered_tokens", row.meta.get("accepted_max_prompt_tokens"))
-            if accepted is not None:
-                maxima.append(accepted)
-            elif not row.rejected_calls:
-                maxima.append(row.max_prompt_tokens)
-            else:
-                unknown = True  # Legacy records only kept the combined maximum.
-        largest = max(maxima, default=0)
-        if largest > window:
+        usage = window_usage(rows, window)
+        if (usage.maximum or 0) > window:
             status = "**EXCEEDS WINDOW**"
-        elif unknown:
+        elif usage.unknown_rows:
             status = "Incomplete accepted usage"
         else:
-            status = "Within window" if largest else "No accepted usage recorded"
-        shown = str(largest) if maxima else "—"
-        unmetered = sum(int(row.meta.get("unmetered_calls", 0)) for row in rows)
-        if unmetered:
+            status = "Within window" if usage.maximum else "No accepted usage recorded"
+        shown = str(usage.maximum) if usage.maximum is not None else "—"
+        if usage.unmetered_calls:
             status += " (unmetered calls present: compliance unproven)"
-        lines.append(f"| {group} | {window} | {shown} | {unmetered} | {status} |")
-    whole = [r.max_prompt_tokens for r in results if r.group == "B0" and r.max_prompt_tokens]
-    if whole:
-        crosses = small < min(whole) and max(whole) <= big
-        lines += ["", f"Whole-repo input actually sent to B0: {min(whole)}–{max(whole)} tokens. "
+        lines.append(f"| {group} | {window} | {shown} | {usage.unmetered_calls} | {status} |")
+    prompt_range, crosses = cross_window(results, small, big)
+    if prompt_range:
+        lo, hi = prompt_range
+        lines += ["", f"Whole-repo input actually sent to B0: {lo}–{hi} tokens. "
                   f"Cross-window condition {small} < input ≤ {big}: "
                   + ("satisfied." if crosses else "**VIOLATED** — this sample does not test the window gap.")]
     return lines
@@ -164,9 +218,7 @@ def build_report(tasks: list[Task], results: list[RunResult], *, eps: float = 0.
     if n_boot < 1 or eps < 0:
         raise ValueError("Expected positive n_boot and nonnegative epsilon")
     task_types = {task.id: task.type for task in tasks}
-    latest = {row.run_id: row for row in results}           # a resumed re-run supersedes
-    infra = sorted((r for r in latest.values() if r.error.startswith("infra:")), key=lambda r: r.run_id)
-    results = [r for r in latest.values() if not r.error.startswith("infra:")]
+    results, infra = split_infra(latest_results(results).values())
     grouped: dict[tuple[str, str], list[RunResult]] = defaultdict(list)
     for row in results:
         grouped[row.group, task_types[row.task_id]].append(row)
@@ -207,8 +259,11 @@ def write_report(exp_dir: Path) -> Path:
         small_window=manifest.get("small_window", config.SMALL_WINDOW),
         big_window=manifest.get("big_window", config.BIG_WINDOW),
     )
-    path = exp_dir / "report.md"
-    with NamedTemporaryFile("w", encoding="utf-8", dir=exp_dir, delete=False) as tmp:
+    return write_markdown(exp_dir / "report.md", report)
+
+
+def write_markdown(path: Path, report: str) -> Path:
+    with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
         tmp.write(report)
     Path(tmp.name).replace(path)
     return path
