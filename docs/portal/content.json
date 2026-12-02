@@ -1,0 +1,557 @@
+{
+  "intro": "ASES 把大仓库的证据分给多个小窗口 Agent。编排器用地图导航、按符号读取原文、汇总区域线索，再在同一任务上和大窗口基线对照。",
+  "layers": [
+    {"id": "entry", "title": "入口与对照编排", "subtitle": "选择任务、组别和窗口", "next": "各组的模型调用统一计量"},
+    {"id": "gateway", "title": "窗口约束", "subtitle": "所有实验组共用", "next": "C 为工作区离线建索引，索引本身可不调用模型"},
+    {"id": "index", "title": "索引", "subtitle": "保留原文位置，提供预算内视图", "next": "仓库地图与区域目录交给编排器"},
+    {"id": "core", "title": "编排核心", "subtitle": "C 组取证、汇总与作答", "next": "修改时可委派 Pi，完成后回到编排器验证"},
+    {"id": "exec", "title": "执行", "subtitle": "Pi 与各组工作区", "next": "作答或改动交给独立评分"},
+    {"id": "eval", "title": "评测", "subtitle": "从可复现的题集到配对判定"},
+    {"id": "aux", "title": "旁路入口", "subtitle": "静态门户与 SCA 接入"}
+  ],
+  "modules": [
+    {
+      "id": "entry", "layer": "entry", "title": "任务入口", "subtitle": "题集运行与单任务会话",
+      "kind": "entry", "status": "done",
+      "what": ["ases run 运行题集，可以指定任务、组别和重复次数。", "ases solve 在调用方给定的工作目录中完成一次问答或修改，并支持会话续接。", "门户发起入口预留给本地服务。"],
+      "algorithm": ["实验入口创建计量网关和运行上下文，分发任务。", "独立入口加载索引及有限的历史，再运行一个编排回合并输出 JSONL。"],
+      "why": ["同一个编排核心既能用固定题集评测，也能处理指定工作区里的单任务。"],
+      "code": ["src/ases/bench/cli_run.py", "src/ases/cli_solve.py"],
+      "evidence": [{"ref": "docs/07-SCA集成设计.md", "text": "§2–3 记录独立入口、会话和事件协议"}],
+      "techniques": ["paired"]
+    },
+    {
+      "id": "experiment", "layer": "entry", "title": "同题多组编排", "subtitle": "A / B / B0 / C / C1",
+      "kind": "entry", "status": "done",
+      "what": ["每个任务按组和重复次数生成独立 run ID 与工作区。", "A 和 B 是不同窗口的单 Pi Agent，B0 是只用于问答的整仓单次调用，C1 关闭 C 的辅助 Agent。"],
+      "algorithm": ["按重复、题目和组排程。", "跳过已有有效结果，允许重跑 infra 失败，运行完追加评分记录。"],
+      "why": ["同题配对控制题目难度，C 与 C1 可观察辅助 Agent 在相同工具下的收益。"],
+      "code": ["src/ases/bench/runners.py", "src/ases/bench/report.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§1–2 给出 R1、R2 和消融的对照结果"}],
+      "techniques": ["paired", "attempt"]
+    },
+    {
+      "id": "frozen", "layer": "entry", "title": "冻结协议 ecc-v1", "subtitle": "预登记规则、代码与题集哈希",
+      "kind": "entry", "status": "partial",
+      "what": ["正式流程固定 3 个独立仓库、每题 2 次和非劣界 3 个百分点。", "协议和题集哈希已冻结，dry-run 已通过，正式实验待执行。"],
+      "algorithm": ["读取协议和题集 SHA-256，确认运行目录的 src/ 与冻结提交一致。", "按 seed 运行既定四组并生成正式报告。"],
+      "why": ["预先决定题集和判定规则，减少看过数据后调整门槛造成的偏差。"],
+      "code": ["bench/protocols/ecc-v1.json", "scripts/formal_ecc.sh", "src/ases/bench/protocol.py"],
+      "evidence": [{"ref": "docs/06-正式验收方案.md", "text": "§2、§6 记录协议与冻结点"}],
+      "techniques": ["paired"]
+    },
+    {
+      "id": "gateway", "layer": "gateway", "title": "计量网关", "subtitle": "输入 + 输出 ≤ W",
+      "kind": "gateway", "status": "done",
+      "what": ["代理从路由读取 run ID 和窗口 W，以请求字节数除以 10 的粗下界预拒明显超窗的请求。", "缓冲上游响应后按 usage 核对输入与输出总量，超窗丢弃并记账，成功但缺 usage 的调用标记为 unmetered。"],
+      "algorithm": ["下界超窗时本地返回 400。", "转发后读取 JSON 或流式用量。", "按实测总量决定交付，保留被上游计费的拒绝记录。"],
+      "why": ["用实测用量约束交付，让各组的窗口可核查。"],
+      "code": ["src/ases/gateway/proxy.py", "src/ases/gateway/client.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§1 报告 R1、R2 的窗口审计均通过"}],
+      "techniques": ["window"]
+    },
+    {
+      "id": "ledger", "layer": "gateway", "title": "账本", "subtitle": "子调用家族按 attempt 归属",
+      "kind": "gateway", "status": "done",
+      "what": ["账本为每次调用追加 JSONL，记录用量、费用和状态。", "按父 run ID 和带点后缀的子 run ID 汇总，并用本次 attempt 起点排除历史调用。"],
+      "algorithm": ["在运行前写 attempt 起点。", "汇总编排器、专家、lead 和 worker 的调用，交付峰值只统计未拒绝的成功响应。"],
+      "why": ["同一个 ID 续跑时，费用、计量和上游故障归到对应的尝试。"],
+      "code": ["src/ases/ledger.py", "src/ases/bench/runners.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§7 记录 2 条受重复归属影响的运行完成重跑或纠正"}],
+      "techniques": ["window", "attempt"]
+    },
+    {
+      "id": "fuse", "layer": "gateway", "title": "单任务熔断", "subtitle": "调用数与费用双限额",
+      "kind": "gateway", "status": "done",
+      "what": ["代理对实验总费用以及 C/C1 的任务家族开销检查限额。", "基准运行的区域数超过 12 时放大任务限额，独立 solve 使用命令行指定的任务限额。"],
+      "algorithm": ["默认每任务 60 次和 0.15 美元。", "基准运行超过 12 区时，分别与 3×区域数+40、0.02×区域数取较大值。", "并行模式把在途调用计入调用数。"],
+      "why": ["卡住的运行有退出条件，较大仓库留出遍历区域的调用空间。"],
+      "code": ["src/ases/config.py", "src/ases/gateway/proxy.py", "src/ases/bench/runners.py", "src/ases/cli_solve.py"],
+      "evidence": [{"ref": "docs/02-端到端设计.md", "text": "§5.5–5.6 规定基本限额与规模放大规则"}],
+      "techniques": ["attempt"]
+    },
+    {
+      "id": "estimate", "layer": "gateway", "title": "Token 估算", "subtitle": "本地配额与前缀截断",
+      "kind": "gateway", "status": "done",
+      "what": ["估算器用非 CJK 字符约 3.2 字符/token、CJK 约 1.2 字符/token 的启发式做预算。", "截断用二分查找保留能放进配额的最长前缀，必要时带截断标记。"],
+      "algorithm": ["计数并向上取整。", "按预算查找可保留的字符位置。"],
+      "why": ["调用前即可做快速预算，交付合规仍由网关按上游用量判断。"],
+      "code": ["src/ases/tokens.py", "src/ases/core/orchestrator.py"],
+      "evidence": [{"ref": "docs/02-端到端设计.md", "text": "§3.3 说明估算、校准与截断接口"}],
+      "techniques": ["window", "memory"]
+    },
+    {
+      "id": "graph", "layer": "index", "title": "AST 代码图", "subtitle": "符号、导入、调用与常量读取",
+      "kind": "index", "status": "done",
+      "what": ["用 Python AST 记录符号、签名、源码文件和行区间。", "解析可静态识别的导入别名、调用和常量读取，保留未解析的调用记录。"],
+      "algorithm": ["先收集模块与定义，再解析跨模块关系。", "按索引行区间回读磁盘上的原文。"],
+      "why": ["静态索引可离线构建，工具可以按位置取证，无需执行仓库代码。"],
+      "code": ["src/ases/index/codegraph.py"],
+      "evidence": [{"ref": "docs/02-端到端设计.md", "text": "§5.1 定义节点、边和源码查询"}],
+      "techniques": ["address", "pagerank", "partition"]
+    },
+    {
+      "id": "map", "layer": "index", "title": "仓库地图", "subtitle": "PageRank 排序与预算渲染",
+      "kind": "index", "status": "done",
+      "what": ["地图列出模块路径和公开顶层函数或类，可附短文件卡片。", "在导入与调用图上算 PageRank，用模块分数决定超预算时的降级顺序。"],
+      "algorithm": ["优先把低分模块的完整签名压缩为名称，再压缩为文件标题和可选卡片。", "仍超预算时按优先级重排文件头并截断。"],
+      "why": ["把探索所需的导航信息放进窗口，精确细节可以稍后按需读取。"],
+      "code": ["src/ases/index/repomap.py", "src/ases/index/codegraph.py"],
+      "evidence": [{"ref": "docs/02-端到端设计.md", "text": "§5.1 规定仓库地图的预算渲染"}],
+      "techniques": ["pagerank"]
+    },
+    {
+      "id": "partition", "layer": "index", "title": "依赖感知区域切分", "subtitle": "加权合并与降序装箱",
+      "kind": "index", "status": "done",
+      "what": ["按文件为导入、调用和常量读取计权，加权合并有依赖且装得下的文件簇。", "再对文件簇做降序首次适配装箱，单个超大文件单列并标记。"],
+      "algorithm": ["用堆提取当前最强的候选边，丢弃过期或超容量的边。", "装箱后按路径排序并分配稳定的区域编号。"],
+      "why": ["把相关代码尽量合在一次阅读中，堆避免反复全表扫描候选边。"],
+      "code": ["src/ases/index/partition.py", "src/ases/core/orchestrator.py"],
+      "evidence": [{"ref": "snapshot:scale_smoke/10M/index_s", "text": "10M 离线冒烟的整套索引耗时（秒）"}],
+      "techniques": ["partition", "expert"]
+    },
+    {
+      "id": "cards", "layer": "index", "title": "可选文件卡片", "subtitle": "分块摘要与内容哈希缓存",
+      "kind": "index", "status": "done",
+      "what": ["在调用方提供卡片缓存目录和模型客户端时，构建入口可生成文件职责摘要。", "长文件按定义及窗口配额分块并归并摘要，常规基准运行和 solve 都采用无卡片的索引。"],
+      "algorithm": ["按文件字节 SHA-256 查缓存。", "对缺失的卡片分块总结，归并并缓存为默认至多 60 词。"],
+      "why": ["有摘要时可以更快判断文件职责，精确引用仍从源码读取。"],
+      "code": ["src/ases/index/cards.py", "src/ases/core/orchestrator.py", "src/ases/bench/runners.py"],
+      "evidence": [{"ref": "docs/02-端到端设计.md", "text": "§5.1 描述可用于地图的文件卡片"}],
+      "techniques": ["pagerank"]
+    },
+    {
+      "id": "cache", "layer": "index", "title": "工作树索引缓存", "subtitle": "内容树哈希与窗口重渲染",
+      "kind": "index", "status": "done",
+      "what": ["solve 按相对路径和文件内容计算树哈希，有 Git 时用已跟踪文件作为哈希输入。", "缓存命中时复用代码图，切换窗口时据同一代码图重算地图和分区。"],
+      "algorithm": ["排除状态目录、环境文件和不符合条件的路径，排序后计算哈希。", "先构建再复核树状态，稳定时原子发布缓存。"],
+      "why": ["同一工作树的多轮对话可以省掉 AST 重建，同时检测已跟踪内容变化。"],
+      "code": ["src/ases/core/index_cache.py", "src/ases/cli_solve.py"],
+      "evidence": [{"ref": "docs/07-SCA集成设计.md", "text": "§2–3 记录 solve 的会话和索引复用"}],
+      "techniques": ["pagerank", "partition"]
+    },
+    {
+      "id": "loop", "layer": "core", "title": "编排器循环", "subtitle": "中心决策、草稿本与作答",
+      "kind": "core", "status": "done",
+      "what": ["每步解析一个 JSON 动作，保留近期工具观察，并让模型更新草稿本。", "问答的最后一步追加立即作答指令，未得到 answer 时以步数用尽结束。"],
+      "algorithm": ["组装地图、问题、观察与草稿本。", "执行模型选择的工具，截断并追加观察。", "收到 answer 时输出 ANSWER=…。修改流程在改动和测试通过后接受 done。"],
+      "why": ["一个中心保管证据和当前计划，修改动作也依序完成。"],
+      "code": ["src/ases/core/orchestrator.py", "src/ases/core/protocol.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§3 记录 C v2 的失败归因和回归提升"}],
+      "techniques": ["memory", "writer"]
+    },
+    {
+      "id": "compose", "layer": "core", "title": "上下文组装", "subtitle": "固定指令与逐步裁剪",
+      "kind": "core", "status": "done",
+      "what": ["系统指令、题目、地图、观察和草稿按固定顺序组装，预留输出及余量。", "超预算时先丢最旧的观察，再裁地图和最后一条观察，保留部分仍超窗时抛出错误。"],
+      "algorithm": ["大于 16K 的窗口在步数范围内主要按 token 保留观察，候选最多 200 条。", "固定前缀先放，频繁改写的草稿放在末尾，以便有机会命中前缀缓存。"],
+      "why": ["长链路能保留更多原文证据，固定题目和指令也有清楚的失败边界。"],
+      "code": ["src/ases/core/orchestrator.py", "src/ases/tokens.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§3 记录固定保留 6 条观察导致 8 跳返工"}],
+      "techniques": ["memory", "window"]
+    },
+    {
+      "id": "tools", "layer": "core", "title": "确定性工具", "subtitle": "寻址、影响面和精确计算",
+      "kind": "core", "status": "done",
+      "what": ["read_symbol 按符号定位源码及引用，grep 返回带行号的匹配。", "callers 和 impact 分别沿反向调用查询直接与传递影响，calc 计算受限整数表达式。"],
+      "algorithm": ["从符号全名找到原文行区间、常量表达式和调用目标。", "对影响分析遍历反向边，对数字运算逐节点求值。"],
+      "why": ["按需获取可核实的原文，程序负责可确定的查找和整数运算。"],
+      "code": ["src/ases/core/tools.py", "src/ases/index/codegraph.py", "src/ases/core/orchestrator.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§2–4 记录 T2 表现、calc 迭代和工具不对称"}],
+      "techniques": ["address", "calc", "verify"]
+    },
+    {
+      "id": "expert", "layer": "core", "title": "区域专家 ask_region", "subtitle": "带行号阅读一个区域",
+      "kind": "core", "status": "done",
+      "what": ["只读专家按区域把装得下的完整文件及行号装入一个小窗。", "指令要求给出 file:line 和区外依赖，超预算跳过的文件会标记给编排器。"],
+      "algorithm": ["以文件为单位在估算预算内装入源码。", "专家返回结构化回答，编排器核对关键原文。"],
+      "why": ["分工阅读让全仓任务逐区取证，编排器只需保留有用的线索。"],
+      "code": ["src/ases/core/experts.py", "src/ases/core/orchestrator.py"],
+      "evidence": [{"ref": "docs/results/R2-200k-1m-report.md", "text": "R2 的 T6 中 C 为 11/12，C1 为 0/12"}],
+      "techniques": ["expert", "verify", "partition"]
+    },
+    {
+      "id": "sweep", "layer": "core", "title": "分层 sweep", "subtitle": "并行读全区 · 确定性并集",
+      "kind": "core", "status": "done",
+      "what": ["C 的问答超过 12 区时提供 sweep，在有限并发下向每个区域发送同一问题。", "候选按名称确定性去重，证据压缩仍不够时交给 lead 分批筛选。"],
+      "algorithm": ["按区序收集候选、证据、无发现和失败。", "先压到每候选两个证据位置，再按窗口分批，最多筛选四层。", "只删除明确 drop 且未 keep 的批内候选，记录批外名称并在必要时标明截断。"],
+      "why": ["覆盖所有区域的尝试可以被检查，lead 的输出无法向并集新增候选。"],
+      "code": ["src/ases/core/sweep.py", "src/ases/core/experts.py", "src/ases/core/orchestrator.py"],
+      "evidence": [{"ref": "snapshot:scale_smoke/10M/regions", "text": "10M 离线索引冒烟的区域数"}, {"ref": "docs/05-实验结果与结论.md", "text": "§6 将 10M 抗干扰实测列为下一步"}],
+      "techniques": ["sweep", "expert", "verify", "embed"]
+    },
+    {
+      "id": "directory", "layer": "core", "title": "区域目录", "subtitle": "紧凑预览与 list_regions 分页",
+      "kind": "core", "status": "done",
+      "what": ["完整路径能放进半个地图预算时直接列出。", "超预算则按区显示规模和文件数，并尽量附路径前缀与最多 6 个文件词干。"],
+      "algorithm": ["逐步减少文件词干，再在摘要末尾标出省略区域数。", "用从 1 开始的页码获取完整相对路径，长区域可以跨页。"],
+      "why": ["区域数量增加时，导航文字可受控，仍可按页找回目录细节。"],
+      "code": ["src/ases/core/region_directory.py", "src/ases/core/orchestrator.py"],
+      "evidence": [{"ref": "snapshot:scale_smoke/10M/region_directory_tokens", "text": "10M 冒烟紧凑区域目录的估算 token 数"}],
+      "techniques": ["sweep", "partition"]
+    },
+    {
+      "id": "audit", "layer": "core", "title": "审计核实指引", "subtitle": "候选与同类函数双向比对",
+      "kind": "core", "status": "done",
+      "what": ["系统提示要求对全仓审计逐区收集候选，超过阈值时用一次 sweep。", "编排器被要求读取候选和同类实现的原文，R6 缺少兄弟时也可用失败测试的预期行为核对。"],
+      "algorithm": ["让专家附上偏离行及对照行。", "用 read_symbol 读两处原文，确认具体行为差异后作答。"],
+      "why": ["专家误报可以在最终答案前被复核，合成审计的模板提供了可比对的证据。"],
+      "code": ["src/ases/core/orchestrator.py", "src/ases/core/experts.py", "src/ases/core/tools.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§3 记录 C v1 的一个 T6 失败归因为采纳专家误报"}],
+      "techniques": ["verify", "expert"]
+    },
+    {
+      "id": "delegate", "layer": "core", "title": "单写者委派", "subtitle": "精确 replace 或串行 delegate",
+      "kind": "core", "status": "done",
+      "what": ["编排器可执行仅匹配一次的精确替换，或向 Pi worker 委派一次带目标文件和符号签名的修改。", "等待 worker 返回后才继续编排，更新代码图并在结束前复验。"],
+      "algorithm": ["定位、读原文与调用影响。", "应用 replace 或等待本次 delegate 完成，读取差异并重建代码图。", "只在有改动且测试通过时接受 done。"],
+      "why": ["一个编排循环串行决策和委派，减少同时修改同一工作区的冲突。"],
+      "code": ["src/ases/core/orchestrator.py", "src/ases/agents/pi.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§2 报告 R1 的 C v2 修改题 12/12"}],
+      "techniques": ["writer", "address"]
+    },
+    {
+      "id": "pi", "layer": "exec", "title": "Pi Agent / worker", "subtitle": "Docker 基准与本地 solve",
+      "kind": "exec", "status": "done",
+      "what": ["基准的 A/B 直接运行 Pi，C 的 delegate 可运行一个 Pi worker。", "独立 solve 在调用方环境中用本地子进程运行 Pi，两种方式使用相同的窗口守卫和代理路由。"],
+      "algorithm": ["准备独立的 Pi 配置目录，写入窗口和压缩参数。", "运行 Pi、在超时后停止，解析 JSON 事件中的最终回答。"],
+      "why": ["C 可以复用现有编码工具，A/B 可作为使用同一运行器的对照。"],
+      "code": ["src/ases/agents/pi.py", "src/ases/bench/runners.py", "src/ases/cli_solve.py"],
+      "evidence": [{"ref": "docs/07-SCA集成设计.md", "text": "§2–3 说明本地 Pi 子进程与 Docker 版的关系"}],
+      "techniques": ["writer", "window", "paired"]
+    },
+    {
+      "id": "guard", "layer": "exec", "title": "window-guard", "subtitle": "工具轮数、结果长度与压缩",
+      "kind": "exec", "status": "done",
+      "what": ["Pi 扩展按每轮上限拦截多余工具调用，按字符截断文本结果并提示分页。", "Pi 配置的压缩预留、最近上下文和结果长度随窗口缩放。"],
+      "algorithm": ["每轮重置计数，至多 1 次或 4 次工具调用，阈值为 16K。", "限制输出 token 至 4096，保留能适配小窗的 Pi 压缩参数。"],
+      "why": ["限制单轮工具输出的膨胀，让 Pi 在窗口内继续探索。"],
+      "code": ["src/ases/agents/window-guard.ts", "src/ases/agents/pi.py"],
+      "evidence": [{"ref": "docs/02-端到端设计.md", "text": "§3.4 记录 Pi 窗口守卫与压缩配置"}],
+      "techniques": ["window"]
+    },
+    {
+      "id": "workspace", "layer": "exec", "title": "隔离工作区", "subtitle": "每次基准运行从新副本开始",
+      "kind": "exec", "status": "done",
+      "what": ["基准按运行 ID 暂存干净仓库副本和任务补丁，再发布为独立工作区。", "独立 solve 直接接收调用方工作目录，在 SCA 中复用已有沙箱。"],
+      "algorithm": ["按 seed 生成合成基库，或核验真实仓库树哈希。", "复制、应用唯一匹配的补丁，再运行或清理该副本。"],
+      "why": ["各组从同一题的相同状态出发，前一组的改动不带入后一次运行。"],
+      "code": ["src/ases/bench/synth/tasks.py", "src/ases/bench/real/__init__.py", "src/ases/bench/runners.py", "src/ases/cli_solve.py"],
+      "evidence": [{"ref": "docs/02-端到端设计.md", "text": "§4.3、§4.6 描述每次运行独立工作区"}],
+      "techniques": ["paired", "writer"]
+    },
+    {
+      "id": "synth", "layer": "eval", "title": "SynthShop 合成题集", "subtitle": "T1 / T2 / T3 / T4 / T6",
+      "kind": "eval", "status": "done",
+      "what": ["固定 seed 可复现跨模块计算链、同名干扰和填充代码。", "题集有局部修复、链式问答、跨模块功能与修复、全仓审计 5 种任务。"],
+      "algorithm": ["构造带常量、分支和干扰项的代码与可见测试。", "执行代码校验 T2 整数答案，为修改题生成隐藏测试，为 T6 注入经行为样例验证的偏离。"],
+      "why": ["可按规模和证据跨度改变难度，并保留独立真值。"],
+      "code": ["src/ases/bench/synth/generator.py", "src/ases/bench/synth/tasks.py", "src/ases/bench/synth/_filler.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§1–2 汇总基于 SynthShop 的 R1、R2"}],
+      "techniques": ["paired", "verify", "embed"]
+    },
+    {
+      "id": "docutils", "layer": "eval", "title": "S1 真实仓库 · docutils", "subtitle": "R4 修复 / R6 定位",
+      "kind": "eval", "status": "partial",
+      "what": ["S1 在 docutils 0.21.2 的函数内生成单 token 变异，用原测试套件做杀死检查。", "24 题已生成并完成 2 题冒烟，完整对照实验待跑。"],
+      "algorithm": ["记录干净树和基线失败，保留新增 1–15 项失败的单变异。", "同题组合的函数来自不同模块，组合后每个变异仍须有失败测试作证。", "R4 用反向补丁验证可修复，R6 以变异函数名为真值。"],
+      "why": ["真实仓库和原有测试能检验合成模板之外的定位与修复。"],
+      "code": ["src/ases/bench/real/mutations.py", "src/ases/bench/real/tasks.py", "src/ases/bench/real/suite.py", "bench/data/s1/dev.jsonl"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§8 的两个 S1 冒烟任务中 C 均通过评分"}],
+      "techniques": ["paired", "verify"]
+    },
+    {
+      "id": "embed", "layer": "eval", "title": "10M 嵌入题集", "subtitle": "保持真值，增加正确干扰项",
+      "kind": "eval", "status": "done",
+      "what": ["gen-embed 复制基础仓库，加入由原模板生成的正确辅助函数。", "新题集保留原提示、真值和补丁，实际成功率随规模变化的曲线待测。"],
+      "algorithm": ["新增顶层名称保持全仓唯一。", "控制规模估算在目标 ±5% 并复核任务与参考补丁仍唯一匹配。"],
+      "why": ["以同一题和同一真值观察规模扩大后取证是否受干扰。"],
+      "code": ["src/ases/bench/synth/embed.py", "src/ases/bench/cli_bench.py", "scripts/scale_smoke.py"],
+      "evidence": [{"ref": "snapshot:scale_smoke/10M/tokens", "text": "10M 冒烟的仓库规模估算"}, {"ref": "docs/02-端到端设计.md", "text": "§9 区分抗干扰与必要证据增长两条曲线"}],
+      "techniques": ["embed", "sweep", "paired"]
+    },
+    {
+      "id": "grade", "layer": "eval", "title": "独立评分器", "subtitle": "整数 · 集合 · 测试套件",
+      "kind": "eval", "status": "done",
+      "what": ["T2 比对最后可解析的 ANSWER 整数，T6 比对违规名集合，R6 逐项匹配点分名称或后缀。", "合成修改题跑可见和隐藏测试，R4 则恢复原测试目录后检查有无新增失败。"],
+      "algorithm": ["按题型选择判分器。", "运行器写入成功标记与评分细节，单独标记部分提供方故障为 infra。"],
+      "why": ["不同输出形式用各自可执行的真值判定，同一个题型各组共用评分。"],
+      "code": ["src/ases/bench/grade.py", "src/ases/bench/real/suite.py", "src/ases/bench/runners.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§4、§8 记录统一重评和 R4 全套测试冒烟"}],
+      "techniques": ["paired", "calc", "writer"]
+    },
+    {
+      "id": "report", "layer": "eval", "title": "配对报告", "subtitle": "Bootstrap · 符号检验 · 非劣",
+      "kind": "eval", "status": "done",
+      "what": ["同题先对有效重复取均值，再计算成功率差、配对四格、bootstrap 区间和精确符号检验。", "同时报告窗口合规和 B0 整仓实际输入的跨窗条件。"],
+      "algorithm": ["取每个运行 ID 的最新记录，排除 infra。", "不足 10 对只报试跑，共同地板或天花板判无信息。", "区间下界达到 −3 个百分点时判样本内非劣。"],
+      "why": ["配对能把同难度样本放在一起比较，非劣有事先定义的容许差。"],
+      "code": ["src/ases/bench/report.py"],
+      "evidence": [{"ref": "docs/results/R2-200k-1m-report.md", "text": "24 对 C 与 B 的差为 +37.5 个百分点，95% 区间 [+16.6, +58.3]"}],
+      "techniques": ["paired", "window"]
+    },
+    {
+      "id": "formal", "layer": "eval", "title": "正式报告", "subtitle": "分层 Bootstrap 与交并检验",
+      "kind": "eval", "status": "done",
+      "what": ["按仓库 seed 和题型分层对题目差值重采样，报告 5 项有效性门槛。", "门槛全通过且 C 对 B、C 对 B0 均非劣才 ACCEPTED。"],
+      "algorithm": ["分析单位为 (seed, task)，每组取有效重复的均值，至少 30 对。", "核对完整性、infra 比例、窗口、跨窗和协议完整性。", "门槛齐备且任一主比较劣于时 REJECTED，其余未满足接受条件的情况为 NOT DECIDED。"],
+      "why": ["把统计判定和实验有效性绑定，单个基线过关不足以通过正式协议。"],
+      "code": ["src/ases/bench/formal.py", "src/ases/bench/protocol.py", "bench/protocols/ecc-v1.json"],
+      "evidence": [{"ref": "docs/06-正式验收方案.md", "text": "§2 固定 72 个计划配对单位、10,000 次分层重采样"}],
+      "techniques": ["paired"]
+    },
+    {
+      "id": "portal", "layer": "aux", "title": "静态技术门户", "subtitle": "流程、代码依据与逐调用比较",
+      "kind": "aux", "status": "done",
+      "what": ["构建脚本把技术说明和本地实验快照打包成一个 HTML 文件。", "使用同题记录展示各组答案、逐调用用量与 C 的动作轨迹。"],
+      "algorithm": ["收集状态文件指定的实验与最新结果行。", "按 attempt 读取家族用量，筛选可公开字段，再内嵌静态页面。"],
+      "why": ["离线打开也能将结论追溯到一题、一次运行及相关实现。"],
+      "code": ["scripts/build_portal.py", "scripts/portal_comparison.py", "docs/portal/content.json"],
+      "evidence": [{"ref": "docs/08-ASES总体设计与路线.md", "text": "门户快照小节说明展示口径"}],
+      "techniques": ["paired", "attempt"]
+    },
+    {
+      "id": "sca", "layer": "aux", "title": "SCA 后端入口", "subtitle": "ases solve 与 JSONL 事件",
+      "kind": "aux", "status": "done",
+      "what": ["ASES 侧的 solve 支持可配置的模型上游、本地 Pi、会话和索引缓存。", "SCA 的适配器把事件映射成一个 Agent 会话，ASES 的各分工保留在内部。"],
+      "algorithm": ["在既有工作目录运行 solve，发出开始、活动、用量和完成事件。", "下一轮用 session ID 读取有限的上下文历史。"],
+      "why": ["外部编排可以沿用单 Agent 的契约，同时复用 ASES 的窗口和计量逻辑。"],
+      "code": ["src/ases/cli_solve.py", "src/ases/core/index_cache.py", "src/ases/agents/pi.py"],
+      "evidence": [{"ref": "docs/07-SCA集成设计.md", "text": "§5 的更新记录 SCA 侧适配已合并到 evolve"}],
+      "techniques": ["window", "writer"]
+    },
+    {
+      "id": "launch", "layer": "aux", "title": "门户发起对比", "subtitle": "任务 13 · 本地服务待实现",
+      "kind": "aux", "status": "todo",
+      "what": ["门户已预留发起对比任务的入口。", "运行新任务计划由本地 ases portal serve 提供，静态快照可浏览已完成实验。"],
+      "algorithm": [],
+      "why": ["将来可用同一界面对用户指定仓库发起成对运行。"],
+      "code": ["scripts/build_portal.py", "docs/portal/content.json"],
+      "evidence": [{"ref": "docs/08-ASES总体设计与路线.md", "text": "下一步计划记录任务 13 的范围和验收"}],
+      "techniques": ["paired"]
+    }
+  ],
+  "flows": {
+    "qa": [
+      {"module": "entry", "caption": "载入 T6 审计题"},
+      {"module": "graph", "caption": "给任务工作区建索引"},
+      {"module": "map", "caption": "编排器读预算内的地图"},
+      {"module": "expert", "caption": "逐区询问 ask_region（示例 r0–r7）"},
+      {"module": "tools", "caption": "用 read_symbol 核实候选与兄弟函数"},
+      {"module": "loop", "caption": "汇总证据并输出 ANSWER"},
+      {"module": "grade", "caption": "核对相同题目的违规集合"}
+    ],
+    "edit": [
+      {"module": "entry", "caption": "载入 T3 跨模块修改题"},
+      {"module": "workspace", "caption": "准备独立副本"},
+      {"module": "graph", "caption": "建索引和调用边"},
+      {"module": "loop", "caption": "运行可见测试，阅读地图"},
+      {"module": "tools", "caption": "读符号并用 impact 找到潜在调用方"},
+      {"module": "delegate", "caption": "按文件委派一次修改，也可用精确 replace"},
+      {"module": "pi", "caption": "小窗 Pi 修改并返回差异"},
+      {"module": "loop", "caption": "编排器复验，确认改动后结束"},
+      {"module": "grade", "caption": "运行可见和隐藏测试"}
+    ]
+  },
+  "techniques": [
+    {
+      "id": "window", "title": "窗口硬约束与计量", "subtitle": "把交付窗口变成可核对的不变量",
+      "verification": "verified", "scope": "R1、R2 和 held-out 的窗口审计",
+      "problem": "各组只有在同一“输入 + 输出”定义下计量，窗口大小的比较才有意义。",
+      "algorithm": ["把 run ID 和窗口 W 写入网关路由。请求明显过大时按字节下界预拒。", "缓冲响应，按上游 usage 核对输入加输出。超限时丢弃响应并返回可识别的错误。", "账本保留费用、拒绝与未计量标记。"],
+      "why": "Pi、编排器和子 Agent 经过同一网关，统计可追溯到实际交付的调用。",
+      "limitation": "字节下界用于粗拒绝，字符估算用于组装，两者都有适用边界。上游成功响应缺 usage 时记为 unmetered，整组窗口合规无法据此确认。",
+      "code": ["src/ases/gateway/proxy.py", "src/ases/ledger.py", "src/ases/tokens.py", "src/ases/agents/window-guard.ts"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§1、§7 的窗口审计均通过，held-out 的 C 最大交付约 135K，低于 200K 小窗"}],
+      "modules": ["gateway", "ledger", "estimate", "compose", "pi", "guard", "report", "sca"],
+      "diagram": {"kind": "flow", "labels": ["字节预检", "上游用量", "检查后交付"], "caption": "超窗响应被丢弃，已产生的费用照实入账。"}
+    },
+    {
+      "id": "address", "title": "符号级寻址", "subtitle": "从名字直接读到 file:line",
+      "verification": "verified", "scope": "R1、R2 链式问答中使用，单独消融待测",
+      "problem": "跨模块追踪要求取到正确作用域里的函数、分支和常量，同名片段可能是干扰。",
+      "algorithm": ["grep 找名称与行号，read_symbol 用完整符号 ID 取原文行区间。未命中时给候选名。", "附上静态找到的常量表达式和被调用符号位置。", "callers 列直接调用者，impact 对反向图求传递闭包。"],
+      "why": "每次只读取问题需要的源码位置，后续证据可以重复精确取回。",
+      "limitation": "索引面向 Python。动态分派、间接调用和过长输出可能留下缺口，仍需 grep 或分次读取。",
+      "code": ["src/ases/index/codegraph.py", "src/ases/core/tools.py", "src/ases/core/orchestrator.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§2 的 T2 中 C 与 C1 在两个比例均为 100%，报告估计所需证据不到 40K token"}],
+      "modules": ["graph", "tools", "delegate"],
+      "diagram": {"kind": "flow", "labels": ["pricing.quote", "file:line", "原文与引用"], "caption": "全名确定地址，引用边指向下一处证据。"}
+    },
+    {
+      "id": "pagerank", "title": "仓库地图 · PageRank", "subtitle": "低预算下优先保留重要签名",
+      "verification": "implemented", "scope": "已集成进编排器，地图排序的独立对照待测",
+      "problem": "大窗可以扫过大量定义，小窗需要一份可导航的仓库概览。",
+      "algorithm": ["在导入与调用边上初始化均匀权重，按阻尼 0.85 迭代 30 次。", "预算紧张时按模块权重，从低到高将签名降级成名称、再降级到文件标题和可选卡片。", "最后按重要性重排文件头并做确定性截断。"],
+      "why": "更容易保留图中有较多重要连接的模块信息，源码仍可按符号读取。",
+      "limitation": "全局图中心性与某一题的相关性不同，低分模块仍可能包含关键证据。",
+      "code": ["src/ases/index/codegraph.py", "src/ases/index/repomap.py", "src/ases/index/cards.py", "src/ases/core/index_cache.py"],
+      "evidence": [{"ref": "docs/02-端到端设计.md", "text": "§5.1 记录 PageRank 和预算渲染，大窗配置中地图上限 20K token"}],
+      "modules": ["graph", "map", "cards", "cache"],
+      "diagram": {"kind": "flow", "labels": ["导入与调用图", "模块权重", "预算内地图"], "caption": "低分模块优先从签名降级到名称，再到文件头。"}
+    },
+    {
+      "id": "partition", "title": "依赖感知区域切分", "subtitle": "优先把关联文件装在同一区",
+      "verification": "implemented", "scope": "10M 离线索引冒烟通过，切分策略独立对照待测",
+      "problem": "整组证据分散在不同文件，分区时既要保留局部依赖，又要让一位专家能在预算内阅读。",
+      "algorithm": ["用导入、调用和常量读取次数加权文件对。", "用最大权优先堆贪心合并可放入上限的文件簇，跳过过期边。", "对剩余簇降序首次适配装箱，按路径排序给出 r0、r1 等稳定编号。"],
+      "why": "关联文件更可能在同一轮可见，堆只维护候选边，稀疏依赖下避免反复扫描全图。",
+      "limitation": "贪心不保证全局最优。单个超大文件独占一组并标记，专家可能因窗口跳过它。装箱仍会扫描现有的箱子。",
+      "code": ["src/ases/index/partition.py", "src/ases/core/orchestrator.py", "src/ases/core/region_directory.py"],
+      "evidence": [{"ref": "snapshot:scale_smoke/900K/regions", "text": "900K 离线冒烟区域数"}, {"ref": "snapshot:scale_smoke/10M/regions", "text": "10M 离线冒烟区域数，整套索引为 43.9 秒"}],
+      "modules": ["graph", "partition", "cache", "expert", "directory"],
+      "diagram": {"kind": "flow", "labels": ["依赖计权", "堆选最强边", "限额装箱"], "caption": "先保持关联，再用剩余空间合并可容纳的文件簇。"}
+    },
+    {
+      "id": "expert", "title": "区域专家分区阅读", "subtitle": "在同样的小窗里覆盖全仓",
+      "verification": "verified", "scope": "T6 上 C 对 C1 的辅助 Agent 消融",
+      "problem": "全仓审计可能在任意位置有违规，只沿一条相关调用链会漏掉其它区域。",
+      "algorithm": ["编排器让每位专家读取一个区的带行号源码。", "提示要求 file:line、区外依赖，并标记未能装入的文件。", "编排器保存每区线索，用原文复核后汇总结果。"],
+      "why": "把全仓覆盖分给多个小窗，中央窗口承担选择和核实证据的工作。",
+      "limitation": "专家可能误报或漏报，超大文件和跨区关系要额外取证。消融证据来自合成 T6。",
+      "code": ["src/ases/core/experts.py", "src/ases/core/orchestrator.py", "src/ases/bench/runners.py"],
+      "evidence": [{"ref": "docs/results/R2-200k-1m-report.md", "text": "R2 的 T6 上 C 11/12，C1 0/12"}, {"ref": "docs/results/R1-100k-200k-report.md", "text": "R1 的 T6 上 C 12/12，C1 0/12"}],
+      "modules": ["partition", "expert", "sweep", "audit"],
+      "diagram": {"kind": "bars", "labels": ["C", "C1"], "values": [11, 0], "totals": [12, 12], "caption": "R2 · T6 全仓审计通过题数"}
+    },
+    {
+      "id": "sweep", "title": "分层 sweep 归约", "subtitle": "各区并行取证，lead 只筛不增",
+      "verification": "implemented", "scope": "分层归约有封闭测试，10M 成功率曲线待测",
+      "problem": "区域很多时，逐个询问并把所有原始结果塞回同一窗口会超过编排预算。",
+      "algorithm": ["C 问答超过 12 区时并行问遍所有区域，按区序记录结果和失败。", "按候选名取确定性并集，去重证据，必要时展示每项前两处证据。", "仍超预算时按小窗分批，lead 最多筛选四层，仅删明确 drop 且未 keep 的批内名称。"],
+      "why": "确定性并集保留候选来源，可查已询问区域、失败、被删名称和截断。",
+      "limitation": "部分区域可能返回无效回答。lead 可能错删，观测最终仍可能截断。",
+      "code": ["src/ases/core/sweep.py", "src/ases/core/experts.py", "src/ases/core/orchestrator.py", "src/ases/core/region_directory.py"],
+      "evidence": [{"ref": "snapshot:scale_smoke/10M/regions", "text": "10M 离线索引分成的区域数"}, {"ref": "docs/05-实验结果与结论.md", "text": "§6 的 10M 抗干扰曲线待运行"}],
+      "modules": ["sweep", "directory", "embed"],
+      "diagram": {"kind": "flow", "labels": ["r0…r86", "候选去重", "分批筛选"], "caption": "87 区是规模冒烟的索引数据，归约流程为示意。"}
+    },
+    {
+      "id": "verify", "title": "线索核实 · 兄弟对照", "subtitle": "对照两段源码确认行为差异",
+      "verification": "verified", "scope": "随 C v2 在 T6 上回归，核实指引的独立消融待测",
+      "problem": "大范围阅读会产生貌似合理的误报，专家摘要和函数名本身不足以判定偏离。",
+      "algorithm": ["要求专家列出偏离行和同类实现的对应行。", "用 read_symbol 分别取候选与兄弟函数，比较具体行为。", "真实定位题缺少同类实现时，可核对失败测试预期。"],
+      "why": "二次读取让输出能落到可指认的源码行为上，减少把正常差异当作违规。",
+      "limitation": "这是提示策略，程序不强制逐条复核。合成任务的兄弟模板比异构真实代码更易对照。",
+      "code": ["src/ases/core/orchestrator.py", "src/ases/core/tools.py", "src/ases/core/experts.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§3 中 R2 的 3 个 T6 v1 失败里有 1 个采纳了专家误报"}],
+      "modules": ["tools", "expert", "sweep", "audit", "synth", "docutils"],
+      "diagram": {"kind": "flow", "labels": ["专家线索", "两份原文", "行为差异"], "caption": "有具体源码差异才把线索纳入审计答案。"}
+    },
+    {
+      "id": "memory", "title": "观察预算与最后一步作答", "subtitle": "长链证据与结束机会",
+      "verification": "verified", "scope": "C v1 → v2 的组合改动回归",
+      "problem": "固定保留 6 条观察会在 8 跳链路中忘记起点，步数也可能耗尽在重复读过的代码上。",
+      "algorithm": ["更新草稿本，在大窗口按 token 预算优先保留更多观察。", "超预算时先去最旧观察，再收缩地图与剩余观察，固定提示仍放不下时退出。", "问答最后一步追加立即 answer 的指令，保住已有证据的作答机会。"],
+      "why": "跨模块的前后证据可以同时可见，最后一轮专门留给形成答案。",
+      "limitation": "极小窗仍有条数上限，最后一步由提示引导。回归同时改变了多项策略。",
+      "code": ["src/ases/core/orchestrator.py", "src/ases/tokens.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§3 中 R1 从 88% 到 100%，R2 的 T6 从 1/4 到 11/12，v1 失败有 2 次找到线索却未作答"}],
+      "modules": ["estimate", "loop", "compose"],
+      "diagram": {"kind": "bars", "labels": ["C v1", "C v2"], "values": [1, 11], "totals": [4, 12], "caption": "R2 · T6 回归的通过题数与分母"}
+    },
+    {
+      "id": "calc", "title": "无损计算 calc", "subtitle": "用解释器做精确整数运算",
+      "verification": "verified", "scope": "链式问答回归中使用，calc 独立对照待测",
+      "problem": "即使分支和常量都读对，模型心算也可能在较长的链路上出错。",
+      "algorithm": ["解析表达式 AST，逐节点走整数运算白名单。", "支持加减乘、整除、取模、正负号和 max/min/abs。", "按 Python 整除语义求值，对不支持的语法、除零和超界结果返回错误。"],
+      "why": "模型负责选对表达式，Python 计算给出可重复的整数结果。",
+      "limitation": "只处理受限整数表达式，输入的数值、分支和代码含义仍要依据原文。",
+      "code": ["src/ases/core/tools.py", "src/ases/core/orchestrator.py", "src/ases/bench/grade.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§3 的 v1.1 归因示例是将 4480 − 59 算成 4420，精确结果为 4421"}],
+      "modules": ["tools", "grade"],
+      "diagram": {"kind": "flow", "labels": ["4480 − 59", "整数 AST", "4421"], "caption": "示例来自 v1.1 的失败归因。"}
+    },
+    {
+      "id": "writer", "title": "单写者修改与委派", "subtitle": "串行修改、回收差异、跑测试",
+      "verification": "verified", "scope": "R1 修改流程与 S1 修复冒烟，委派收益的独立消融待测",
+      "problem": "跨文件更改要求签名和调用方一致，同时改同个工作区容易冲突。",
+      "algorithm": ["按当前证据决定精确 replace，或把目标文件、指令和符号签名交给一个 Pi worker。", "顺序等待工作完成，读回改动并更新图。", "要求已发生改动且测试通过才接受结束。"],
+      "why": "修改顺序由一个编排器控制，前一处变更可供后续定位与复验。",
+      "limitation": "worker 的单文件职责由提示约束，运行器没有逐文件强制隔离。1M 修改题待评测。",
+      "code": ["src/ases/core/orchestrator.py", "src/ases/agents/pi.py", "src/ases/bench/runners.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§2 的 C v2 在 R1 修改题 12/12，§8 的 R4 冒烟 1/1"}],
+      "modules": ["loop", "delegate", "pi", "workspace", "grade", "sca"],
+      "diagram": {"kind": "flow", "labels": ["定位与影响面", "单步修改", "差异与测试"], "caption": "replace 与 delegate 是可选动作，下一步在前一步结束后开始。"}
+    },
+    {
+      "id": "attempt", "title": "熔断与 attempt 归属", "subtitle": "所有子调用算回当前尝试",
+      "verification": "verified", "scope": "R1 和 held-out 的续跑对账，扩展限额有封闭测试",
+      "problem": "一个任务可有多位专家、lead 和 worker。重试时同一运行 ID 还可能留下以前的费用和故障。",
+      "algorithm": ["写入 attempt 起点，按父 run ID 加点后缀收集家族调用。", "拒绝已达调用或美元上限的请求，并行时预留在途调用数。", "大于 12 区的基准试验按区域数放大限额。"],
+      "why": "同一尝试的费用、故障和调用次数归属一致，在重试时也能复算。",
+      "limitation": "历史账本缺 attempt 标记时从已有记录起算。美元用量在响应后知道，并行在途调用的费用可能使最终费用超过阈值。",
+      "code": ["src/ases/ledger.py", "src/ases/gateway/proxy.py", "src/ases/config.py", "src/ases/bench/runners.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§7 记录 2 条受旧 attempt 归属影响的运行已重跑或纠正"}],
+      "modules": ["experiment", "ledger", "fuse", "portal"],
+      "diagram": {"kind": "flow", "labels": ["标记起点", "家族累加", "达到上限熔断"], "caption": "子调用聚合到父任务，本次起点之前的调用排除。"}
+    },
+    {
+      "id": "paired", "title": "配对实验与冻结协议", "subtitle": "同题比较、非劣界与留出验证",
+      "verification": "verified", "scope": "试跑及 held-out 已测，ecc-v1 正式验收待跑",
+      "problem": "总成功率可能掩盖任务难度差，也可能把在 dev 集上调参的收益误当成可推广结论。",
+      "algorithm": ["同题跑小窗 Pi A、大窗 Pi B、整仓 B0 与 ASES C，并用 C1 消融辅助 Agent。", "按题配对，bootstrap 区间下界与 −3 个百分点比较，符号检验补充报告分歧方向。", "用独立 held-out 核参照方向，正式验收预先冻结哈希、seed、重复数和交并判定。"],
+      "why": "统计比较使用配对任务，正式方案还校验窗口、跨窗、完整性和基础设施有效性。",
+      "limitation": "现有试跑样本小且以合成为主，C 与 Pi 工具不同，B0 的单次输出有限。正式结论需要完成 ecc-v1。",
+      "code": ["src/ases/bench/runners.py", "src/ases/bench/report.py", "src/ases/bench/formal.py", "bench/protocols/ecc-v1.json"],
+      "evidence": [{"ref": "docs/results/R2-heldout-partial-report.md", "text": "held-out T6 为 C 12/12、B0 9/12，差 +25 个百分点"}, {"ref": "docs/06-正式验收方案.md", "text": "正式方案预先固定 3 个仓库、每题 2 次和至少 30 对"}],
+      "modules": ["entry", "experiment", "frozen", "pi", "workspace", "synth", "docutils", "embed", "grade", "report", "formal", "portal", "launch"],
+      "diagram": {"kind": "bars", "labels": ["C", "B0"], "values": [12, 9], "totals": [12, 12], "caption": "独立 held-out · T6 通过题数"}
+    },
+    {
+      "id": "embed", "title": "嵌入式抗干扰测试", "subtitle": "题目与真值固定，只扩大仓库",
+      "verification": "implemented", "scope": "10M 嵌入生成与索引冒烟，成功率曲线待测",
+      "problem": "超过同模型可用的 1M 原生窗口，需要观察大量无关代码对取证的影响。",
+      "algorithm": ["复制基础库，生成更多遵循原模板的正确帮助函数。", "检查新增名称唯一、补丁仍唯一匹配，复用原题与真值。", "在多个规模上记录配对成功率与资源消耗，另测随规模增长的必要证据。"],
+      "why": "保持任务难度来源固定，可以测量干扰膨胀对找回原证据的影响。",
+      "limitation": "嵌入曲线衡量找回原证据的能力。跨新增子系统的推理要另做实验，100M 仍待验证。",
+      "code": ["src/ases/bench/synth/embed.py", "src/ases/bench/cli_bench.py", "scripts/scale_smoke.py"],
+      "evidence": [{"ref": "snapshot:scale_smoke/10M/files", "text": "10M 的离线索引冒烟文件数"}, {"ref": "docs/02-端到端设计.md", "text": "§9 对两条规模曲线分别定义目标"}],
+      "modules": ["sweep", "synth", "embed"],
+      "diagram": {"kind": "flow", "labels": ["固定题集", "增添干扰", "重复评分"], "caption": "可以比较干扰对同题成功率的影响。"}
+    }
+  ],
+  "design": {
+    "title": "ASES 总体设计与路线",
+    "overview": [
+      {"title": "问题与核心思路", "text": "ECC（等效上下文能力）衡量每次只在 W_small 内运行的 Agent 组合，能否在同一批任务上达到 W_big 原生 Agent 的能力。ASES 用离线索引和确定性工具取回原文，区域专家按区阅读，编排器以草稿本维护证据并串行发起写操作，计量网关用实际用量核对输入与输出。", "evidence": [{"ref": "docs/02-端到端设计.md", "text": "端到端设计 §1、§3、§5"}]},
+      {"title": "四组主条件与 C1 消融", "text": "A 是单 Pi 小窗，B 是单 Pi 大窗，B0 是整仓输入的大窗问答单次调用，C 是全部调用在小窗内的 ASES。另用 C1 保留 C 的索引和确定性工具，关闭 ask_region、sweep 和 delegate。主比较为 C 对 B 与 C 对 B0，B 对 A 检查任务能否区分窗口，C 对 C1 观察分工收益。", "evidence": [{"ref": "docs/02-端到端设计.md", "text": "端到端设计 §4.3–4.5"}]},
+      {"title": "规模路线", "text": "从 100K→200K 的试跑，推进到 200K→1M 的原生对照。10M 和 100M 分别测同题嵌入后的抗干扰曲线，以及必要证据随规模增长时的跨子系统推理曲线。两条曲线均记录调用数、token、耗时和费用，原生对照的有效范围到 1M。", "evidence": [{"ref": "docs/02-端到端设计.md", "text": "端到端设计 §0、§9"}]}
+    ],
+    "milestones": [
+      {"title": "R1 · 100K→200K", "text": "C 36/36，B 29/36。配对差 +19.4 个百分点，样本内非劣。B0 问答与 C 同在天花板。", "evidence": [{"ref": "docs/results/R1-100k-200k-report.md", "text": "R1 配对结果"}]},
+      {"title": "R2 · 200K→1M", "text": "C 23/24，B 14/24，B0 19/24。两个主比较在该样本均非劣，B0 实际整仓输入约 740K。", "evidence": [{"ref": "docs/results/R2-200k-1m-report.md", "text": "R2 配对及窗口检查"}]},
+      {"title": "C v2 失败归因迭代", "text": "加入 calc、按 token 保留观察、最后一步作答与兄弟核实。R1 从约 88% 到 100%，R2 的 T6 从 v1 子样本 1/4 到 v2 的 11/12。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §3"}]},
+      {"title": "独立 held-out", "text": "seed 3003 的 12 道 T6 中，C 12/12，B0 9/12，配对差 +25 个百分点，95% 区间 [0, +50]。", "evidence": [{"ref": "docs/results/R2-heldout-partial-report.md", "text": "held-out 补跑后的配对结果"}]},
+      {"title": "T6 全仓审计", "text": "构造分散于同类函数的偏离。R2 的 C 对 C1 是 11/12 对 0/12，R1 为 12/12 对 0/12。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §2"}]},
+      {"title": "S1 题集与冒烟", "text": "docutils 0.21.2 生成 24 道定位与修复题。2 题冒烟上 C 均通过，B0 跑了 1 道定位题并多报 1 项。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §8"}]},
+      {"title": "10M 扩展代码", "text": "分层 sweep、紧凑区域目录和嵌入题集已实现。离线索引冒烟的 10M 仓库为 2,467 个文件、87 个区域。", "evidence": [{"ref": "docs/portal/status.json", "text": "规模冒烟数据"}, {"ref": "docs/02-端到端设计.md", "text": "端到端设计 §5.6、§9"}]},
+      {"title": "正式协议冻结", "text": "ecc-v1 已冻结代码和三个题集的哈希，dry-run 通过，正式结果待产出。", "evidence": [{"ref": "docs/06-正式验收方案.md", "text": "正式验收 §6 冻结记录"}]},
+      {"title": "门户", "text": "静态进展看板已扩展为可交互架构、技术说明和按题对比。", "evidence": [{"ref": "docs/portal/index.html", "text": "ASES 技术门户"}]},
+      {"title": "SCA 入口", "text": "ASES 的 solve 和本地 Pi 提供 JSONL 事件、会话与索引缓存。SCA 的适配已合入 evolve，后端成对评测待开展。", "evidence": [{"ref": "docs/07-SCA集成设计.md", "text": "SCA 集成 §3、§5"}]}
+    ],
+    "findings": [
+      {"title": "组合小窗在两个比例的样本中有优势", "text": "R1 和 R2 上 C 对 B 均非劣，每题费用中位数分别约为 B 的 0.53 与 0.37 倍。样本仅 24–36 题、每个 dev 比例一个 seed，且 v2 根据 dev 失败调整过，需要冻结验收验证可推广性。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §1、§4–5"}]},
+      {"title": "全仓分区收益比链式问答清晰", "text": "T2 所需证据可在带工具的小窗里找到，T6 的辅助 Agent 消融则有明显差距。T6 使用同模板兄弟，适合源码比较。S1 的两道冒烟只覆盖流程可用性。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §2、§4–5、§8"}]},
+      {"title": "对照衡量的是不同的上下文组织", "text": "C 有 AST 索引、符号寻址和 calc，A/B 用 Pi 的工具。C1 控制了这些工具。B0 只答问答题，单次输出上限 8192 且关闭思考，R1 没有整仓首轮输入的编辑基线。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §4–5"}, {"ref": "docs/02-端到端设计.md", "text": "端到端设计 §4.3"}]},
+      {"title": "规模与泛化仍待验证", "text": "真实仓库完整对照、10M 与 100M 两条规模曲线、异构模型和并行加速仍缺实验结果。已重跑的 infra 行、窗口审计和统一重评规则应随成绩一起阅读。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §4–8"}]}
+    ],
+    "next": [
+      {"title": "正式验收 ecc-v1", "goal": "以预登记标准给出 200K→1M 的正式判定。", "method": "从 src/ 冻结点运行 3 个新 seed、每题 2 次，按 seed×题型分层配对。", "acceptance": "交付完整正式报告。五项门槛和两个主比较均通过才记 ACCEPTED，其余按协议判定。", "dependency": "模型费用估算约 14 美元，硬上限 18 美元，需人工批准超出原定 10 美元并准备额度。", "evidence": [{"ref": "docs/06-正式验收方案.md", "text": "正式 ECC 验收方案"}]},
+      {"title": "S1 完整实验", "goal": "估计真实代码上的定位与修复表现。", "method": "运行已生成的 docutils R6/R4 题集，在适用的 A/B/B0/C/C1 组做同题配对。", "acceptance": "发布两类任务的完整配对、窗口审计和失败归因，并披露有效样本数。", "dependency": "准备 docutils 校验树、模型额度和运行确认，估算约 4 美元。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "S1 冒烟与完整实验估算"}]},
+      {"title": "10M 抗干扰曲线", "goal": "测量大仓库中找回原证据的成功率。", "method": "把同一基础题集扩到多个规模，固定真值并运行 C，记录 sweep 覆盖、失败、用量和时间。", "acceptance": "发布各规模成对成功率差与资源曲线，按运行前冻结的下降容限解释结果。", "dependency": "需先定容限和规模点，估算约 3 美元，并确认可用额度。", "evidence": [{"ref": "docs/02-端到端设计.md", "text": "规模扩展的抗干扰曲线"}]},
+      {"title": "门户发起对比任务 · 任务 13", "goal": "从页面发起同一任务的多组对照。", "method": "本地 ases portal serve 接收任务、仓库与窗口配置，并提供实时运行事件和结果。", "acceptance": "在本地走通配置、启动、观测、查看配对结果，静态 HTML 可继续浏览历史快照。", "dependency": "需本地服务、可访问的仓库与用户确认运行预算。", "evidence": [{"ref": "docs/portal/index.html", "text": "门户的发起任务入口"}]},
+      {"title": "真实需求开发的同题对照", "goal": "评估用户指定仓库里的真实功能开发。", "method": "冻结仓库版本和需求，准备独立工作区，在 ASES 与大窗 Pi 上配对运行，统一验收。", "acceptance": "按用户验收标准交付通过率、改动范围、时间、费用和窗口用量。", "dependency": "用户提供仓库、需求、验收方法和模型预算，同意在隔离工作区动手。", "evidence": [{"ref": "docs/07-SCA集成设计.md", "text": "P3 后端成对评测设想"}]},
+      {"title": "1M 规模修改题", "goal": "检验较大仓库里的跨模块编辑和修复。", "method": "把 T1/T3/T4 的对照扩大到约 1M 仓库，运行 A、B、C 与 C1，保留隐藏测试。", "acceptance": "发布每种题的配对结果、跨模块回归和窗口审计，记录达到调用上限或超时的题。", "dependency": "需冻结修改题集、估算模型费用和人工批准。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §2、§6"}]},
+      {"title": "异构模型与并行加速", "goal": "量化不同职责选用不同模型和并行度的收益。", "method": "固定题集与预算，比较统一模型与异构配置，分别调节专家并发度，保持修改串行。", "acceptance": "报告质量差、峰值内存、成本与耗时，按事先约定的质量和预算门槛判断加速收益。", "dependency": "需确认候选模型、配额与预算，确认并发计量在选择的上游完整。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §5 未决问题"}]},
+      {"title": "100M 外推", "goal": "在更大仓库里分别测抗干扰与新增证据推理。", "method": "复用固定题集测干扰，另构造跨新增子系统的题链并用独立真值验收。", "acceptance": "公开两条独立实测曲线，附成功率、覆盖、调用、token、耗时和费用，然后再讨论更大目标。", "dependency": "依赖 10M 结果及更大规模的存储、运行时间、模型费用和人工确认。", "evidence": [{"ref": "docs/02-端到端设计.md", "text": "端到端设计 §9 两条曲线"}]}
+    ],
+    "snapshot": [
+      "任务对比只展示已有最新运行记录的 R1、R2、held-out、S1 冒烟题目。正式 ecc-v1 题目和运行明细不进入任务对比。",
+      "同一重复内并排比较。逐调用图按账本时间排序，缺少时间戳时沿用账本顺序。合并实验优先读取对应源账本，以 attempt 起点归属调用。历史账本缺标记时按已有记录起算。",
+      "每次运行最多展示 400 个调用柱，超限时均匀取样并保留首、末与峰值。拒绝、错误与未计量单独着色，缺实测 token 时以基线短标记显示。用量计包含全部可用记录。",
+      "题目节选至多 4,500 字符，答案限 900 字符，C 轨迹至多 64 步且只保留精选参数。审计评分细节只提取漏报和多报的数量。导出范围限于题面、真值摘要、运行指标、最终答复节选、调用图和 C 的步骤。",
+      "内嵌 JSON 按 UTF-8 最多 1.5 MB。超限时依次减少调用采样密度、轨迹长度和文本节选，仍超限则只保留能装入快照的任务前缀。"
+    ]
+  }
+}

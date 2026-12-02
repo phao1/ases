@@ -1,4 +1,4 @@
-"""Build the self-contained ASES progress portal from local experiment artifacts."""
+"""Build the self-contained ASES portal and its optional Markdown design chapter."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import subprocess
 import sys
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from html import escape
 from math import ceil, floor, log10
@@ -28,18 +28,27 @@ from ases.bench import report
 from ases.bench.schema import QA_TYPES, RunResult, Task, read_results, read_tasks
 from ases.ledger import Ledger
 
+import portal_comparison as task_compare
+import portal_views as views
+
 
 EMPTY = "数据未在本机生成"
 SECOND_GROUPS = ("B", "B0", "A", "C1")
 EPSILON = 0.03
-DEFAULT_OUT = Path("docs/portal/index.html")
+PORTAL = Path("docs/portal")
+DEFAULT_OUT = PORTAL / "index.html"
+SOURCE_ROOT = SCRIPT_DIR.parent
+ASSETS = SCRIPT_DIR / "portal_ui"
+SNAPSHOT_LIMIT = 1_500_000
 
 PRIVATE_FIELD = re.compile(
-    r"""\b(?:[\w-]*balance[\w-]*|api[_-]?key)\s*=\s*
-        (?:"[^"]*"|'[^']*'|\{[^}]*\}|\[[^\]]*\]|(?:(?:[A-Z]{3}|[$¥€£])\s+(?=[+-]?\d))?[^\s;；]*)""",
+    r"""\b(?:[\w-]*balance[\w-]*|api[ _-]?key|model[_-]?key|access[_-]?token|authorization)
+        ["']?\s*[:=]\s*
+        (?:"[^"]*"|'[^']*'|\{[^}]*\}|\[[^\]]*\]|(?:Bearer\s+|(?:[A-Z]{3}|[$¥€£])\s+(?=[+-]?\d))?
+        [^\s,;；]*)""",
     re.IGNORECASE | re.VERBOSE,
 )
-API_KEY = re.compile(r"\bsk-[\w-]*", re.IGNORECASE)
+API_KEY = re.compile(r"\b(?:sk-[\w-]*|Bearer[ \t]+[\w./+=-]+)", re.IGNORECASE)
 EMAIL = re.compile(r"[\w.+%-]+@(?:[\w-]+\.)+[\w-]+")
 HOME_PATH = re.compile(r"""(?:/(?:home|Users|root)/|[a-z]:\\Users\\|~/)[^\s<>"']*""", re.IGNORECASE)
 TIMESTAMP = r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
@@ -160,6 +169,7 @@ class Snapshot:
     scale_smoke: tuple[ScaleSmoke, ...]
     cost_estimates: tuple[Estimate, ...]
     reports: tuple[str, ...]
+    task_comparisons: tuple[task_compare.TaskSet, ...]
 
 
 def public_text(text: str, root: Path) -> str:
@@ -191,15 +201,13 @@ def load_rows(path: Path) -> list[RunResult] | None:
 
 def load_tasks(exp: Path, root: Path) -> list[Task]:
     location = read_json(exp / "exp.json").get("tasks")
-    if not location:
+    if not isinstance(location, str) or not location:
         return []
-    path = exp / location
-    if not path.is_file():
-        path = root / location
-    try:
-        return read_tasks(path)
-    except FileNotFoundError:
-        return []
+    for candidate in (exp / location, root / location):
+        path = task_compare.artifact(candidate, root)
+        if path is not None and path.is_file():
+            return read_tasks(path)
+    return []
 
 
 def read_watcher(path: Path, root: Path) -> Watcher | None:
@@ -325,11 +333,18 @@ def experiment_metrics(exp: Path, rows: list[RunResult] | None, root: Path) -> E
 
 
 def collect(root: Path, now: datetime) -> Snapshot:
-    status = read_json(root / "docs/portal/status.json")
-    ratio_specs = status.get("ratios", [])
-    experiment_paths = [root / path for path in status.get("experiments", [])]
-    ratio_paths = [root / spec["exp"] for spec in ratio_specs]
-    results = {exp: load_rows(exp) for exp in set(experiment_paths + ratio_paths)}
+    status = read_json(root / PORTAL / "status.json")
+    local_status = read_json(SOURCE_ROOT / PORTAL / "status.json")
+    ratio_specs = [spec for spec in status.get("ratios", [])
+                   if task_compare.artifact(root / spec["exp"], root) is not None]
+    experiment_paths = [path for loc in status.get("experiments", [])
+                        if (path := task_compare.artifact(root / loc, root)) is not None]
+    ratio_paths = [(root / spec["exp"]).resolve() for spec in ratio_specs]
+    comparison_specs = ratio_specs + status.get("task_comparisons", local_status.get("task_comparisons", []))
+    comparison_paths = [path for spec in comparison_specs
+                        if (path := task_compare.artifact(root / spec["exp"], root)) is not None]
+    results = {exp: load_rows(exp) for exp in set(experiment_paths + ratio_paths + comparison_paths)}
+    formal = read_json(SOURCE_ROOT / "bench/protocols/ecc-v1.json")
 
     def clean(value: str) -> str:
         return public_text(value, root)
@@ -354,6 +369,8 @@ def collect(root: Path, now: datetime) -> Snapshot:
                              for item in status.get("cost_estimates", [])),
         reports=tuple(path.name for path in sorted((root / "docs/results").glob("*.md"))
                       if path.is_file() and clean(path.name) == path.name),
+        task_comparisons=task_compare.ratio_views(comparison_specs, results, root, load_tasks, clean,
+                                                 set(formal["seeds"])),
     )
 
 
@@ -1039,25 +1056,13 @@ def footer(reports: Sequence[str]) -> str:
     return f'<footer>{"".join(links)}</footer>'
 
 
-def render(data: Snapshot) -> str:
-    payload = json.dumps(asdict(data), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    payload = payload.replace("<", r"\u003c")
+def dashboard(data: Snapshot) -> str:
     generated = html(data.generated_at.replace("T", " ", 1))
-    return f'''<!doctype html>
-<html lang="zh-CN" data-theme="auto">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ASES 进展门户</title>
-<style>{STYLES}</style>
-</head>
-<body>
-<div class="page">
-<header><div><h1>ASES 进展门户</h1>
-<p class="goal">{html(data.goal or EMPTY)}</p>
-<span class="generated">生成于 <time datetime="{html(data.generated_at)}">{generated}</time></span></div>
-<button type="button" id="theme-toggle">切换主题</button></header>
-<main>
+    return f'''
+<div class="chapter-title dashboard-title">
+<h2>实验数据</h2><p class="goal">{html(data.goal or EMPTY)}</p>
+<span class="generated">生成于 <time datetime="{html(data.generated_at)}">{generated}</time></span>
+</div>
 {hero(data.ratios)}
 {kpis(data)}
 {section("成功率", success_charts(data))}
@@ -1068,19 +1073,79 @@ def render(data: Snapshot) -> str:
 {section("实验状态", experiments(data))}
 {section("路线图", roadmap(data))}
 {section("规模", scale(data))}
-</main>
 {footer(data.reports)}
+'''
+
+
+def snapshot_json(data: Snapshot, content: dict) -> str:
+    # Do not copy the raw comparison models through asdict before choosing an export density.
+    payload = {field.name: getattr(data, field.name) for field in fields(data)
+               if field.name != "task_comparisons"}
+    payload["content"] = content
+
+    def pack(limits: task_compare.ExportLimits, task_limit: int | None = None) -> str:
+        payload["task_comparisons"] = task_compare.export_views(data.task_comparisons, limits, task_limit)
+        payload["comparison_export"] = limits != task_compare.EXPORT_LIMITS[0] or task_limit is not None
+        raw = json.dumps(payload, default=asdict, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"), allow_nan=False)
+        return raw.replace("<", r"\u003c")
+
+    for limits in task_compare.EXPORT_LIMITS:
+        packed = pack(limits)
+        if len(packed.encode("utf-8")) <= SNAPSHOT_LIMIT:
+            return packed
+    task_limit = max((len(item.tasks) for item in data.task_comparisons), default=0)
+    while task_limit:
+        task_limit //= 2
+        packed = pack(task_compare.EXPORT_LIMITS[-1], task_limit)
+        if len(packed.encode("utf-8")) <= SNAPSHOT_LIMIT:
+            return packed
+    raise ValueError("The base portal snapshot exceeds the 1.5 MB limit")
+
+
+def render(data: Snapshot, content: dict) -> str:
+    payload = snapshot_json(data, content)
+    chapters = (
+        views.architecture(content), views.techniques(content), views.COMPARISON,
+        views.design_html(content["design"]), dashboard(data), views.LAUNCH,
+    )
+    panels = "\n".join(views.panel(key, chapter) for (key, _), chapter in zip(views.TABS, chapters, strict=True))
+    style = (ASSETS / "portal.css").read_text(encoding="utf-8")
+    script = "\n".join((ASSETS / name).read_text(encoding="utf-8")
+                       for name in ("portal.js", "architecture.js", "comparison.js"))
+    return f'''<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASES 技术门户</title>
+<style>{STYLES}{style}</style>
+</head>
+<body>
+<div class="site-head"><div class="site-inner">
+  <header class="masthead"><div><span class="brand-mark">{views.icon("brand")}</span><h1>ASES 技术门户</h1></div>
+  <button type="button" id="theme-toggle">切换主题</button></header>
+  {views.navigation()}
+</div></div>
+<div class="page">
+<main>
+{panels}
+</main>
 </div>
 <div class="tooltip" id="tooltip" aria-hidden="true" hidden><strong></strong><span></span></div>
+{views.DIALOG}
 <script type="application/json" id="data">{payload}</script>
 <script>{SCRIPT}</script>
+<script>(() => {{
+{script}
+mountPortal();
+}})();</script>
 </body>
 </html>
 '''
 
 
-def build_portal(root: Path, out: Path, now: datetime) -> Path:
-    document = render(collect(root.resolve(), now))
+def write_text(out: Path, document: str) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=out.parent, delete=False) as file:
         temp = Path(file.name)
@@ -1090,17 +1155,27 @@ def build_portal(root: Path, out: Path, now: datetime) -> Path:
             temp.replace(out)
         finally:
             temp.unlink(missing_ok=True)
+
+
+def build_portal(root: Path, out: Path, now: datetime, design_out: Path | None = None) -> Path:
+    content = read_json(SOURCE_ROOT / PORTAL / "content.json")
+    document = render(collect(root.resolve(), now), content)
+    write_text(out, document)
+    if design_out is not None:
+        write_text(design_out, views.design_markdown(content["design"]))
     return out
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", default=Path("."), type=Path, help="repository to read")
-    parser.add_argument("--out", default=DEFAULT_OUT, type=Path, help="output path relative to the repository")
+    parser.add_argument("--root", default=Path("."), type=Path, help="repository to read experiment data from")
+    parser.add_argument("--out", type=Path, help="output path relative to cwd (default: ROOT/docs/portal/index.html)")
+    parser.add_argument("--design-out", type=Path, help="also generate the design chapter at this Markdown path")
     parser.add_argument("--now", type=datetime.fromisoformat, help="generation time in ISO 8601")
     args = parser.parse_args()
     now = args.now if args.now is not None else datetime.now().astimezone().replace(microsecond=0)
-    print(build_portal(args.root, args.root / args.out, now))
+    out = args.out or args.root / DEFAULT_OUT
+    print(build_portal(args.root, out.resolve(), now, args.design_out))
 
 
 if __name__ == "__main__":
