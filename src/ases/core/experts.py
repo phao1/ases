@@ -28,7 +28,8 @@ Reply with one JSON object: {"answer": "...", "evidence": ["file:line", ...],
 
 SWEEP_SYSTEM = SYSTEM + """
 For a sweep, include "candidates": [{"candidate": "pkg.module.name", "evidence": ["file:line", ...]}].
-List each finding separately and cite its supporting lines, including sibling lines when relevant.
+List each finding separately. Start each evidence string with file:line, then quote the short
+excerpt that shows the deviation or the expected behavior from a docstring or sibling helper.
 If you have no findings, use "answer": "no findings" and empty evidence and candidates lists."""
 
 
@@ -68,7 +69,7 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     parts, used, skipped = [], 0, []
     for rel in region.files:
         text = _numbered(workdir / rel, rel)
-        cost = tokens.estimate(text)
+        cost = tokens.estimate(f"{text}\n\n" if for_sweep else text)
         if used + cost > budget:
             skipped.append(rel)
             continue

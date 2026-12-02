@@ -7,7 +7,7 @@ import os
 import re
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -20,10 +20,12 @@ if TYPE_CHECKING:
 
 LEAD_OUTPUT = 1200
 MAX_LEAD_DEPTH = 4
-LEAD_SYSTEM = """Combine the supplied findings into one JSON object:
-{"candidates": [{"candidate": "exact input name", "evidence": ["file:line"], "regions": ["r0"]}]}.
-Return the union of the inputs. Merge identical candidate names and deduplicate their file:line
-evidence and region IDs. Copy these values exactly. Include every candidate and do not add any."""
+LEAD_SYSTEM = """Triage the supplied sweep candidates. Keep a candidate only if its evidence shows a concrete
+deviation, such as a line that behaves differently from its docstring or sibling helpers.
+Drop duplicates, vague findings, and findings without evidence. Use only exact names from the batch.
+Return one JSON object with this shape.
+{"keep": ["exact candidate name"], "drop": [{"candidate": "exact candidate name", "reason": "..."}]}
+Give a reason of at most 12 words for each drop."""
 _NO_FINDINGS = re.compile(
     r"(?:none|no (?:findings|candidates|violations|anomalies|issues|matches)(?: found)?"
     r"(?: here| (?:in|within|from) (?:this|the) region(?: r\d+)?)?)[.!]?", re.IGNORECASE,
@@ -41,6 +43,13 @@ class Candidate:
 class SweepResult:
     text: str
     batches: int
+
+
+@dataclass(frozen=True)
+class _LeadDecision:
+    dropped: set[str] = field(default_factory=set)
+    invented: int = 0
+    error: str = ""
 
 
 def _evidence(value: object) -> tuple[str, ...]:
@@ -104,39 +113,89 @@ def lead_batches(candidates: list[Candidate], window: int) -> Iterator[tuple[lis
 
 
 def _reduce(batch: list[Candidate], payload: str, llm: LLMClient, run_id: str,
-            window: int) -> tuple[list[Candidate], str]:
-    expected = _union(batch)
+            window: int) -> _LeadDecision:
     try:
         reply = llm.chat([{"role": "system", "content": LEAD_SYSTEM},
                           {"role": "user", "content": payload}],
                          run_id=f"{run_id}.lead", window=window, max_tokens=LEAD_OUTPUT, json_mode=True)
         data = json.loads(reply.text)
     except ContextOverflow:
-        return list(expected.values()), "context overflow"
+        return _LeadDecision(error="context overflow")
     except (BudgetExhausted, LLMError, OSError, ValueError, RecursionError) as exc:
-        return list(expected.values()), type(exc).__name__
-    records = data.get("candidates") if isinstance(data, dict) else None
-    if not isinstance(records, list):
-        return list(expected.values()), "unstructured lead response"
+        return _LeadDecision(error=type(exc).__name__)
+    keep = data.get("keep") if isinstance(data, dict) else None
+    drop = data.get("drop") if isinstance(data, dict) else None
+    if not isinstance(keep, list) or not isinstance(drop, list):
+        return _LeadDecision(error="unstructured lead response")
 
-    accepted = []
-    for record in records:
-        name = record.get("candidate") if isinstance(record, dict) else None
-        if isinstance(name, str) and name in expected:
-            # Recover exact provenance from the inputs. Also retain any candidates the lead omitted.
-            accepted.append(expected.pop(name))
-    accepted.extend(expected.values())
-    return accepted, ""
+    expected = {candidate.candidate for candidate in batch}
+    keep_names = [name for name in keep if isinstance(name, str)]
+    drop_names = [name for record in drop
+                  if isinstance(record, dict) and isinstance(name := record.get("candidate"), str)]
+    invented = sum(name not in expected for name in keep_names + drop_names)
+    # Explicit drops are the only way to remove a candidate. Keep wins if both lists name it.
+    dropped = expected.intersection(drop_names).difference(keep_names)
+    return _LeadDecision(dropped, invented)
 
 
-def _observation(regions: list[str], empty: int, failures: list[str],
-                 candidates: list[Candidate]) -> tuple[str, list[str]]:
-    header = (f"Regions asked ({len(regions)}): {', '.join(regions)}\n"
-              f"{empty} regions: no findings\n"
-              f"Failures: {', '.join(failures) or 'none'}\nCandidates:")
-    rows = [f"\n- {c.candidate} ({', '.join(c.regions)}) — "
-            f"{', '.join(c.evidence) or '(no evidence)'}" for c in candidates]
-    return header, rows
+def _candidate_rows(candidates: list[Candidate], evidence_limit: int | None) -> list[str]:
+    return [f"\n- {c.candidate} ({', '.join(c.regions)}) — "
+            f"{', '.join(c.evidence[:evidence_limit]) or '(no evidence)'}" for c in candidates]
+
+
+def _dropped_line(dropped: list[str], count: int) -> str:
+    if not dropped:
+        return ""
+    shown = dropped[:count]
+    if count < len(dropped):
+        shown.append(f"… and {len(dropped) - count} more")
+    return f"\nDropped by lead ({len(dropped)}): {', '.join(shown)}"
+
+
+def _with_dropped(text: str, dropped: list[str], budget: int) -> str:
+    """Append complete names that fit, or the shortest summary if none fits the budget."""
+    full = text + _dropped_line(dropped, len(dropped))
+    if not dropped or tokens.estimate(full) <= budget:
+        return full
+    brief = text + _dropped_line(dropped, 0)
+    if tokens.estimate(brief) > budget:
+        return min(brief, full, key=tokens.estimate)
+
+    lo, hi = 0, len(dropped) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if tokens.estimate(text + _dropped_line(dropped, mid)) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text + _dropped_line(dropped, lo)
+
+
+def _truncate_observation(header: str, rows: list[str], dropped: list[str], budget: int,
+                          *, invented: int) -> str:
+    marker = "\n[...truncated: additional sweep results omitted]"
+    footer = _with_dropped("", dropped, 0)
+    remaining = budget - tokens.estimate(footer)
+    if remaining < 0:
+        return tokens.truncate_to(f"Dropped by lead ({len(dropped)}): …", budget, marker="")
+
+    if tokens.estimate(header + marker) > remaining:
+        if invented:
+            # Keep the invented count visible when the region and failure lists are too long.
+            header = header.partition("\nFailures:")[0]
+            failure = f"\nFailures: invented: {invented}"
+            marker = failure + marker if tokens.estimate(failure + marker) <= remaining else failure
+        text = tokens.truncate_to(header + marker, remaining, marker=marker)
+    else:
+        kept = [header]
+        remaining -= tokens.estimate(header + marker)
+        for row in rows:
+            remaining -= tokens.estimate(row)
+            if remaining < 0:
+                break
+            kept.append(row)
+        text = "".join(kept) + marker
+    return _with_dropped(text, dropped, budget)
 
 
 def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: str,
@@ -167,40 +226,41 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
             if answer.error or (not found and not no_findings):
                 failures.append(f"{region}: {answer.error or 'empty expert response'}")
 
-    batches = 0
-    for depth in range(1, MAX_LEAD_DEPTH + 1):
-        header, rows = _observation(regions, empty, failures, candidates)
-        if tokens.estimate(header + "".join(rows)) <= observation_budget:
+    coverage = (f"Regions asked ({len(regions)}): {', '.join(regions)}\n"
+                f"{empty} regions: no findings\n")
+    batches = invented = 0
+    dropped: list[str] = []
+    for depth in range(MAX_LEAD_DEPTH + 1):
+        candidates = list(_union(candidates).values())
+        reported_failures = [f"invented: {invented}", *failures] if invented else failures
+        header = f"{coverage}Failures: {', '.join(reported_failures) or 'none'}\nCandidates:"
+        for evidence_limit in (None, 2):
+            rows = _candidate_rows(candidates, evidence_limit)
+            text = _with_dropped(header + "".join(rows), dropped, observation_budget)
+            if tokens.estimate(text) <= observation_budget:
+                return SweepResult(text, batches)
+        if depth == MAX_LEAD_DEPTH:
             break
-        reduced = []
+
+        kept = []
         starting_batches = batches
         for batch, payload in lead_batches(candidates, window):
             if payload is None:
-                reduced.extend(batch)
+                kept.extend(batch)
                 continue
             batches += 1
-            merged, error = _reduce(batch, payload, llm, run_id, window)
-            reduced.extend(merged)
-            if error:
-                failures.append(f"lead level {depth} batch {batches}: {error}")
+            decision = _reduce(batch, payload, llm, run_id, window)
+            invented += decision.invented
+            if decision.error:
+                failures.append(f"lead level {depth + 1} batch {batches}: {decision.error}")
+            for candidate in batch:
+                if candidate.candidate in decision.dropped:
+                    dropped.append(candidate.candidate)
+                else:
+                    kept.append(candidate)
         if batches == starting_batches:
             break
-        candidates = reduced
+        candidates = kept
 
-    header, rows = _observation(regions, empty, failures, list(_union(candidates).values()))
-    text = header + "".join(rows)
-    if tokens.estimate(text) > observation_budget:
-        marker = "\n[...truncated: additional sweep results omitted]"
-        # Keep a prefix of complete candidate records and leave room for the marker.
-        remaining = observation_budget - tokens.estimate(header) - tokens.estimate(marker)
-        if remaining < 0:
-            text = tokens.truncate_to(header, observation_budget, marker=marker)
-        else:
-            kept = []
-            for row in rows:
-                remaining -= tokens.estimate(row)
-                if remaining < 0:
-                    break
-                kept.append(row)
-            text = header + "".join(kept) + marker
+    text = _truncate_observation(header, rows, dropped, observation_budget, invented=invented)
     return SweepResult(text, batches)
