@@ -26,10 +26,12 @@ sys.path.insert(0, str(SCRIPT_DIR.parent / "src"))
 
 from ases.bench import report
 from ases.bench.schema import QA_TYPES, RunResult, Task, read_results, read_tasks
+from ases.call_chart import call_series
 from ases.ledger import Ledger
 
 import portal_comparison as task_compare
 import portal_jobs
+from portal_language import PlainText, display_content, name_markup, window_phrase
 import portal_views as views
 
 
@@ -86,6 +88,11 @@ class GroupMetrics:
     per_type: dict[str, Outcome]
     median_usd: float | None
     mean_usd: float | None
+    mean_tokens: float | None
+    mean_calls: float | None
+    mean_seconds: float | None
+    valid_runs: int
+    token_runs: int
     window: int
     usage: report.WindowUsage
     infra: int
@@ -162,7 +169,6 @@ class Snapshot:
     tests_passing: int | None
     spend_usd: float | None
     ratios: tuple[RatioMetrics, ...]
-    group_descriptions: dict[str, str]
     experiments: tuple[Experiment, ...]
     watcher: Watcher | None
     roadmap: tuple[RoadmapItem, ...]
@@ -194,15 +200,19 @@ def read_json(path: Path) -> dict:
         return {}
 
 
-def load_rows(path: Path) -> list[RunResult] | None:
+def load_rows(path: Path, root: Path) -> list[RunResult] | None:
+    results = task_compare.artifact(path / "results.jsonl", root)
+    if results is None:
+        return None
     try:
-        return list(report.latest_results(read_results(path / "results.jsonl")).values())
+        return list(report.latest_results(read_results(results)).values())
     except FileNotFoundError:
         return None
 
 
 def load_tasks(exp: Path, root: Path) -> list[Task]:
-    location = read_json(exp / "exp.json").get("tasks")
+    config = task_compare.artifact(exp / "exp.json", root)
+    location = read_json(config).get("tasks") if config is not None else None
     if not isinstance(location, str) or not location:
         return []
     for candidate in (exp / location, root / location):
@@ -250,14 +260,16 @@ def total_spend(root: Path) -> float | None:
 
 
 def outcome(rows: Sequence[RunResult]) -> Outcome:
-    successes = sum(row.success for row in rows)
-    return Outcome(len(rows), successes, successes / len(rows) if rows else None)
+    scored = [row for row in rows if row.success is not None]
+    successes = sum(row.success is True for row in scored)
+    return Outcome(len(scored), successes, successes / len(scored) if scored else None)
 
 
 def compare(tasks: Sequence[Task], rows: Sequence[RunResult]) -> tuple[Comparison, ...]:
     scores: dict[str, dict[str, list[bool]]] = defaultdict(lambda: defaultdict(list))
     for row in rows:
-        scores[row.group][row.task_id].append(row.success)
+        if row.success is not None:
+            scores[row.group][row.task_id].append(row.success)
     comparisons = []
     for second in SECOND_GROUPS:
         common = sorted(task.id for task in tasks if task.id in scores["C"] and task.id in scores[second]
@@ -282,24 +294,49 @@ def compare(tasks: Sequence[Task], rows: Sequence[RunResult]) -> tuple[Compariso
     return tuple(comparisons)
 
 
+def total_tokens(row: RunResult, entries: list[dict]) -> int | None:
+    if row.meta.get("unmetered_calls") or any(entry.get("unmetered") for entry in entries):
+        return None
+    if len(entries) == row.n_calls:
+        calls = call_series(entries)
+        if all(used is not None or state != "delivered" for _, used, state in calls):
+            return sum(used or 0 for _, used, _ in calls)
+    prompt = row.meta.get("prompt_tokens_total")
+    completion = row.meta.get("completion_tokens_total")
+    if isinstance(prompt, int) and isinstance(completion, int):
+        return prompt + completion
+    return None
+
+
 def group_metrics(group: str, rows: list[RunResult], task_types: dict[str, str], window: int,
-                  infra: int, root: Path) -> GroupMetrics:
-    by_task: dict[str, list[float]] = defaultdict(list)
+                  infra: int, tokens: dict[str, int | None]) -> GroupMetrics:
+    by_task: dict[str, list[RunResult]] = defaultdict(list)
     by_type: dict[str, list[RunResult]] = defaultdict(list)
     for row in rows:
-        by_task[row.task_id].append(row.cost_usd)
+        by_task[row.task_id].append(row)
         if row.task_id in task_types:
             by_type[task_types[row.task_id]].append(row)
-    costs = [fmean(reps) for reps in by_task.values()]
-    return GroupMetrics(public_text(group, root), outcome(rows),
+
+    def per_task(metric: Callable[[RunResult], float | None]) -> list[float]:
+        return [fmean(values) for reps in by_task.values()
+                if (values := [value for row in reps if (value := metric(row)) is not None])]
+
+    def mean(values: Sequence[float]) -> float | None:
+        return fmean(values) if values else None
+
+    costs = per_task(lambda row: row.cost_usd)
+    return GroupMetrics(group, outcome(rows),
                         {kind: outcome(reps) for kind, reps in by_type.items()},
-                        median(costs) if costs else None, fmean(costs) if costs else None,
+                        median(costs) if costs else None, mean(costs), mean(per_task(lambda row: tokens[row.run_id])),
+                        mean(per_task(lambda row: row.n_calls)), mean(per_task(lambda row: row.secs)), len(rows),
+                        sum(tokens[row.run_id] is not None for row in rows),
                         window, report.window_usage(rows, window), infra)
 
 
-def ratio_metrics(spec: dict, exp: Path, rows: list[RunResult], root: Path) -> RatioMetrics:
-    tasks = load_tasks(exp, root)
-    task_types = {task.id: public_text(task.type, root) for task in tasks}
+def ratio_metrics(spec: dict, rows: list[RunResult], tasks: list[Task], root: Path, glossary: dict,
+                  ledger: task_compare.AttemptLedgers) -> RatioMetrics:
+    exp = spec["exp"]
+    task_types = {task.id: task.type for task in tasks}
     valid, infra = report.split_infra(rows)
     grouped: dict[str, list[RunResult]] = defaultdict(list)
     infra_counts: dict[str, int] = defaultdict(int)
@@ -308,16 +345,17 @@ def ratio_metrics(spec: dict, exp: Path, rows: list[RunResult], root: Path) -> R
     for row in infra:
         infra_counts[row.group] += 1
     small, big = spec["small"], spec["big"]
-    groups = [group_metrics(group, grouped[group], task_types, report.group_window(group, small, big),
-                            infra_counts[group], root) for group in sorted(grouped.keys() | infra_counts.keys())]
-    groups.sort(key=lambda group: (group.group != "C", group.outcome.rate is None,
-                                   -(group.outcome.rate or 0), group.group))
+    tokens = {row.run_id: total_tokens(row, ledger.attempt(exp, row)[2]) for row in valid}
+    groups = [group_metrics(group, grouped[group], task_types, spec[glossary["groups"][group]["window"]],
+                            infra_counts[group], tokens)
+              for group in task_compare.GROUPS if group in grouped or group in infra_counts]
     medians = {group.group: group.median_usd for group in groups}
     c, b = medians.get("C"), medians.get("B")
     prompt_range, _ = report.cross_window(valid, small, big)
     actual = prompt_range[1] if prompt_range else None
-    return RatioMetrics(public_text(spec["id"], root), public_text(spec["label"], root),
-                        public_path(exp, root), small, big, spec.get("repo_tokens"),
+    estimates = {task.repo_tokens for task in tasks if task.repo_tokens}
+    return RatioMetrics(spec["id"], spec["label"], public_path(exp, root), small, big,
+                        spec.get("repo_tokens") or (next(iter(estimates)) if len(estimates) == 1 else None),
                         tuple(sorted(set(task_types.values()))), tuple(groups), compare(tasks, valid),
                         actual, small < actual <= big if actual is not None else None,
                         c / b if c is not None and b else None)
@@ -330,23 +368,38 @@ def experiment_metrics(exp: Path, rows: list[RunResult] | None, root: Path) -> E
     if rows is None:
         return Experiment(path, None, None, None, None, cost)
     valid, infra = report.split_infra(rows)
-    ok = sum(row.success for row in valid)
-    return Experiment(path, len(rows), ok, len(valid) - ok, len(infra), cost)
+    scores = outcome(valid)
+    return Experiment(path, len(rows), scores.successes, scores.runs - scores.successes, len(infra), cost)
 
 
-def collect(root: Path, now: datetime) -> Snapshot:
+def collect(root: Path, now: datetime, glossary: dict) -> Snapshot:
     status = read_json(root / PORTAL / "status.json")
     local_status = read_json(SOURCE_ROOT / PORTAL / "status.json")
-    ratio_specs = [spec for spec in status.get("ratios", [])
-                   if task_compare.artifact(root / spec["exp"], root) is not None]
     experiment_paths = [path for loc in status.get("experiments", [])
                         if (path := task_compare.artifact(root / loc, root)) is not None]
-    ratio_paths = [(root / spec["exp"]).resolve() for spec in ratio_specs]
-    comparison_specs = ratio_specs + status.get("task_comparisons", local_status.get("task_comparisons", []))
-    comparison_paths = [path for spec in comparison_specs
-                        if (path := task_compare.artifact(root / spec["exp"], root)) is not None]
-    results = {exp: load_rows(exp) for exp in set(experiment_paths + ratio_paths + comparison_paths)}
-    formal = read_json(SOURCE_ROOT / "bench/protocols/ecc-v1.json")
+    sources = status.get("ratios", []) + status.get("task_comparisons", local_status.get("task_comparisons", []))
+    specs = []
+    for spec in sources:
+        named = glossary["rounds"].get(spec["id"])
+        exp = task_compare.artifact(root / spec["exp"], root)
+        if not named or exp is None or spec["id"] == "launched":
+            continue
+        config_path = task_compare.artifact(exp / "exp.json", root)
+        config = read_json(config_path) if config_path is not None else {}
+        window = {size: config.get(f"{size}_window") or spec.get(size) or named[size]
+                  for size in ("small", "big")}
+        specs.append(spec | window | {"label": named["name"], "exp": exp})
+    results = {exp: load_rows(exp, root) for exp in set(experiment_paths) | {spec["exp"] for spec in specs}}
+    formal_seeds = set(read_json(SOURCE_ROOT / "bench/protocols/ecc-v1.json")["seeds"])
+    public_results, public_tasks = {}, {}
+    for exp in {spec["exp"] for spec in specs}:
+        tasks = load_tasks(exp, root)
+        excluded = {task.id for task in tasks if task.repo_seed in formal_seeds
+                    or task.type not in glossary["task_types"]}
+        public_tasks[exp] = [task for task in tasks if task.id not in excluded]
+        public_results[exp] = [row for row in results[exp] or ()
+                               if row.task_id not in excluded and row.group in glossary["groups"]]
+    ledger = task_compare.AttemptLedgers(root)
 
     def clean(value: str) -> str:
         return public_text(value, root)
@@ -355,9 +408,8 @@ def collect(root: Path, now: datetime) -> Snapshot:
         generated_at=now.isoformat(), goal=clean(status.get("goal", "")),
         budget_usd=status.get("budget_usd"), tests_passing=status.get("tests_passing"),
         spend_usd=total_spend(root),
-        ratios=tuple(ratio_metrics(spec, exp, results[exp] or [], root)
-                     for spec, exp in zip(ratio_specs, ratio_paths)),
-        group_descriptions={clean(group): clean(text) for group, text in status.get("groups", {}).items()},
+        ratios=tuple(ratio_metrics(spec, public_results[spec["exp"]], public_tasks[spec["exp"]], root, glossary, ledger)
+                     for spec in specs),
         experiments=tuple(experiment_metrics(exp, results[exp], root) for exp in experiment_paths),
         watcher=read_watcher(root / status.get("watcher_log", "runs/resume_when_funded.log"), root),
         roadmap=tuple(RoadmapItem(clean(item["item"]), clean(item["state"]), item.get("cost_usd"),
@@ -371,9 +423,8 @@ def collect(root: Path, now: datetime) -> Snapshot:
                              for item in status.get("cost_estimates", [])),
         reports=tuple(path.name for path in sorted((root / "docs/results").glob("*.md"))
                       if path.is_file() and clean(path.name) == path.name),
-        task_comparisons=task_compare.ratio_views(comparison_specs, results, root, load_tasks, clean,
-                                                 set(formal["seeds"])),
-        launched_jobs=portal_jobs.launched_jobs(root, clean),
+        task_comparisons=task_compare.ratio_views(specs, public_results, public_tasks, ledger, glossary, clean),
+        launched_jobs=portal_jobs.launched_jobs(root, glossary, clean),
     )
 
 
@@ -541,60 +592,18 @@ SCRIPT = """
     label();
     try { localStorage.setItem('ases-portal-theme', root.dataset.theme); } catch {}
   });
-
-  const tip = document.getElementById('tooltip');
-  const value = tip.querySelector('strong');
-  const name = tip.querySelector('span');
-  let active = null;
-  function position(x, y) {
-    const left = Math.max(8, Math.min(x + 12, innerWidth - tip.offsetWidth - 8));
-    const bottom = y + 12 + tip.offsetHeight;
-    const top = Math.max(8, bottom <= innerHeight - 8 ? y + 12 : y - tip.offsetHeight - 12);
-    tip.style.left = `${left}px`;
-    tip.style.top = `${top}px`;
-  }
-  function show(mark, x, y) {
-    active = mark;
-    value.textContent = mark.dataset.value;
-    name.textContent = mark.dataset.label;
-    tip.hidden = false;
-    position(x, y);
-  }
-  function showFocus(mark) {
-    const bounds = mark.getBoundingClientRect();
-    show(mark, bounds.left + bounds.width / 2, bounds.bottom);
-  }
-  function hide() {
-    active = null;
-    tip.hidden = true;
-  }
-  for (const mark of document.querySelectorAll('[data-value]')) {
-    mark.addEventListener('pointerenter', event => show(mark, event.clientX, event.clientY));
-    mark.addEventListener('pointermove', event => {
-      if (active === mark) position(event.clientX, event.clientY);
-    });
-    mark.addEventListener('pointerleave', () => {
-      if (active !== mark) return;
-      if (document.activeElement === mark) showFocus(mark);
-      else hide();
-    });
-    mark.addEventListener('focus', () => showFocus(mark));
-    mark.addEventListener('blur', () => { if (active === mark) hide(); });
-  }
-  document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
-  window.addEventListener('resize', hide);
 })();
 """
 
 
 State = tuple[str, str, str]
 VERDICTS: dict[str, State] = {
-    "non-inferior": ("good", "✓", "非劣"),
-    "inferior": ("critical", "✗", "劣于"),
-    "inconclusive": ("warning", "?", "不确定"),
-    "insufficient pairs": ("warning", "?", "试跑"),
-    "uninformative": ("warning", "?", "无信息"),
-    "no pairs": ("warning", "?", "无信息"),
+    "non-inferior": ("good", "✓", "不比对手差"),
+    "inferior": ("critical", "✗", "比对手差"),
+    "inconclusive": ("warning", "?", "暂不能判断"),
+    "insufficient pairs": ("warning", "?", "题数太少"),
+    "uninformative": ("warning", "?", "未拉开差距"),
+    "no pairs": ("warning", "?", "没有同做的题"),
 }
 ROADMAP_STATES: dict[str, State] = {
     "done": ("good", "✓", "已完成"),
@@ -645,9 +654,9 @@ def empty() -> str:
     return f'<p class="empty">{EMPTY}</p>'
 
 
-def table(headers: Sequence[str], rows: Iterable[Sequence[str]]) -> str:
-    """Headers are text. The caller supplies escaped text or markup for each cell."""
-    head = "".join(f'<th scope="col">{html(value)}</th>' for value in headers)
+def table(headers: Sequence[str], rows: Iterable[Sequence[str]], *, markup_headers: bool = False) -> str:
+    """The caller supplies escaped text or markup for each cell."""
+    head = "".join(f'<th scope="col">{value if markup_headers else html(value)}</th>' for value in headers)
     body = "".join(
         f'<tr><th scope="row">{first}</th>' + "".join(f"<td>{cell}</td>" for cell in rest) + "</tr>"
         for first, *rest in rows
@@ -707,6 +716,7 @@ class Bar:
     value_text: str
     label: str
     accent: bool
+    code: str = ""
 
 
 @dataclass(frozen=True)
@@ -718,7 +728,7 @@ class BarLayout:
 
 def bar_layout(bars: Sequence[Bar], ticks: Sequence[tuple[float, str]]) -> BarLayout:
     tick_width = max(label_width(label) for _, label in ticks)
-    left = max(max((label_width(bar.name) + 14 for bar in bars), default=0), tick_width // 2 + 4)
+    left = max(max((label_width(f"{bar.name} {bar.code}") + 14 for bar in bars), default=0), tick_width // 2 + 4)
     tail = max(tick_width // 2, max((label_width(bar.value_text) for bar in bars), default=0)) + 9
     span = max(320 - left - tail, (len(ticks) - 1) * (tick_width + 4))
     return BarLayout(left, span, left + span + tail)
@@ -737,7 +747,10 @@ def bars_svg(bars: Sequence[Bar], ticks: Sequence[tuple[float, str]], layout: Ba
     shapes.append(line(left, bottom, left + span, bottom, "axis-line"))
     for i, bar in enumerate(bars):
         y = top + i * row_step + row_step // 2
-        shapes.append(svg_text(left - 9, y, bar.name, anchor="end"))
+        name = svg_text(left - 9, y, bar.name, anchor="end")
+        if bar.code:
+            name = name.replace("</text>", f' <tspan class="svg-code-tag">{html(bar.code)}</tspan></text>')
+        shapes.append(name)
         length = span * (bar.value or 0) / domain
         end = left + length
         if length > 0:
@@ -755,8 +768,9 @@ def bars_svg(bars: Sequence[Bar], ticks: Sequence[tuple[float, str]], layout: Ba
     return plot(width, bottom + 27, label, shapes)
 
 
-def comparison_name(comparison: Comparison) -> str:
-    return f"C 对 {comparison.second}"
+def comparison_name(comparison: Comparison, glossary: dict) -> str:
+    groups = glossary["groups"]
+    return f'{groups["C"]["name"]} 对 {groups[comparison.second]["name"]}'
 
 
 def comparison_rows(ratios: Sequence[RatioMetrics]) -> list[tuple[RatioMetrics, Comparison]]:
@@ -764,10 +778,11 @@ def comparison_rows(ratios: Sequence[RatioMetrics]) -> list[tuple[RatioMetrics, 
     return [(ratio, comparison) for ratio in ratios for comparison in ratio.comparisons if comparison.pairs]
 
 
-def comparison_table(rows: Sequence[tuple[RatioMetrics, Comparison]]) -> str:
-    return table(("比例", "比较", "配对题数", "成功率（C / 对照）", "双对", "双错", "仅 C 对", "仅对照对",
-                  "差值（pp）", "95% 置信区间（pp）", "符号检验 p 值", "判定"), (
-        (html(ratio.label), comparison_name(comp), count(comp.pairs),
+def comparison_table(rows: Sequence[tuple[RatioMetrics, Comparison]], glossary: dict) -> str:
+    return table(("轮次", "比较", "一起做过的题", "成功率（前者 / 后者）", "都做对", "都做错", "仅前者做对", "仅后者做对",
+                  "差距（百分点）", "95% 区间（百分点）", "p 值", "结论"), (
+        (name_markup(glossary, "rounds", ratio.id),
+         f'{name_markup(glossary, "groups", "C")} 对 {name_markup(glossary, "groups", comp.second)}', count(comp.pairs),
          f"{percent(comp.rate_c)} / {percent(comp.rate_second)}",
          count(comp.both), count(comp.neither), count(comp.first_only), count(comp.second_only),
          pp(comp.delta) if comp.delta is not None else "—", interval(comp.ci),
@@ -776,24 +791,19 @@ def comparison_table(rows: Sequence[tuple[RatioMetrics, Comparison]]) -> str:
     ))
 
 
-def window_name(tokens: int) -> str:
-    if tokens >= 1_000_000:
-        return f"{tokens / 1_000_000:g}M"
-    return f"{tokens / 1_000:g}K" if tokens >= 1_000 else str(tokens)
-
-
-def hero(ratios: Sequence[RatioMetrics]) -> str:
+def hero(ratios: Sequence[RatioMetrics], glossary: dict) -> str:
     largest = max(ratios, key=lambda ratio: (ratio.big / ratio.small, ratio.big, ratio.comparisons[0].pairs > 0),
                   default=None)
     value, caption, rows = "—", EMPTY, []
     if largest and (comparison := largest.comparisons[0]).delta is not None:
-        value = f"{pp(comparison.delta)}pp"
-        caption = (f"{largest.label}：ASES 相对 Pi@{window_name(largest.big)} 的成功率差"
-                   f"（95% CI {interval(comparison.ci)}）")
+        value = f"{pp(comparison.delta)} 个百分点"
+        groups = glossary["groups"]
+        caption = (f'{largest.label}，{groups["C"]["name"]} 与 {groups["B"]["name"]} 的成功率之差'
+                   f"（95% 区间 {interval(comparison.ci)}）")
         rows = [(largest, comparison)]
     return (f'<figure class="card hero"><figcaption><strong class="hero-value">{value}</strong>'
             f'<span class="hero-caption">{html(caption)}</span></figcaption>'
-            f'{table_view(comparison_table(rows))}</figure>')
+            f'{table_view(comparison_table(rows, glossary))}</figure>')
 
 
 def stat(label: str, value: int | None, note: str = "") -> str:
@@ -826,47 +836,50 @@ def kpis(data: Snapshot) -> str:
                 if ratio.comparisons[0].verdict == "non-inferior" and ratio.crosses_window
                 and all(window_state(group.usage)[0] == "good" for group in ratio.groups if group.group in {"C", "B", "B0"})}
     violations = sum(group.usage.over_window_rows for group in groups)
-    state = ("good", "✓", "无窗口违规")
+    state = ("good", "✓", "交给模型的内容都在窗口内")
     if violations:
-        state = ("critical", "✗", "有窗口违规")
+        state = ("critical", "✗", "有运行超过窗口")
     elif any(group.usage.unknown_rows or group.usage.unmetered_calls for group in groups):
         state = ("warning", "?", "计量不完整")
     regions = next((region.regions for region in data.scale_smoke if region.label == "10M"), None)
     return ('<div class="grid kpis">'
-            f'{stat("已验证比例", len(verified) if groups else None)}'
-            f'{stat("窗口违规", violations if groups else None, state_html(state))}'
-            f'{spend_tile(data.spend_usd, data.budget_usd)}{stat("测试通过", data.tests_passing)}'
+            f'{stat("通过验证的窗口组合", len(verified) if groups else None)}'
+            f'{stat("超过窗口的运行", violations if groups else None, state_html(state))}'
+            f'{spend_tile(data.spend_usd, data.budget_usd)}{stat("通过的测试数", data.tests_passing)}'
             f'{stat("10M 区域数", regions)}</div>')
 
 
-def ratio_title(ratio: RatioMetrics) -> str:
-    return f"{ratio.id} · {ratio.label}"
+def group_label(group: GroupMetrics, glossary: dict) -> str:
+    return (name_markup(glossary, "groups", group.group)
+            + f'<span class="group-window">{window_phrase(group.window)}</span>')
 
 
-def success_charts(data: Snapshot) -> str:
+def success_charts(data: Snapshot, glossary: dict) -> str:
     ticks = tuple((value / 100, f"{value}%") for value in range(0, 101, 25))
-    all_bars = [[Bar(group.group, group.outcome.rate, rates(group.outcome),
-                     f"{ratio_title(ratio)}，{data.group_descriptions.get(group.group, group.group)}，{group.group} 成功率",
-                     group.group == "C") for group in ratio.groups] for ratio in data.ratios]
+    names = glossary["groups"]
+    all_bars = [[Bar(names[group.group]["name"], group.outcome.rate, rates(group.outcome),
+                     f'{ratio.label}，{names[group.group]["name"]}，{window_phrase(group.window)}。'
+                     f'{names[group.group]["one_line"]}。{names[group.group]["explain"]}',
+                     group.group == "C", group.group) for group in ratio.groups] for ratio in data.ratios]
     layout = bar_layout([bar for bars in all_bars for bar in bars], ticks)
     panels = []
     for ratio, bars in zip(data.ratios, all_bars):
-        c = next((bar for bar in bars if bar.name == "C" and bar.value is not None), None)
-        takeaway = f"C 的成功率为 {c.value_text}" if c else "按有效运行计算成功率"
-        data_table = table(("组别", "成功率", "有效运行", "成功", "基础设施排除"), (
-            (html(group.group), rates(group.outcome), count(group.outcome.runs),
+        c = next((bar for bar in bars if bar.code == "C" and bar.value is not None), None)
+        takeaway = f"{c.name} 的成功率为 {c.value_text}" if c else "按有评分的题目计算成功率"
+        data_table = table(("做法", "成功率", "有评分的题", "做对的题", "因运行服务故障排除"), (
+            (group_label(group, glossary), rates(group.outcome), count(group.outcome.runs),
              count(group.outcome.successes), count(group.infra)) for group in ratio.groups
         ))
         visual = bars_svg(bars, ticks, layout, "各组成功率") if any(bar.value is not None for bar in bars) else empty()
-        panels.append(figure(ratio_title(ratio), takeaway, visual, data_table))
+        panels.append(figure(ratio.label, takeaway, visual, data_table))
     return f'<div class="grid multiples">{"".join(panels)}</div>' if panels else empty()
 
 
-def forest(ratios: Sequence[RatioMetrics]) -> str:
+def forest(ratios: Sequence[RatioMetrics], glossary: dict) -> str:
     rows = comparison_rows(ratios)
     visual = empty()
     if any(comp.pairs for _, comp in rows):
-        labels = [f"{ratio.id} · {comparison_name(comp)}" for ratio, comp in rows]
+        labels = [f"{ratio.label} · {comparison_name(comp, glossary)}" for ratio, comp in rows]
         left = max(label_width(label) for label in labels) + 15
         span, top, step = 490, 26, 27
         width = left + span + max(label_width(label) for _, _, label in VERDICTS.values()) + 62
@@ -879,12 +892,12 @@ def forest(ratios: Sequence[RatioMetrics]) -> str:
         for value in (-100, -50, 0, 50, 100):
             point = x(value / 100)
             shapes.append(line(point, top, point, bottom, "axis-line" if value == 0 else "grid-line"))
-            tick = f"{value:+d}pp".replace("-", "−") if value else "0pp"
+            tick = f"{value:+d}".replace("-", "−") if value else "0"
             shapes.append(svg_text(point, bottom + 15, tick, anchor="middle", css="axis-label"))
         shapes.append(line(left, bottom, left + span, bottom, "axis-line"))
         margin = x(-EPSILON)
         shapes.extend((line(margin, top, margin, bottom, "margin-line"),
-                       svg_text(margin - 6, 13, "非劣界 −3pp", anchor="end", css="axis-label")))
+                       svg_text(margin - 6, 13, "判定线 −3 个百分点", anchor="end", css="axis-label")))
         for i, ((ratio, comp), label) in enumerate(zip(rows, labels)):
             y = top + i * step + step // 2
             tone, icon, verdict = VERDICTS[comp.verdict]
@@ -896,19 +909,20 @@ def forest(ratios: Sequence[RatioMetrics]) -> str:
             px = x(comp.delta)
             shapes.extend((line(x(comp.ci[0]), y, x(comp.ci[1]), y, "ci-line"),
                            f'<circle class="dot" cx="{px:.2f}" cy="{y}" r="5"/>',
-                           hit(px - 12, y, 24, f"{pp(comp.delta)}pp，95% CI {interval(comp.ci)}",
-                               f"{ratio_title(ratio)}，{comparison_name(comp)}，配对 {comp.pairs} 题，{verdict}")))
-        visual = plot(width, bottom + 27, "各比例的配对成功率差与 95% 置信区间", shapes)
-    return figure("C 与对照组的成功率差", "每题先对重复运行取均值，横线为 95% 置信区间。", visual,
-                  comparison_table(rows))
+                           hit(px - 12, y, 24, f"{pp(comp.delta)} 个百分点，95% 区间 {interval(comp.ci)}",
+                               f"{ratio.label}，{comparison_name(comp, glossary)}，一起做过 {comp.pairs} 题，{verdict}")))
+        visual = plot(width, bottom + 27, "同一道题的成功率差距与 95% 区间", shapes)
+    return figure(f'{glossary["groups"]["C"]["name"]} 与其他做法的成功率差距',
+                  "只比较双方都做过的题。圆点是差距（百分点），横线是 95% 区间。", visual,
+                  comparison_table(rows, glossary))
 
 
-def type_charts(ratios: Sequence[RatioMetrics]) -> str:
+def type_charts(ratios: Sequence[RatioMetrics], glossary: dict) -> str:
     panels = []
     for ratio in ratios:
         visible, values = [], []
         for group in ratio.groups if ratio.task_types else ():
-            label = html(group.group)
+            label = group_label(group, glossary)
             graphic_row, data_row = [label], [label]
             for kind in ratio.task_types:
                 outcome = group.per_type.get(kind)
@@ -916,14 +930,15 @@ def type_charts(ratios: Sequence[RatioMetrics]) -> str:
                     graphic_row.append("—")
                     data_row.append("—")
                     continue
-                hint = f"{ratio_title(ratio)}，{group.group}，{kind} 成功率"
+                hint = f'{ratio.label}，{glossary["groups"][group.group]["name"]}，{glossary["task_types"][kind]["name"]} 成功率'
                 graphic = meter(outcome.rate, rates(outcome), hint, "" if group.group == "C" else "meter-muted")
                 graphic_row.append(f'<span class="cell-meter">{graphic}<span>{percent(outcome.rate)}</span></span>')
                 data_row.append(rates(outcome))
             visible.append(graphic_row)
             values.append(data_row)
-        headers = ("组别", *ratio.task_types)
-        panels.append(figure(ratio_title(ratio), "按题型统计成功率。", table(headers, visible), table(headers, values)))
+        headers = ("做法", *(name_markup(glossary, "task_types", kind) for kind in ratio.task_types))
+        panels.append(figure(ratio.label, "按题型统计成功率。", table(headers, visible, markup_headers=True),
+                             table(headers, values, markup_headers=True)))
     return f'<div class="grid type-panels">{"".join(panels)}</div>' if panels else empty()
 
 
@@ -935,9 +950,12 @@ def cost_ticks(peak: float) -> tuple[tuple[float, str], ...]:
     return tuple((i * step, usd(i * step, digits)) for i in range(3))
 
 
-def cost_charts(ratios: Sequence[RatioMetrics]) -> str:
-    all_bars = [[Bar(group.group, group.median_usd, usd(group.median_usd),
-                     f"{ratio_title(ratio)}，{group.group} 每题费用中位数", group.group == "C")
+def cost_charts(ratios: Sequence[RatioMetrics], glossary: dict) -> str:
+    names = glossary["groups"]
+    all_bars = [[Bar(names[group.group]["name"], group.median_usd, usd(group.median_usd),
+                     f'{ratio.label}，{names[group.group]["name"]} 每题费用中位数。'
+                     f'{names[group.group]["one_line"]}。{names[group.group]["explain"]}',
+                     group.group == "C", group.group)
                  for group in ratio.groups] for ratio in ratios]
     flat = [bar for bars in all_bars for bar in bars]
     ticks = cost_ticks(max((bar.value or 0 for bar in flat), default=0))
@@ -945,12 +963,12 @@ def cost_charts(ratios: Sequence[RatioMetrics]) -> str:
     panels = []
     for ratio, bars in zip(ratios, all_bars):
         multiple = f"{ratio.cost_ratio:.2f} 倍" if ratio.cost_ratio is not None else "—"
-        caption = f"C / B 费用中位数比：{multiple}"
+        caption = f'{names["C"]["name"]} 的每题费用中位数是 {names["B"]["name"]} 的 {multiple}' if ratio.cost_ratio else ""
         visual = bars_svg(bars, ticks, layout, "各组每题费用中位数") if any(bar.value is not None for bar in bars) else empty()
-        data_table = table(("组别", "费用中位数", "平均费用"), (
-            (html(group.group), usd(group.median_usd), usd(group.mean_usd)) for group in ratio.groups
+        data_table = table(("做法", "每题费用中位数", "每题平均费用"), (
+            (group_label(group, glossary), usd(group.median_usd), usd(group.mean_usd)) for group in ratio.groups
         ))
-        panels.append(figure(ratio_title(ratio), caption, visual, data_table))
+        panels.append(figure(ratio.label, caption, visual, data_table))
     return f'<div class="grid multiples">{"".join(panels)}</div>' if panels else empty()
 
 
@@ -964,8 +982,9 @@ def window_state(usage: report.WindowUsage) -> State:
     return "warning", "?", "无交付记录"
 
 
-def window_charts(ratios: Sequence[RatioMetrics]) -> str:
+def window_charts(ratios: Sequence[RatioMetrics], glossary: dict) -> str:
     panels = []
+    whole = glossary["groups"]["B0"]["name"]
     for ratio in ratios:
         items, rows = [], []
         for group in ratio.groups:
@@ -973,27 +992,29 @@ def window_charts(ratios: Sequence[RatioMetrics]) -> str:
             state = window_state(usage)
             label = f"{count(usage.maximum)} / {count(group.window)}"
             graphic = (meter(usage.maximum / group.window, label,
-                             f"{ratio_title(ratio)}，{group.group} 最大交付令牌数 / 窗口，{state[2]}，"
+                             f'{ratio.label}，{glossary["groups"][group.group]["name"]} 单次最大用量，{state[2]}，'
                              f"未计量 {usage.unmetered_calls} 次",
                              "meter-critical" if usage.over_window_rows else "")
                        if usage.maximum is not None else "")
-            items.append(f'<li><div class="row-heading"><strong>{html(group.group)}</strong>'
+            items.append(f'<li><div class="row-heading"><strong>{group_label(group, glossary)}</strong>'
                          f'<span class="window-label">{label} {state_html(state)}</span></div>{graphic}</li>')
-            rows.append((html(group.group), count(usage.maximum), count(group.window), count(usage.unmetered_calls),
+            rows.append((group_label(group, glossary), count(usage.maximum), count(group.window), count(usage.unmetered_calls),
                          count(usage.unknown_rows), count(group.infra), state_html(state)))
         list_html = f'<ul class="window-list">{"".join(items)}</ul>' if items else empty()
         cross_table = ""
         if ratio.crosses_window is None:
-            cross = f'<p class="cross-window">B0 实际输入：{EMPTY}</p>'
+            cross = f'<p class="cross-window">{html(whole)}的实际输入量待记录。</p>'
         else:
-            state = ("good", "✓", "满足") if ratio.crosses_window else ("critical", "✗", "不满足")
-            cross = (f'<p class="cross-window">{count(ratio.small)} &lt; B0 实际输入 ≤ {count(ratio.big)}：'
-                     f'{state_html(state)}（{count(ratio.b0_prompt_tokens)} 令牌）</p>')
-            cross_table = table(("跨窗检查", "小窗", "最大输入令牌数", "大窗", "条件"), (
-                ("B0 实际输入", count(ratio.small), count(ratio.b0_prompt_tokens), count(ratio.big), state_html(state)),
+            state = (("good", "✓", "只装得进大窗口") if ratio.crosses_window
+                     else ("warning", "?", "实际输入量未落在两个窗口上限之间"))
+            cross = (f'<p class="cross-window">{html(whole)}实际输入 {count(ratio.b0_prompt_tokens)} token，'
+                     f'{state_html(state)}。</p>')
+            cross_table = table(("做法", "小窗口上限", "实际输入 token", "大窗口上限", "能否一次读完"), (
+                (name_markup(glossary, "groups", "B0"), count(ratio.small), count(ratio.b0_prompt_tokens),
+                 count(ratio.big), state_html(state)),
             ))
-        data_table = table(("组别", "最大交付令牌数", "窗口", "未计量调用", "缺少计量的运行", "基础设施排除", "状态"), rows)
-        panels.append(figure(ratio_title(ratio), "交付令牌数包含提示和回复。", list_html + cross, data_table + cross_table))
+        data_table = table(("做法", "单次最大用量", "窗口上限", "未计量调用", "缺少用量的运行", "因运行服务故障排除", "状态"), rows)
+        panels.append(figure(ratio.label, "每次用量包括输入和输出。", list_html + cross, data_table + cross_table))
     return f'<div class="grid multiples">{"".join(panels)}</div>' if panels else empty()
 
 
@@ -1004,34 +1025,37 @@ def experiments(data: Snapshot) -> str:
     watcher = EMPTY
     if data.watcher:
         stamp, status = data.watcher.timestamp, data.watcher.status
+        for key, label in (("available", ("服务不可用", "服务可用")),
+                           ("funded", ("余额不足", "余额充足")), ("peak", ("计费低峰", "计费高峰"))):
+            status = status.replace(f"{key}=True", label[1]).replace(f"{key}=False", label[0])
         watcher = f'<time datetime="{html(stamp.replace(" ", "T", 1))}">{html(stamp)}</time>{html(status)}'
     return (f'<div class="card">'
-            f'{table(("实验目录", "记录数", "通过", "失败", "基础设施排除", "账本费用"), rows)}'
+            f'{table(("实验目录", "运行次数", "做对", "做错", "因运行服务故障排除", "记录的总费用"), rows)}'
             f'{empty() if rows and not has_data else ""}'
             f'<p class="watcher"><strong>续跑监控</strong>　{watcher}</p></div>')
 
 
-def roadmap(data: Snapshot) -> str:
+def roadmap(data: Snapshot, plain: PlainText) -> str:
     roadmap_items = []
     for item in data.roadmap:
         state = state_html(ROADMAP_STATES.get(item.state, UNKNOWN_STATE))
         cost = f"估算费用 {usd(item.cost_usd, 2)}" if item.cost_usd is not None else ""
-        notes = " · ".join(filter(None, (cost, item.note)))
+        notes = " · ".join(filter(None, (cost, plain(item.note))))
         note = f'<p class="note">{html(notes)}</p>' if notes else ""
-        roadmap_items.append(f'<li><div class="row-heading"><span>{html(item.item)}</span>{state}</div>{note}</li>')
-    codex = "".join(f'<li class="row-heading"><span>{html(task.id)} · {html(task.title)}</span>'
+        roadmap_items.append(f'<li><div class="row-heading"><span>{html(plain(item.item))}</span>{state}</div>{note}</li>')
+    codex = "".join(f'<li class="row-heading"><span>{html(task.id)} · {html(plain(task.title))}</span>'
                     f'{state_html(ROADMAP_STATES.get(task.state, UNKNOWN_STATE))}</li>' for task in data.codex_tasks)
     milestones = f'<ul class="roadmap">{"".join(roadmap_items)}</ul>' if roadmap_items else empty()
     tasks = f'<ul class="codex">{codex}</ul>' if codex else empty()
-    estimates = table(("事项", "估算费用"), ((html(item.item), usd(item.usd, 2)) for item in data.cost_estimates))
+    estimates = table(("事项", "估算费用"), ((html(plain(item.item)), usd(item.usd, 2)) for item in data.cost_estimates))
     estimate_card = f'<div class="estimates"><h3>费用估算</h3>{estimates}</div>' if data.cost_estimates else ""
     return ('<div class="grid two-columns">'
             f'<div class="card"><h3>里程碑</h3>{milestones}</div>'
-            f'<div class="card"><h3>Codex 任务</h3>{tasks}{estimate_card}</div></div>')
+            f'<div class="card"><h3>研发任务</h3>{tasks}{estimate_card}</div></div>')
 
 
 def scale(data: Snapshot) -> str:
-    info = table(("规模", "令牌数", "文件数", "区域数", "索引耗时（秒）", "区域目录令牌数"), (
+    info = table(("仓库大小", "仓库 token 数", "文件数", "区域数", "建立索引用了多少秒", "区域目录 token 数"), (
         (html(item.label), count(item.tokens), count(item.files), count(item.regions), str(item.index_s),
          count(item.region_directory_tokens)) for item in data.scale_smoke
     ))
@@ -1044,7 +1068,7 @@ def scale(data: Snapshot) -> str:
     values = table(("规模", "区域数"), ((html(bar.name), bar.value_text) for bar in bars))
     caption = "，".join(f"{bar.name} 为 {bar.value_text} 个区域" for bar in bars) or EMPTY
     return ('<div class="grid two-columns">'
-            f'<div class="card"><h3>规模冒烟测试</h3>{info}</div>'
+            f'<div class="card"><h3>不同大小的仓库试跑</h3>{info}</div>'
             f'{figure("区域数", caption, visual, values)}</div>')
 
 
@@ -1059,40 +1083,42 @@ def footer(reports: Sequence[str]) -> str:
     return f'<footer>{"".join(links)}</footer>'
 
 
-def dashboard(data: Snapshot) -> str:
+def dashboard(data: Snapshot, glossary: dict, plain: PlainText) -> str:
     generated = html(data.generated_at.replace("T", " ", 1))
     return f'''
 <div class="chapter-title dashboard-title">
-<h2>实验数据</h2><p class="goal">{html(data.goal or EMPTY)}</p>
+<h2>实验数据</h2><p class="goal">{html(plain(data.goal) or EMPTY)}</p>
 <span class="generated">生成于 <time datetime="{html(data.generated_at)}">{generated}</time></span>
 </div>
-{hero(data.ratios)}
+{hero(data.ratios, glossary)}
 {kpis(data)}
-{section("成功率", success_charts(data))}
-{section("配对差（森林图）", forest(data.ratios))}
-{section("按题型", type_charts(data.ratios))}
-{section("每题费用", cost_charts(data.ratios))}
-{section("窗口合规", window_charts(data.ratios))}
+{section("成功率", success_charts(data, glossary))}
+{section("同题比较", forest(data.ratios, glossary))}
+{section("按题型", type_charts(data.ratios, glossary))}
+{section("每题费用", cost_charts(data.ratios, glossary))}
+{section("每次调用是否都在窗口内", window_charts(data.ratios, glossary))}
 {section("实验状态", experiments(data))}
-{section("路线图", roadmap(data))}
+{section("路线图", roadmap(data, plain))}
 {section("规模", scale(data))}
 {footer(data.reports)}
 '''
 
 
-def snapshot_json(data: Snapshot, content: dict) -> str:
+def snapshot_json(data: Snapshot, content: dict, displayed: dict, glossary: dict, plain: PlainText) -> str:
     # Do not copy the raw comparison models through asdict before choosing an export density.
     payload = {field.name: getattr(data, field.name) for field in fields(data)
                if field.name not in {"task_comparisons", "launched_jobs"}}
     payload["content"] = content
+    payload["glossary"] = glossary
+    payload["display_content"] = {key: displayed[key] for key in ("layers", "modules", "techniques", "flows")}
 
     def pack(limits: task_compare.ExportLimits, task_limit: int | None = None, job_limit: int | None = None) -> str:
-        payload["task_comparisons"] = task_compare.export_views(data.task_comparisons, limits, task_limit)
-        payload["launched_jobs"] = portal_jobs.export_jobs(data.launched_jobs, limits, job_limit)
+        payload["task_comparisons"] = task_compare.export_views(data.task_comparisons, limits, glossary, task_limit)
+        payload["launched_jobs"] = portal_jobs.export_jobs(data.launched_jobs, limits, glossary, job_limit)
         payload["comparison_export"] = limits != task_compare.EXPORT_LIMITS[0] or task_limit is not None or job_limit is not None
         raw = json.dumps(payload, default=asdict, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":"), allow_nan=False)
-        return raw.replace("<", r"\u003c")
+        return plain.encode_source(raw).replace("<", r"\u003c")
 
     for limits in task_compare.EXPORT_LIMITS:
         packed = pack(limits)
@@ -1111,16 +1137,18 @@ def snapshot_json(data: Snapshot, content: dict) -> str:
     raise ValueError("The base portal snapshot exceeds the 1.5 MB limit")
 
 
-def render(data: Snapshot, content: dict) -> str:
-    payload = snapshot_json(data, content)
+def render(data: Snapshot, content: dict, glossary: dict) -> str:
+    plain = PlainText(glossary)
+    displayed = display_content(content, plain)
+    payload = snapshot_json(data, content, displayed, glossary, plain)
     chapters = (
-        views.architecture(content), views.techniques(content), views.COMPARISON,
-        views.design_html(content["design"]), dashboard(data), views.LAUNCH,
+        views.architecture(displayed, glossary), views.techniques(displayed), views.COMPARISON,
+        views.design_html(displayed["design"], glossary), dashboard(data, glossary, plain), views.launch(glossary),
     )
     panels = "\n".join(views.panel(key, chapter) for (key, _), chapter in zip(views.TABS, chapters, strict=True))
     style = (ASSETS / "portal.css").read_text(encoding="utf-8")
     script = "\n".join((ASSETS / name).read_text(encoding="utf-8")
-                       for name in ("portal.js", "architecture.js", "comparison.js", "launch.js"))
+                       for name in ("portal.js", "architecture.js", "overview.js", "replay.js", "comparison.js", "launch.js"))
     return f'''<!doctype html>
 <html lang="zh-CN" data-theme="auto" data-portal-mode="static">
 <head>
@@ -1132,6 +1160,7 @@ def render(data: Snapshot, content: dict) -> str:
 <body>
 <div class="site-head"><div class="site-inner">
   <header class="masthead"><div><span class="brand-mark">{views.icon("brand")}</span><h1>ASES 技术门户</h1></div>
+  <button type="button" id="glossary-open" aria-controls="glossary-section">术语</button>
   <button type="button" id="theme-toggle">切换主题</button></header>
   {views.navigation()}
 </div></div>
@@ -1140,7 +1169,7 @@ def render(data: Snapshot, content: dict) -> str:
 {panels}
 </main>
 </div>
-<div class="tooltip" id="tooltip" aria-hidden="true" hidden><strong></strong><span></span></div>
+<div class="tooltip" id="tooltip" role="tooltip" hidden><strong></strong><span></span></div>
 {views.DIALOG}
 <script type="application/json" id="data">{payload}</script>
 <script>{SCRIPT}</script>
@@ -1167,7 +1196,8 @@ def write_text(out: Path, document: str) -> None:
 
 def build_portal(root: Path, out: Path, now: datetime, design_out: Path | None = None) -> Path:
     content = read_json(SOURCE_ROOT / PORTAL / "content.json")
-    document = render(collect(root.resolve(), now), content)
+    glossary = read_json(SOURCE_ROOT / PORTAL / "glossary.json")
+    document = render(collect(root.resolve(), now, glossary), content, glossary)
     write_text(out, document)
     if design_out is not None:
         write_text(design_out, views.design_markdown(content["design"]))

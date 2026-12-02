@@ -20,7 +20,7 @@ function mountArchitecture(content) {
   const wide = matchMedia('(min-width: 760px)');
   let frame, timer, active, playing = false;
 
-  function stop(message = '路径播放展示 C 组的示例步骤。') {
+  function stop(message = '播放 ' + groupName('C') + ' 解题的示例步骤。') {
     window.cancelAnimationFrame(frame);
     window.clearTimeout(timer);
     active?.classList.remove('flow-active');
@@ -79,7 +79,6 @@ function mountArchitecture(content) {
 
   function setMode() {
     const qa = mode.value === 'qa';
-    byId('b0-flow').hidden = !qa;
     byId('b0-unavailable').hidden = qa;
     captions.replaceChildren(...content.flows[mode.value].map(step => element('li', step.caption)));
   }
@@ -145,6 +144,7 @@ function mountArchitecture(content) {
       active.classList.add('flow-active');
       captions.children[index].setAttribute('aria-current', 'step');
       caption.textContent = `${index + 1} / ${route.length} · ${route[index].caption}`;
+      refreshTerms();
       const bounds = active.getBoundingClientRect();
       if (bounds.top < 8 || bounds.bottom > window.innerHeight - 8) {
         active.scrollIntoView({block: 'nearest', behavior: reduced.matches ? 'instant' : 'smooth'});
@@ -164,6 +164,7 @@ function mountArchitecture(content) {
     stop();
     byId('baseline-lane').hidden = !event.target.checked;
     byId('map-layout').classList.toggle('with-baseline', event.target.checked);
+    refreshTerms();
   });
   mode.addEventListener('change', () => { stop(); setMode(); });
   play.addEventListener('click', playPath);

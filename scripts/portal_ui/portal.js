@@ -1,6 +1,7 @@
 const byId = id => document.getElementById(id);
 const snapshot = JSON.parse(byId('data').textContent);
-const content = snapshot.content;
+const content = snapshot.display_content;
+const glossary = snapshot.glossary;
 const number = new Intl.NumberFormat('zh-CN');
 const emptyText = '数据未在本机生成';
 const statusNames = { done: '已实现', partial: '部分实现', todo: '尚未实现' };
@@ -22,6 +23,161 @@ function button(text, onClick, className) {
 
 function quiet(text = emptyText) {
   return element('p', text, 'empty');
+}
+
+const groupName = code => glossary.groups[code].name;
+const capacity = (code, round) => round[glossary.groups[code].window];
+const taskType = mode => mode === 'qa' ? 'U2' : 'U1';
+const decimals = (value, digits = 1) => number.format(Number(value.toFixed(digits)));
+const tokenSize = value => {
+  if (value >= 1000000) return decimals(value / 1000000, 3) + 'M';
+  if (value >= 1000) return decimals(value / 1000, 3) + 'K';
+  return number.format(value);
+};
+const windowPhrase = value => `每次最多 ${tokenSize(value)} token`;
+const money = value => value == null ? '—' : '$' + value.toFixed(
+  value > 0 && value < 0.001 ? Math.min(10, Math.ceil(-Math.log10(value)) + 2) : 4
+);
+
+function namedLabel(section, code) {
+  const {name, one_line: summary, explain} = glossary[section][code];
+  const label = element('span', undefined, 'named-label');
+  label.append(element('span', name), document.createTextNode(' '), element('small', code, 'code-tag'));
+  if (section === 'groups') {
+    const info = element('button', 'ⓘ', 'name-info');
+    info.type = 'button';
+    info.setAttribute('aria-label', '了解' + name);
+    info.dataset.value = summary;
+    info.dataset.label = explain;
+    label.append(info);
+  }
+  return label;
+}
+
+function mountTooltips() {
+  const tip = byId('tooltip');
+  const title = tip.querySelector('strong');
+  const body = tip.querySelector('span');
+  let active, pinned;
+  const markFor = node => node instanceof Element ? node.closest('[data-value]') : null;
+  const focusMark = node => markFor(node) || (node.matches('a, button') ? node.querySelector('.term-tip') : null);
+
+  function hide() {
+    active?.removeAttribute('aria-describedby');
+    active = pinned = null;
+    tip.hidden = true;
+  }
+
+  function position(x, y) {
+    const left = Math.max(8, Math.min(x + 12, innerWidth - tip.offsetWidth - 8));
+    const below = y + 12 + tip.offsetHeight <= innerHeight - 8;
+    tip.style.left = `${left}px`;
+    tip.style.top = `${Math.max(8, below ? y + 12 : y - tip.offsetHeight - 12)}px`;
+  }
+
+  function show(mark, x, y) {
+    if (active !== mark) hide();
+    (mark.closest('dialog') || document.body).append(tip);
+    active = mark;
+    title.textContent = mark.dataset.value;
+    body.textContent = mark.dataset.label;
+    tip.hidden = false;
+    mark.setAttribute('aria-describedby', 'tooltip');
+    if (x === undefined) {
+      const bounds = mark.getBoundingClientRect();
+      x = bounds.left + bounds.width / 2;
+      y = bounds.bottom;
+    }
+    position(x, y);
+  }
+
+  document.addEventListener('pointerover', event => {
+    const mark = markFor(event.target);
+    if (mark && !pinned && mark !== active) show(mark, event.clientX, event.clientY);
+  });
+  document.addEventListener('pointermove', event => {
+    if (active && !pinned && markFor(event.target) === active) position(event.clientX, event.clientY);
+  });
+  document.addEventListener('pointerout', event => {
+    if (!active || pinned || markFor(event.relatedTarget) === active || markFor(event.target) !== active) return;
+    if (document.activeElement === active) show(active);
+    else hide();
+  });
+  document.addEventListener('focusin', event => {
+    const mark = focusMark(event.target);
+    if (mark) show(mark);
+  });
+  document.addEventListener('focusout', event => { if (active && focusMark(event.target) === active) hide(); });
+  document.addEventListener('click', event => {
+    const mark = markFor(event.target);
+    if (!mark || pinned === mark) {
+      hide();
+    } else if (mark.matches('.name-info, .term-tip, .call-key-term')) {
+      if (mark.closest('label, summary')) event.preventDefault();
+      show(mark);
+      pinned = mark;
+    }
+  });
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
+  document.addEventListener('portal:tab', hide);
+  document.addEventListener('portal:terms', hide);
+  window.addEventListener('scroll', hide, true);
+  window.addEventListener('resize', hide);
+}
+
+const termKeys = Object.fromEntries(Object.keys(glossary.terms).map(term => [term, term]));
+for (const term of Object.keys(glossary.terms)) {
+  for (const alias of term.split(/ \/ |[（）]/).filter(Boolean)) termKeys[alias] ??= term;
+}
+const termPattern = new RegExp(Object.keys(termKeys).sort((a, b) => b.length - a.length)
+  .map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
+
+function markFirstTerms(root) {
+  const seen = new Set();
+  for (const mark of root.querySelectorAll('.term-tip')) mark.replaceWith(document.createTextNode(mark.textContent));
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      const detail = parent.closest('details:not([open])');
+      return !node.textContent.trim() || parent.closest('svg, pre, code, select, [hidden], [data-value], #glossary-section, .call-table')
+        || (detail && parent.closest('summary')?.parentElement !== detail)
+        ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const text = node.textContent;
+    const fragment = document.createDocumentFragment();
+    let offset = 0;
+    for (const match of text.matchAll(termPattern)) {
+      const [term] = match;
+      const key = termKeys[term];
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const mark = element('span', term, 'term-tip');
+      if (!node.parentElement.closest('button, a')) mark.tabIndex = 0;
+      mark.dataset.value = key;
+      mark.dataset.label = glossary.terms[key];
+      fragment.append(text.slice(offset, match.index), mark);
+      offset = match.index + term.length;
+    }
+    if (offset) {
+      fragment.append(text.slice(offset));
+      node.replaceWith(fragment);
+    }
+  }
+}
+
+let termFrame;
+function refreshTerms() {
+  cancelAnimationFrame(termFrame);
+  termFrame = requestAnimationFrame(() => {
+    document.dispatchEvent(new Event('portal:terms'));
+    const panel = document.querySelector('[role="tabpanel"]:not([hidden])');
+    if (panel) markFirstTerms(panel);
+    if (byId('detail-panel').open) markFirstTerms(byId('detail-body'));
+  });
 }
 
 function repoURL(path) {
@@ -151,7 +307,7 @@ function mountDetails(activate) {
     body.append(diagram, element('p', item.diagram.caption, 'note'));
     block('问题', element('p', item.problem));
     block('做法', list(item.algorithm, true));
-    block('为什么有效', element('p', item.why));
+    block('为什么这么做', element('p', item.why));
     evidence(item);
     code(item);
     block('局限', element('p', item.limitation));
@@ -163,6 +319,7 @@ function mountDetails(activate) {
     if (!card) return;
     if (card.dataset.module) moduleDetail(modules.get(card.dataset.module));
     else techniqueDetail(techniques.get(card.dataset.technique));
+    refreshTerms();
   });
   dialog.addEventListener('close', () => {
     if (opener?.getClientRects().length) opener.focus();
@@ -174,9 +331,19 @@ function mountPortal() {
   for (const link of document.querySelectorAll('[data-repo-file]')) {
     link.href = repoURL(link.dataset.repoFile);
   }
+  mountTooltips();
+  document.addEventListener('portal:tab', refreshTerms);
+  document.addEventListener('toggle', event => { if (event.target.matches('details')) refreshTerms(); }, true);
   const activate = mountTabs();
+  byId('glossary-open').addEventListener('click', () => {
+    activate('design');
+    const section = byId('glossary-section');
+    section.focus({preventScroll: true});
+    section.scrollIntoView({block: 'start'});
+  });
   mountDetails(activate);
   mountArchitecture(content);
+  mountCallLegends();
   mountComparison(snapshot.task_comparisons, snapshot.launched_jobs, snapshot.comparison_export);
   if (document.documentElement.dataset.portalMode === 'live') mountLaunch();
 }

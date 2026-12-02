@@ -123,7 +123,7 @@ def test_builds_without_runs(portal_status):
     document = path.read_text(encoding="utf-8")
     data = json.loads(payload(document))
     assert "ASES 技术门户" in document and "2026-12-02 12:30:45+08:00" in document
-    assert EMPTY in document and "续跑监控" in document and "规模冒烟测试" in document
+    assert EMPTY in document and "续跑监控" in document and "不同大小的仓库试跑" in document
     assert data["spend_usd"] is data["watcher"] is None
     assert all(not ratio["groups"] for ratio in data["ratios"])
     assert all(exp["rows"] is None and exp["ledger_usd"] is None for exp in data["experiments"])
@@ -132,7 +132,7 @@ def test_builds_without_runs(portal_status):
     assert {item["id"] for item in data["task_comparisons"]} >= {"R1", "R2", "S1"}
     for name in ("架构图", "关键技术", "任务对比", "设计与进展", "实验数据", "发起对比任务"):
         assert name in document
-    assert "ases portal serve" in document and "分层 sweep" in document
+    assert "ases portal serve" in document and "分层筛选全仓检查结果" in document
     assert "发起的任务" in document and "暂无已完成的发起任务" in document
 
 
@@ -163,8 +163,8 @@ def test_portal_metrics_match_report(synthetic):
                     f'{comp["sign_p"]:.2f}', verdict]
         assert report_row(second) == expected
     assert pairs["B0"]["pairs"] == 11 and pairs["A"]["pairs"] == 1
-    assert f'{pairs["B"]["delta"] * 100:+.1f}pp</strong>' in document
-    assert "ASES 相对 Pi@1M 的成功率差" in document
+    assert f'{pairs["B"]["delta"] * 100:+.1f} 个百分点</strong>' in document
+    assert "ASES 与 单 Agent · 大窗口 的成功率之差" in document
 
     groups = {group["group"]: group for group in r2["groups"]}
     assert list(groups)[0] == "C"
@@ -222,7 +222,7 @@ def test_figures_have_tables_and_bounded_svg_labels(synthetic):
 
     charts = re.findall(r"<svg\b.*?</svg>", document, re.S)
     assert charts and any("bar-label" in svg for svg in charts)
-    assert any("非劣界 −3pp" in svg for svg in charts)
+    assert any("判定线 −3 个百分点" in svg for svg in charts)
     for markup in charts:
         svg = ET.fromstring(markup)
         _, _, width, height = map(float, svg.attrib["viewBox"].split())
@@ -420,7 +420,7 @@ def test_same_task_comparison_is_attempt_scoped_bounded_and_public(comparisons):
     assert b["call_count"] == 451 and len(b["series"]) == 400 and b["max_delivered"] == 740_125
     assert {1, 301, 451} <= {call[0] for call in b["series"]}
     assert '<section id="comparison" role="tabpanel"' in document
-    assert "账本调用明细" in document and "C 的步骤轨迹" in document
+    assert "逐次调用记录" in document and "编排器的操作记录" in document
 
     chart_guides = []
     for run in (c, b):
@@ -534,6 +534,125 @@ def test_comparison_export_reduces_large_snapshot(portal_status):
     assert all(0 < len(case["prompt"]) < 4500 and case["truth"] == 34 for case in exported["tasks"])
     run = data["launched_jobs"][0]["groups"][0]
     assert run["diff_truncated"] and 0 < len(run["diff"].encode("utf-8")) <= 8000
+
+
+def test_snapshot_uses_glossary_and_omits_old_labels(synthetic):
+    document = run_portal(synthetic[0]).read_text(encoding="utf-8")
+    data = json.loads(payload(document))
+    glossary = json.loads((REPO / "docs/portal/glossary.json").read_text(encoding="utf-8"))
+    assert data["glossary"] == glossary
+    for round in data["ratios"]:
+        assert round["label"] == glossary["rounds"][round["id"]]["name"]
+        assert set(round["task_types"]) <= glossary["task_types"].keys()
+        assert {group["group"] for group in round["groups"]} <= glossary["groups"].keys()
+        assert {pair["second"] for pair in round["comparisons"]} <= glossary["groups"].keys()
+    for round in data["task_comparisons"]:
+        assert round["label"] == glossary["rounds"][round["id"]]["name"]
+        for task in round["tasks"]:
+            assert task["type"] in glossary["task_types"]
+            assert {attempt["group"] for attempt in task["attempts"]} <= glossary["groups"].keys()
+    assert "launched" in glossary["rounds"]
+    for label in ("实验组 C", "对照组 B", "参照组 A", "消融组 C1", "同窗参照 A / 消融 C1",
+                  "R1 · 100K → 200K", "R1 · 100K→200K", "T6 全仓审计", "最大已计量交付",
+                  "账本调用明细", "地图估算", "对照组路径"):
+        assert label not in document
+    assert 'id="glossary-section"' in document and 'id="glossary-open"' in document
+    assert 'class="code-tag">B</small>' in document
+
+
+def test_round_overview_uses_latest_scored_rows_and_all_attempt_tokens(portal_status):
+    root = portal_status
+    exp = root / "runs/r1"
+    tasks = [Task("question", "T2", 101, 150_000, "问题", answer=1),
+             Task("change", "T1", 101, 150_000, "修复")]
+    write_jsonl(root / "bench/tasks.jsonl", tasks)
+    write_json(exp / "exp.json", {"tasks": "bench/tasks.jsonl"})
+    ledger = Ledger(exp / "ledger.jsonl")
+
+    def row(group, task, success, calls, spend, seconds, repeat=0):
+        run = f"{group}-{task}-r{repeat}"
+        ledger.set_attempt_start(run, 10)
+        ledger.record({"run_id": run, "ts": 1, "prompt_tokens": 501_001, "completion_tokens": 1})
+        delivered = []
+        for index, (prompt, completion, rejected) in enumerate(calls):
+            ledger.record({"run_id": run + (".expert" if index and group == "C" else ""),
+                           "ts": 10 + index, "prompt_tokens": prompt,
+                           "completion_tokens": completion, "rejected": rejected})
+            if not rejected:
+                delivered.append(prompt + completion)
+        return RunResult(task, group, run, success, cost_usd=spend, secs=seconds, n_calls=len(calls),
+                         meta={"max_delivered_tokens": max(delivered)})
+
+    write_jsonl(exp / "results.jsonl", [
+        RunResult("question", "C", "C-question-r0", False, cost_usd=100),
+        row("C", "question", True, [(11, 3, False), (101_000, 6, True)], .02, 5),
+        row("C", "question", False, [(18, 2, False)], .04, 7, repeat=1),
+        row("C", "change", True, [(22, 8, False), (4, 1, False)], .05, 10),
+        RunResult("question", "C", "C-question-r2", False, error="infra: no provider", cost_usd=100),
+        row("B", "question", False, [(39, 1, False)], .10, 21),
+        row("B", "change", True, [(80, 20, False), (5, 2, False)], .12, 13),
+    ])
+    data = json.loads(payload(run_portal(root).read_text(encoding="utf-8")))
+    c, b = data["ratios"][0]["groups"]
+    assert [c["group"], b["group"]] == ["C", "B"]
+    assert c["outcome"] == {"runs": 3, "successes": 2, "rate": 2 / 3}
+    assert b["outcome"] == {"runs": 2, "successes": 1, "rate": .5}
+    assert {key: (score["successes"], score["runs"]) for key, score in c["per_type"].items()} == {
+        "T1": (1, 1), "T2": (1, 2),
+    }
+    assert c["infra"] == 1 and c["token_runs"] == c["valid_runs"] == 3
+    assert c["mean_tokens"] == ((101_020 + 20) / 2 + 35) / 2
+    assert (c["mean_calls"], c["mean_seconds"], c["usage"]["maximum"]) == (1.75, 8, 30)
+    assert c["mean_usd"] == pytest.approx(.04)
+    assert (b["mean_tokens"], b["mean_calls"], b["mean_seconds"], b["usage"]["maximum"]) == (73.5, 1.5, 17, 100)
+    assert b["mean_usd"] == pytest.approx(.11)
+
+
+def test_replay_classifies_calls_and_uses_original_attempt_for_old_version(portal_status):
+    root = portal_status
+    exp, original = root / "runs/r2-final", root / "runs/r2-v1"
+    parent = "C-task.with-dot-r0"
+    ledger = Ledger(original / "ledger.jsonl")
+    ledger.set_attempt_start(parent, 10)
+    for suffix, ts, prompt, reply, hit, cost in [
+        (".expert", 11.5, 120, 15, 25, .002),
+        (".lead", 15, 29, 10, 1, .001),
+        (".index", 10, 9, 2, 0, .001),
+        (".expert", 2, 100_000, 1, 0, 1),
+        (".w2", 14, 99, 1, 0, .003),
+        ("", 11, 31, 2, 0, .001),
+        (".future", 16, 2, 1, 0, .001),
+        ("1.expert", 17, 111_000, 1, 0, 1),
+    ]:
+        ledger.record({"ts": ts, "run_id": parent + suffix, "prompt_tokens": prompt, "completion_tokens": reply,
+                       "cache_hit": hit, "cost_usd": cost, "provider_message": "RAW_REPLAY_MARKER"})
+    for group, cost in (("B", .008), ("B0", .013)):
+        Ledger(exp / "ledger.jsonl").record({"ts": 7, "run_id": group + "-task.with-dot-r0",
+                                             "prompt_tokens": 200, "completion_tokens": 50, "cost_usd": cost})
+    write_jsonl(root / "bench/tasks.jsonl", [Task("task.with-dot", "T2", 101, 900_000, "题目", answer=2)])
+    write_json(exp / "exp.json", {"tasks": "bench/tasks.jsonl"})
+    write_jsonl(exp / "results.jsonl", [
+        RunResult("task.with-dot", "Cv1", "Cv1-task.with-dot-r0", True, n_calls=6,
+                  meta={"source_exp": str(original), "trace": [{"step": 0, "action": "answer", "value": 2}]}),
+        RunResult("task.with-dot", "B", "B-task.with-dot-r0", True, n_calls=1),
+        RunResult("task.with-dot", "B0", "B0-task.with-dot-r0", True, n_calls=1),
+    ])
+    document = run_portal(root).read_text(encoding="utf-8")
+    assert "RAW_REPLAY_MARKER" not in document
+    data = json.loads(payload(document))
+    case = next(item for item in data["task_comparisons"] if item["id"] == "R2")["tasks"][0]
+    runs = {run["group"]: run for run in case["attempts"]}
+    assert runs["Cv1"]["replay"] == [
+        [0, "i", 9, 0, 11, 1_000_000],
+        [1000, "o", 31, 0, 44, 2_000_000],
+        [1500, "e", 120, 1, 179, 4_000_000],
+        [4000, "w2", 99, 0, 279, 7_000_000],
+        [5000, "l", 29, 1, 318, 8_000_000],
+        [6000, "?", 2, 0, 321, 9_000_000],
+    ]
+    assert runs["Cv1"]["trace"][0]["action"] == "answer"
+    assert runs["B"]["replay"] == [[0, "a", 200, None, 250, 8_000_000]]
+    assert runs["B0"]["replay"] == [[0, "b", 200, None, 250, 13_000_000]]
 
 
 def test_rebuild_reports_bash_syntax():

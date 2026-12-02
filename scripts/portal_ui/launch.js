@@ -15,8 +15,6 @@ function mountLaunch() {
   let historyKey;
   let maxBudget;
 
-  const usdLabel = value => '$' + value.toFixed(4);
-
   async function request(path, data) {
     const init = data === undefined ? {} : {
       method: 'POST', headers: {'Content-Type': 'application/json', 'X-ASES-Portal': '1'},
@@ -24,7 +22,7 @@ function mountLaunch() {
     };
     const response = await fetch(path, init);
     const body = await response.json();
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (!response.ok) throw new Error(body.error || `请求失败（状态码 ${response.status}）`);
     return body;
   }
 
@@ -48,7 +46,17 @@ function mountLaunch() {
     const b0 = [...fields.groups].find(input => input.value === 'B0');
     b0.disabled = !qa;
     if (!qa) b0.checked = false;
+    byId('launch-b0-hint').hidden = qa;
     byId('launch-answer-format').hidden = !qa;
+    refreshTerms();
+  }
+
+  function updateWindows() {
+    for (const label of form.querySelectorAll('[data-launch-window]')) {
+      const value = fields[label.dataset.launchWindow + '_window'].valueAsNumber;
+      label.textContent = Number.isFinite(value) && value > 0 ? windowPhrase(value) : '请填写窗口上限';
+    }
+    refreshTerms();
   }
 
   function updateConfirm() {
@@ -70,10 +78,13 @@ function mountLaunch() {
       const report = await request('/api/estimate?' + new URLSearchParams(data));
       const list = element('ul', undefined, 'launch-estimate-groups');
       for (const group of report.groups) {
-        const fit = group.fits === false ? ' · 整仓输入超过大窗' : '';
-        list.append(element('li', `${group.group} ${usdLabel(group.estimated_usd)}${fit}`));
+        const fit = group.fits === false ? ' · 大窗口装不下整个仓库' : '';
+        const item = element('li');
+        item.append(namedLabel('groups', group.group), ` ${money(group.estimated_usd)}${fit}`);
+        list.append(item);
       }
-      output.replaceChildren(element('p', `仓库约 ${number.format(report.repo_tokens)} token · 费用粗估 ${usdLabel(report.estimated_usd)}`), list);
+      output.replaceChildren(element('p', `仓库约 ${number.format(report.repo_tokens)} token，预计花费 ${money(report.estimated_usd)}`), list);
+      refreshTerms();
     } catch (exc) {
       output.replaceChildren();
       error(exc.message);
@@ -125,14 +136,14 @@ function mountLaunch() {
     const meter = byId('launch-cost-meter');
     byId('launch-job-title').textContent = job.spec.source || '对比任务';
     byId('launch-job-status').textContent = runStatus[job.status][1];
-    byId('launch-cost').textContent = `${usdLabel(cost)} / $${cap} · ${number.format(job.ledger.calls)} 次调用`;
+    byId('launch-cost').textContent = `已花费 ${money(cost)} / $${cap} · ${number.format(job.ledger.calls)} 次调用`;
     meter.max = cap || 1;
     meter.value = Math.min(cost, cap);
     cancel.hidden = done.has(job.status) || job.status === 'cancelling';
 
     const meta = {small: job.spec.small_window, big: job.spec.big_window};
     const runs = report?.groups || job.lanes;
-    byId('launch-lanes').replaceChildren(...runs.map(run => runCard(run.group, run, meta, Boolean(report))));
+    byId('launch-lanes').replaceChildren(...runs.map(run => runCard(run, meta, {collapseAnswer: Boolean(report), liveChart: true})));
     byId('launch-trace').replaceChildren(traceView(runs.find(run => run.group === 'C')));
     const outcome = byId('launch-outcome');
     outcome.hidden = !report;
@@ -140,8 +151,10 @@ function mountLaunch() {
       const link = byId('launch-report-link');
       link.href = job.report_md;
       link.hidden = false;
-      outcome.replaceChildren(element('p', report.takeaway, 'case-takeaway'), reportDetails(report));
+      outcome.replaceChildren(element('p', taskTakeaway({type: taskType(job.spec.mode)}, runs), 'case-takeaway'),
+                              reportDetails(report));
     }
+    refreshTerms();
   }
 
   async function refresh(id) {
@@ -164,6 +177,7 @@ function mountLaunch() {
   }
 
   fields.mode.addEventListener('change', updateMode);
+  for (const size of ['small_window', 'big_window']) fields[size].addEventListener('input', updateWindows);
   fields.budget_usd.addEventListener('input', () => { confirm.checked = false; updateConfirm(); });
   confirm.addEventListener('change', updateConfirm);
   estimateButton.addEventListener('click', showEstimate);
@@ -200,6 +214,7 @@ function mountLaunch() {
     }
   });
   updateMode();
+  updateWindows();
   updateConfirm();
   loadHistory().catch(exc => error(exc.message));
 }

@@ -6,6 +6,8 @@ from html import escape
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
+from portal_language import group_help, name_markup, window_phrase
+
 
 TABS = (
     ("architecture", "架构图"), ("techniques", "关键技术"), ("comparison", "任务对比"),
@@ -49,7 +51,7 @@ def panel(key: str, body: str) -> str:
     return f'<section id="{key}" role="tabpanel" aria-labelledby="tab-{key}"{hidden}>{body}</section>'
 
 
-def architecture(content: dict) -> str:
+def architecture(content: dict, glossary: dict) -> str:
     layers, modules = content["layers"], content["modules"]
     bands, directory = [], []
     for layer in layers:
@@ -82,6 +84,14 @@ def architecture(content: dict) -> str:
                     for source, target, *_ in content["edges"])
     connections = "。".join(f"{titles[source]}指向{titles[target]}" + (f"（{label[0]}）" if label else "")
                            for source, target, *label in content["edges"])
+    round_example = glossary["rounds"]["R2"]
+    controls = "".join(
+        f'<section><h4>{name_markup(glossary, "groups", code)}</h4>'
+        f'<p class="group-role">{window_phrase(round_example[group["window"]])}</p>'
+        f'<p>{escape(group["one_line"])}</p><p>{escape(group["explain"])}</p>'
+        f'{("<p id=b0-unavailable hidden>只能用于代码问答</p>" if code == "B0" else "")}</section>'
+        for code in ("B", "B0") for group in (glossary["groups"][code],)
+    )
     return f'''
 <div class="chapter-title">
   <h2>一个任务如何流经 ASES</h2>
@@ -96,17 +106,17 @@ def architecture(content: dict) -> str:
       <summary>模块目录</summary><div class="directory-list">{"".join(directory)}</div>
     </details>
     <label class="check-control"><input id="progress-toggle" type="checkbox" role="switch">显示实现进度</label>
-    <label class="check-control"><input id="baseline-toggle" type="checkbox" role="switch" aria-controls="baseline-lane">对照组路径</label>
+    <label class="check-control"><input id="baseline-toggle" type="checkbox" role="switch" aria-controls="baseline-lane">看看对手怎么做</label>
   </div>
   <div class="flow-toolbar">
     <div class="play-controls">
       <select id="flow-mode" aria-label="任务路径">
-        <option value="qa">问答 · 全仓审计</option>
-        <option value="edit">修改 · 跨模块变更</option>
+        <option value="qa">{escape(glossary["task_types"]["T6"]["name"])}</option>
+        <option value="edit">{escape(glossary["task_types"]["T3"]["name"])}</option>
       </select>
       <button type="button" class="primary" id="play-task">播放一个任务</button>
     </div>
-    <p id="flow-caption" role="status" aria-live="polite">路径播放展示 C 组的示例步骤。</p>
+    <p id="flow-caption" role="status" aria-live="polite">播放 {escape(glossary["groups"]["C"]["name"])} 解题的示例步骤。</p>
   </div>
   <div class="map-layout" id="map-layout">
     <div class="module-map" id="module-map">
@@ -126,14 +136,10 @@ def architecture(content: dict) -> str:
         <circle id="wire-dot" r="5"/>
       </svg>
     </div>
-    <aside class="baseline-lane" id="baseline-lane" aria-label="对照组路径" hidden>
-      <h3>对照组路径</h3>
-      <p>以 R2 的窗口为例</p>
-      <section><h4>B · Pi @ 1M</h4><ol><li>同题独立工作区</li><li>一个 Pi Agent 用工具探索</li>
-      <li>每次调用由网关计量</li><li>提交答案或修改并评分</li></ol></section>
-      <section id="b0-flow"><h4>B0 · 整仓单次 @ 1M</h4><ol><li>同一问答题</li><li>读取整仓源码</li>
-      <li>一次大窗模型请求，经同一网关</li><li>按同一真值评分</li></ol></section>
-      <p id="b0-unavailable" hidden>B0 仅用于问答。</p>
+    <aside class="baseline-lane" id="baseline-lane" aria-label="对手怎么做" hidden>
+      <h3>对手怎么做</h3>
+      <p>{name_markup(glossary, "rounds", "R2")}</p>
+      {controls}
     </aside>
   </div>
   <ol class="flow-steps" id="flow-steps" aria-label="示例任务步骤"></ol>
@@ -147,26 +153,30 @@ def technique_diagram(technique: dict) -> str:
     info = technique["diagram"]
     labels = info["labels"]
     if info["kind"] == "flow":
+        slot = max(114, 12 * max(map(len, labels)) + 30)
+        width = len(labels) * slot
         shapes = []
         for i, label in enumerate(labels):
-            x = 6 + 114 * i
-            shapes.append(f'<path class="tech-node" d="M{x} 15h96v36h-96z"/>'
-                          f'<text x="{x + 48}" y="33" font-size="12" text-anchor="middle">{escape(label)}</text>')
+            x, box = 6 + slot * i, slot - 18
+            shapes.append(f'<path class="tech-node" d="M{x} 15h{box}v36h-{box}z"/>'
+                          f'<text x="{x + box / 2}" y="33" font-size="12" text-anchor="middle">{escape(label)}</text>')
             if i < len(labels) - 1:
-                shapes.append(f'<path class="tech-arrow" d="M{x + 99} 33h12m-4-4 4 4-4 4"/>')
+                shapes.append(f'<path class="tech-arrow" d="M{x + box + 3} 33h12m-4-4 4 4-4 4"/>')
         visual = "".join(shapes)
     else:
+        start = max(64, 12 * max(map(len, labels)) + 18)
+        width = start + 272
         rows = []
         for index, (label, value, total) in enumerate(zip(labels, info["values"], info["totals"], strict=True)):
             y = 22 + index * 24
-            end = 64 + (value / total) * 211
-            rows.append(f'<text x="52" y="{y}" font-size="12" text-anchor="end">{escape(label)}</text>'
-                        f'<path class="tech-track" d="M64 {y}H275"/>'
-                        f'<path class="tech-bar" d="M64 {y}H{end:.2f}"/>'
-                        f'<text x="289" y="{y}" font-size="12" text-anchor="start">{value}/{total}</text>')
+            end = start + (value / total) * 211
+            rows.append(f'<text x="{start - 12}" y="{y}" font-size="12" text-anchor="end">{escape(label)}</text>'
+                        f'<path class="tech-track" d="M{start} {y}H{start + 211}"/>'
+                        f'<path class="tech-bar" d="M{start} {y}H{end:.2f}"/>'
+                        f'<text x="{start + 225}" y="{y}" font-size="12" text-anchor="start">{value}/{total}</text>')
         visual = "".join(rows)
     caption = escape(info["caption"])
-    return (f'<svg class="tech-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 336 67" '
+    return (f'<svg class="tech-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 67" '
             f'role="img" aria-label="{caption}">{visual}</svg>')
 
 
@@ -181,7 +191,7 @@ def techniques(content: dict) -> str:
             f'{technique_diagram(tech)}<small>{escape(tech["diagram"]["caption"])}</small></button>'
         )
     return ('<div class="chapter-title"><h2>关键技术</h2>'
-            '<p>查看每种技术承担的工作、实测证据和适用边界。</p></div>'
+            '<p>每种做法解决什么问题，实验中有什么效果？</p></div>'
             f'<div class="tech-grid">{"".join(cards)}</div>')
 
 
@@ -195,7 +205,7 @@ def evidence_links(item: dict) -> str:
                                                   for ref in item["evidence"]) + '</p>'
 
 
-def design_html(chapter: dict) -> str:
+def design_html(chapter: dict, glossary: dict) -> str:
     sections = []
     for key, title in DESIGN_SECTIONS:
         items = []
@@ -213,9 +223,17 @@ def design_html(chapter: dict) -> str:
                         f'{"".join(items)}</div></section>')
     notes = "".join(f"<li>{escape(note)}</li>" for note in chapter["snapshot"])
     return (f'<div class="chapter-title"><h2>{escape(chapter["title"])}</h2>'
-            f'<p>{repository_link("docs/08-ASES总体设计与路线.md", "阅读 Markdown 设计文档")}</p></div>'
+            f'<p>{repository_link("docs/08-ASES总体设计与路线.md", "阅读设计原文")}</p></div>'
             + "".join(sections)
-            + f'<section class="design-section"><h3>门户快照</h3><ul class="snapshot-notes">{notes}</ul></section>')
+            + f'<section class="design-section"><h3>页面收录的数据</h3><ul class="snapshot-notes">{notes}</ul></section>'
+            + glossary_html(glossary))
+
+
+def glossary_html(glossary: dict) -> str:
+    items = "".join(f'<div><dt>{escape(term)}</dt><dd>{escape(meaning)}</dd></div>'
+                    for term, meaning in glossary["terms"].items())
+    return ('<section class="design-section glossary-section" id="glossary-section" tabindex="-1" '
+            f'aria-labelledby="glossary-title"><h3 id="glossary-title">术语表</h3><dl>{items}</dl></section>')
 
 
 def design_markdown(chapter: dict) -> str:
@@ -241,44 +259,107 @@ def design_markdown(chapter: dict) -> str:
 
 
 CALL_KEY = """
-  <div class="call-key" aria-label="调用图图例">
-    <span><i class="key-delivered"></i>成功交付</span><span><i class="key-rejected"></i>超窗拒绝</span>
-    <span><i class="key-other"></i>错误 / 未计量</span><span><i class="key-window"></i>本组窗口</span>
-    <span><i class="key-small"></i>小窗基准</span><span>纵轴共享，横轴为本组调用顺序</span>
+  <div class="call-key" aria-label="调用用量图例">
+    <span><i class="key-window"></i>本组窗口上限</span>
+    <span><i class="key-small"></i>小窗口上限</span><span>各图用同一刻度，柱高表示这次调用的输入加输出。</span>
   </div>
 """.strip("\n")
 
 COMPARISON = f"""
 <div class="chapter-title">
-  <h2>同一道题，各组怎么做</h2>
-  <p>从实验或发起的任务中选择一题，比较各组的结果、逐调用用量和 C 的编排动作。</p>
+  <h2>任务对比</h2>
+  <p>先看两个窗口相差多少，再看各组的答题效果、用量和花费。</p>
 </div>
-<div class="compare-controls">
-  <label>对比来源<select id="ratio-picker"></select></label>
-  <label>任务<select id="case-picker"></select></label>
-  <label id="repeat-field" hidden>重复<select id="repeat-picker"></select></label>
-</div>
-<div id="case-browser" hidden>
-  <details id="case-prompt" class="card case-disclosure"><summary>题目</summary><pre></pre></details>
-  <div id="case-truth" class="card case-truth"></div>
-  <p id="case-takeaway" class="case-takeaway" aria-live="polite"></p>
-  <div id="case-report-details" hidden></div>
-  {CALL_KEY}
-  <div id="primary-groups" class="comparison-groups"></div>
-  <details id="extra-groups" class="case-disclosure"><summary>同窗参照 A / 消融 C1</summary><div></div></details>
-  <section class="trace-section" aria-labelledby="trace-title">
-    <h3 id="trace-title">C 的步骤轨迹</h3><div id="case-trace"></div>
-  </section>
-</div>
-<p class="empty" id="comparison-empty" role="status">数据未在本机生成</p>
-<p class="note" id="comparison-export" hidden>快照已缩减，部分调用、轨迹、文本、差异或任务已省略。</p>
+<fieldset id="round-picker" class="round-picker">
+  <legend>选择一轮</legend><div id="round-cards"></div>
+</fieldset>
+<label id="launched-picker-label" class="job-picker" hidden>选择你发起的任务<select id="launched-picker"></select></label>
+<section id="window-scale" class="card window-scale" aria-labelledby="window-scale-title" hidden>
+  <h3 id="window-scale-title">一次能读多少</h3>
+  <div id="scale-bars"></div><p id="scale-caption" class="note"></p>
+</section>
+<section id="round-overview" class="compare-section" aria-labelledby="overview-title" hidden>
+  <div class="overview-head"><h3 id="overview-title">本轮总览</h3>
+    <label class="check-control" id="legacy-field" hidden><input type="checkbox" id="legacy-toggle">显示旧版</label>
+  </div>
+  <p id="overview-summary" class="case-takeaway" hidden></p>
+  <div id="overview-verdicts" class="overview-verdicts" hidden></div>
+  <div id="overview-groups" class="comparison-groups"></div>
+  <details id="overview-extra" class="case-disclosure" hidden>
+    <summary>看看同样用小窗口的其他做法</summary><div class="comparison-groups"></div>
+  </details>
+  <div id="overview-legacy" class="comparison-groups" hidden></div>
+  <p id="overview-meter-note" class="note" hidden>用量条上的短线标出小窗口上限。</p>
+</section>
+<section class="compare-section" aria-labelledby="case-title">
+  <h3 id="case-title">逐题对比</h3>
+  <div class="compare-controls" id="case-controls">
+    <label>选择题目<select id="case-picker"></select></label>
+    <label id="repeat-field" hidden>第几次做这道题<select id="repeat-picker"></select></label>
+  </div>
+  <div id="case-browser" hidden>
+    <details id="case-prompt" class="card case-disclosure"><summary>题目</summary><pre></pre></details>
+    <div id="case-truth" class="card case-truth"></div>
+    <p id="case-takeaway" class="case-takeaway"></p>
+    <div id="case-report-details" hidden></div>
+    <div id="primary-groups" class="comparison-groups"></div>
+    <details id="extra-groups" class="case-disclosure"><summary>看看同样用小窗口的其他做法</summary>
+      <div class="comparison-groups"></div></details>
+    <div id="legacy-groups" class="comparison-groups" hidden></div>
+    <section class="compare-section" id="call-replay" aria-labelledby="replay-title">
+      <h3 id="replay-title">调用回放</h3>
+      <div id="replay-player" class="card replay-player" hidden>
+        <div class="replay-toolbar">
+          <div class="replay-buttons">
+            <button type="button" id="replay-previous" aria-label="上一步">◀</button>
+            <button type="button" id="replay-next" aria-label="下一步">▶</button>
+            <button type="button" id="replay-play">自动播放</button>
+          </div>
+          <label>各组同步方式<select id="replay-mode">
+            <option value="index">按调用次数</option><option value="time">按经过的时间</option>
+          </select></label>
+        </div>
+        <label class="replay-range"><span id="replay-position"></span><input type="range" id="replay-slider" aria-label="回放位置"></label>
+        <p class="note" id="replay-time-note" hidden>从各组开始运行时计时。没有开始时间的组从第一次调用计时。</p>
+      </div>
+      {CALL_KEY}
+      <div id="replay-groups" class="comparison-groups"></div>
+      <details id="replay-extra" class="case-disclosure" hidden><summary>回放其他小窗口做法</summary>
+        <div class="comparison-groups"></div></details>
+      <div id="replay-legacy" class="comparison-groups" hidden></div>
+    </section>
+    <section class="trace-section" aria-labelledby="trace-title">
+      <h3 id="trace-title">编排器的操作记录</h3>
+      <p class="note">成功结束的修改有时不会记录最后一步。操作记录和模型调用无法逐条对齐。</p>
+      <div id="case-trace" class="comparison-groups"></div>
+    </section>
+  </div>
+  <p class="empty" id="comparison-empty" role="status">数据未在本机生成</p>
+  <p class="note" id="comparison-export" hidden>为控制文件大小，页面省略了部分调用、操作记录、文字或题目。</p>
+</section>
 """
 
-LAUNCH = f"""
+
+def launch(glossary: dict) -> str:
+    round_example = glossary["rounds"]["R2"]
+    groups = []
+    for code in ("C", "B", "B0", "A", "C1"):
+        item = glossary["groups"][code]
+        window = item["window"]
+        attrs = {"C": "checked disabled", "B": "checked", "B0": 'disabled aria-describedby="launch-b0-hint"'}
+        hint = '<small id="launch-b0-hint">只能用于代码问答</small>' if code == "B0" else ""
+        groups.append(
+            f'<div class="launch-group"><div><label><input type="checkbox" name="groups" value="{code}" '
+            f'{attrs.get(code, "")}>{name_markup(glossary, "groups", code, help_button=False)}</label>'
+            f'{group_help(glossary, code)}</div>'
+            f'<span data-launch-window="{window}">{window_phrase(round_example[window])}</span>'
+            f'<p>{escape(item["one_line"])}</p>{hint}</div>'
+        )
+    return f"""
 <div class="chapter-title"><h2>发起对比任务</h2></div>
 <div class="card launch-placeholder" id="launch-placeholder">
   <h3>需要本地运行服务</h3>
-  <p>运行 <code>.venv/bin/python -m ases portal serve</code>，然后在本地门户配置仓库、运行对照组并查看实时事件。</p>
+  <p>运行 <code>.venv/bin/python -m ases portal serve</code>，然后打开本地门户选仓库，比较不同做法。</p>
   <p><a href="http://127.0.0.1:8765/#launch">打开本地门户</a></p>
   <button type="button" data-open-tab="comparison">查看已完成的任务对比</button>
 </div>
@@ -286,29 +367,28 @@ LAUNCH = f"""
   <div class="launch-main">
     <form id="launch-form" class="card launch-form">
       <div class="launch-fields">
-        <label>代码仓<input name="repo" required placeholder="本地路径或 Git URL" autocomplete="off"></label>
-        <label>Git ref（可选）<input name="ref" placeholder="分支、标签或提交" autocomplete="off"></label>
-        <label>任务类型<select name="mode"><option value="edit">需求开发</option><option value="qa">代码问答</option></select></label>
+        <label>代码仓库<input name="repo" required placeholder="本地路径或 Git 仓库地址" autocomplete="off"></label>
+        <label>代码版本（可选）<input name="ref" placeholder="分支、标签或提交" autocomplete="off"></label>
+        <label>任务类型<select name="mode">
+          <option value="edit">{escape(glossary["task_types"]["U1"]["name"])}</option>
+          <option value="qa">{escape(glossary["task_types"]["U2"]["name"])}</option>
+        </select></label>
         <label id="launch-answer-format" hidden>答复格式（可选）<input name="answer_format"></label>
         <label class="launch-wide">需求或问题描述<textarea name="prompt" rows="5" required></textarea></label>
       </div>
-      <fieldset class="launch-groups"><legend>组别</legend>
-        <label><input type="checkbox" name="groups" value="C" checked disabled>实验组 C</label>
-        <label><input type="checkbox" name="groups" value="B" checked>对照组 B</label>
-        <label><input type="checkbox" name="groups" value="B0" disabled>B0（仅问答）</label>
-        <label><input type="checkbox" name="groups" value="A">A</label>
-        <label><input type="checkbox" name="groups" value="C1">C1</label>
+      <fieldset class="launch-groups"><legend>要比较的做法</legend>
+        <div class="launch-group-grid">{"".join(groups)}</div>
       </fieldset>
       <div class="launch-fields launch-numbers">
-        <label>小窗（token）<input name="small_window" required type="number" min="1" value="200000"></label>
-        <label>大窗（token）<input name="big_window" required type="number" min="1" value="1000000"></label>
-        <label>预算上限（USD）<input name="budget_usd" required type="number" min="0" step="any" value="1"></label>
+        <label>小窗口（token）<input name="small_window" required type="number" min="1" value="{round_example['small']}"></label>
+        <label>大窗口（token）<input name="big_window" required type="number" min="1" value="{round_example['big']}"></label>
+        <label>最多花多少（美元）<input name="budget_usd" required type="number" min="0" step="any" value="1"></label>
         <label class="launch-wide">测试命令（可选）<input name="test_command" placeholder="例如 python -m pytest -q" autocomplete="off"></label>
       </div>
       <label class="check-control"><input type="checkbox" id="launch-confirm"><span id="launch-confirm-label"></span></label>
       <div class="launch-actions">
-        <button type="button" id="launch-estimate-button">估算</button>
-        <button type="submit" class="primary" id="launch-start-button" disabled>开始</button>
+        <button type="button" id="launch-estimate-button">估算费用</button>
+        <button type="submit" class="primary" id="launch-start-button" disabled>开始对比</button>
       </div>
       <div id="launch-estimate" role="status"></div>
       <p id="launch-error" class="launch-error" role="alert" hidden></p>
@@ -317,14 +397,14 @@ LAUNCH = f"""
       <div class="launch-job-head">
         <div><h3 id="launch-job-title"></h3><p id="launch-job-status" role="status"></p></div>
         <button type="button" id="launch-cancel" hidden>取消任务</button>
-        <a id="launch-report-link" hidden>report.md</a>
+        <a id="launch-report-link" hidden>查看完整报告</a>
       </div>
       <label class="card run-meter launch-budget"><span id="launch-cost"></span><meter id="launch-cost-meter" min="0"></meter></label>
       <div id="launch-outcome" hidden></div>
       {CALL_KEY}
       <div id="launch-lanes" class="comparison-groups"></div>
       <section class="trace-section" aria-labelledby="launch-trace-title">
-        <h3 id="launch-trace-title">C 的步骤轨迹</h3><div id="launch-trace"></div>
+        <h3 id="launch-trace-title">编排器的操作记录</h3><div id="launch-trace"></div>
       </section>
     </section>
   </div>

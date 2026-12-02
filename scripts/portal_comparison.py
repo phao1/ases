@@ -7,21 +7,23 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
+from html import escape
 from pathlib import Path
 
-from ases.bench import grade, report
+from ases.bench import grade
 from ases.call_chart import MAX_CALLS, Call, call_series, chart_svg, sample_calls
 from ases.bench.schema import QA_TYPES, RunResult, Task
-from ases.ledger import Ledger
 
+from portal_replay import ASES_GROUPS, FamilyCalls, ReplayCall, replay_calls, sampled_replay
 
-GROUPS = ("C", "B", "B0", "A", "C1")
+GROUPS = ("C", "B", "B0", "A", "C1", "Cv1", "C1v1")
 _ACTION_FIELDS = {
     "map": ("tokens",), "read_symbol": ("symbol",), "ask_region": ("region", "question"),
     "grep": ("pattern",), "callers": ("symbol",), "impact": ("symbol",),
     "calc": ("expr", "expression"), "list_regions": ("page",), "sweep": ("question",),
     "delegate": ("file", "instruction"), "replace": ("file",), "run_tests": (), "done": (),
-    "answer": ("value",), "invalid": (),
+    "answer": ("value",), "invalid": (), "read_file": ("file", "start_line", "end_line"),
+    "list_files": ("prefix", "page"), "create_file": ("file",),
 }
 
 
@@ -47,6 +49,7 @@ class Attempt:
     unmetered: int
     call_count: int
     series: list[Call]
+    replay: list[ReplayCall]
     map_tokens: int | None
     trace: list[TraceStep]
     trace_count: int
@@ -146,7 +149,7 @@ def ground_truth(task: Task, clean: Callable[[str], str]) -> int | list[str] | N
 
 
 def trace_steps(row: RunResult, clean: Callable[[str], str]) -> tuple[list[TraceStep], int]:
-    if row.group != "C":
+    if row.group not in ASES_GROUPS:
         return [], 0
     steps = row.meta.get("trace") or []
     output = []
@@ -162,80 +165,68 @@ def trace_steps(row: RunResult, clean: Callable[[str], str]) -> tuple[list[Trace
             if isinstance(value, (str, int)):
                 text = " ".join(clean(str(value)).split())
                 if key == "question":
-                    # Fan-out to many regions repeats one question; show it once.
-                    # Questions differ only after a long shared prefix, so compare the prefix.
-                    key_text = text[:96]
-                    text, last_question = ("同上问题" if key_text == last_question else text), key_text
+                    text, last_question = ("同上问题" if text == last_question else text), text
                 details.append(text)
         output.append(TraceStep(item.get("step", i) + 1, action if action in _ACTION_FIELDS else "other",
                                 excerpt(" · ".join(filter(None, details)), 136)))
     return output, len(steps)
 
 
-class FamilyCalls:
-    """Read each ledger once; retain Ledger's exact parent/child and attempt-start rules."""
+class AttemptLedgers:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.ledgers: dict[Path, FamilyCalls] = {}
 
-    def __init__(self, path: Path) -> None:
-        self.ledger = Ledger(path)
-        self.families: dict[str, list[dict]] = defaultdict(list)
-        for entry in self.ledger.entries():
-            if not isinstance(run_id := entry.get("run_id"), str):
-                continue
-            self.families[run_id].append(entry)
-            # Task IDs may contain dots; match only complete dot-separated prefixes.
-            for match in re.finditer(r"\.", run_id):
-                self.families[run_id[:match.start()]].append(entry)
+    def _read(self, exp: Path, run_id: str) -> tuple[str, float, list[dict]]:
+        ledger = artifact(exp / "ledger.jsonl", self.root)
+        if ledger is None:
+            return run_id, 0, []
+        if ledger not in self.ledgers:
+            self.ledgers[ledger] = FamilyCalls(ledger)
+        start, entries = self.ledgers[ledger].attempt(run_id)
+        return run_id, start, entries
 
-    def attempt(self, run_id: str) -> list[dict]:
-        start = self.ledger.attempt_start(run_id)
-        entries = [entry for entry in self.families.get(run_id, ()) if entry.get("ts", start) >= start]
-        if all("ts" in entry for entry in entries):
-            entries.sort(key=lambda entry: entry["ts"])
-        return entries
-
-
-def ratio_views(specs: Sequence[dict], results: dict[Path, list[RunResult] | None], root: Path,
-                load_tasks: Callable[[Path, Path], list[Task]], clean: Callable[[str], str],
-                formal_seeds: set[int]) -> tuple[TaskSet, ...]:
-    ledgers: dict[Path, FamilyCalls] = {}
-
-    def attempt_entries(exp: Path, row: RunResult) -> list[dict]:
-        path = exp
+    def attempt(self, exp: Path, row: RunResult) -> tuple[str, float, list[dict]]:
         source = row.meta.get("source_exp")
         if isinstance(source, str) and source:
-            candidate = artifact(root / source, root)
-            # combine_exps does not copy attempt sidecars. Public comparison groups keep their IDs.
-            if candidate is not None and (candidate / "ledger.jsonl").is_file():
-                path = candidate
-        ledger = artifact(path / "ledger.jsonl", root)
-        if ledger is None:
-            return []
-        if ledger not in ledgers:
-            ledgers[ledger] = FamilyCalls(ledger)
-        return ledgers[ledger].attempt(row.run_id)
+            candidate = artifact(self.root / source, self.root)
+            if candidate is not None and candidate != exp:
+                # The combined experiment relabels old groups and omits attempt start sidecars.
+                original = row.group.removesuffix("v1") + row.run_id.removeprefix(row.group)
+                attempt = self._read(candidate, original)
+                if attempt[1] or attempt[2]:
+                    return attempt
+        return self._read(exp, row.run_id)
 
+
+def ratio_views(specs: Sequence[dict], results: dict[Path, list[RunResult] | None],
+                tasks_by_exp: dict[Path, list[Task]], ledger: AttemptLedgers, glossary: dict,
+                clean: Callable[[str], str]) -> tuple[TaskSet, ...]:
     def view(row: RunResult, task: Task, exp: Path, small: int, big: int) -> Attempt:
-        series = call_series(attempt_entries(exp, row))
+        parent, start, entries = ledger.attempt(exp, row)
+        series = call_series(entries)
+        sample = sample_calls(series, MAX_CALLS)
+        replay = sampled_replay(sample, series, replay_calls(entries, series, row.group, parent, start))
         metered = [used for _, used, state in series if state == "delivered" and used is not None]
         maximum = max(metered) if metered else row.meta.get("max_delivered_tokens") or None
         trace, trace_count = trace_steps(row, clean)
         repeat = re.search(r"-r(\d+)$", row.run_id)
+        window = {"small": small, "big": big}[glossary["groups"][row.group]["window"]]
         return Attempt(
             row.group, int(repeat[1]) if repeat else 0,
-            "infra" if row.error.startswith("infra:") else "pass" if row.success else "fail",
+            ("infra" if row.error.startswith("infra:") else "ungraded" if row.success is None
+             else "pass" if row.success else "fail"),
             excerpt(clean(final_line(row, task)), 900), audit_counts(row, task), row.n_calls, row.cost_usd, row.secs,
-            row.meta.get("window") or report.group_window(row.group, small, big),
+            row.meta.get("window") or window,
             maximum, max(row.meta.get("unmetered_calls", 0),
                          sum(state == "unmetered" for _, _, state in series)),
-            len(series), sample_calls(series, MAX_CALLS),
-            row.meta.get("map_tokens") if row.group == "C" else None, trace, trace_count,
+            len(series), sample, replay,
+            row.meta.get("map_tokens") if row.group in ASES_GROUPS else None, trace, trace_count,
         )
 
     sets = []
     for spec in specs:
-        exp = artifact(root / spec["exp"], root)
-        if exp is None or formal_location(Path(spec["id"])):
-            continue
+        exp = spec["exp"]
         small, big = spec["small"], spec["big"]
         rows: dict[str, list[RunResult]] = defaultdict(list)
         for row in sorted(results.get(exp) or [], key=lambda row: row.run_id):
@@ -247,8 +238,8 @@ def ratio_views(specs: Sequence[dict], results: dict[Path, list[RunResult] | Non
                          view(row, task, exp, small, big) for row in rows[task.id]
                          if row.group != "B0" or task.type in QA_TYPES
                      ])
-            for task in (load_tasks(exp, root) if rows else [])
-            if task.repo_seed not in formal_seeds and task.id in rows
+            for task in tasks_by_exp[exp]
+            if task.id in rows
             and any(row.group != "B0" or task.type in QA_TYPES for row in rows[task.id])
         ]
         sets.append(TaskSet(clean(spec["id"]), clean(spec["label"]), small, big, tasks))
@@ -266,13 +257,15 @@ class ExportLimits:
 
 EXPORT_LIMITS = (
     ExportLimits(MAX_CALLS, 64, 4500, 900, 20_000),
+    ExportLimits(MAX_CALLS, 32, 2000, 500, 8_000),
     ExportLimits(100, 32, 2000, 500, 8_000),
     ExportLimits(32, 16, 800, 250, 2_000),
     ExportLimits(0, 0, 0, 0, 0),
 )
 
 
-def export_views(sets: tuple[TaskSet, ...], limits: ExportLimits, task_limit: int | None = None) -> list[dict]:
+def export_views(sets: tuple[TaskSet, ...], limits: ExportLimits, glossary: dict,
+                 task_limit: int | None = None) -> list[dict]:
     def export_task(task: TaskView, small: int, big: int) -> dict:
         ceilings: dict[int, int] = defaultdict(lambda: max(small, big))
         for run in task.attempts:
@@ -282,9 +275,10 @@ def export_views(sets: tuple[TaskSet, ...], limits: ExportLimits, task_limit: in
         for run in task.attempts:
             series = sample_calls(run.series, limits.calls)
             encoded = asdict(run)
-            encoded.update(series=series, trace=encoded["trace"][:limits.steps],
+            encoded.update(series=series, replay=sampled_replay(series, run.series, run.replay),
+                           trace=encoded["trace"][:limits.steps],
                            answer=excerpt(run.answer, limits.answer),
-                           chart=chart_svg(run.group, run.window, run.call_count, series,
+                           chart=chart_svg(escape(glossary["groups"][run.group]["name"]), run.window, run.call_count, series,
                                            ceilings[run.repeat], small) if series else None)
             attempts.append(encoded)
         return {"id": task.id, "type": task.type, "k": task.k, "prompt": excerpt(task.prompt, limits.prompt),
