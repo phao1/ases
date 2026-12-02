@@ -13,3 +13,4 @@ ASES_SMALL_WINDOW=200000 ASES_BIG_WINDOW=1000000 $PY -m ases report --exp runs/h
 cp runs/s0-180k/r1-final/report.md docs/results/R1-100k-200k-report.md
 cp runs/s0-900k/r2-final/report.md docs/results/R2-200k-1m-report.md
 cp runs/heldout/r2-heldout/report.md docs/results/R2-heldout-partial-report.md
+$PY scripts/build_portal.py
