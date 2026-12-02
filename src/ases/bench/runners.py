@@ -123,6 +123,9 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
         return None
     workdir = ctx.exp_dir / "work" / run_id
     started = time.monotonic()
+    # Ledger entries of earlier attempts (same run_id, e.g. an infra re-run) are not this run's.
+    attempt = time.time()
+    ctx.ledger.set_attempt_start(run_id, attempt)
     row = RunResult(task.id, group, run_id, False)
     try:
         # A previous interruption can leave a partially edited worktree.
@@ -147,12 +150,12 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
                 _LOG.warning("Could not clean run directory %s", workdir)
 
     # Worker, expert, lead and index calls are charged to the parent task.
-    summary = ctx.ledger.summary(run_id, family=True)
+    summary = ctx.ledger.summary(run_id, family=True, since=attempt)
     row.n_calls = summary["n_calls"]
     row.cost_usd = summary["cost_usd"]
     row.max_prompt_tokens = summary["max_prompt_tokens"]
     row.rejected_calls = summary["rejected"]
-    entries = ctx.ledger.entries(run_id, family=True)
+    entries = ctx.ledger.entries(run_id, family=True, since=attempt)
     row.meta["accepted_max_prompt_tokens"] = max(
         (entry.get("prompt_tokens", 0) for entry in entries
          if not entry.get("rejected") and 200 <= entry.get("status", 200) < 300), default=0)

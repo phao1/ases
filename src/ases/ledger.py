@@ -34,6 +34,24 @@ class Ledger:
         except FileNotFoundError:
             return None
 
+    def _attempt_path(self, run_id: str) -> Path:
+        return self.path.with_suffix(self.path.suffix + ".attempts") / sha256(run_id.encode()).hexdigest()
+
+    def set_attempt_start(self, run_id: str, ts: float) -> None:
+        """Mark the start of a (re-)run: earlier entries with the same run_id belong to old attempts."""
+        path = self._attempt_path(run_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=path.parent) as temp:
+            staged = Path(temp) / "attempt"
+            staged.write_text(json.dumps(ts, allow_nan=False), encoding="ascii")
+            staged.replace(path)
+
+    def attempt_start(self, run_id: str) -> float:
+        try:
+            return float(json.loads(self._attempt_path(run_id).read_text(encoding="ascii")))
+        except FileNotFoundError:
+            return 0.0
+
     def record(self, entry: dict) -> None:
         line = json.dumps(entry, allow_nan=False) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -42,8 +60,11 @@ class Ledger:
             file.write(line)
             # Closing the file flushes the line before releasing the lock.
 
-    def entries(self, run_id: str | None = None, *, family: bool = False) -> list[dict]:
-        """Entries for `run_id`; with `family`, also its sub-runs (`<run_id>.<role>`)."""
+    def entries(self, run_id: str | None = None, *, family: bool = False, since: float = 0.0) -> list[dict]:
+        """Entries for `run_id`; with `family`, also its sub-runs (`<run_id>.<role>`).
+
+        `since` drops entries recorded before that time (a resumed run must not inherit the
+        calls, cost or provider errors of an earlier attempt with the same run_id)."""
         try:
             file = self.path.open(encoding="utf-8")
         except FileNotFoundError:
@@ -51,13 +72,15 @@ class Ledger:
         with file:
             fcntl.flock(file, fcntl.LOCK_SH)
             entries = [json.loads(line) for line in file if line.strip()]
+        if since:
+            entries = [entry for entry in entries if entry.get("ts", since) >= since]  # no ts: keep
         if run_id is None:
             return entries
         return [entry for entry in entries if entry.get("run_id") == run_id
                 or (family and str(entry.get("run_id", "")).startswith(run_id + "."))]
 
-    def summary(self, run_id: str, *, family: bool = False) -> dict:
-        entries = self.entries(run_id, family=family)
+    def summary(self, run_id: str, *, family: bool = False, since: float = 0.0) -> dict:
+        entries = self.entries(run_id, family=family, since=since)
         delivered = [entry for entry in entries
                      if not entry.get("rejected") and 200 <= entry.get("status", 200) < 300]
         counts = {

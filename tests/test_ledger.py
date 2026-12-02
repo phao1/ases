@@ -73,3 +73,18 @@ def test_concurrent_appends_from_threads(tmp_path):
         (str(worker), call) for worker in range(8) for call in range(10)
     }
     assert all(entry["payload"] == payload for entry in entries)
+
+
+def test_resumed_attempt_ignores_earlier_entries(tmp_path):
+    from ases.ledger import Ledger
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    ledger.record({"ts": 100.0, "run_id": "B-t-r0", "status": 402, "cost_usd": 0.0})
+    ledger.record({"ts": 100.5, "run_id": "B-t-r0.w1", "status": 200, "cost_usd": 0.5})
+    ledger.set_attempt_start("B-t-r0", 200.0)
+    ledger.record({"ts": 201.0, "run_id": "B-t-r0", "status": 200, "cost_usd": 0.1})
+    since = ledger.attempt_start("B-t-r0")
+    assert since == 200.0 and ledger.attempt_start("other") == 0.0
+    assert [e["status"] for e in ledger.entries("B-t-r0", family=True, since=since)] == [200]
+    summary = ledger.summary("B-t-r0", family=True, since=since)
+    assert summary["n_calls"] == 1 and abs(summary["cost_usd"] - 0.1) < 1e-9
+    assert ledger.summary("B-t-r0", family=True)["n_calls"] == 3  # unfiltered view unchanged

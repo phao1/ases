@@ -149,7 +149,7 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
         with parallel_lock or nullcontext():
             exhausted = ledger.total_cost() >= budget_usd
             if not exhausted and family:
-                usage = ledger.summary(family, family=True)
+                usage = ledger.summary(family, family=True, since=ledger.attempt_start(family))
                 calls, usd = caps if caps is not None else limits.c_task_caps(0)
                 exhausted = (usage["n_calls"] + in_flight[family] >= calls
                              or usage["cost_usd"] >= usd)
