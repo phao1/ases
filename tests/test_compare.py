@@ -12,11 +12,12 @@ import pytest
 from ases import config
 from ases.agents.pi import LocalPiRunner
 from ases.bench.real import tree_sha256
-from ases.bench.schema import Task, read_results
+from ases.bench.schema import RunResult, Task, read_results
 from ases.bench.synth.tasks import prepare_workdir
 from ases.cli import main
 from ases.compare import CompareRuntime, CompareSpec, ComparisonJob, run_compare
 from ases.compare.artifacts import DIFF_LIMIT, changes
+from ases.compare.report import comparison_report, markdown
 from ases.compare.source import RepoSource, git_env
 from ases.gateway.client import BudgetExhausted, FakeClient, ProxyClient
 from ases.gateway.proxy import make_server
@@ -195,10 +196,47 @@ def test_edit_compares_fake_local_pi_and_ases_through_proxy(repo, upstream, fake
     assert report["c_trace"]["actions"] == {"delegate": 1, "done": 1}
     assert report["ratios"]["cost_c_over_b"] > 0 and report["ratios"]["seconds_c_over_b"] > 0
     assert rows(job)["C"].success
-    assert "## C step trace" in (job / "report.md").read_text()
+    assert "C 通过测试；B 未通过测试。" in report["takeaway"]
+    saved = json.loads((job / "report.json").read_text())
+    assert saved["takeaway"] == report["takeaway"]
+    assert [run["status"] for run in saved["groups"]] == ["pass", "fail"]
+    document = (job / "report.md").read_text()
+    for label in ("# 仓库任务对比", "## C 的步骤轨迹", "| C | 通过 |", "| B | 未通过 |",
+                  "### 文件改动", "### 测试结果", "## 原始仓库基线测试"):
+        assert label in document
     events = [json.loads(line) for line in (job / "events.jsonl").read_text().splitlines()]
     assert {event["type"] for event in events if event["group"] == "C"} == {"started", "activity", "call", "finished"}
     assert (repo / "amount.py").read_text() == (job / "pristine/amount.py").read_text() == "VALUE = 1\n"
+
+
+def test_comparison_report_localizes_takeaway_and_window_check():
+    windows = {"C": 30_000, "B0": 40_000}
+    job = {
+        "id": "sample",
+        "spec": {"mode": "qa", "small_window": 30_000, "big_window": 40_000, "test_command": "",
+                 "prompt": "读取常量。", "budget_usd": 1},
+        "groups": {group: {"status": "completed", "window": window} for group, window in windows.items()},
+    }
+    rows = {group: RunResult("sample", group, f"{group}-sample-r0", None, "42", secs=4.75,
+                             meta={"call_series": [{"prompt_tokens": n - 10, "completion_tokens": 10} for n in calls]})
+            for group, calls in {"C": [5_000, 7_000, 6_000, 6_100], "B0": [5_800]}.items()}
+
+    report = comparison_report(job, rows, "completed")
+    assert report["takeaway"] == "C 用 4 次调用（单次最多 7.0K ≤ 30K 小窗）作答；B0 用 1 次 5.8K 调用作答；均未评分。"
+    c, b0 = report["groups"]
+    assert (c["status"], c["seconds"], c["max_delivered"], b0["window_compliant"]) == ("ungraded", 4.75, 7000, True)
+    document = markdown(report)
+    assert "| C | 未评分 | 4 | 0.000000 | 4.75 | 7,000 / 30,000 | 0 | 窗口内 |" in document
+    assert "| 调用序号 | 输入 | 输出 | 缓存命中输入 | 状态 |" in document
+    assert "| 2 | 6990 | 10 | 0 | 成功交付 |" in document
+
+    rows["C"].meta["call_series"][1]["prompt_tokens"] = 30_001
+    over_window = comparison_report(job, rows, "completed")
+    assert "超窗" in over_window["takeaway"] and "| 超窗 |" in markdown(over_window)
+
+    job["groups"]["C"]["window"] = 29_999
+    rows["C"].meta["call_series"][1]["prompt_tokens"] = 29_989
+    assert "29,999 ≤ 29,999 小窗" in comparison_report(job, rows, "completed")["takeaway"]
 
 
 @pytest.mark.parametrize("big_window,fits", [(6000, False), (40_000, True)])
@@ -232,6 +270,7 @@ def test_qa_whole_repo_window_and_generic_source_tools(repo, upstream, tmp_path,
         assert b0["status"] == "ungraded" and b0["answer"] == c["answer"] and b0["calls"] == 1
     else:
         assert b0["calls"] == 0 and "exceeds the 6,000-token big window" in b0["error"]
+        assert "B0 未发起调用" in report["takeaway"] and "B0 失败" in report["takeaway"]
 
 
 def test_job_budget_stops_scheduling(repo, upstream, tmp_path):
@@ -332,3 +371,13 @@ def test_runtime_reads_key_from_env_file(tmp_path, monkeypatch):
     assert _runtime(env).api_key == "sk-test-file"
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-env")
     assert _runtime(tmp_path / "missing").api_key == "sk-test-env"
+
+
+def test_working_copies_keep_the_source_package_name(tmp_path):
+    from ases.compare.source import RepoSource
+
+    package = tmp_path / "index"
+    package.mkdir()
+    assert RepoSource(package, None, "").package_name == "index"
+    assert RepoSource(None, "https://example.com/org/my-lib.git", "").package_name == "my_lib"
+    assert RepoSource(None, "https://example.com/org/123", "").package_name == "repo"

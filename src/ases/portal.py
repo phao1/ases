@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
 from threading import Lock, Thread
+from time import time
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -104,8 +105,14 @@ class JobQueue:
                     trace["C"].append({"action": event["kind"], "detail": event["detail"]})
         ledger_path = _file(path / "ledger.jsonl")
         ledger = Ledger(ledger_path)
-        runs = [group_view(group, state["status"], state["window"], ledger.attempt_entries(state["run_id"]),
-                           trace=trace[group]) for group, state in job["groups"].items()]
+        now = time()
+        runs = []
+        for group, state in job["groups"].items():
+            started, finished = state.get("started_at"), state.get("finished_at")
+            end = now if finished is None else finished
+            seconds = 0.0 if started is None else max(0.0, end - started)
+            runs.append(group_view(group, state["status"], state["window"], ledger.attempt_entries(state["run_id"]),
+                                   trace=trace[group], seconds=seconds))
         spec = job["spec"]
         job.update(events=list(last_events), lanes=add_charts(runs, spec["small_window"], spec["big_window"]),
                    ledger={"cost_usd": ledger.total_cost(), "calls": sum(run["calls"] for run in runs)})

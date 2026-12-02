@@ -58,7 +58,19 @@ function testResult(test) {
   return `测试退出码 ${test.exit_code}`;
 }
 
-function runCard(group, run, ratio) {
+function reportDetails(report) {
+  const detail = document.createDocumentFragment();
+  if (report.baseline) {
+    detail.append(disclosure('原始仓库 · ' + testResult(report.baseline), report.baseline.output, 'card case-disclosure'));
+  }
+  const {cost_c_over_b: cost, seconds_c_over_b: time} = report.ratios;
+  const ratios = [cost !== null && `费用 C/B ${cost.toFixed(2)}×`,
+                  time !== null && `耗时 C/B ${time.toFixed(2)}×`].filter(Boolean);
+  if (ratios.length) detail.append(element('p', ratios.join(' · '), 'note'));
+  return detail;
+}
+
+function runCard(group, run, ratio, collapseAnswer = false) {
   const [title, role] = groupInfo[group];
   const row = element('article', undefined, 'card group-card');
   row.dataset.group = group;
@@ -73,7 +85,11 @@ function runCard(group, run, ratio) {
   }
 
   const pending = ['running', 'queued'].includes(run.status);
-  if (!pending && run.answer !== undefined) row.append(element('p', run.answer || '无可展示的最终答复', 'answer-line'));
+  if (!pending && run.answer !== undefined) {
+    if (!run.answer) row.append(quiet('无可展示的最终答复'));
+    else if (collapseAnswer) row.append(disclosure('最终答复', run.answer));
+    else row.append(element('p', run.answer, 'answer-line'));
+  }
   if (run.error) row.append(element('p', run.error, 'launch-error'));
   const stats = element('dl', undefined, 'run-stats');
   for (const [label, value] of [
@@ -86,7 +102,8 @@ function runCard(group, run, ratio) {
   }
   row.append(stats);
   const maximum = run.max_delivered === null ? '—' : number.format(run.max_delivered);
-  const meterLabel = element('label', `最大已计量交付 ${maximum} / ${number.format(run.window)} token`, 'run-meter');
+  const check = {true: ' · 窗口内', false: ' · 超窗'}[run.window_compliant] || '';
+  const meterLabel = element('label', `最大已计量交付 ${maximum} / ${number.format(run.window)} token${check}`, 'run-meter');
   if (run.max_delivered !== null) {
     const meter = element('meter');
     meter.min = 0;
@@ -111,8 +128,9 @@ function runCard(group, run, ratio) {
     row.append(quiet(pending ? '等待调用记录' : run.call_count ? '快照省略了逐调用图。' : '缺少该次运行的账本明细。'));
   }
   if (run.test) row.append(disclosure(testResult(run.test), run.test.output));
-  if (run.diff_stat) {
-    row.append(disclosure(`${run.files_changed.length} 个文件有改动${run.diff_truncated ? ' · diff 已截断' : ''}`,
+  if (run.diff_stat || run.diff) {
+    const changed = run.files_changed_count ?? run.files_changed?.length ?? 0;
+    row.append(disclosure(`${changed} 个文件有改动${run.diff_truncated ? ' · 差异已截断' : ''}`,
                           [run.diff_stat, run.diff].filter(Boolean).join('\n\n')));
   }
   if (run.skipped_files?.length) row.append(disclosure(`${run.skipped_files.length} 个文件未进入整仓提示`, run.skipped_files.join('\n')));
@@ -161,13 +179,16 @@ function takeaway(task, runs) {
   return text.join('，') + '。';
 }
 
-function mountComparison(sets, exportReduced) {
+function mountComparison(sets, jobs, exportReduced) {
   const ratio = byId('ratio-picker');
   const task = byId('case-picker');
   const repeat = byId('repeat-picker');
   const browser = byId('case-browser');
   const empty = byId('comparison-empty');
   const extras = byId('extra-groups');
+  const truth = byId('case-truth');
+  const reportDetailsBox = byId('case-report-details');
+  const fromLaunch = () => ratio.value === 'launched';
 
   function options(select, values, selected) {
     select.replaceChildren(...values.map(([value, label]) => {
@@ -181,16 +202,28 @@ function mountComparison(sets, exportReduced) {
 
   function drawTask() {
     const set = sets[ratio.value];
-    const selected = set?.tasks[task.value];
+    const launched = fromLaunch();
+    const selected = launched ? jobs[task.value] : set?.tasks[task.value];
     browser.hidden = !selected;
     empty.hidden = Boolean(selected);
+    empty.textContent = launched ? '暂无已完成的发起任务' : emptyText;
     if (!selected) return;
+
+    const prompt = byId('case-prompt');
+    prompt.querySelector('pre').textContent = selected.prompt || '快照省略了题面。';
+    truth.hidden = launched;
+    reportDetailsBox.hidden = !launched;
+    if (launched) {
+      byId('case-takeaway').textContent = selected.takeaway;
+      reportDetailsBox.replaceChildren(reportDetails(selected));
+      byId('primary-groups').replaceChildren(...selected.groups.map(run => runCard(run.group, run, selected, true)));
+      byId('case-trace').replaceChildren(traceView(selected.groups.find(run => run.group === 'C')));
+      extras.hidden = true;
+      return;
+    }
 
     const runs = selected.attempts.filter(run => run.repeat === Number(repeat.value));
     const byGroup = new Map(runs.map(run => [run.group, run]));
-    const prompt = byId('case-prompt');
-    prompt.querySelector('pre').textContent = selected.prompt || '快照省略了题面。';
-    const truth = byId('case-truth');
     const truthLabel = {T2: '标准答案', T6: '违规集合', T3: '参考改动函数'}[selected.type] || '变异函数';
     truth.replaceChildren(element('strong', truthLabel),
                           element('code', Array.isArray(selected.truth) ? selected.truth.join(' · ') : selected.truth ?? '未记录'));
@@ -216,6 +249,14 @@ function mountComparison(sets, exportReduced) {
   }
 
   function chooseRatio() {
+    if (fromLaunch()) {
+      options(task, jobs.map((job, i) => {
+        const date = new Date(job.finished_at * 1000).toLocaleString('zh-CN');
+        return [i, `${job.source || job.id} · ${runStatus[job.status][1]} · ${date}`];
+      }));
+      chooseTask();
+      return;
+    }
     const set = sets[ratio.value];
     const available = new Set(set?.tasks.flatMap(item => item.attempts.map(run => run.group)));
     const taskLabels = set?.tasks.map((item, i) => {
@@ -232,9 +273,11 @@ function mountComparison(sets, exportReduced) {
   }
 
   const ratioLabels = sets.map((item, i) => [i, `${item.id === 'H' ? 'held-out' : item.id} · ${item.label}`]);
+  ratioLabels.push(['launched', '发起的任务']);
   const preferred = sets.findIndex(item => item.id === 'R2' && item.tasks.length);
   const firstAvailable = sets.findIndex(item => item.tasks.length);
-  options(ratio, ratioLabels, Math.max(0, preferred < 0 ? firstAvailable : preferred));
+  const initial = preferred >= 0 ? preferred : firstAvailable;
+  options(ratio, ratioLabels, initial < 0 && jobs.length ? 'launched' : Math.max(0, initial));
   byId('comparison-export').hidden = !exportReduced;
   ratio.addEventListener('change', chooseRatio);
   task.addEventListener('change', chooseTask);

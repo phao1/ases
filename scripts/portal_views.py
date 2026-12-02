@@ -77,6 +77,11 @@ def architecture(content: dict) -> str:
     counts = "".join(f'<span class="legend-status" data-status="{key}"><i></i>{label} '
                      f'<b>{sum(mod["status"] == key for mod in modules)}</b></span>'
                      for key, label in STATUS.items())
+    titles = {mod["id"]: mod["title"] for mod in modules}
+    edges = "".join(f'<path class="module-edge" data-from="{escape(source)}" data-to="{escape(target)}"/>'
+                    for source, target, *_ in content["edges"])
+    connections = "。".join(f"{titles[source]}指向{titles[target]}" + (f"（{label[0]}）" if label else "")
+                           for source, target, *label in content["edges"])
     return f'''
 <div class="chapter-title">
   <h2>一个任务如何流经 ASES</h2>
@@ -107,6 +112,13 @@ def architecture(content: dict) -> str:
     <div class="module-map" id="module-map">
       {"".join(bands)}
       <p id="module-empty" class="map-empty" hidden>没有匹配模块</p>
+      <svg id="module-edges" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1" role="img" aria-label="模块间的流程">
+        <desc>{escape(connections)}</desc>
+        <defs><marker id="module-arrow" markerWidth="8" markerHeight="8" refX="8" refY="4"
+                      orient="auto" markerUnits="userSpaceOnUse">
+          <path d="M0 0L8 4L0 8Z" fill="currentColor"/></marker></defs>
+        {edges}
+      </svg>
       <svg id="flow-wire" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1" aria-hidden="true" hidden="">
         <defs><marker id="wire-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
           <path d="M0 0L7 3.5L0 7Z" fill="currentColor"/></marker></defs>
@@ -239,10 +251,10 @@ CALL_KEY = """
 COMPARISON = f"""
 <div class="chapter-title">
   <h2>同一道题，各组怎么做</h2>
-  <p>选择比例和任务，比较同一重复的评分、逐调用用量和 C 的编排动作。</p>
+  <p>从实验或发起的任务中选择一题，比较各组的结果、逐调用用量和 C 的编排动作。</p>
 </div>
 <div class="compare-controls">
-  <label>实验比例<select id="ratio-picker"></select></label>
+  <label>对比来源<select id="ratio-picker"></select></label>
   <label>任务<select id="case-picker"></select></label>
   <label id="repeat-field" hidden>重复<select id="repeat-picker"></select></label>
 </div>
@@ -250,6 +262,7 @@ COMPARISON = f"""
   <details id="case-prompt" class="card case-disclosure"><summary>题目</summary><pre></pre></details>
   <div id="case-truth" class="card case-truth"></div>
   <p id="case-takeaway" class="case-takeaway" aria-live="polite"></p>
+  <div id="case-report-details" hidden></div>
   {CALL_KEY}
   <div id="primary-groups" class="comparison-groups"></div>
   <details id="extra-groups" class="case-disclosure"><summary>同窗参照 A / 消融 C1</summary><div></div></details>
@@ -258,7 +271,7 @@ COMPARISON = f"""
   </section>
 </div>
 <p class="empty" id="comparison-empty" role="status">数据未在本机生成</p>
-<p class="note" id="comparison-export" hidden>快照接近大小上限，部分调用、轨迹、文本或题目已省略。</p>
+<p class="note" id="comparison-export" hidden>快照已缩减，部分调用、轨迹、文本、差异或任务已省略。</p>
 """
 
 LAUNCH = f"""

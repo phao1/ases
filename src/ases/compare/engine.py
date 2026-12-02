@@ -216,7 +216,7 @@ class ComparisonJob:
             self._event(group, "started", run_id=row.run_id, window=state["window"])
             self._save()
         started = time.monotonic()
-        workdir = self.path / "work" / row.run_id
+        workdir = self.path / "work" / row.run_id / self.source.package_name
         pi = None
         try:
             pi = self._pi(group, port)
@@ -258,7 +258,7 @@ class ComparisonJob:
             except (OSError, ValueError) as exc:
                 row.error = row.error or str(exc)
             finally:
-                shutil.rmtree(workdir, ignore_errors=True)
+                shutil.rmtree(workdir.parent, ignore_errors=True)
 
         row.secs = time.monotonic() - started
         entries = self._account(row)
@@ -379,7 +379,7 @@ class ComparisonJob:
             raise _Cancelled
         if self.spec.test_command:
             with TemporaryDirectory(prefix=".baseline-", dir=self.path) as temp:
-                workdir = prepare_workdir(task, Path(temp) / "repo")
+                workdir = prepare_workdir(task, Path(temp) / self.source.package_name)
                 baseline = self._grade(workdir)
             with self.lock:
                 self.state["baseline"] = baseline

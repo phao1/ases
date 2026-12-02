@@ -1,8 +1,10 @@
 import json
+import os
 import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from unicodedata import east_asian_width
 
@@ -42,7 +44,8 @@ def payload(document):
 
 
 @pytest.fixture
-def portal_status(tmp_path):
+def portal_status(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASES_RUNS_DIR", raising=False)
     status = {
         "goal": "用有限上下文达到大窗口的等效能力 </script>",
         "budget_usd": 10,
@@ -125,10 +128,12 @@ def test_builds_without_runs(portal_status):
     assert all(not ratio["groups"] for ratio in data["ratios"])
     assert all(exp["rows"] is None and exp["ledger_usd"] is None for exp in data["experiments"])
     assert all(not ratio["tasks"] for ratio in data["task_comparisons"])
+    assert data["launched_jobs"] == []
     assert {item["id"] for item in data["task_comparisons"]} >= {"R1", "R2", "S1"}
     for name in ("架构图", "关键技术", "任务对比", "设计与进展", "实验数据", "发起对比任务"):
         assert name in document
     assert "ases portal serve" in document and "分层 sweep" in document
+    assert "发起的任务" in document and "暂无已完成的发起任务" in document
 
 
 def test_portal_metrics_match_report(synthetic):
@@ -315,11 +320,26 @@ def test_content_schema_sources_and_generated_design(portal_status):
             assert len(diagram["values"]) == len(diagram["totals"]) == 2
             assert all(0 <= n <= total and total > 0
                        for n, total in zip(diagram["values"], diagram["totals"], strict=True))
+    edges = set()
+    for source, target, *label in content["edges"]:
+        assert source in modules and target in modules and source != target
+        assert (source, target) not in edges
+        text_list(label, 0, 1)
+        edges.add((source, target))
+    assert edges >= {
+        ("gateway", "ledger"), ("ledger", "fuse"), ("graph", "map"), ("graph", "partition"),
+        *(("loop", target) for target in ("compose", "tools", "expert", "sweep", "delegate")),
+    }
+    diagram = ET.fromstring(re.search(r'<svg id="module-edges".*?</svg>', document, re.S)[0])
+    assert {(edge.get("data-from"), edge.get("data-to")) for edge in diagram.findall(f"{SVG}path")} == edges
+    animated = set()
     for flow in content["flows"].values():
         assert len(flow) > 3
         for step in flow:
             assert step["module"] in modules
             nonempty_text(step["caption"])
+        animated.update(pairwise(step["module"] for step in flow))
+    assert edges <= animated
     design = content["design"]
     for key in ("overview", "milestones", "findings", "next"):
         for item in design[key]:
@@ -429,6 +449,72 @@ def test_same_task_comparison_is_attempt_scoped_bounded_and_public(comparisons):
         assert marker not in document
 
 
+def write_launched_report(directory, index, *, diff="", private="", status="completed", takeaway="C 通过测试。"):
+    job_id = f"job-{index:02}"
+    path = directory / job_id
+    test = {"exit_code": 0, "output": f"测试输出 {private}", "timed_out": False, "success": True}
+    group = {
+        "group": "C", "status": "pass", "window": 30_000, "calls": 1, "call_count": 1, "seconds": 4.75,
+        "usd": .002, "unmetered": 0, "max_delivered": 7000, "window_compliant": True,
+        "series": [[1, 7000, "delivered"]], "map_tokens": 83,
+        "trace": [{"step": 1, "action": "read_symbol", "detail": f"example.fn {private}"}], "trace_count": 1,
+        "answer": f"已修复。 {private}", "test": test, "files_changed": ["example.py"],
+        "diff_stat": f"example.py | 2 +- {private}", "diff": diff, "diff_truncated": False,
+        "chart": '<svg onload="RAW_CHART_MARKER"/>', "call_series": [{"message": "RAW_LEDGER_MARKER"}],
+    }
+    write_json(path / "report.json", {
+        "id": job_id, "status": status, "takeaway": takeaway, "baseline": test, "groups": [group],
+        "spec": {"source": f"仓库 {index}", "mode": "edit", "small_window": 30_000, "big_window": 40_000,
+                 "prompt": f"修复 example.fn </script>。 {private}", "test_command": "RAW_TEST_COMMAND",
+                 "repo": "/var/private/RAW_SOURCE_PATH", "api_key": "RAW_API_FIELD"},
+    })
+    write_json(path / "job.json", {"finished_at": 1000 + index})
+    return path
+
+
+def test_static_portal_includes_latest_finished_launched_jobs(portal_status, monkeypatch):
+    root = portal_status
+    portal_jobs = root / "runs/portal-jobs"
+    cli_jobs = root / "runs/compare"
+    override = root / "custom-runs"
+    monkeypatch.setenv("ASES_RUNS_DIR", str(override))
+    absolute_paths = ("/tmp/private/example.py", "/opt/tasks/custom", r"C:\Data\private\example.py",
+                      "file:///var/private/example.py")
+    private = " ".join((KEY_MARKER, EMAIL_MARKER, HOME_MARKER, *absolute_paths, "DEEPSEEK_API_KEY=RAW_KEY_VALUE"))
+    diff = f"diff --git a/example.py b/example.py\n+{private}\n+" + "中文行\n" * 2200
+    cli_job = write_launched_report(cli_jobs, 21, diff=diff, private=private, takeaway="C 通过测试。")
+    (cli_job / "job.json").unlink()
+    os.utime(cli_job / "report.json", (1021, 1021))
+    write_launched_report(override / "compare", 20, takeaway="C delivered up to 7,000 tokens per call.")
+    for i in reversed(range(20)):
+        write_launched_report(portal_jobs, i)
+    write_launched_report(portal_jobs, 22, status="running")
+    invalid = portal_jobs / "invalid" / "report.json"
+    invalid.parent.mkdir()
+    invalid.write_text("[incomplete JSON", encoding="utf-8")
+
+    document = run_portal(root).read_text(encoding="utf-8")
+    block = payload(document)
+    jobs = json.loads(block)["launched_jobs"]
+    assert [job["id"] for job in jobs] == [f"job-{i:02}" for i in range(21, 1, -1)]
+    job = jobs[0]
+    assert job["takeaway"] == "C 通过测试。" and job["source"] == "仓库 21"
+    assert "C 通过测试" in jobs[1]["takeaway"] and "≤ 30K 小窗" in jobs[1]["takeaway"]
+    assert any(item["source"] == "仓库 19" for item in jobs)
+    assert "修复 example.fn </script>。" in job["prompt"] and "<" not in block
+    c = job["groups"][0]
+    assert (c["group"], c["answer"].split()[0], c["seconds"], c["window_compliant"]) == ("C", "已修复。", 4.75, True)
+    assert c["diff"].startswith("diff --git a/example.py b/example.py")
+    assert 19_990 <= len(c["diff"].encode("utf-8")) <= 20_000 and c["diff_truncated"]
+    assert c["trace"][0]["action"] == "read_symbol" and c["trace"][0]["detail"].startswith("example.fn")
+    assert c["series"] == [[1, 7000, "delivered"]]
+    assert ET.fromstring(c["chart"]).tag == f"{SVG}svg"
+    for marker in (KEY_MARKER, EMAIL_MARKER, HOME_MARKER, *absolute_paths, "RAW_KEY_VALUE", "RAW_API_FIELD",
+                   "RAW_SOURCE_PATH", "RAW_CHART_MARKER", "RAW_LEDGER_MARKER", "RAW_TEST_COMMAND"):
+        assert marker not in document
+    assert len(block.encode("utf-8")) <= 1_500_000
+
+
 def test_comparison_export_reduces_large_snapshot(portal_status):
     root = portal_status
     exp = root / "runs/r2-final"
@@ -438,6 +524,7 @@ def test_comparison_export_reduces_large_snapshot(portal_status):
     write_jsonl(exp / "results.jsonl", [
         RunResult(task.id, "C", f"C-{task.id}-r0", True, "ANSWER=34") for task in tasks
     ])
+    write_launched_report(root / "runs/portal-jobs", 0, diff="+" + "中" * 7000)
     block = payload(run_portal(root).read_text(encoding="utf-8"))
     data = json.loads(block)
     assert data["comparison_export"] is True
@@ -445,6 +532,8 @@ def test_comparison_export_reduces_large_snapshot(portal_status):
     exported = next(item for item in data["task_comparisons"] if item["id"] == "R2")
     assert len(exported["tasks"]) == exported["task_count"] == len(tasks)
     assert all(0 < len(case["prompt"]) < 4500 and case["truth"] == 34 for case in exported["tasks"])
+    run = data["launched_jobs"][0]["groups"][0]
+    assert run["diff_truncated"] and 0 < len(run["diff"].encode("utf-8")) <= 8000
 
 
 def test_rebuild_reports_bash_syntax():

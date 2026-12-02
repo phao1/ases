@@ -141,6 +141,26 @@
       "techniques": ["memory", "writer"]
     },
     {
+      "id": "directory", "layer": "core", "title": "区域目录", "subtitle": "紧凑预览与 list_regions 分页",
+      "kind": "core", "status": "done",
+      "what": ["完整路径能放进半个地图预算时直接列出。", "超预算则按区显示规模和文件数，并尽量附路径前缀与最多 6 个文件词干。"],
+      "algorithm": ["逐步减少文件词干，再在摘要末尾标出省略区域数。", "用从 1 开始的页码获取完整相对路径，长区域可以跨页。"],
+      "why": ["区域数量增加时，导航文字可受控，仍可按页找回目录细节。"],
+      "code": ["src/ases/core/region_directory.py", "src/ases/core/orchestrator.py"],
+      "evidence": [{"ref": "snapshot:scale_smoke/10M/region_directory_tokens", "text": "10M 冒烟紧凑区域目录的估算 token 数"}],
+      "techniques": ["sweep", "partition"]
+    },
+    {
+      "id": "audit", "layer": "core", "title": "审计核实指引", "subtitle": "候选与同类函数双向比对",
+      "kind": "core", "status": "done",
+      "what": ["系统提示要求对全仓审计逐区收集候选，超过阈值时用一次 sweep。", "编排器被要求读取候选和同类实现的原文，R6 缺少兄弟时也可用失败测试的预期行为核对。"],
+      "algorithm": ["让专家附上偏离行及对照行。", "用 read_symbol 读两处原文，确认具体行为差异后作答。"],
+      "why": ["专家误报可以在最终答案前被复核，合成审计的模板提供了可比对的证据。"],
+      "code": ["src/ases/core/orchestrator.py", "src/ases/core/experts.py", "src/ases/core/tools.py"],
+      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§3 记录 C v1 的一个 T6 失败归因为采纳专家误报"}],
+      "techniques": ["verify", "expert"]
+    },
+    {
       "id": "compose", "layer": "core", "title": "上下文组装", "subtitle": "固定指令与逐步裁剪",
       "kind": "core", "status": "done",
       "what": ["系统指令、题目、地图、观察和草稿按固定顺序组装，预留输出及余量。", "超预算时先丢最旧的观察，再裁地图和最后一条观察，保留部分仍超窗时抛出错误。"],
@@ -179,26 +199,6 @@
       "code": ["src/ases/core/sweep.py", "src/ases/core/experts.py", "src/ases/core/orchestrator.py"],
       "evidence": [{"ref": "snapshot:scale_smoke/10M/regions", "text": "10M 离线索引冒烟的区域数"}, {"ref": "docs/05-实验结果与结论.md", "text": "§6 将 10M 抗干扰实测列为下一步"}],
       "techniques": ["sweep", "expert", "verify", "embed"]
-    },
-    {
-      "id": "directory", "layer": "core", "title": "区域目录", "subtitle": "紧凑预览与 list_regions 分页",
-      "kind": "core", "status": "done",
-      "what": ["完整路径能放进半个地图预算时直接列出。", "超预算则按区显示规模和文件数，并尽量附路径前缀与最多 6 个文件词干。"],
-      "algorithm": ["逐步减少文件词干，再在摘要末尾标出省略区域数。", "用从 1 开始的页码获取完整相对路径，长区域可以跨页。"],
-      "why": ["区域数量增加时，导航文字可受控，仍可按页找回目录细节。"],
-      "code": ["src/ases/core/region_directory.py", "src/ases/core/orchestrator.py"],
-      "evidence": [{"ref": "snapshot:scale_smoke/10M/region_directory_tokens", "text": "10M 冒烟紧凑区域目录的估算 token 数"}],
-      "techniques": ["sweep", "partition"]
-    },
-    {
-      "id": "audit", "layer": "core", "title": "审计核实指引", "subtitle": "候选与同类函数双向比对",
-      "kind": "core", "status": "done",
-      "what": ["系统提示要求对全仓审计逐区收集候选，超过阈值时用一次 sweep。", "编排器被要求读取候选和同类实现的原文，R6 缺少兄弟时也可用失败测试的预期行为核对。"],
-      "algorithm": ["让专家附上偏离行及对照行。", "用 read_symbol 读两处原文，确认具体行为差异后作答。"],
-      "why": ["专家误报可以在最终答案前被复核，合成审计的模板提供了可比对的证据。"],
-      "code": ["src/ases/core/orchestrator.py", "src/ases/core/experts.py", "src/ases/core/tools.py"],
-      "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "§3 记录 C v1 的一个 T6 失败归因为采纳专家误报"}],
-      "techniques": ["verify", "expert"]
     },
     {
       "id": "delegate", "layer": "core", "title": "单写者委派", "subtitle": "精确 replace 或串行 delegate",
@@ -303,10 +303,10 @@
     {
       "id": "portal", "layer": "aux", "title": "静态技术门户", "subtitle": "流程、代码依据与逐调用比较",
       "kind": "aux", "status": "done",
-      "what": ["构建脚本把技术说明和本地实验快照打包成一个 HTML 文件。", "使用同题记录展示各组答案、逐调用用量与 C 的动作轨迹。"],
-      "algorithm": ["收集状态文件指定的实验与最新结果行。", "按 attempt 读取家族用量，筛选可公开字段，再内嵌静态页面。"],
+      "what": ["构建脚本把技术说明、本地实验和已结束的对比任务打包成一个 HTML 文件。", "使用同题记录展示各组答案、逐调用用量与 C 的动作轨迹。"],
+      "algorithm": ["收集状态文件指定的实验与最新结果行，按完成时间选取最多 20 个发起任务。", "读取逐调用用量，筛选可公开字段，再按体积上限内嵌静态页面。"],
       "why": ["离线打开也能将结论追溯到一题、一次运行及相关实现。"],
-      "code": ["scripts/build_portal.py", "scripts/portal_comparison.py", "docs/portal/content.json"],
+      "code": ["scripts/build_portal.py", "scripts/portal_comparison.py", "scripts/portal_jobs.py", "docs/portal/content.json"],
       "evidence": [{"ref": "docs/08-ASES总体设计与路线.md", "text": "门户快照小节说明展示口径"}],
       "techniques": ["paired", "attempt"]
     },
@@ -323,8 +323,8 @@
     {
       "id": "launch", "layer": "aux", "title": "门户发起对比", "subtitle": "本地任务队列与实时报告",
       "kind": "aux", "status": "done",
-      "what": ["用 ases portal serve 在本机配置仓库、任务、组别和预算，并查看对照报告。", "静态快照保留浏览入口与本地启动指引。"],
-      "algorithm": ["估算整仓规模和各组费用，用户确认上限后启动。", "各组从同一快照独立运行，实时展示 C 的轨迹与逐调用用量。", "并排查看测试结果、答复及改动，下载 Markdown 报告。"],
+      "what": ["用 ases portal serve 在本机配置仓库、任务、组别和预算，并查看对照报告。", "在静态快照的任务对比中浏览最近结束的任务。"],
+      "algorithm": ["估算整仓规模和各组费用，用户确认上限后启动。", "各组从同一快照独立运行，实时展示组别耗时、C 的轨迹与逐调用用量。", "并排查看测试结果、答复及改动，下载中文 Markdown 报告。"],
       "why": ["允许对用户的新需求或问题做同题、同仓库的成对比较。"],
       "code": ["src/ases/portal.py", "src/ases/compare/engine.py", "scripts/portal_ui/launch.js"],
       "evidence": [{"ref": "docs/02-端到端设计.md", "text": "端到端设计 §4.7 用户仓库对比"}],
@@ -341,12 +341,32 @@
       "techniques": ["paired"]
     }
   ],
+  "edges": [
+    ["gateway", "ledger", "记录调用用量"],
+    ["ledger", "fuse", "核对累计费用"],
+    ["graph", "map"],
+    ["graph", "partition"],
+    ["loop", "compose"],
+    ["loop", "tools"],
+    ["loop", "expert"],
+    ["loop", "sweep"],
+    ["loop", "delegate"]
+  ],
   "flows": {
     "qa": [
-      {"module": "entry", "caption": "载入 T6 审计题"},
-      {"module": "graph", "caption": "给任务工作区建索引"},
-      {"module": "map", "caption": "编排器读预算内的地图"},
-      {"module": "expert", "caption": "逐区询问 ask_region（示例 r0–r7）"},
+      {"module": "entry", "caption": "载入大仓库全仓审计题"},
+      {"module": "graph", "caption": "建立工作区的 AST 代码图"},
+      {"module": "partition", "caption": "按依赖关系切分区域"},
+      {"module": "loop", "caption": "读地图和区域目录"},
+      {"module": "compose", "caption": "组装本轮小窗提示"},
+      {"module": "gateway", "caption": "核验交付令牌数"},
+      {"module": "ledger", "caption": "记录用量和费用"},
+      {"module": "fuse", "caption": "检查任务预算"},
+      {"module": "loop", "caption": "选择全仓取证"},
+      {"module": "sweep", "caption": "并行询问超过 12 个区域并合并候选"},
+      {"module": "loop", "caption": "选出待复核的区域"},
+      {"module": "expert", "caption": "用 ask_region 补充证据"},
+      {"module": "loop", "caption": "挑选需要核对的符号"},
       {"module": "tools", "caption": "用 read_symbol 核实候选与兄弟函数"},
       {"module": "loop", "caption": "汇总证据并输出 ANSWER"},
       {"module": "grade", "caption": "核对相同题目的违规集合"}
@@ -355,8 +375,10 @@
       {"module": "entry", "caption": "载入 T3 跨模块修改题"},
       {"module": "workspace", "caption": "准备独立副本"},
       {"module": "graph", "caption": "建索引和调用边"},
+      {"module": "map", "caption": "生成预算内的仓库地图"},
       {"module": "loop", "caption": "运行可见测试，阅读地图"},
       {"module": "tools", "caption": "读符号并用 impact 找到潜在调用方"},
+      {"module": "loop", "caption": "确定修改契约"},
       {"module": "delegate", "caption": "按文件委派一次修改，也可用精确 replace"},
       {"module": "pi", "caption": "小窗 Pi 修改并返回差异"},
       {"module": "loop", "caption": "编排器复验，确认改动后结束"},
@@ -538,7 +560,8 @@
       {"title": "10M 扩展代码", "text": "分层 sweep、紧凑区域目录和嵌入题集已实现。离线索引冒烟的 10M 仓库为 2,467 个文件、87 个区域。", "evidence": [{"ref": "docs/portal/status.json", "text": "规模冒烟数据"}, {"ref": "docs/02-端到端设计.md", "text": "端到端设计 §5.6、§9"}]},
       {"title": "正式协议冻结", "text": "ecc-v1 已冻结代码和三个题集的哈希，dry-run 通过，正式结果待产出。", "evidence": [{"ref": "docs/06-正式验收方案.md", "text": "正式验收 §6 冻结记录"}]},
       {"title": "门户", "text": "静态进展看板已扩展为可交互架构、技术说明和按题对比。", "evidence": [{"ref": "docs/portal/index.html", "text": "ASES 技术门户"}]},
-      {"title": "门户发起对比任务 · 已实现", "text": "从任意可读本地仓库或 Git URL 发起 C 与大窗对照。界面显示实时步骤、调用用量和费用，完成后可查看答案、改动和测试结果。付费运行需在环境中设置 DEEPSEEK_API_KEY。A 和 B 使用 Docker Pi 镜像。CLI 省略 --confirm-cost 时只估算费用。", "commands": [".venv/bin/python -m ases portal serve            # 打开 http://127.0.0.1:8765", ".venv/bin/python -m ases compare --repo ... --prompt-file req.md --mode edit --groups C,B --budget-usd 1 --confirm-cost"], "evidence": [{"ref": "docs/portal/index.html", "text": "ASES 技术门户"}, {"ref": "docs/02-端到端设计.md", "text": "端到端设计 §4.7"}]},
+      {"title": "门户发起对比任务 · 任务 13 已完成", "text": "从任意可读本地仓库或 Git URL 发起 C 与大窗对照。界面显示实时步骤、调用用量和费用，完成后可查看答案、改动和测试结果。付费运行需在环境中设置 DEEPSEEK_API_KEY。A 和 B 使用 Docker Pi 镜像。CLI 省略 --confirm-cost 时只估算费用。", "commands": [".venv/bin/python -m ases portal serve            # 打开 http://127.0.0.1:8765", ".venv/bin/python -m ases compare --repo ... --prompt-file req.md --mode edit --groups C,B --budget-usd 1 --confirm-cost"], "evidence": [{"ref": "docs/portal/index.html", "text": "ASES 技术门户"}, {"ref": "docs/02-端到端设计.md", "text": "端到端设计 §4.7"}]},
+      {"title": "门户对比报告与架构流程 · 任务 14 已完成", "text": "对比报告用中文总结各组调用、窗口检查与测试结果，实时视图按各组起止时间显示耗时。静态任务对比可浏览最近 20 个已结束的任务，按组查看逐调用图、C 轨迹以及折叠的答复和改动。架构图标出计量、索引与编排核心的模块间箭头，任务播放沿对应的箭头前进。", "evidence": [{"ref": "docs/portal/index.html", "text": "任务对比与架构图"}]},
       {"title": "SCA 入口", "text": "ASES 的 solve 和本地 Pi 提供 JSONL 事件、会话与索引缓存。SCA 的适配已合入 evolve，后端成对评测待开展。", "evidence": [{"ref": "docs/07-SCA集成设计.md", "text": "SCA 集成 §3、§5"}]}
     ],
     "findings": [
@@ -557,11 +580,12 @@
       {"title": "100M 外推", "goal": "在更大仓库里分别测抗干扰与新增证据推理。", "method": "复用固定题集测干扰，另构造跨新增子系统的题链并用独立真值验收。", "acceptance": "公开两条独立实测曲线，附成功率、覆盖、调用、token、耗时和费用，然后再讨论更大目标。", "dependency": "依赖 10M 结果及更大规模的存储、运行时间、模型费用和人工确认。", "evidence": [{"ref": "docs/02-端到端设计.md", "text": "端到端设计 §9 两条曲线"}]}
     ],
     "snapshot": [
-      "任务对比只展示已有最新运行记录的 R1、R2、held-out、S1 冒烟题目。正式 ecc-v1 题目和运行明细不进入任务对比。",
+      "实验任务对比展示已有最新运行记录的 R1、R2、held-out、S1 冒烟题目。正式 ecc-v1 题目和运行明细不进入任务对比。",
+      "发起的任务读取 runs/portal-jobs 和 runs/compare 下的已结束报告。若配置了 ASES_RUNS_DIR，也读取其中的默认任务目录。按完成时间倒序导出最多 20 个任务，移除绝对路径和密钥，每组差异最多 20 KB。",
       "同一重复内并排比较。逐调用图按账本时间排序，缺少时间戳时沿用账本顺序。合并实验优先读取对应源账本，以 attempt 起点归属调用。历史账本缺标记时按已有记录起算。",
       "每次运行最多展示 400 个调用柱，超限时均匀取样并保留首、末与峰值。拒绝、错误与未计量单独着色，缺实测 token 时以基线短标记显示。用量计包含全部可用记录。",
-      "题目节选至多 4,500 字符，答案限 900 字符，C 轨迹至多 64 步且只保留精选参数。审计评分细节只提取漏报和多报的数量。导出范围限于题面、真值摘要、运行指标、最终答复节选、调用图和 C 的步骤。",
-      "内嵌 JSON 按 UTF-8 最多 1.5 MB。超限时依次减少调用采样密度、轨迹长度和文本节选，仍超限则只保留能装入快照的任务前缀。"
+      "题目节选至多 4,500 字符，答案限 900 字符，C 轨迹至多 64 步。实验轨迹只保留精选参数，审计评分细节只提取漏报和多报的数量。",
+      "内嵌 JSON 按 UTF-8 最多 1.5 MB。超限时降低调用采样密度，缩短轨迹、文本和差异节选，仍超限时减少展示的任务数。"
     ]
   }
 }

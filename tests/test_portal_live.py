@@ -85,6 +85,35 @@ def test_live_mode_static_placeholder_and_api_validation(serve_portal, repo):
         assert request("GET", "/api/jobs")[1]["jobs"] == []
 
 
+def test_api_lanes_report_elapsed_group_wall_time(serve_portal, tmp_path, monkeypatch):
+    job_id = "1" * 32
+    path = tmp_path / "jobs" / job_id
+    path.mkdir(parents=True)
+    groups = {
+        group: {"status": state, "window": 30_000, "run_id": f"{group}-{job_id}-r0",
+                "started_at": started, "finished_at": finished}
+        for group, state, started, finished in (
+            ("C", "completed", 100.0, 104.75), ("B", "running", 114.5, None),
+            ("A", "queued", None, None), ("C1", "cancelled", None, 119.0),
+        )
+    }
+    (path / "job.json").write_text(json.dumps({
+        "id": job_id, "status": "running", "groups": groups, "spec": {"small_window": 30_000, "big_window": 40_000},
+    }), encoding="utf-8")
+    (path / "events.jsonl").touch()
+    (path / "ledger.jsonl").touch()
+
+    monkeypatch.setattr(portal, "time", lambda: 120.0)
+    with serve_portal() as request:
+        status, job = request("GET", f"/api/jobs/{job_id}")
+        assert status == 200
+        assert {lane["group"]: lane["seconds"] for lane in job["lanes"]} == {"C": 4.75, "B": 5.5, "A": 0.0, "C1": 0.0}
+        monkeypatch.setattr(portal, "time", lambda: 122.0)
+        status, job = request("GET", f"/api/jobs/{job_id}")
+        assert status == 200
+        assert [lane["seconds"] for lane in job["lanes"]][:2] == [4.75, 7.5]
+
+
 def test_api_history_progress_cancel_queue_and_reports(serve_portal, repo, upstream):
     entered, release = threading.Event(), threading.Event()
     private_path = "/home/portal-example/a-repo/private.py"
@@ -135,7 +164,7 @@ def test_api_history_progress_cancel_queue_and_reports(serve_portal, repo, upstr
         report = get(status["report"])
         assert report["groups"][0]["answer"].startswith("VALUE is 1.")
         assert report["groups"][0]["chart"] and report["groups"][0]["success"] is None
-        assert "# Repository comparison" in get(status["report_md"])
+        assert "# 仓库任务对比" in get(status["report_md"])
         history = get("/api/jobs")["jobs"]
         assert {item["id"]: item["status"] for item in history} == {first: "completed", second: "cancelled"}
         assert len(fake.calls) == 1

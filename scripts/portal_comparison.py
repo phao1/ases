@@ -261,13 +261,14 @@ class ExportLimits:
     steps: int
     prompt: int
     answer: int
+    diff: int
 
 
 EXPORT_LIMITS = (
-    ExportLimits(MAX_CALLS, 64, 4500, 900),
-    ExportLimits(100, 32, 2000, 500),
-    ExportLimits(32, 16, 800, 250),
-    ExportLimits(0, 0, 0, 0),
+    ExportLimits(MAX_CALLS, 64, 4500, 900, 20_000),
+    ExportLimits(100, 32, 2000, 500, 8_000),
+    ExportLimits(32, 16, 800, 250, 2_000),
+    ExportLimits(0, 0, 0, 0, 0),
 )
 
 

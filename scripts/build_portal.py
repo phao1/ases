@@ -29,6 +29,7 @@ from ases.bench.schema import QA_TYPES, RunResult, Task, read_results, read_task
 from ases.ledger import Ledger
 
 import portal_comparison as task_compare
+import portal_jobs
 import portal_views as views
 
 
@@ -42,7 +43,7 @@ ASSETS = SCRIPT_DIR / "portal_ui"
 SNAPSHOT_LIMIT = 1_500_000
 
 PRIVATE_FIELD = re.compile(
-    r"""\b(?:[\w-]*balance[\w-]*|api[ _-]?key|model[_-]?key|access[_-]?token|authorization)
+    r"""\b(?:[\w-]*balance[\w-]*|(?:[\w-]*[_-])?api[ _-]?key|model[_-]?key|access[_-]?token|authorization)
         ["']?\s*[:=]\s*
         (?:"[^"]*"|'[^']*'|\{[^}]*\}|\[[^\]]*\]|(?:Bearer\s+|(?:[A-Z]{3}|[$¥€£])\s+(?=[+-]?\d))?
         [^\s,;；]*)""",
@@ -170,6 +171,7 @@ class Snapshot:
     cost_estimates: tuple[Estimate, ...]
     reports: tuple[str, ...]
     task_comparisons: tuple[task_compare.TaskSet, ...]
+    launched_jobs: tuple[portal_jobs.LaunchedJob, ...]
 
 
 def public_text(text: str, root: Path) -> str:
@@ -371,6 +373,7 @@ def collect(root: Path, now: datetime) -> Snapshot:
                       if path.is_file() and clean(path.name) == path.name),
         task_comparisons=task_compare.ratio_views(comparison_specs, results, root, load_tasks, clean,
                                                  set(formal["seeds"])),
+        launched_jobs=portal_jobs.launched_jobs(root, clean),
     )
 
 
@@ -1080,12 +1083,13 @@ def dashboard(data: Snapshot) -> str:
 def snapshot_json(data: Snapshot, content: dict) -> str:
     # Do not copy the raw comparison models through asdict before choosing an export density.
     payload = {field.name: getattr(data, field.name) for field in fields(data)
-               if field.name != "task_comparisons"}
+               if field.name not in {"task_comparisons", "launched_jobs"}}
     payload["content"] = content
 
-    def pack(limits: task_compare.ExportLimits, task_limit: int | None = None) -> str:
+    def pack(limits: task_compare.ExportLimits, task_limit: int | None = None, job_limit: int | None = None) -> str:
         payload["task_comparisons"] = task_compare.export_views(data.task_comparisons, limits, task_limit)
-        payload["comparison_export"] = limits != task_compare.EXPORT_LIMITS[0] or task_limit is not None
+        payload["launched_jobs"] = portal_jobs.export_jobs(data.launched_jobs, limits, job_limit)
+        payload["comparison_export"] = limits != task_compare.EXPORT_LIMITS[0] or task_limit is not None or job_limit is not None
         raw = json.dumps(payload, default=asdict, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":"), allow_nan=False)
         return raw.replace("<", r"\u003c")
@@ -1098,6 +1102,10 @@ def snapshot_json(data: Snapshot, content: dict) -> str:
     while task_limit:
         task_limit //= 2
         packed = pack(task_compare.EXPORT_LIMITS[-1], task_limit)
+        if len(packed.encode("utf-8")) <= SNAPSHOT_LIMIT:
+            return packed
+    for job_limit in range(len(data.launched_jobs) - 1, -1, -1):
+        packed = pack(task_compare.EXPORT_LIMITS[-1], 0, job_limit)
         if len(packed.encode("utf-8")) <= SNAPSHOT_LIMIT:
             return packed
     raise ValueError("The base portal snapshot exceeds the 1.5 MB limit")

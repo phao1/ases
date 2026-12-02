@@ -82,6 +82,15 @@ class RepoSource:
     def label(self) -> str:
         return self.local.name if self.local is not None else self.url or "repository"
 
+    @property
+    def package_name(self) -> str:
+        """Directory name for working copies. The code graph uses the root directory's name as the
+        package name when the root has `__init__.py`, so working copies keep the source's own name."""
+        raw = self.local.name if self.local is not None else urlsplit(self.url or "").path.rstrip("/")
+        name = re.sub(r"\.git$", "", raw.rsplit("/", 1)[-1])
+        name = re.sub(r"\W", "_", name)
+        return name if name.isidentifier() else "repo"
+
     @contextmanager
     def _checkout(self, temp_parent: Path | None = None) -> Iterator[Path]:
         if self.url is None:

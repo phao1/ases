@@ -177,7 +177,7 @@ function mountPortal() {
   const activate = mountTabs();
   mountDetails(activate);
   mountArchitecture(content);
-  mountComparison(snapshot.task_comparisons, snapshot.comparison_export);
+  mountComparison(snapshot.task_comparisons, snapshot.launched_jobs, snapshot.comparison_export);
   if (document.documentElement.dataset.portalMode === 'live') mountLaunch();
 }
 

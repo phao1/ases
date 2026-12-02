@@ -132,7 +132,7 @@ function mountLaunch() {
 
     const meta = {small: job.spec.small_window, big: job.spec.big_window};
     const runs = report?.groups || job.lanes;
-    byId('launch-lanes').replaceChildren(...runs.map(run => runCard(run.group, run, meta)));
+    byId('launch-lanes').replaceChildren(...runs.map(run => runCard(run.group, run, meta, Boolean(report))));
     byId('launch-trace').replaceChildren(traceView(runs.find(run => run.group === 'C')));
     const outcome = byId('launch-outcome');
     outcome.hidden = !report;
@@ -140,13 +140,7 @@ function mountLaunch() {
       const link = byId('launch-report-link');
       link.href = job.report_md;
       link.hidden = false;
-      outcome.replaceChildren(element('p', report.takeaway, 'case-takeaway'));
-      if (report.baseline) {
-        outcome.append(disclosure('原始仓库 · ' + testResult(report.baseline), report.baseline.output, 'card case-disclosure'));
-      }
-      const {cost_c_over_b: c, seconds_c_over_b: t} = report.ratios;
-      const ratios = [c !== null && `费用 C/B ${c.toFixed(2)}×`, t !== null && `耗时 C/B ${t.toFixed(2)}×`].filter(Boolean);
-      if (ratios.length) outcome.append(element('p', ratios.join(' · '), 'note'));
+      outcome.replaceChildren(element('p', report.takeaway, 'case-takeaway'), reportDetails(report));
     }
   }
 

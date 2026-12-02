@@ -8,10 +8,16 @@ function mountArchitecture(content) {
   const play = byId('play-task');
   const captions = byId('flow-steps');
   const caption = byId('flow-caption');
+  const edgeMap = byId('module-edges');
+  const edgeKey = (from, to) => `${from}:${to}`;
+  const edges = new Map([...edgeMap.querySelectorAll('.module-edge')].map(edge => [
+    edgeKey(edge.dataset.from, edge.dataset.to), edge,
+  ]));
   const wire = byId('flow-wire');
   const path = byId('wire-path');
   const dot = byId('wire-dot');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const wide = matchMedia('(min-width: 760px)');
   let frame, timer, active, playing = false;
 
   function stop(message = '路径播放展示 C 组的示例步骤。') {
@@ -26,6 +32,33 @@ function mountArchitecture(content) {
     play.textContent = '播放一个任务';
   }
 
+  function drawEdges() {
+    if (!wide.matches || edgeMap.hasAttribute('hidden')) return;
+    const bounds = map.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    edgeMap.setAttribute('viewBox', `0 0 ${bounds.width} ${bounds.height}`);
+    for (const edge of edges.values()) {
+      const source = cards.get(edge.dataset.from);
+      const target = cards.get(edge.dataset.to);
+      const from = source.getBoundingClientRect();
+      const to = target.getBoundingClientRect();
+      const x1 = (from.left + from.right) / 2 - bounds.left;
+      const x2 = (to.left + to.right) / 2 - bounds.left;
+      const y2 = to.top - bounds.top - 3;
+      if (from.top !== to.top) {
+        const y1 = from.bottom - bounds.top + 2;
+        const rail = (y1 + y2) / 2;
+        edge.setAttribute('d', `M${x1} ${y1} V${rail} H${x2} V${y2}`);
+      } else if (source.nextElementSibling === target) {
+        const y = (from.top + from.bottom) / 2 - bounds.top;
+        edge.setAttribute('d', `M${from.right - bounds.left + 2} ${y} H${to.left - bounds.left - 3}`);
+      } else {
+        const rail = from.top - bounds.top - 12;
+        edge.setAttribute('d', `M${x1} ${from.top - bounds.top - 2} V${rail} H${x2} V${y2}`);
+      }
+    }
+  }
+
   function filter() {
     const query = search.value.trim().toLocaleLowerCase();
     const matching = new Set(content.modules.filter(mod => [
@@ -37,6 +70,9 @@ function mountArchitecture(content) {
       section.hidden = !section.querySelector('[data-module]:not([hidden], li[hidden] button)');
     }
     for (const arrow of map.querySelectorAll('.band-arrow')) arrow.hidden = Boolean(query);
+    map.classList.toggle('filtering', Boolean(query));
+    edgeMap.toggleAttribute('hidden', Boolean(query));
+    drawEdges();
     byId('module-empty').hidden = matching.size !== 0;
     byId('module-count').textContent = query ? `匹配 ${matching.size} / ${cards.size} 个模块` : `${cards.size} 个模块`;
   }
@@ -49,6 +85,7 @@ function mountArchitecture(content) {
   }
 
   function move(previous, current) {
+    if (!wide.matches) return;
     const bounds = map.getBoundingClientRect();
     const from = previous?.getBoundingClientRect();
     const to = current.getBoundingClientRect();
@@ -62,18 +99,27 @@ function mountArchitecture(content) {
       path.removeAttribute('d');
       return;
     }
-    const startX = from.right - bounds.left - 8;
-    const startY = from.top - bounds.top + 8;
-    const bend = (startY + y) / 2;
-    path.setAttribute('d', `M${startX} ${startY} C${startX} ${bend}, ${x} ${bend}, ${x} ${y}`);
-    if (reduced.matches) return;
+    const edge = edges.get(edgeKey(previous.dataset.module, current.dataset.module));
+    if (edge) {
+      path.setAttribute('d', edge.getAttribute('d'));
+    } else {
+      const startX = from.right - bounds.left - 8;
+      const startY = from.top - bounds.top + 8;
+      const bend = (startY + y) / 2;
+      path.setAttribute('d', `M${startX} ${startY} C${startX} ${bend}, ${x} ${bend}, ${x} ${y}`);
+    }
     const length = path.getTotalLength();
+    function mark(distance) {
+      const point = path.getPointAtLength(distance);
+      dot.setAttribute('cx', point.x);
+      dot.setAttribute('cy', point.y);
+    }
+    mark(reduced.matches ? length : 0);
+    if (reduced.matches) return;
     const started = performance.now();
     function tick(now) {
       const fraction = Math.min(1, (now - started) / 660);
-      const point = path.getPointAtLength(length * fraction);
-      dot.setAttribute('cx', point.x);
-      dot.setAttribute('cy', point.y);
+      mark(length * fraction);
       if (fraction < 1 && playing) frame = window.requestAnimationFrame(tick);
     }
     frame = window.requestAnimationFrame(tick);
@@ -122,6 +168,7 @@ function mountArchitecture(content) {
   mode.addEventListener('change', () => { stop(); setMode(); });
   play.addEventListener('click', playPath);
   document.addEventListener('portal:tab', event => { if (event.detail !== 'architecture') stop(); });
-  window.addEventListener('resize', () => { if (playing) stop(); });
+  new ResizeObserver(drawEdges).observe(map);
+  window.addEventListener('resize', () => { if (playing) stop(); drawEdges(); });
   setMode();
 }
