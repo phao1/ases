@@ -178,5 +178,6 @@ function mountPortal() {
   mountDetails(activate);
   mountArchitecture(content);
   mountComparison(snapshot.task_comparisons, snapshot.comparison_export);
+  if (document.documentElement.dataset.portalMode === 'live') mountLaunch();
 }
 

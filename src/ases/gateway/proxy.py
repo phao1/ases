@@ -6,9 +6,9 @@ import re
 import time
 from _thread import LockType
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
-from threading import Lock
+from threading import Condition, Event, Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
@@ -154,9 +154,54 @@ def _error(status: int, message: str, kind: str, code: str) -> _Response:
     return status, [("Content-Type", "application/json")], body
 
 
+class _SpendLimit:
+    """Reserve a request's upper-bound charge until its actual usage has been recorded."""
+
+    def __init__(self, ledger: Ledger, budget: float, cancelled: Event | None) -> None:
+        self.ledger, self.budget, self.cancelled = ledger, budget, cancelled
+        self.changed = Condition()
+        self.holds: dict[object, float] = {}
+        self.exhausted = False
+
+    @contextmanager
+    def reserve(self, maximum: float) -> Iterator[str]:
+        ticket = object()
+        denial = ""
+        with self.changed:
+            while True:
+                if self.cancelled is not None and self.cancelled.is_set():
+                    denial = "cancelled"
+                    break
+                remaining = self.budget - self.ledger.total_cost()
+                if self.exhausted or remaining <= 0 or maximum > remaining:
+                    self.exhausted = True
+                    denial = "budget"
+                    break
+                if maximum + sum(self.holds.values()) <= remaining:
+                    self.holds[ticket] = maximum
+                    break
+                self.changed.wait(0.1)
+        try:
+            yield denial
+        finally:
+            with self.changed:
+                self.holds.pop(ticket, None)
+                self.changed.notify_all()
+
+
+def _maximum_charge(raw: bytes, request: dict) -> float:
+    # Charge at peak and assume no cache hit. The serialized input bounds the text bytes;
+    # reserve additional framing for the provider's chat template and tool definitions.
+    frames = sum(len(value) for key in ("messages", "tools") if isinstance(value := request.get(key), list))
+    input_tokens = len(raw) + 256 * (frames + 1)
+    return config.cost_usd(config.MODEL, 0, input_tokens, request["max_tokens"], peak=True)
+
+
 def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                 no_think: bool = True, upstream: Upstream | None = None,
-                upstream_base_url: str | None = None) -> ThreadingHTTPServer:
+                upstream_base_url: str | None = None, job_windows: Mapping[str, int] | None = None,
+                cancelled: Event | None = None, on_call: Callable[[dict], None] | None = None
+                ) -> ThreadingHTTPServer:
     if upstream_base_url is not None:
         if upstream is not None:
             raise ValueError("Specify one upstream transport")
@@ -167,6 +212,7 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
     in_flight: dict[str, int] = defaultdict(int)
     locks_guard = Lock()
     limits = config.Budget()
+    spend_limit = _SpendLimit(ledger, budget_usd, cancelled) if job_windows is not None else None
 
     @contextmanager
     def budget_slot(family: str, caps: tuple[int, float] | None, parallel_lock: LockType | None, post: bool
@@ -191,6 +237,8 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                     in_flight[family] -= 1
                 for entry in recorded:
                     ledger.record(entry)
+                    if on_call is not None:
+                        on_call(entry)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -243,6 +291,10 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                 self._respond(*_error(404, "Unknown gateway route", "invalid_request_error", "not_found"))
                 return
             run_id, window, path = route
+            if job_windows is not None and (window != job_windows.get(_family(run_id))
+                                            or path != "/v1/chat/completions" or self.command != "POST"):
+                self._respond(*_error(404, "Unknown comparison route", "invalid_request_error", "not_found"))
+                return
             if _fused(run_id):
                 family = _family(run_id)
                 with locks_guard:
@@ -272,20 +324,40 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
 
             request = _json_object(raw) if raw else {}
             raw = _rewrite(raw, request, no_think)
-            with budget_slot(family, caps, parallel_lock, post) as (exhausted, recorded):
+            maximum = None
+            if spend_limit is not None and not invalid_body:
+                if not isinstance(request.get("messages"), list):
+                    invalid_body = True
+                else:
+                    output = request.pop("max_completion_tokens", request.get("max_tokens"))
+                    request["max_tokens"] = min(output, window) if type(output) is int and output > 0 else min(4096, window)
+                    request["model"] = config.MODEL
+                    request.pop("n", None)  # All comparison groups request one completion.
+                    raw = json.dumps(request, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
+                    if len(raw) // _MAX_BYTES_PER_TOKEN <= window:
+                        maximum = _maximum_charge(raw, request)
+
+            reservation = spend_limit.reserve(maximum) if spend_limit is not None and maximum is not None else nullcontext("")
+            with reservation as denial, budget_slot(family, caps, parallel_lock, post) as (exhausted, recorded):
                 response, entry = self._meter(run_id, window, path, ts, started, raw, request,
-                                              invalid_body, exhausted)
+                                              invalid_body, exhausted or denial == "budget", denial == "cancelled")
                 if entry is not None:
+                    if spend_limit is not None and entry.get("budget_exhausted"):
+                        entry["budget_scope"] = "job" if denial == "budget" or ledger.total_cost() >= budget_usd else "task"
+                    if maximum is not None and entry.get("unmetered"):
+                        entry.update(cost_usd=maximum, cost_estimated=True)
                     recorded.append(entry)
             self._respond(*response)
 
         def _meter(self, run_id: str, window: int, path: str, ts: float, started: float,
                    raw: bytes | None, request: dict, invalid_body: bool,
-                   budget_exhausted: bool) -> tuple[_Response, dict | None]:
+                   budget_exhausted: bool, was_cancelled: bool = False) -> tuple[_Response, dict | None]:
             post = self.command == "POST"
             lower_bound = len(raw or b"") // _MAX_BYTES_PER_TOKEN
             pre_rejected = post and 0 < window < lower_bound
-            if budget_exhausted:
+            if was_cancelled:
+                response = _error(409, "Comparison cancelled", "cancelled", "cancelled")
+            elif budget_exhausted:
                 response = _error(429, "ASES budget exhausted", "budget_exhausted", "budget_exhausted")
             elif invalid_body:
                 response = _error(400, "Invalid request body", "invalid_request_error", "invalid_body")
@@ -302,7 +374,8 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
             rejected = pre_rejected or 0 < window < used
             if rejected and not pre_rejected:
                 response = _overflow(window, used)
-            unmetered = post and response[0] == 200 and not usage
+            unmetered = post and 200 <= response[0] < 300 and (not usage or spend_limit is not None and any(
+                _token_count(usage, field, -1) < 0 for field in ("prompt_tokens", "completion_tokens")))
 
             if post or budget_exhausted:
                 model = request.get("model")
@@ -339,7 +412,7 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                     "peak": peak,
                     "secs": time.monotonic() - started,
                 }
-                if budget_exhausted:
+                if budget_exhausted and not was_cancelled:
                     entry["budget_exhausted"] = True
                 if pre_rejected:
                     entry["pre_rejected"] = True
@@ -348,7 +421,10 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                 return response, entry
             return response, None
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    if spend_limit is not None:
+        server.daemon_threads = False  # Finish accounting for admitted calls on cancellation.
+    return server
 
 
 def serve(port: int, key: str, ledger: Ledger, budget_usd: float, *,

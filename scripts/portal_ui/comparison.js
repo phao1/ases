@@ -7,13 +7,19 @@ const taskInfo = {
   T1: '局部修复', T2: '链式问答', T3: '跨模块修改', T4: '跨模块修复', T6: '全仓审计',
   R4: '真实仓库修复', R6: '真实仓库定位',
 };
-const runStatus = {pass: ['✓', '通过'], fail: ['✗', '未通过'], infra: ['!', '基础设施故障']};
+const runStatus = {
+  pass: ['✓', '通过'], fail: ['✗', '未通过'], infra: ['!', '基础设施故障'], ungraded: ['·', '未评分'],
+  error: ['!', '运行失败'], queued: ['·', '排队中'], running: ['…', '运行中'], completed: ['✓', '已完成'],
+  failed: ['!', '运行失败'], cancelling: ['…', '正在取消'], cancelled: ['·', '已取消'], budget_exhausted: ['!', '预算熔断'],
+};
 const callStates = {delivered: '成功交付', rejected: '超窗拒绝', unmetered: '未计量', error: '请求错误'};
 const icons = {
   map: ['▤', '地图'], ask_region: ['◎', '问区域'], read_symbol: ['⌖', '读符号'], grep: ['⌕', '搜索'],
   callers: ['↶', '查调用方'], impact: ['↶', '查影响面'], calc: ['∑', '计算'], sweep: ['⇶', '全区遍历'],
   list_regions: ['▦', '列区域'], delegate: ['⇢', '委派'], replace: ['↔', '精确替换'],
   run_tests: ['◇', '跑测试'], done: ['✓', '完成修改'], answer: ['✓', '作答'], invalid: ['!', '无效动作'],
+  read_file: ['⌖', '读文件'], list_files: ['▦', '列文件'], create_file: ['+', '新建文件'],
+  pi_start: ['⇢', '启动 Pi'], pi_end: ['·', 'Pi 退出'], workspace: ['▤', '准备工作区'],
 };
 const qaTypes = ['T2', 'T6', 'R6'];
 
@@ -40,6 +46,18 @@ function callTable(run) {
   return details;
 }
 
+function disclosure(label, text, className = 'case-disclosure') {
+  const details = element('details', undefined, className);
+  details.append(element('summary', label), element('pre', text));
+  return details;
+}
+
+function testResult(test) {
+  if (test.timed_out) return '测试超时';
+  if (test.exit_code === null) return '无退出码';
+  return `测试退出码 ${test.exit_code}`;
+}
+
 function runCard(group, run, ratio) {
   const [title, role] = groupInfo[group];
   const row = element('article', undefined, 'card group-card');
@@ -54,7 +72,9 @@ function runCard(group, run, ratio) {
     return row;
   }
 
-  row.append(element('p', run.answer || '无可展示的最终答复', 'answer-line'));
+  const pending = ['running', 'queued'].includes(run.status);
+  if (!pending && run.answer !== undefined) row.append(element('p', run.answer || '无可展示的最终答复', 'answer-line'));
+  if (run.error) row.append(element('p', run.error, 'launch-error'));
   const stats = element('dl', undefined, 'run-stats');
   for (const [label, value] of [
     ['调用次数', number.format(run.calls)], ['费用（USD）', '$' + run.usd.toFixed(4)],
@@ -88,8 +108,14 @@ function runCard(group, run, ratio) {
       row.append(quiet(`账本找到 ${run.call_count} 次，运行记录为 ${run.calls} 次。`));
     }
   } else {
-    row.append(quiet(run.call_count ? '快照省略了逐调用图。' : '缺少该次运行的账本明细。'));
+    row.append(quiet(pending ? '等待调用记录' : run.call_count ? '快照省略了逐调用图。' : '缺少该次运行的账本明细。'));
   }
+  if (run.test) row.append(disclosure(testResult(run.test), run.test.output));
+  if (run.diff_stat) {
+    row.append(disclosure(`${run.files_changed.length} 个文件有改动${run.diff_truncated ? ' · diff 已截断' : ''}`,
+                          [run.diff_stat, run.diff].filter(Boolean).join('\n\n')));
+  }
+  if (run.skipped_files?.length) row.append(disclosure(`${run.skipped_files.length} 个文件未进入整仓提示`, run.skipped_files.join('\n')));
   return row;
 }
 

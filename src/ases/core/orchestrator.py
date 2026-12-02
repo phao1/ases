@@ -24,13 +24,14 @@ from ases import tokens
 from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, Task
 from ases.config import SWEEP_MIN_REGIONS
-from ases.core import tools
+from ases.core import repository_tools, tools
 from ases.core.experts import ask_region
 from ases.core.protocol import Action, parse_action
 from ases.core.region_directory import LIST_REGIONS_TOOL, list_regions, region_directory
 from ases.core.sweep import sweep
 from ases.gateway.client import ContextOverflow, LLMClient
 from ases.index import codegraph, partition, repomap
+from ases.repository import MAX_SOURCE_BYTES
 
 MAX_OUTPUT = 1500          # tokens reserved for each orchestrator reply
 
@@ -162,7 +163,7 @@ DELEGATE_TOOL = ('- delegate {"file": "relpath.py", "instruction": "..."}  -> a 
 
 
 def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
-            paged_regions: bool = False) -> str:
+            paged_regions: bool = False, user_task: bool = False) -> str:
     """`multi_agent=False` is the C1 ablation: same tools and loop, no helper agents."""
     role = ("You are the orchestrator of ASES, answering questions about a Python repository."
             if kind == "qa" else
@@ -177,6 +178,11 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
         "{delegate}", DELEGATE_TOOL if multi_agent else "")
     if kind == "qa" and multi_agent:
         tools_text += (SWEEP_AUDIT_GUIDANCE if sweeping else AUDIT_GUIDANCE) + "\n"
+    if user_task:
+        role = role.replace("a Python repository", "a repository")
+        tools_text += "\n" + repository_tools.QA_FILE_TOOLS
+        if kind == "edit":
+            tools_text += '- create_file {"file": "relative/path", "content": "..."} -> create a new text file\n'
     return f"{role}\n\n{COMMON_RULES}\n{tools_text}"
 
 
@@ -259,12 +265,23 @@ def _observe(st: LoopState, action: Action, text: str, b: "Budgets") -> None:
 
 
 def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_id: str,
-                 window: int, multi_agent: bool = True, *, paged_regions: bool = False) -> str | None:
+                 window: int, multi_agent: bool = True, *, paged_regions: bool = False,
+                 user_task: bool = False) -> str | None:
     a, g = action.args, idx.graph
+    if user_task and action.action in {"list_files", "read_file"}:
+        try:
+            if action.action == "list_files":
+                return repository_tools.list_paths(workdir, str(a.get("prefix", "")), int(a.get("page", 1)))
+            start = int(a.get("start_line", 1))
+            return repository_tools.read_file(workdir, str(a.get("file", "")), start,
+                                              int(a.get("end_line", start + 79)), idx.budgets.obs_max)
+        except (TypeError, ValueError, OverflowError):
+            return "Provide integer line numbers or a page number."
     if action.action == "read_symbol":
         return tools.read_symbol(g, str(a.get("symbol", "")), max_tokens=idx.budgets.obs_max - 100)
     if action.action == "grep":
-        return tools.grep(workdir, str(a.get("pattern", "")), max_hits=25)
+        pattern = str(a.get("pattern", ""))
+        return repository_tools.grep(workdir, pattern) if user_task else tools.grep(workdir, pattern, max_hits=25)
     if action.action == "calc":
         return tools.calc(str(a.get("expr", a.get("expression", ""))))
     if action.action in ("callers", "impact"):
@@ -295,7 +312,10 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
     sweeping = multi_agent and len(idx.regions) > SWEEP_MIN_REGIONS
     step_limit = max_steps or 20 + (0 if sweeping else len(idx.regions))
     region_list, paged = region_directory(idx.regions, idx.budgets.map_max // 2)
-    system = _system("qa", multi_agent, sweeping=sweeping, paged_regions=paged)
+    user_task = task.type == "U2"
+    system = _system("qa", multi_agent, sweeping=sweeping, paged_regions=paged, user_task=user_task)
+    if user_task:
+        system += "\nPlace your full final response in the answer action's string value, in the task's requested format."
     if task.type == "R6" and multi_agent:
         system += "\n" + LOCALISATION_GUIDANCE
     task_text = task.prompt
@@ -318,7 +338,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
             deriv = str(action.args.get("derivation", ""))
             st.trace.append({"step": st.steps, "action": "answer", "value": value})
             rendered = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
-            return SolveOutcome(f"{deriv}\nANSWER={rendered}",
+            text = rendered if user_task else f"{deriv}\nANSWER={rendered}"
+            return SolveOutcome(text,
                                 {"steps": st.steps + 1, "trace": st.trace, **sweep_meta},
                                 answer=value, scratchpad=st.scratchpad)
         if action.action == "sweep" and sweeping:
@@ -330,7 +351,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
             if not max_steps:
                 step_limit = 20 + 2 * sweep_meta["sweep_batches"]
         else:
-            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent, paged_regions=paged)
+            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
+                               paged_regions=paged, user_task=user_task)
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
                    "Reply with one JSON object using the listed tools.")
@@ -419,11 +441,18 @@ def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, windo
 
 def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run_id: str,
                window: int, max_steps: int = 30, multi_agent: bool = True, standalone: bool = False,
-               on_event: Callable[[dict], None] | None = None) -> SolveOutcome:
+               on_event: Callable[[dict], None] | None = None,
+               run_check: Callable[[Path], tools.TestRun] | None = None) -> SolveOutcome:
+    user_task = task.type == "U1"
+
     def run_tests(phase: str = "") -> tuple[bool, str]:
         if phase:
             _activity(on_event, "run_tests", f"run_tests ({phase})")
-        if task.type == "R4":
+        if user_task:
+            if run_check is None:
+                return True, "No test command configured."
+            result = run_check(workdir)
+        elif task.type == "R4":
             ok, detail = check_repair(task, workdir)
             result = tools.TestRun(ok, detail, detail)
         elif standalone and not (workdir / "tests").is_dir():
@@ -436,7 +465,7 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
         _git(workdir, "init", "-q")
         _git(workdir, "add", "-A")
         _git(workdir, "-c", "user.email=ases@local", "-c", "user.name=ases", "commit", "-qm", "base")
-    system = _system("edit", multi_agent)
+    system = _system("edit", multi_agent, user_task=user_task)
     workers = 0
     last_ok, first = run_tests("initial")
     st = LoopState(task_text=task.prompt)
@@ -450,7 +479,9 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
         a = action.args
         if action.action == "done":
             ok, detail = run_tests("final")
-            if ok and edited:
+            if ok and (edited or user_task):
+                if user_task:
+                    st.trace.append({"step": st.steps, "action": "done"})
                 return SolveOutcome(str(a.get("summary", "done")),
                                     {"steps": st.steps + 1, "trace": st.trace}, scratchpad=st.scratchpad)
             out = ("Cannot finish: " + ("tests are failing.\n" + detail if not ok
@@ -462,15 +493,26 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
                                  str(a.get("new", "")), standalone=standalone)
             edited = edited or out.startswith("replace applied")
             if edited:
-                idx.graph = codegraph.build(workdir, include_tests=task.type == "R4")
+                idx.graph = _user_graph(workdir) if user_task else codegraph.build(workdir, include_tests=task.type == "R4")
+        elif action.action == "create_file" and user_task:
+            path = repository_tools.repo_path(workdir, str(a.get("file", "")))
+            if path is None or path.exists() or not isinstance(a.get("content"), str):
+                out = "Provide a new relative file path and text content."
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("x", encoding="utf-8") as file:
+                    file.write(a["content"])
+                edited = True
+                out = f"Created {path.relative_to(workdir)}."
+                idx.graph = _user_graph(workdir)
         elif action.action == "delegate" and multi_agent:
             workers += 1
             out, changed = _delegate(workdir, str(a.get("file", "")), str(a.get("instruction", "")), pi,
                                      run_id, window, idx.graph, workers, standalone=standalone, on_event=on_event)
             edited = edited or (changed if standalone else bool(_git(workdir, "diff", "--stat").strip()))
-            idx.graph = codegraph.build(workdir, include_tests=task.type == "R4")
+            idx.graph = _user_graph(workdir) if user_task else codegraph.build(workdir, include_tests=task.type == "R4")
         else:
-            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent)
+            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent, user_task=user_task)
             if out is None:
                 out = (f"Invalid or unknown action {action.action!r}: {a.get('error', '')}. "
                        "Reply with one JSON object using the listed tools.")
@@ -484,6 +526,13 @@ def tools_summary(res, b: "Budgets") -> str:
     return tokens.truncate_to(res.summary or res.raw_tail, b.obs_max - 200)
 
 
+def _user_graph(workdir: Path) -> codegraph.CodeGraph:
+    paths = [path for path in codegraph.source_paths(workdir, include_tests=True)
+             if path.is_file() and path.stat().st_size <= MAX_SOURCE_BYTES
+             and repository_tools.repo_path(workdir, path.relative_to(workdir).as_posix()) is not None]
+    return codegraph.build(workdir, paths=paths, skip_invalid=True)
+
+
 # --------------------------------------------------------------------------------------------
 # Entry point used by the runners
 # --------------------------------------------------------------------------------------------
@@ -491,9 +540,14 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window:
           cards_dir: Path | None = None, multi_agent: bool = True,
           on_region_count: Callable[[int], None] | None = None,
           on_event: Callable[[dict], None] | None = None, index: Index | None = None,
-          standalone: bool = False) -> SolveOutcome:
+          standalone: bool = False, run_check: Callable[[Path], tools.TestRun] | None = None) -> SolveOutcome:
     idx = index
-    if idx is None:
+    if idx is None and task.type in {"U1", "U2"}:
+        workdir = workdir.resolve()
+        idx = index_for_window(_user_graph(workdir), window)
+        paths = tokens.truncate_to(repository_tools.list_paths(workdir), idx.budgets.map_max // 3)
+        idx.repo_map = paths + "\n\n" + tokens.truncate_to(idx.repo_map, idx.budgets.map_max - tokens.estimate(paths))
+    elif idx is None:
         index_options = {"include_tests": True} if task.repo and task.repo.get("kind") == "real" else {}
         idx = build_index(workdir, llm=llm if cards_dir else None, run_id=run_id, window=window,
                           cards_dir=cards_dir, **index_options)
@@ -504,7 +558,7 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window:
                        multi_agent=multi_agent, on_event=on_event, stop_on_overflow=standalone)
     else:
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
-                         multi_agent=multi_agent, on_event=on_event, standalone=standalone)
+                         multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check)
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent,
                     regions=len(idx.regions), map_tokens=tokens.estimate(idx.repo_map))
     return out

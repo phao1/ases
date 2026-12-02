@@ -321,13 +321,23 @@
       "techniques": ["window", "writer"]
     },
     {
-      "id": "launch", "layer": "aux", "title": "门户发起对比", "subtitle": "任务 13 · 本地服务待实现",
+      "id": "launch", "layer": "aux", "title": "门户发起对比", "subtitle": "本地任务队列与实时报告",
+      "kind": "aux", "status": "done",
+      "what": ["用 ases portal serve 在本机配置仓库、任务、组别和预算，并查看对照报告。", "静态快照保留浏览入口与本地启动指引。"],
+      "algorithm": ["估算整仓规模和各组费用，用户确认上限后启动。", "各组从同一快照独立运行，实时展示 C 的轨迹与逐调用用量。", "并排查看测试结果、答复及改动，下载 Markdown 报告。"],
+      "why": ["允许对用户的新需求或问题做同题、同仓库的成对比较。"],
+      "code": ["src/ases/portal.py", "src/ases/compare/engine.py", "scripts/portal_ui/launch.js"],
+      "evidence": [{"ref": "docs/02-端到端设计.md", "text": "端到端设计 §4.7 用户仓库对比"}],
+      "techniques": ["paired"]
+    },
+    {
+      "id": "sca-evaluation", "layer": "aux", "title": "SCA 后端成对评测", "subtitle": "P3 · 等待实验",
       "kind": "aux", "status": "todo",
-      "what": ["门户已预留发起对比任务的入口。", "运行新任务计划由本地 ases portal serve 提供，静态快照可浏览已完成实验。"],
+      "what": ["计划在 SCA 的评测任务中比较 ASES、Pi 和 Codex 后端。", "各后端使用相同任务和独立验收。"],
       "algorithm": [],
-      "why": ["将来可用同一界面对用户指定仓库发起成对运行。"],
-      "code": ["scripts/build_portal.py", "docs/portal/content.json"],
-      "evidence": [{"ref": "docs/08-ASES总体设计与路线.md", "text": "下一步计划记录任务 13 的范围和验收"}],
+      "why": ["测量 ASES 接入 SCA 后在实际工程任务上的表现。"],
+      "code": ["src/ases/cli_solve.py"],
+      "evidence": [{"ref": "docs/07-SCA集成设计.md", "text": "SCA 集成 §3 的 P3 计划"}],
       "techniques": ["paired"]
     }
   ],
@@ -495,7 +505,7 @@
       "limitation": "现有试跑样本小且以合成为主，C 与 Pi 工具不同，B0 的单次输出有限。正式结论需要完成 ecc-v1。",
       "code": ["src/ases/bench/runners.py", "src/ases/bench/report.py", "src/ases/bench/formal.py", "bench/protocols/ecc-v1.json"],
       "evidence": [{"ref": "docs/results/R2-heldout-partial-report.md", "text": "held-out T6 为 C 12/12、B0 9/12，差 +25 个百分点"}, {"ref": "docs/06-正式验收方案.md", "text": "正式方案预先固定 3 个仓库、每题 2 次和至少 30 对"}],
-      "modules": ["entry", "experiment", "frozen", "pi", "workspace", "synth", "docutils", "embed", "grade", "report", "formal", "portal", "launch"],
+      "modules": ["entry", "experiment", "frozen", "pi", "workspace", "synth", "docutils", "embed", "grade", "report", "formal", "portal", "launch", "sca-evaluation"],
       "diagram": {"kind": "bars", "labels": ["C", "B0"], "values": [12, 9], "totals": [12, 12], "caption": "独立 held-out · T6 通过题数"}
     },
     {
@@ -528,6 +538,7 @@
       {"title": "10M 扩展代码", "text": "分层 sweep、紧凑区域目录和嵌入题集已实现。离线索引冒烟的 10M 仓库为 2,467 个文件、87 个区域。", "evidence": [{"ref": "docs/portal/status.json", "text": "规模冒烟数据"}, {"ref": "docs/02-端到端设计.md", "text": "端到端设计 §5.6、§9"}]},
       {"title": "正式协议冻结", "text": "ecc-v1 已冻结代码和三个题集的哈希，dry-run 通过，正式结果待产出。", "evidence": [{"ref": "docs/06-正式验收方案.md", "text": "正式验收 §6 冻结记录"}]},
       {"title": "门户", "text": "静态进展看板已扩展为可交互架构、技术说明和按题对比。", "evidence": [{"ref": "docs/portal/index.html", "text": "ASES 技术门户"}]},
+      {"title": "门户发起对比任务 · 已实现", "text": "从任意可读本地仓库或 Git URL 发起 C 与大窗对照。界面显示实时步骤、调用用量和费用，完成后可查看答案、改动和测试结果。付费运行需在环境中设置 DEEPSEEK_API_KEY。A 和 B 使用 Docker Pi 镜像。CLI 省略 --confirm-cost 时只估算费用。", "commands": [".venv/bin/python -m ases portal serve            # 打开 http://127.0.0.1:8765", ".venv/bin/python -m ases compare --repo ... --prompt-file req.md --mode edit --groups C,B --budget-usd 1 --confirm-cost"], "evidence": [{"ref": "docs/portal/index.html", "text": "ASES 技术门户"}, {"ref": "docs/02-端到端设计.md", "text": "端到端设计 §4.7"}]},
       {"title": "SCA 入口", "text": "ASES 的 solve 和本地 Pi 提供 JSONL 事件、会话与索引缓存。SCA 的适配已合入 evolve，后端成对评测待开展。", "evidence": [{"ref": "docs/07-SCA集成设计.md", "text": "SCA 集成 §3、§5"}]}
     ],
     "findings": [
@@ -540,7 +551,6 @@
       {"title": "正式验收 ecc-v1", "goal": "以预登记标准给出 200K→1M 的正式判定。", "method": "从 src/ 冻结点运行 3 个新 seed、每题 2 次，按 seed×题型分层配对。", "acceptance": "交付完整正式报告。五项门槛和两个主比较均通过才记 ACCEPTED，其余按协议判定。", "dependency": "模型费用估算约 14 美元，硬上限 18 美元，需人工批准超出原定 10 美元并准备额度。", "evidence": [{"ref": "docs/06-正式验收方案.md", "text": "正式 ECC 验收方案"}]},
       {"title": "S1 完整实验", "goal": "估计真实代码上的定位与修复表现。", "method": "运行已生成的 docutils R6/R4 题集，在适用的 A/B/B0/C/C1 组做同题配对。", "acceptance": "发布两类任务的完整配对、窗口审计和失败归因，并披露有效样本数。", "dependency": "准备 docutils 校验树、模型额度和运行确认，估算约 4 美元。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "S1 冒烟与完整实验估算"}]},
       {"title": "10M 抗干扰曲线", "goal": "测量大仓库中找回原证据的成功率。", "method": "把同一基础题集扩到多个规模，固定真值并运行 C，记录 sweep 覆盖、失败、用量和时间。", "acceptance": "发布各规模成对成功率差与资源曲线，按运行前冻结的下降容限解释结果。", "dependency": "需先定容限和规模点，估算约 3 美元，并确认可用额度。", "evidence": [{"ref": "docs/02-端到端设计.md", "text": "规模扩展的抗干扰曲线"}]},
-      {"title": "门户发起对比任务 · 任务 13", "goal": "从页面发起同一任务的多组对照。", "method": "本地 ases portal serve 接收任务、仓库与窗口配置，并提供实时运行事件和结果。", "acceptance": "在本地走通配置、启动、观测、查看配对结果，静态 HTML 可继续浏览历史快照。", "dependency": "需本地服务、可访问的仓库与用户确认运行预算。", "evidence": [{"ref": "docs/portal/index.html", "text": "门户的发起任务入口"}]},
       {"title": "真实需求开发的同题对照", "goal": "评估用户指定仓库里的真实功能开发。", "method": "冻结仓库版本和需求，准备独立工作区，在 ASES 与大窗 Pi 上配对运行，统一验收。", "acceptance": "按用户验收标准交付通过率、改动范围、时间、费用和窗口用量。", "dependency": "用户提供仓库、需求、验收方法和模型预算，同意在隔离工作区动手。", "evidence": [{"ref": "docs/07-SCA集成设计.md", "text": "P3 后端成对评测设想"}]},
       {"title": "1M 规模修改题", "goal": "检验较大仓库里的跨模块编辑和修复。", "method": "把 T1/T3/T4 的对照扩大到约 1M 仓库，运行 A、B、C 与 C1，保留隐藏测试。", "acceptance": "发布每种题的配对结果、跨模块回归和窗口审计，记录达到调用上限或超时的题。", "dependency": "需冻结修改题集、估算模型费用和人工批准。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §2、§6"}]},
       {"title": "异构模型与并行加速", "goal": "量化不同职责选用不同模型和并行度的收益。", "method": "固定题集与预算，比较统一模型与异构配置，分别调节专家并发度，保持修改串行。", "acceptance": "报告质量差、峰值内存、成本与耗时，按事先约定的质量和预算门槛判断加速收益。", "dependency": "需确认候选模型、配额与预算，确认并发计量在选择的上游完整。", "evidence": [{"ref": "docs/05-实验结果与结论.md", "text": "实验记录 §5 未决问题"}]},

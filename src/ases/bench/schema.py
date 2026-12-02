@@ -6,10 +6,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable, Literal
 
-TaskType = Literal["T1", "T2", "T3", "T4", "T6", "R4", "R6"]
-QA_TYPES: tuple[TaskType, ...] = ("T2", "T6", "R6")
+TaskType = Literal["T1", "T2", "T3", "T4", "T6", "R4", "R6", "U1", "U2"]
+QA_TYPES: tuple[TaskType, ...] = ("T2", "T6", "R6", "U2")
 ToolsMode = Literal["readonly", "full"]
-Group = Literal["A", "B", "B0", "C", "D"]
+Group = Literal["A", "B", "B0", "C", "C1", "D"]
 
 
 @dataclass(frozen=True)
@@ -31,7 +31,7 @@ class Task:
     hidden_tests: dict[str, str] = field(default_factory=dict)  # T1/T3/T4: relpath -> source
     meta: dict = field(default_factory=dict)  # chain, injected bug, target symbols, ...
     embedding: Embedding | None = None  # regenerate a larger repo without changing the base task
-    repo: dict | None = None      # pristine source identity for real-repository tasks
+    repo: dict | None = None      # pristine source identity for real or user repository tasks
 
 
 @dataclass
@@ -39,7 +39,7 @@ class RunResult:
     task_id: str
     group: str
     run_id: str
-    success: bool
+    success: bool | None          # None for a task without a grading decision
     answer_text: str = ""
     secs: float = 0.0
     cost_usd: float = 0.0

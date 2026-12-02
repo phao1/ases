@@ -78,6 +78,17 @@ ecc-v1 已冻结代码和三个题集的哈希，dry-run 通过，正式结果�
 
 [ASES 技术门户](portal/index.html)
 
+### 门户发起对比任务 · 已实现
+
+从任意可读本地仓库或 Git URL 发起 C 与大窗对照。界面显示实时步骤、调用用量和费用，完成后可查看答案、改动和测试结果。付费运行需在环境中设置 DEEPSEEK_API_KEY。A 和 B 使用 Docker Pi 镜像。CLI 省略 --confirm-cost 时只估算费用。
+
+```sh
+.venv/bin/python -m ases portal serve            # 打开 http://127.0.0.1:8765
+.venv/bin/python -m ases compare --repo ... --prompt-file req.md --mode edit --groups C,B --budget-usd 1 --confirm-cost
+```
+
+[ASES 技术门户](portal/index.html) · [端到端设计 §4.7](02-%E7%AB%AF%E5%88%B0%E7%AB%AF%E8%AE%BE%E8%AE%A1.md)
+
 ### SCA 入口
 
 ASES 的 solve 和本地 Pi 提供 JSONL 事件、会话与索引缓存。SCA 的适配已合入 evolve，后端成对评测待开展。
@@ -138,15 +149,6 @@ C 有 AST 索引、符号寻址和 calc，A/B 用 Pi 的工具。C1 控制了这
 - **依赖**　需先定容限和规模点，估算约 3 美元，并确认可用额度。
 
 [规模扩展的抗干扰曲线](02-%E7%AB%AF%E5%88%B0%E7%AB%AF%E8%AE%BE%E8%AE%A1.md)
-
-### 门户发起对比任务 · 任务 13
-
-- **目标**　从页面发起同一任务的多组对照。
-- **做法**　本地 ases portal serve 接收任务、仓库与窗口配置，并提供实时运行事件和结果。
-- **验收标准**　在本地走通配置、启动、观测、查看配对结果，静态 HTML 可继续浏览历史快照。
-- **依赖**　需本地服务、可访问的仓库与用户确认运行预算。
-
-[门户的发起任务入口](portal/index.html)
 
 ### 真实需求开发的同题对照
 

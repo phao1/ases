@@ -1,0 +1,145 @@
+import http.client
+import json
+import threading
+import time
+from contextlib import contextmanager
+from urllib.parse import urlencode
+
+import pytest
+
+from ases import config, portal
+from ases.compare import CompareRuntime
+from ases.gateway import proxy
+from ases.gateway.client import FakeClient
+
+from test_compare import TEST_TOKEN, action, repo, upstream
+
+
+@pytest.fixture
+def serve_portal(loopback_http, monkeypatch, tmp_path):
+    if proxy.ThreadingHTTPServer is not portal.ThreadingHTTPServer:
+        class InProcessPortal(proxy.ThreadingHTTPServer):
+            def server_close(self):
+                self.jobs.close()
+                super().server_close()
+
+        monkeypatch.setattr(portal, "PortalServer", InProcessPortal)
+
+    @contextmanager
+    def serve(runtime=None):
+        with portal.make_server(port=0, jobs_dir=tmp_path / "jobs", runtime=runtime or CompareRuntime()) as server:
+            assert server.server_address[0] == "127.0.0.1"
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01})
+            thread.start()
+
+            def request(method, path, data=None, *, authorized=False, headers=None):
+                headers = dict(headers or {})
+                if isinstance(data, dict):
+                    data = json.dumps(data)
+                    headers.setdefault("Content-Type", "application/json")
+                if authorized:
+                    headers["X-ASES-Portal"] = "1"
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                try:
+                    conn.request(method, path, body=data, headers=headers)
+                    response = conn.getresponse()
+                    raw = response.read().decode()
+                    if response.getheader("Content-Type", "").startswith("application/json"):
+                        raw = json.loads(raw)
+                    return response.status, raw
+                finally:
+                    conn.close()
+
+            try:
+                yield request
+            finally:
+                server.shutdown()
+                thread.join()
+
+    return serve
+
+
+def test_live_mode_static_placeholder_and_api_validation(serve_portal, repo):
+    with pytest.raises(ValueError, match="loopback"):
+        portal.make_server("0.0.0.0", 0)
+    static = (config.REPO_ROOT / "docs/portal/index.html").read_text()
+    assert 'data-portal-mode="static"' in static and "需要本地运行服务" in static
+    with serve_portal() as request:
+        status, live = request("GET", "/")
+        assert status == 200 and live == static.replace('data-portal-mode="static"', 'data-portal-mode="live"', 1)
+        assert 'id="launch-form"' in live and "mountLaunch" in live
+        assert request("GET", "/api/jobs", headers={"Host": "untrusted.example"})[0] == 403
+        fields = {"repo": str(repo), "mode": "qa", "groups": "C,B0"}
+        status, estimate = request("GET", "/api/estimate?" + urlencode(fields))
+        assert status == 200 and estimate["repo_tokens"] > 0 and estimate["max_usd"] == 3
+        assert str(repo) not in json.dumps(estimate)
+
+        data = {**fields, "prompt": "What is VALUE?", "confirm_cost": True, "budget_usd": 4}
+        assert request("POST", "/api/jobs", data)[0] == 403
+        status, error = request("POST", "/api/jobs", data, authorized=True)
+        assert status == 400 and "maximum" in error["error"]
+        assert request("POST", "/api/jobs", {}, authorized=True, headers={"Origin": "https://untrusted.example"})[0] == 403
+        assert request("POST", "/api/jobs", b"a" * 65_537, authorized=True)[0] == 413
+        assert request("POST", "/api/jobs", b"{}", authorized=True)[0] == 415
+        assert request("POST", "/api/jobs", {**data, "budget_usd": 1, "confirm_cost": False}, authorized=True)[0] == 400
+        assert request("GET", "/api/jobs")[1]["jobs"] == []
+
+
+def test_api_history_progress_cancel_queue_and_reports(serve_portal, repo, upstream):
+    entered, release = threading.Event(), threading.Event()
+    private_path = "/home/portal-example/a-repo/private.py"
+    env_path = str(repo / ".env")
+
+    def answer(messages):
+        entered.set()
+        assert release.wait(4)
+        return action("answer", value=f"VALUE is 1. {TEST_TOKEN} {private_path} {env_path}")
+
+    fake = FakeClient(responder=answer)
+    received = []
+    with upstream(fake) as port, serve_portal(CompareRuntime(TEST_TOKEN, f"http://127.0.0.1:{port}/v1")) as request:
+        def get(path):
+            status, value = request("GET", path)
+            assert status == 200, value
+            received.append(value)
+            return value
+
+        def post(path, data):
+            status, value = request("POST", path, data, authorized=True)
+            assert status in (200, 202), value
+            received.append(value)
+            return value
+
+        data = {"repo": str(repo), "prompt": f"What is VALUE in {repo}/amount.py?", "mode": "qa",
+                "groups": ["C"], "budget_usd": 1, "confirm_cost": True}
+        try:
+            first = post("/api/jobs", data)["id"]
+            assert entered.wait(3)
+            active = get(f"/api/jobs/{first}")
+            assert active["status"] == "running" and active["lanes"][0]["status"] == "running"
+            assert {event["type"] for event in active["events"]} == {"started", "activity"}
+            second = post("/api/jobs", data)["id"]
+            assert get(f"/api/jobs/{second}")["status"] == "queued"
+            assert request("POST", f"/api/jobs/{second}/cancel", {})[0] == 403
+            assert post(f"/api/jobs/{second}/cancel", {})["status"] == "cancelled"
+            assert get(f"/api/jobs/{second}/report")["status"] == "cancelled"
+        finally:
+            release.set()
+
+        deadline = time.monotonic() + 5
+        while (status := get(f"/api/jobs/{first}"))["status"] != "completed" and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert status["status"] == "completed", status
+        assert status["ledger"]["cost_usd"] > 0 and status["ledger"]["calls"] == 1
+        assert {event["type"] for event in status["events"]} == {"started", "activity", "call", "finished"}
+        report = get(status["report"])
+        assert report["groups"][0]["answer"].startswith("VALUE is 1.")
+        assert report["groups"][0]["chart"] and report["groups"][0]["success"] is None
+        assert "# Repository comparison" in get(status["report_md"])
+        history = get("/api/jobs")["jobs"]
+        assert {item["id"]: item["status"] for item in history} == {first: "completed", second: "cancelled"}
+        assert len(fake.calls) == 1
+
+    encoded = json.dumps(received)
+    for private in (TEST_TOKEN, private_path, env_path, str(repo), "/home/", ".env"):
+        assert private not in encoded

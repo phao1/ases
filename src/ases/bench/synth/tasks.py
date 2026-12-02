@@ -95,6 +95,17 @@ def _patched_files(task: Task, repo: Path, *, include_reference: bool = False) -
 
 def prepare_workdir(task: Task, dest: Path) -> Path:
     """Prepare a fresh checkout at dest, using dest.parent as the work directory."""
+    if task.repo is not None and task.repo.get("kind") == "path":
+        from ases.repository import copy_snapshot, tree_sha256
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".preparing-", dir=dest.parent) as temp:
+            staged = Path(temp) / "repo"
+            copy_snapshot(Path(task.repo["path"]), staged)
+            if tree_sha256(staged) != task.repo["tree_sha256"]:
+                raise ValueError("Pristine repository tree SHA-256 mismatch")
+            staged.rename(dest)
+        return dest
     is_real = task.repo is not None and task.repo.get("kind") == "real"
     if is_real:
         repo = verified_source(task.repo)

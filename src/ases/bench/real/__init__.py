@@ -42,7 +42,7 @@ def _raise(error: OSError) -> None:
     raise error
 
 
-def tree_sha256(root: Path) -> str:
+def tree_sha256(root: Path, *, allow_directory_links: bool = False) -> str:
     """Hash relative POSIX paths and file contents, excluding Python bytecode directories."""
     root = root.resolve()
     if not root.is_dir():
@@ -62,13 +62,21 @@ def tree_sha256(root: Path) -> str:
         if path.is_symlink():
             link = path.readlink()
             target = path.resolve()
-            if (link.is_absolute() or not target.is_relative_to(root)
-                    or target.relative_to(root).as_posix() not in paths):
+            if link.is_absolute() or not target.is_relative_to(root):
+                raise ValueError(f"Real repository link must point to an included file: {relative}")
+            if target.relative_to(root).as_posix() not in paths:
+                if allow_directory_links:
+                    digest.update(relative.encode("utf-8"))
+                    digest.update(b"\0symlink\0")
+                    digest.update(os.fsencode(link))
+                    continue
                 raise ValueError(f"Real repository link must point to an included file: {relative}")
         if not path.is_file():
             raise ValueError(f"Expected a regular file in real repository: {relative}")
         digest.update(relative.encode("utf-8"))
-        digest.update(path.read_bytes())
+        with path.open("rb") as source:
+            while chunk := source.read(128 * 1024):
+                digest.update(chunk)
     return digest.hexdigest()
 
 

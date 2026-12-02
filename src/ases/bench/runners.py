@@ -9,15 +9,18 @@ import re
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from itertools import product
 from pathlib import Path
 from typing import BinaryIO
 
 from ases import config, tokens
-from ases.agents.pi import PiRunner, cleanup, scaled
+from ases.agents.pi import LocalPiRunner, PiRunner, cleanup, scaled
+from ases.core.tools import TestRun
 from ases.gateway.client import LLMClient
 from ases.ledger import Ledger
+from ases.repository import scan_sources
 
 from .grade import grade
 from .real import python_files
@@ -46,7 +49,7 @@ class RunContext:
     exp_dir: Path
     ledger: Ledger
     llm: LLMClient
-    pi: PiRunner | None
+    pi: PiRunner | LocalPiRunner | None
     small_window: int = config.SMALL_WINDOW
     big_window: int = config.BIG_WINDOW
     port: int = config.PROXY_PORT
@@ -62,18 +65,32 @@ def _run_id(group: str, task: Task, rep: int) -> str:
     return f"{group}-{task.id}-r{rep}"
 
 
-def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) -> None:
-    group, run_id = result.group, result.run_id
-    window = ctx.big_window if group in {"B", "B0"} else ctx.small_window
-    result.meta["window"] = window
+def task_prompt(task: Task) -> str:
     suffix = _EDIT_SUFFIX
-    if task.type in QA_TYPES:
+    if task.type == "U2":
+        suffix = "Ground your answer in the repository."
+        if answer_format := task.meta.get("answer_format"):
+            suffix += f" Use this answer format: {answer_format}"
+    elif task.type in QA_TYPES:
         answer_format = {
             "T6": "<comma-separated list of module.name>",
             "R6": "<comma-separated dotted names>",
         }.get(task.type, "<integer>")
         suffix = _READ_SUFFIX.format(answer_format=answer_format)
-    prompt = task.prompt + "\n\n" + suffix
+    return task.prompt + "\n\n" + suffix
+
+
+def user_b0_output(window: int) -> int:
+    return min(B0_MAX_OUTPUT, max(1, window // 5))
+
+
+def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
+              on_event: Callable[[dict], None] | None = None,
+              run_check: Callable[[Path], TestRun] | None = None) -> None:
+    group, run_id = result.group, result.run_id
+    window = ctx.big_window if group in {"B", "B0"} else ctx.small_window
+    result.meta["window"] = window
+    prompt = task_prompt(task)
     if group in {"A", "B"}:
         if ctx.pi is None:
             raise ValueError("Pi runner required for group " + group)
@@ -83,19 +100,30 @@ def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) ->
         if outcome.timed_out or outcome.exit_code:
             result.error = "Pi timed out" if outcome.timed_out else f"Pi exited {outcome.exit_code}"
     elif group == "B0":
-        paths = (python_files(workdir, task.repo["name"])
-                 if task.repo and task.repo.get("kind") == "real"
-                 else sorted(p for p in (workdir / "shop").rglob("*") if p.is_file()))
-        blocks = [
-            f"### {p.relative_to(workdir).as_posix()}\n{p.read_text(encoding='utf-8')}"
-            for p in paths
-        ]
-        content = "\n\n".join([*blocks, prompt])
-        if tokens.estimate(content) + B0_MAX_OUTPUT > window:
-            result.error = "repo exceeds window"
-            return
+        max_tokens = B0_MAX_OUTPUT
+        if task.type == "U2":
+            max_tokens = user_b0_output(window)
+            scan = scan_sources(workdir, prompt, limit=window - max_tokens)
+            result.meta.update(skipped_files=scan.skipped_files, estimated_prompt_tokens=scan.prompt_tokens)
+            content = scan.content
+            if content is None:
+                result.error = (f"B0 whole-repository prompt exceeds the {window:,}-token big window "
+                                f"({scan.prompt_tokens:,} estimated input + {max_tokens:,} reserved output)")
+                return
+        else:
+            paths = (python_files(workdir, task.repo["name"])
+                     if task.repo and task.repo.get("kind") == "real"
+                     else sorted(p for p in (workdir / "shop").rglob("*") if p.is_file()))
+            blocks = [
+                f"### {p.relative_to(workdir).as_posix()}\n{p.read_text(encoding='utf-8')}"
+                for p in paths
+            ]
+            content = "\n\n".join([*blocks, prompt])
+            if tokens.estimate(content) + max_tokens > window:
+                result.error = "repo exceeds window"
+                return
         reply = ctx.llm.chat([{"role": "user", "content": content}],
-                             run_id=run_id, window=window, max_tokens=B0_MAX_OUTPUT)
+                             run_id=run_id, window=window, max_tokens=max_tokens)
         result.answer_text = reply.text
         choices = reply.raw.get("choices") if isinstance(reply.raw, dict) else None
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
@@ -117,8 +145,10 @@ def _run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult) ->
 
         edit_meta = {"baseline_failures": task.meta["baseline_failures"]} if task.type == "R4" else {}
         public_task = replace(task, prompt=prompt, meta=edit_meta, hidden_tests={}, answer=None)
+        options = ({"standalone": True, "on_event": on_event, "run_check": run_check}
+                   if task.type in {"U1", "U2"} else {})
         outcome = solve(public_task, workdir, llm=ctx.llm, pi=ctx.pi, run_id=run_id, window=window,
-                        multi_agent=group == "C", on_region_count=set_run_caps)
+                        multi_agent=group == "C", on_region_count=set_run_caps, **options)
         result.answer_text = outcome.answer_text
         result.meta.update(outcome.meta)
         result.error = str(outcome.meta.get("error", ""))
@@ -142,7 +172,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
         if workdir.exists():
             cleanup(workdir)
         prepare_workdir(task, workdir)
-        _run_agent(ctx, task, workdir, row)
+        run_agent(ctx, task, workdir, row)
         if not row.error:
             row.success, detail = grade(task, row.answer_text, workdir)
             row.meta["grade_detail"] = detail[-500:]

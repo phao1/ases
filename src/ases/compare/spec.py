@@ -1,0 +1,68 @@
+"""Validated inputs shared by the comparison CLI and the portal."""
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Literal
+
+GROUPS = ("C", "B", "B0", "A", "C1")
+SMALL_WINDOW, BIG_WINDOW = 200_000, 1_000_000
+
+
+@dataclass(frozen=True)
+class CompareSpec:
+    repo: str
+    prompt: str
+    mode: Literal["edit", "qa"] = "edit"
+    groups: tuple[str, ...] = ("C", "B")
+    small_window: int = SMALL_WINDOW
+    big_window: int = BIG_WINDOW
+    budget_usd: float = 1.0
+    ref: str = ""
+    test_command: str = ""
+    answer_format: str = ""
+    concurrency: int = 2
+
+    def __post_init__(self) -> None:
+        for name in ("repo", "prompt", "ref", "test_command", "answer_format"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or "\0" in value:
+                raise ValueError(f"{name} must be text")
+        if not self.repo.strip():
+            raise ValueError("A repository is required")
+        if self.ref and (self.ref.startswith("-") or any(c.isspace() for c in self.ref)):
+            raise ValueError("Invalid Git ref")
+        if self.mode not in ("edit", "qa"):
+            raise ValueError("mode must be edit or qa")
+        if isinstance(self.groups, str):
+            groups = [group.strip() for group in self.groups.split(",") if group.strip()]
+        elif isinstance(self.groups, (tuple, list)):
+            groups = self.groups
+        else:
+            groups = []
+        if "C" not in groups or any(group not in GROUPS for group in groups):
+            raise ValueError("Select C and any of B, B0, A, C1")
+        if "B0" in groups and self.mode != "qa":
+            raise ValueError("B0 is available only for QA")
+        object.__setattr__(self, "groups", tuple(dict.fromkeys(groups)))
+        if any(type(value) is not int or value < 1 for value in (self.small_window, self.big_window, self.concurrency)):
+            raise ValueError("Windows and concurrency must be positive integers")
+        if self.small_window > self.big_window:
+            raise ValueError("The small window cannot exceed the big window")
+        if type(self.budget_usd) not in (int, float) or not 0 <= self.budget_usd < math.inf:
+            raise ValueError("The budget must be finite and nonnegative")
+
+    @classmethod
+    def parse(cls, fields: Mapping, *, estimate: bool = False) -> "CompareSpec":
+        if set(fields) - cls.__dataclass_fields__.keys():
+            raise ValueError("Unknown comparison field")
+        if "repo" not in fields:
+            raise ValueError("A repository is required")
+        if estimate:
+            fields = {"prompt": "", **fields}
+        elif not isinstance(fields.get("prompt"), str) or not fields["prompt"].strip():
+            raise ValueError("A task prompt is required")
+        return cls(**fields)
+
+    def window(self, group: str) -> int:
+        return self.big_window if group in {"B", "B0"} else self.small_window

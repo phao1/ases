@@ -293,7 +293,8 @@ def source_paths(root: Path, include_tests: bool = False) -> Iterator[Path]:
                 yield path
 
 
-def build(root: Path, include_tests: bool = False, *, paths: Collection[Path] | None = None) -> CodeGraph:
+def build(root: Path, include_tests: bool = False, *, paths: Collection[Path] | None = None,
+          skip_invalid: bool = False) -> CodeGraph:
     root = root.resolve()
     graph = CodeGraph(root)
     init = root / "__init__.py"
@@ -307,9 +308,14 @@ def build(root: Path, include_tests: bool = False, *, paths: Collection[Path] | 
         if parts[-1] == "__init__":
             parts.pop()
         module = ".".join(parts)
-        with tokenize.open(path) as src:
-            source = src.read()
-        tree = ast.parse(source, filename=str(rel))
+        try:
+            with tokenize.open(path) as src:
+                source = src.read()
+            tree = ast.parse(source, filename=str(rel))
+        except (SyntaxError, UnicodeError):
+            if not skip_invalid:
+                raise
+            continue
         functions = _index_symbols(graph, module, rel.as_posix(), source, tree)
         package = module if path.name == "__init__.py" else module.rpartition(".")[0]
         imports = [node for node in scope_nodes(tree.body)

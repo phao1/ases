@@ -1112,9 +1112,9 @@ def render(data: Snapshot, content: dict) -> str:
     panels = "\n".join(views.panel(key, chapter) for (key, _), chapter in zip(views.TABS, chapters, strict=True))
     style = (ASSETS / "portal.css").read_text(encoding="utf-8")
     script = "\n".join((ASSETS / name).read_text(encoding="utf-8")
-                       for name in ("portal.js", "architecture.js", "comparison.js"))
+                       for name in ("portal.js", "architecture.js", "comparison.js", "launch.js"))
     return f'''<!doctype html>
-<html lang="zh-CN" data-theme="auto">
+<html lang="zh-CN" data-theme="auto" data-portal-mode="static">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

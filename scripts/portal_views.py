@@ -193,6 +193,8 @@ def design_html(chapter: dict) -> str:
                                           for field, label in PLAN_FIELDS) + '</dl>'
             else:
                 detail = f'<p>{escape(item["text"])}</p>'
+            if commands := item.get("commands"):
+                detail += '<pre><code>' + escape("\n".join(commands)) + '</code></pre>'
             items.append(f'<article class="card design-card"><h4>{escape(item["title"])}</h4>'
                          f'{detail}{evidence_links(item)}</article>')
         sections.append(f'<section class="design-section"><h3>{title}</h3><div class="design-{key}">'
@@ -214,6 +216,8 @@ def design_markdown(chapter: dict) -> str:
                 lines.extend(f'- **{label}**　{item[field]}' for field, label in PLAN_FIELDS)
             else:
                 lines.append(item["text"])
+            if commands := item.get("commands"):
+                lines.extend(("", "```sh", *commands, "```"))
             links = []
             for evidence in item["evidence"]:
                 path = PurePosixPath(evidence["ref"])
@@ -224,7 +228,15 @@ def design_markdown(chapter: dict) -> str:
     return "\n".join(lines)
 
 
-COMPARISON = """
+CALL_KEY = """
+  <div class="call-key" aria-label="调用图图例">
+    <span><i class="key-delivered"></i>成功交付</span><span><i class="key-rejected"></i>超窗拒绝</span>
+    <span><i class="key-other"></i>错误 / 未计量</span><span><i class="key-window"></i>本组窗口</span>
+    <span><i class="key-small"></i>小窗基准</span><span>纵轴共享，横轴为本组调用顺序</span>
+  </div>
+""".strip("\n")
+
+COMPARISON = f"""
 <div class="chapter-title">
   <h2>同一道题，各组怎么做</h2>
   <p>选择比例和任务，比较同一重复的评分、逐调用用量和 C 的编排动作。</p>
@@ -238,11 +250,7 @@ COMPARISON = """
   <details id="case-prompt" class="card case-disclosure"><summary>题目</summary><pre></pre></details>
   <div id="case-truth" class="card case-truth"></div>
   <p id="case-takeaway" class="case-takeaway" aria-live="polite"></p>
-  <div class="call-key" aria-label="调用图图例">
-    <span><i class="key-delivered"></i>成功交付</span><span><i class="key-rejected"></i>超窗拒绝</span>
-    <span><i class="key-other"></i>错误 / 未计量</span><span><i class="key-window"></i>本组窗口</span>
-    <span><i class="key-small"></i>小窗基准</span><span>纵轴共享，横轴为本组调用顺序</span>
-  </div>
+  {CALL_KEY}
   <div id="primary-groups" class="comparison-groups"></div>
   <details id="extra-groups" class="case-disclosure"><summary>同窗参照 A / 消融 C1</summary><div></div></details>
   <section class="trace-section" aria-labelledby="trace-title">
@@ -253,12 +261,63 @@ COMPARISON = """
 <p class="note" id="comparison-export" hidden>快照接近大小上限，部分调用、轨迹、文本或题目已省略。</p>
 """
 
-LAUNCH = """
+LAUNCH = f"""
 <div class="chapter-title"><h2>发起对比任务</h2></div>
-<div class="card launch-placeholder" id="launch-app">
+<div class="card launch-placeholder" id="launch-placeholder">
   <h3>需要本地运行服务</h3>
-  <p>任务 13 将提供 <code>ases portal serve</code>，用于配置仓库和窗口、运行对照组并查看实时事件。</p>
+  <p>运行 <code>.venv/bin/python -m ases portal serve</code>，然后在本地门户配置仓库、运行对照组并查看实时事件。</p>
+  <p><a href="http://127.0.0.1:8765/#launch">打开本地门户</a></p>
   <button type="button" data-open-tab="comparison">查看已完成的任务对比</button>
+</div>
+<div id="launch-app" class="launch-layout" hidden>
+  <div class="launch-main">
+    <form id="launch-form" class="card launch-form">
+      <div class="launch-fields">
+        <label>代码仓<input name="repo" required placeholder="本地路径或 Git URL" autocomplete="off"></label>
+        <label>Git ref（可选）<input name="ref" placeholder="分支、标签或提交" autocomplete="off"></label>
+        <label>任务类型<select name="mode"><option value="edit">需求开发</option><option value="qa">代码问答</option></select></label>
+        <label id="launch-answer-format" hidden>答复格式（可选）<input name="answer_format"></label>
+        <label class="launch-wide">需求或问题描述<textarea name="prompt" rows="5" required></textarea></label>
+      </div>
+      <fieldset class="launch-groups"><legend>组别</legend>
+        <label><input type="checkbox" name="groups" value="C" checked disabled>实验组 C</label>
+        <label><input type="checkbox" name="groups" value="B" checked>对照组 B</label>
+        <label><input type="checkbox" name="groups" value="B0" disabled>B0（仅问答）</label>
+        <label><input type="checkbox" name="groups" value="A">A</label>
+        <label><input type="checkbox" name="groups" value="C1">C1</label>
+      </fieldset>
+      <div class="launch-fields launch-numbers">
+        <label>小窗（token）<input name="small_window" required type="number" min="1" value="200000"></label>
+        <label>大窗（token）<input name="big_window" required type="number" min="1" value="1000000"></label>
+        <label>预算上限（USD）<input name="budget_usd" required type="number" min="0" step="any" value="1"></label>
+        <label class="launch-wide">测试命令（可选）<input name="test_command" placeholder="例如 python -m pytest -q" autocomplete="off"></label>
+      </div>
+      <label class="check-control"><input type="checkbox" id="launch-confirm"><span id="launch-confirm-label"></span></label>
+      <div class="launch-actions">
+        <button type="button" id="launch-estimate-button">估算</button>
+        <button type="submit" class="primary" id="launch-start-button" disabled>开始</button>
+      </div>
+      <div id="launch-estimate" role="status"></div>
+      <p id="launch-error" class="launch-error" role="alert" hidden></p>
+    </form>
+    <section id="launch-job" aria-labelledby="launch-job-title" hidden>
+      <div class="launch-job-head">
+        <div><h3 id="launch-job-title"></h3><p id="launch-job-status" role="status"></p></div>
+        <button type="button" id="launch-cancel" hidden>取消任务</button>
+        <a id="launch-report-link" hidden>report.md</a>
+      </div>
+      <label class="card run-meter launch-budget"><span id="launch-cost"></span><meter id="launch-cost-meter" min="0"></meter></label>
+      <div id="launch-outcome" hidden></div>
+      {CALL_KEY}
+      <div id="launch-lanes" class="comparison-groups"></div>
+      <section class="trace-section" aria-labelledby="launch-trace-title">
+        <h3 id="launch-trace-title">C 的步骤轨迹</h3><div id="launch-trace"></div>
+      </section>
+    </section>
+  </div>
+  <aside class="card launch-history" aria-labelledby="launch-history-title">
+    <h3 id="launch-history-title">任务历史</h3><div id="launch-jobs"></div>
+  </aside>
 </div>
 """
 

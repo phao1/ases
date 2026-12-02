@@ -10,6 +10,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from ases import config
@@ -118,15 +119,17 @@ def _prepare_home(runs_dir: Path, cfg: PiConfig, base_url: str, model: str) -> P
 
 
 def docker_cmd(cfg: PiConfig, *, workdir: Path, home: Path, run_id: str,
-               prompt_env_name: str, base_url: str, model: str, image: str) -> list[str]:
+               prompt_env_name: str, base_url: str, model: str, image: str,
+               name: str | None = None) -> list[str]:
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prompt_env_name):
         raise ValueError("Prompt environment variable must be a shell identifier")
 
     container_home = Path("/agent")
     env = [arg for key, value in _pi_env(cfg, container_home).items() for arg in ("-e", f"{key}={value}")]
     script = f'printf "%s" "${{{prompt_env_name}}}" | pi "$@"'
+    named = ["--name", name] if name is not None else []
     return [
-        "docker", "run", "-d", "--network", config.DOCKER_NETWORK, "--user", f"{os.getuid()}:{os.getgid()}",
+        "docker", "run", "-d", *named, "--network", config.DOCKER_NETWORK, "--user", f"{os.getuid()}:{os.getgid()}",
         "--label", f"ases.run_id={run_id}", "--label", f"ases.base_url={base_url}",
         "-v", f"{workdir}:/work", "-v", f"{home}:/agent", "-w", "/work",
         "-e", prompt_env_name, *env,
@@ -134,10 +137,15 @@ def docker_cmd(cfg: PiConfig, *, workdir: Path, home: Path, run_id: str,
     ]
 
 
-def _container_state(container: str) -> dict:
+def _docker_env() -> dict[str, str]:
+    names = {"PATH", "HOME", "USER", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"}
+    return {name: value for name, value in os.environ.items() if name in names or name.startswith("DOCKER_")}
+
+
+def _container_state(container: str, env: dict[str, str] | None = None) -> dict:
     result = subprocess.run(
         ["docker", "inspect", "--format", "{{json .State}}", container],
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True, text=True, env=env, timeout=10,
     )
     return json.loads(result.stdout)
 
@@ -179,10 +187,25 @@ class PiRunner:
     """Store each invocation's Pi home and log in a dedicated run directory."""
 
     def __init__(self, port: int | None = None, *, runs_dir: Path | None = None,
-                 image: str | None = None) -> None:
+                 image: str | None = None, cancelled: Event | None = None) -> None:
         self.port = port
         self.runs_dir = config.RUNS_DIR if runs_dir is None else runs_dir
         self.image = config.PI_IMAGE if image is None else image
+        self.cancelled = cancelled
+
+    def availability_error(self) -> str:
+        if shutil.which("docker") is None:
+            return "infra: Docker executable is unavailable"
+        try:
+            result = subprocess.run(["docker", "image", "inspect", self.image],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=_docker_env(), timeout=6)
+        except (OSError, subprocess.TimeoutExpired):
+            return "infra: Docker daemon is unavailable"
+        if result.returncode:
+            if b"No such image" in result.stderr or b"No such object" in result.stderr:
+                return "infra: Pi image is unavailable in Docker"
+            return "infra: Docker daemon or Pi image is unavailable"
+        return ""
 
     def run(self, workdir: Path, prompt: str, cfg: PiConfig, *, run_id: str) -> AgentResult:
         model = config.MODEL
@@ -190,40 +213,46 @@ class PiRunner:
             "//127.0.0.1:", f"//{config.CONTAINER_GATEWAY_HOST}:", 1)
         home = _prepare_home(self.runs_dir, cfg, base_url, model)
         log_path = home.parent / "agent.log"
+        name = f"ases-{run_id}" if self.cancelled is not None else None
+        if self.cancelled is not None and self.cancelled.is_set():
+            return AgentResult("", -signal.SIGTERM, 0, log_path, False)
 
         command = docker_cmd(
             cfg, workdir=workdir.resolve(), home=home, run_id=run_id,
-            prompt_env_name=_PROMPT_ENV, base_url=base_url, model=model, image=self.image,
+            prompt_env_name=_PROMPT_ENV, base_url=base_url, model=model, image=self.image, name=name,
         )
         started = time.monotonic()
-        result = subprocess.run(
-            command, check=True, capture_output=True, text=True,
-            env={**os.environ, _PROMPT_ENV: prompt},
-        )
-        container = result.stdout.strip()
-        if not container:
-            raise RuntimeError("Docker did not return a Pi container ID")
-
+        container = name
+        host_env = _docker_env() if name else None
         timed_out = False
         deadline = started + cfg.timeout_s
         try:
-            state = _container_state(container)
+            result = subprocess.run(command, check=True, capture_output=True, text=True,
+                                    env={**(os.environ if host_env is None else host_env), _PROMPT_ENV: prompt},
+                                    timeout=15 if name else None)
+            container = result.stdout.strip() or name
+            if not container:
+                raise RuntimeError("Docker did not return a Pi container ID")
+            state = _container_state(container, host_env)
             while state["Running"]:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    subprocess.run(["docker", "kill", container], capture_output=True, check=False)
-                    state = _container_state(container)
+                timed_out = remaining <= 0
+                stopped = self.cancelled is not None and self.cancelled.wait(max(0, min(0.2, remaining)))
+                if timed_out or stopped:
+                    subprocess.run(["docker", "kill", container], capture_output=True, check=False, env=host_env, timeout=10)
+                    state = _container_state(container, host_env)
                     break
-                time.sleep(min(0.5, remaining))
-                state = _container_state(container)
+                if self.cancelled is None:
+                    time.sleep(min(0.5, remaining))
+                state = _container_state(container, host_env)
         finally:
-            try:
-                with log_path.open("wb") as log:
-                    subprocess.run(["docker", "logs", container], stdout=log,
-                                   stderr=subprocess.STDOUT, check=False)
-            finally:
-                subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False)
+            if container:
+                try:
+                    with log_path.open("wb") as log:
+                        subprocess.run(["docker", "logs", container], stdout=log,
+                                       stderr=subprocess.STDOUT, check=False, env=host_env, timeout=10)
+                finally:
+                    subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False, env=host_env, timeout=10)
 
         return AgentResult(
             final_text=_final_text(log_path),
@@ -245,12 +274,13 @@ class LocalPiRunner:
     """Run Pi inside the caller's sandbox with an isolated Pi home and environment."""
 
     def __init__(self, pi_bin: str, node_bin: str | None = None, *, runs_dir: Path, port: int,
-                 model: str | None = None, api_key: str | None = None) -> None:
+                 model: str | None = None, api_key: str | None = None, cancelled: Event | None = None) -> None:
         self.pi_bin = pi_bin
         self.node_bin = node_bin
         self.runs_dir = runs_dir
         self.port = port
         self.model = config.MODEL if model is None else model
+        self.cancelled = cancelled
         self._secrets = tuple(dict.fromkeys([
             api_key.encode(), json.dumps(api_key)[1:-1].encode(),
         ])) if api_key else ()
@@ -286,12 +316,23 @@ class LocalPiRunner:
         with subprocess.Popen(command, cwd=workdir, env={"PATH": path, **_pi_env(cfg, home)},
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               start_new_session=True) as process:
+            deadline = start + cfg.timeout_s
+            pending = self._redact(prompt.encode())
             try:
-                stdout, stderr = process.communicate(self._redact(prompt.encode()), timeout=cfg.timeout_s)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _kill_group(process)
-                stdout, stderr = process.communicate()
+                while True:
+                    remaining = deadline - time.monotonic()
+                    stopped = self.cancelled is not None and self.cancelled.is_set()
+                    if remaining <= 0 or stopped:
+                        timed_out = not stopped
+                        _kill_group(process)
+                        stdout, stderr = process.communicate()
+                        break
+                    timeout = min(0.2, remaining) if self.cancelled is not None else remaining
+                    try:
+                        stdout, stderr = process.communicate(pending, timeout=timeout)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pending = None
             except BaseException:
                 _kill_group(process)
                 raise

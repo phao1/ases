@@ -1,0 +1,411 @@
+"""Run independent repository comparisons through one job-scoped gateway."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Event, RLock, Thread
+from uuid import uuid4
+
+from ases import config, tokens
+from ases.agents.pi import LocalPiRunner, PiRunner
+from ases.bench.runners import RunContext, infra_error, run_agent, task_prompt, user_b0_output
+from ases.bench.schema import RunResult, Task
+from ases.bench.synth.tasks import prepare_workdir
+from ases.core.tools import TestRun
+from ases.gateway.client import BudgetExhausted, ProxyClient
+from ases.gateway.proxy import make_server
+from ases.ledger import Ledger, summarize
+
+from .artifacts import DIFF_LIMIT, changes, run_test
+from .privacy import Redactor
+from .report import comparison_report, markdown
+from .source import RepoSource
+from .spec import CompareSpec
+
+TERMINAL_STATES = {"completed", "failed", "cancelled", "budget_exhausted"}
+PiFactory = Callable[[str, int, Path, Event], LocalPiRunner | PiRunner | None]
+
+
+@dataclass(frozen=True)
+class CompareRuntime:
+    api_key: str | None = field(default=None, repr=False)
+    upstream_base_url: str | None = None
+    pi_factory: PiFactory | None = None
+
+    @classmethod
+    def from_env(cls) -> CompareRuntime:
+        return cls(os.environ.get("DEEPSEEK_API_KEY"), os.environ.get("ASES_UPSTREAM_BASE_URL"))
+
+
+def _task(spec: CompareSpec, task_id: str, *, repo: dict | None = None, size: int = 0) -> Task:
+    qa = spec.mode == "qa"
+    return Task(task_id, "U2" if qa else "U1", 0, size, spec.prompt,
+                tools_mode="readonly" if qa else "full", meta={"answer_format": spec.answer_format}, repo=repo)
+
+
+def estimate(spec: CompareSpec) -> dict:
+    """Estimate input size and rough group costs using repository text and configured prices."""
+    source = RepoSource.parse(spec.repo, spec.ref)
+    prompt = task_prompt(_task(spec, "estimate"))
+    scan = source.scan(prompt)
+    peak = config.is_peak()
+    groups = []
+    for group in spec.groups:
+        window = spec.window(group)
+        calls = {"C": 8, "C1": 8, "A": 5, "B": 5, "B0": 1}[group]
+        output = user_b0_output(window) if group == "B0" else min(1500, window // 5)
+        input_tokens = scan.prompt_tokens if group == "B0" else min(window - output, scan.repo_tokens + tokens.estimate(prompt) + 1024)
+        cost = config.cost_usd(config.MODEL, 0, calls * input_tokens, calls * output, peak=peak)
+        groups.append({"group": group, "window": window, "estimated_calls": calls, "estimated_usd": cost,
+                       "estimated_input_tokens": input_tokens,
+                       "fits": input_tokens + output <= window if group == "B0" else None})
+    return {"repo_tokens": scan.repo_tokens, "model": config.MODEL, "peak": peak, "groups": groups,
+            "estimated_usd": sum(group["estimated_usd"] for group in groups), "budget_usd": spec.budget_usd}
+
+
+def _json(value: dict) -> str:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n"
+
+
+def _write(path: Path, text: str) -> None:
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete_on_close=False) as temp:
+        # The staged file is cleaned up even when publishing fails.
+        temp.write(text)
+        temp.flush()
+        os.replace(temp.name, path)
+
+
+class ComparisonJob:
+    def __init__(self, spec: CompareSpec, job_dir: Path | None = None, *,
+                 runtime: CompareRuntime | None = None, job_id: str | None = None,
+                 omit: tuple[Path, ...] = ()) -> None:
+        if not spec.prompt.strip():
+            raise ValueError("A task prompt is required")
+        self.spec = spec
+        self.source = RepoSource.parse(spec.repo, spec.ref)
+        self.runtime = CompareRuntime.from_env() if runtime is None else runtime
+        self.id = job_id or uuid4().hex
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.id):
+            raise ValueError("Invalid comparison job identifier")
+        self.path = (job_dir or config.RUNS_DIR / "compare" / self.id).resolve()
+        if self.source.local == self.path:
+            raise ValueError("The job directory must be distinct from the repository")
+        if self.source.local and any(self.source.local.is_relative_to(folder) for folder in omit):
+            raise ValueError("The source repository must be outside the portal jobs directory")
+        self.path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if any(self.path.iterdir()):
+            raise ValueError("Use an empty job directory")
+        self.omit = (self.path, *omit)
+        self.redact = Redactor(self.runtime.api_key, job_dir=self.path, source=self.source.local)
+        self.pristine = self.path / "pristine"
+        self.ledger = Ledger(self.path / "ledger.jsonl")
+        self.cancelled, self.exhausted = Event(), Event()
+        self.lock = RLock()
+        self.rows: dict[str, RunResult] = {}
+        self.active_trace: dict[str, list[dict]] = {group: [] for group in spec.groups}
+        self.state = {
+            "id": self.id, "status": "queued", "created_at": time.time(), "started_at": None, "finished_at": None,
+            "spec": self.redact.json({**asdict(spec), "repo": "pristine", "source": self.source.label, "model": config.MODEL}),
+            "groups": {group: {"status": "queued", "window": spec.window(group),
+                               "run_id": f"{group}-{self.id}-r0", "started_at": None, "finished_at": None}
+                       for group in spec.groups},
+        }
+        for name in ("ledger.jsonl", "events.jsonl", "results.jsonl", "job.json"):
+            (self.path / name).touch(exist_ok=False, mode=0o600)
+        self._save()
+
+    def _save(self) -> None:
+        _write(self.path / "job.json", _json(self.state))
+
+    def _append(self, name: str, data: dict) -> None:
+        with (self.path / name).open("a", encoding="utf-8") as stream:
+            stream.write(_json(data))
+
+    def _event(self, group: str, event_type: str, **details: object) -> None:
+        self._append("events.jsonl", self.redact.json({"ts": time.time(), "group": group, "type": event_type, **details}))
+
+    def _activity(self, group: str, event: dict) -> None:
+        if self.cancelled.is_set():
+            raise _Cancelled
+        action = self.redact.text(event["kind"])
+        detail = self.redact.text(event["detail"])
+        with self.lock:
+            self.active_trace[group].append({"action": action, "detail": detail})
+            self._event(group, "activity", kind=action, detail=detail)
+
+    def _call(self, entry: dict) -> None:
+        if entry.get("budget_scope") == "job":
+            self.exhausted.set()
+        with self.lock:
+            self._event(entry["run_id"].split("-", 1)[0], "call", **entry)
+
+    def cancel(self) -> str:
+        with self.lock:
+            status = self.state["status"]
+            if status not in TERMINAL_STATES:
+                self.cancelled.set()
+                if status == "queued":
+                    self._finish("cancelled", "Cancelled before starting")
+                else:
+                    self.state["status"] = "cancelling"
+                    self._save()
+            return self.state["status"]
+
+    def _budget_spent(self) -> bool:
+        return self.exhausted.is_set() or self.ledger.total_cost() >= self.spec.budget_usd
+
+    def _new_row(self, group: str) -> RunResult:
+        info = self.state["groups"][group]
+        return RunResult(self.id, group, info["run_id"], None, meta={
+            "window": info["window"], "files_changed": [], "diff_stat": "", "diff": "", "diff_truncated": False,
+            "call_series": [], "max_delivered_tokens": 0, "unmetered_calls": 0,
+        })
+
+    def _pi(self, group: str, port: int) -> PiRunner | LocalPiRunner | None:
+        if group not in {"A", "B"} and (group != "C" or self.spec.mode != "edit"):
+            return None
+        state_dir = self.path / "pi"
+        if self.runtime.pi_factory is not None:
+            pi = self.runtime.pi_factory(group, port, state_dir, self.cancelled)
+            if pi is None and group in {"A", "B"}:
+                raise _PiUnavailable("infra: Docker Pi runner is unavailable")
+            return pi
+        docker = PiRunner(port, runs_dir=state_dir, cancelled=self.cancelled)
+        if group in {"A", "B"}:
+            if error := docker.availability_error():
+                raise _PiUnavailable(error)
+            return docker
+        if not docker.availability_error():
+            return docker
+        if pi := shutil.which("pi"):
+            return LocalPiRunner(pi, port=port, runs_dir=state_dir,
+                                 api_key=self.runtime.api_key, cancelled=self.cancelled)
+        return None
+
+    def _check(self, workdir: Path) -> TestRun:
+        result = run_test(self.spec.test_command, workdir, self.cancelled)
+        if self.cancelled.is_set():
+            raise _Cancelled
+        output = self.redact.text(result.output)
+        status = "Test command timed out." if result.timed_out else f"Test command exit code: {result.exit_code}."
+        return TestRun(result.exit_code == 0, f"{output}\n{status}", output)
+
+    def _grade(self, workdir: Path) -> dict:
+        result = run_test(self.spec.test_command, workdir, self.cancelled)
+        return self.redact.json({**asdict(result), "success": result.exit_code == 0})
+
+    def _group(self, group: str, task: Task, port: int) -> tuple[RunResult, str]:
+        row = self._new_row(group)
+        with self.lock:
+            if self.cancelled.is_set():
+                row.error = "Cancelled before starting"
+                return row, "cancelled"
+            state = self.state["groups"][group]
+            state.update(status="running", started_at=time.time())
+            self.ledger.set_attempt_start(row.run_id, state["started_at"])
+            self._event(group, "started", run_id=row.run_id, window=state["window"])
+            self._save()
+        started = time.monotonic()
+        workdir = self.path / "work" / row.run_id
+        pi = None
+        try:
+            pi = self._pi(group, port)
+            prepare_workdir(task, workdir)
+            if self.cancelled.is_set():
+                raise _Cancelled
+            self._activity(group, {"kind": "workspace", "detail": "Pristine workdir verified"})
+            if group in {"C", "C1"}:
+                self._activity(group, {"kind": "map", "detail": "Building the repository index"})
+            elif group == "B0":
+                self._activity(group, {"kind": "assemble", "detail": "Assembling the whole-repository prompt"})
+            else:
+                self._activity(group, {"kind": "pi_start", "detail": "Starting Pi"})
+            ctx = RunContext(self.path, self.ledger, ProxyClient(port=port), pi,
+                             small_window=self.spec.small_window, big_window=self.spec.big_window, port=port)
+            run_agent(ctx, task, workdir, row, on_event=lambda event: self._activity(group, event),
+                      run_check=self._check if self.spec.test_command else None)
+        except _Cancelled:
+            pass
+        except _PiUnavailable as exc:
+            row.error = str(exc)
+        except BudgetExhausted:
+            row.error = "Budget exhausted"
+        except subprocess.SubprocessError as exc:
+            row.error = "infra: Docker Pi could not run" if isinstance(pi, PiRunner) else str(exc)
+        except Exception as exc:
+            row.error = str(exc) or type(exc).__name__
+
+        if workdir.is_dir():
+            try:
+                row.meta.update(asdict(changes(self.pristine, workdir, self.path)))
+                if self.spec.test_command and not self.cancelled.is_set():
+                    self._activity(group, {"kind": "run_tests", "detail": "Grading the final workdir"})
+                    result = self._grade(workdir)
+                    row.meta["test"] = result
+                    row.success = result["success"]
+            except _Cancelled:
+                pass
+            except (OSError, ValueError) as exc:
+                row.error = row.error or str(exc)
+            finally:
+                shutil.rmtree(workdir, ignore_errors=True)
+
+        row.secs = time.monotonic() - started
+        entries = self._account(row)
+        if group in {"C", "C1"} and not row.meta.get("trace"):
+            row.meta["trace"] = self.active_trace[group].copy()
+        if self.cancelled.is_set():
+            row.error = "Cancelled"
+            return row, "cancelled"
+        if any(entry.get("budget_exhausted") for entry in entries):
+            row.error = "Budget exhausted"
+            return row, "budget_exhausted"
+        if group in {"C", "C1"}:
+            calls, usd = config.Budget().c_task_caps(row.meta.get("regions", 0))
+            if row.n_calls > calls or row.cost_usd > usd:
+                row.error = "Task budget exhausted"
+                return row, "budget_exhausted"
+        row.error = infra_error(entries) or row.error
+        return row, "failed" if row.error else "completed"
+
+    def _account(self, row: RunResult) -> list[dict]:
+        entries = self.ledger.attempt_entries(row.run_id)
+        account = summarize(entries)
+        row.n_calls, row.cost_usd = account["n_calls"], account["cost_usd"]
+        row.max_prompt_tokens, row.rejected_calls = account["max_prompt_tokens"], account["rejected"]
+        row.meta.update(call_series=entries, max_delivered_tokens=account["max_delivered_tokens"],
+                        unmetered_calls=account["unmetered"])
+        return entries
+
+    def _save_row(self, row: RunResult, status: str) -> None:
+        payload = self.redact.json(asdict(row))
+        diff = payload["meta"]["diff"].encode()
+        if len(diff) > DIFF_LIMIT:
+            payload["meta"].update(diff=diff[:DIFF_LIMIT].decode(errors="ignore"), diff_truncated=True)
+        row = RunResult(**payload)
+        with self.lock:
+            self._append("results.jsonl", payload)
+            self.rows[row.group] = row
+            self.state["groups"][row.group].update(status=status, finished_at=time.time(), error=row.error)
+            self._event(row.group, "finished", status=status, success=row.success, error=row.error)
+            self._save()
+
+    def _schedule(self, task: Task, port: int) -> None:
+        groups = iter(self.spec.groups)
+        pending: set[Future] = set()
+        workers = min(self.spec.concurrency, len(self.spec.groups))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            try:
+                while True:
+                    while len(pending) < workers and not self.cancelled.is_set() and not self._budget_spent():
+                        if (group := next(groups, None)) is None:
+                            break
+                        pending.add(pool.submit(self._group, group, task, port))
+                    if not pending:
+                        break
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        self._save_row(*future.result())
+            except KeyboardInterrupt:
+                self.cancel()
+                for future in pending:
+                    self._save_row(*future.result())
+
+    def _finish(self, status: str, error: str = "") -> dict:
+        self.state["error"] = self.redact.text(error)
+        for group in self.spec.groups:
+            if group not in self.rows:
+                row = self._new_row(group)
+                row.error = error or status.replace("_", " ")
+                self._save_row(row, status)
+        # A killed Pi may have a request which finishes after its group has stopped.
+        for row in self.rows.values():
+            self._account(row)
+        _write(self.path / "results.jsonl", "".join(_json(self.redact.json(asdict(row))) for row in self.rows.values()))
+        report = comparison_report(self.state, self.rows, status)
+        _write(self.path / "report.json", _json(report))
+        _write(self.path / "report.md", markdown(report))
+        self.state.update(status=status, finished_at=time.time())
+        self._save()
+        return report
+
+    def run(self) -> dict:
+        with self.lock:
+            if self.state["status"] == "cancelled":
+                return json.loads((self.path / "report.json").read_text(encoding="utf-8"))
+            if self.state["status"] != "queued":
+                raise ValueError("This comparison job has already started")
+            self.state.update(status="running", started_at=time.time())
+            self._save()
+        status, error = "completed", ""
+        try:
+            if self._budget_spent():
+                status = "budget_exhausted"
+            elif not self.runtime.api_key:
+                status, error = "failed", "infra: DEEPSEEK_API_KEY is required to run a comparison"
+            else:
+                self._run()
+                if self._budget_spent():
+                    status = "budget_exhausted"
+        except (KeyboardInterrupt, _Cancelled):
+            self.cancelled.set()
+        except Exception as exc:
+            status, error = "failed", str(exc) or type(exc).__name__
+        finally:
+            shutil.rmtree(self.path / "pi", ignore_errors=True)
+        with self.lock:
+            if self.cancelled.is_set():
+                status, error = "cancelled", "Cancelled"
+            return self._finish(status, error)
+
+    def _run(self) -> None:
+        tree_hash = self.source.stage(self.pristine, omit=self.omit)
+        repo = {"kind": "path", "path": str(self.pristine), "tree_sha256": tree_hash}
+        task = _task(self.spec, self.id, repo=repo)
+        with self.lock:
+            self.state["repo"] = {**repo, "path": "pristine"}
+            self._save()
+        if self.cancelled.is_set():
+            raise _Cancelled
+        if self.spec.test_command:
+            with TemporaryDirectory(prefix=".baseline-", dir=self.path) as temp:
+                workdir = prepare_workdir(task, Path(temp) / "repo")
+                baseline = self._grade(workdir)
+            with self.lock:
+                self.state["baseline"] = baseline
+                self._save()
+        if self.cancelled.is_set():
+            raise _Cancelled
+        windows = {info["run_id"]: info["window"] for info in self.state["groups"].values()}
+        with make_server(0, self.runtime.api_key, self.ledger, self.spec.budget_usd,
+                         upstream_base_url=self.runtime.upstream_base_url, job_windows=windows,
+                         cancelled=self.cancelled, on_call=self._call) as server:
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            try:
+                self._schedule(task, server.server_port)
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+class _Cancelled(Exception):
+    pass
+
+
+class _PiUnavailable(RuntimeError):
+    pass
+
+
+def run_compare(spec: CompareSpec, job_dir: Path | None = None, *, runtime: CompareRuntime | None = None) -> dict:
+    return ComparisonJob(spec, job_dir, runtime=runtime).run()
