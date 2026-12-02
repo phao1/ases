@@ -2,7 +2,7 @@
   "_comment": "Hand-maintained by the architect (Claude). Numbers measured elsewhere are rebuilt from runs/ by scripts/build_portal.py.",
   "goal": "用有限上下文 Agent 的组合，达到大窗口的等效能力（ECC）：100K→200K、200K→1M 已验证；目标 10M / 100M / 10000M",
   "budget_usd": 10.0,
-  "tests_passing": 223,
+  "tests_passing": 244,
   "ratios": [
     {
       "id": "R1",
@@ -89,7 +89,14 @@
     },
     {
       "item": "真实仓库题集（S1）",
-      "state": "todo"
+      "state": "done",
+      "note": "docutils 0.21.2：R6 定位 + R4 修复，seed 101 共 24 题（bench/data/s1/dev.jsonl）；实验待充值"
+    },
+    {
+      "item": "S1 实验：A/B/B0/C/C1 在 docutils 题集上（200K → 1M）",
+      "state": "blocked",
+      "cost_usd": 4,
+      "note": "需要充值"
     },
     {
       "item": "1M 规模的修改题",
@@ -149,6 +156,11 @@
       "id": "08",
       "title": "可视化门户",
       "state": "merged"
+    },
+    {
+      "id": "09",
+      "title": "S1 真实仓库题集（docutils）",
+      "state": "merged"
     }
   ],
   "scale_smoke": [
@@ -177,6 +189,10 @@
     {
       "item": "正式验收 ecc-v1",
       "usd": 14
+    },
+    {
+      "item": "S1 真实仓库实验",
+      "usd": 4
     }
   ]
 }
