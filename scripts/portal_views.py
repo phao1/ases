@@ -330,7 +330,7 @@ COMPARISON = f"""
     </section>
     <section class="trace-section" aria-labelledby="trace-title">
       <h3 id="trace-title">编排器的操作记录</h3>
-      <p class="note">成功结束的修改有时不会记录最后一步。操作记录和模型调用无法逐条对齐。</p>
+      <p class="note">下面是编排器每一步选择的动作。它和上面的调用回放不是一一对应的：请区域专家、交给修改工人等动作会触发额外的调用。</p>
       <div id="case-trace" class="comparison-groups"></div>
     </section>
   </div>
@@ -359,7 +359,8 @@ def launch(glossary: dict) -> str:
 <div class="chapter-title"><h2>发起对比任务</h2></div>
 <div class="card launch-placeholder" id="launch-placeholder">
   <h3>需要本地运行服务</h3>
-  <p>运行 <code>.venv/bin/python -m ases portal serve</code>，然后打开本地门户选仓库，比较不同做法。</p>
+  <p>在你自己的仓库和需求上（例如“给某个模块加一个功能”或“这段逻辑在哪里实现”），同时运行 ASES 和对照组（默认是单 Agent · 大窗口），每组从同一份仓库副本出发，最后得到并排的对比报告：谁做成了、改了哪些代码、用了多少 token、花了多少钱。</p>
+  <p>这个功能要在本机启动服务：在 ASES 仓库根目录运行 <code>.venv/bin/python -m ases portal serve</code>，再打开下面的链接。真实运行会调用模型、产生费用；开始前会先估算，并要求你确认费用上限。</p>
   <p><a href="http://127.0.0.1:8765/#launch">打开本地门户</a></p>
   <button type="button" data-open-tab="comparison">查看已完成的任务对比</button>
 </div>

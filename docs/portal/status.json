@@ -1,8 +1,8 @@
 {
   "_comment": "Hand-maintained by the architect (Claude). Numbers measured elsewhere are rebuilt from runs/ by scripts/build_portal.py.",
-  "goal": "用有限上下文 Agent 的组合，达到大窗口的等效能力（ECC）：100K→200K、200K→1M 已验证；目标 10M / 100M / 10000M",
+  "goal": "目标：只用小窗口的多个 Agent 分工合作，做到大窗口单 Agent 能做的事。已在两轮实验（100K 对 200K、200K 对 1M）中得到样本内的正面结果；正式验收和 10M、100M 规模还在后面。",
   "budget_usd": 10.0,
-  "tests_passing": 256,
+  "tests_passing": 281,
   "ratios": [
     {
       "id": "R1",

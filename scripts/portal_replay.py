@@ -32,8 +32,16 @@ def caller(group: str, run_id: str, parent: str) -> str:
     return {"expert": "e", "index": "i", "lead": "l"}.get(suffix, "?")
 
 
+def _upstream_failure(entry: dict) -> bool:
+    # Auth/billing/server failures (e.g. the overnight HTTP 402) never reached the model: no tokens, no cost.
+    # Runs are re-run after such failures; old ledgers without an attempt marker still hold them.
+    status = entry.get("status", 200)
+    return (status in {401, 402, 403} or status >= 500) and not entry.get("prompt_tokens") \
+        and not entry.get("completion_tokens") and not entry.get("cost_usd")
+
+
 def attempt_entries(entries: Sequence[dict], start: float) -> list[dict]:
-    entries = [entry for entry in entries if entry.get("ts", start) >= start]
+    entries = [entry for entry in entries if entry.get("ts", start) >= start and not _upstream_failure(entry)]
     if all("ts" in entry for entry in entries):
         entries.sort(key=lambda entry: entry["ts"])
     return entries

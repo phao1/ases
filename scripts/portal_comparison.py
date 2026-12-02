@@ -216,7 +216,7 @@ def ratio_views(specs: Sequence[dict], results: dict[Path, list[RunResult] | Non
             row.group, int(repeat[1]) if repeat else 0,
             ("infra" if row.error.startswith("infra:") else "ungraded" if row.success is None
              else "pass" if row.success else "fail"),
-            excerpt(clean(final_line(row, task)), 900), audit_counts(row, task), row.n_calls, row.cost_usd, row.secs,
+            excerpt(clean(final_line(row, task)), 900), audit_counts(row, task), len(series) if entries else row.n_calls, row.cost_usd, row.secs,
             row.meta.get("window") or window,
             maximum, max(row.meta.get("unmetered_calls", 0),
                          sum(state == "unmetered" for _, _, state in series)),

@@ -67,6 +67,8 @@ function windowScale(round) {
 
 const rateText = rate => decimals(rate * 100, 0) + '%';
 const scored = outcome => outcome?.rate != null;
+const roughTokens = value => value >= 1e6 ? decimals(value / 1e6, 2) + 'M'
+  : value >= 1000 ? decimals(value / 1000, 0) + 'K' : decimals(value, 0);
 const successText = outcome => `做对 ${outcome.successes} / ${outcome.runs} 题（${rateText(outcome.rate)}）`;
 
 function overviewSentence(groups) {
@@ -80,13 +82,13 @@ function overviewSentence(groups) {
     const opponent = groupName(other.group);
     parts.push(`${opponent} ${successText(other.outcome)}`);
     if (first.mean_usd != null && other.mean_usd > 0) {
-      parts.push(`${name} 每题平均花费是它的 ${(first.mean_usd / other.mean_usd).toFixed(2)} 倍`);
+      parts.push(`${name} 每题平均花费 $${first.mean_usd.toFixed(4)}，是对方（$${other.mean_usd.toFixed(4)}）的 ${(first.mean_usd / other.mean_usd).toFixed(2)} 倍`);
     }
   }
   const usage = first.usage;
   if (usage.maximum > 0 && first.token_runs === first.valid_runs
       && !usage.over_window_rows && !usage.unknown_rows && !usage.unmetered_calls) {
-    parts.push(`交给 ${name} 的每次回答都在 ${tokenSize(first.window)} token 以内`);
+    parts.push(`而且 ${name} 的每一次调用都没有超过 ${tokenSize(first.window)} token 的小窗口`);
   }
   return parts.join('，') + '。';
 }
@@ -96,7 +98,7 @@ const verdictWords = {
   inferior: '比对手差',
   inconclusive: '结果还不足以判断哪边更好',
   'insufficient pairs': '一起做的题太少，暂不下结论',
-  uninformative: '两边都全对或都全错，这批题没拉开差距',
+  uninformative: '两边都全对（或都全错），这批题分不出高下',
 };
 
 function overviewVerdicts(comparisons) {
@@ -107,8 +109,9 @@ function overviewVerdicts(comparisons) {
   const statements = comparisons.filter(comp => comp.pairs && mainGroups.includes(comp.second)).map(comp => {
     const text = ['non-inferior', 'inferior'].includes(comp.verdict)
       ? groupName('C') + ' ' + verdictWords[comp.verdict] : verdictWords[comp.verdict];
-    const difference = comp.delta == null ? '' : `差距 ${pp(comp.delta)} 个百分点`;
-    const interval = comp.ci ? `95% 区间 ${pp(comp.ci[0])} 到 ${pp(comp.ci[1])}` : '';
+    const flat = comp.verdict === 'uninformative';
+    const difference = comp.delta == null || flat ? '' : `差距 ${pp(comp.delta)} 个百分点`;
+    const interval = comp.ci && !flat ? `95% 区间 ${pp(comp.ci[0])} 到 ${pp(comp.ci[1])}` : '';
     const stats = [difference, interval].filter(Boolean).join('，');
     const row = element('p');
     row.append('与 ', namedLabel('groups', comp.second),
@@ -168,7 +171,7 @@ function overviewCard(group, types, round) {
     meter.classList.toggle('over', maximum > group.window);
     peak.lastChild.append(meter);
   }
-  const total = entry('每题平均总用量', group.mean_tokens == null ? '—' : decimals(group.mean_tokens) + ' token');
+  const total = entry('每题平均总用量', group.mean_tokens == null ? '—' : '约 ' + roughTokens(group.mean_tokens) + ' token');
   if (group.token_runs < group.valid_runs) {
     total.lastChild.append(element('small', `用量完整的运行 ${group.token_runs} / ${group.valid_runs}`));
   }

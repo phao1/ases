@@ -132,7 +132,7 @@ def test_builds_without_runs(portal_status):
     assert {item["id"] for item in data["task_comparisons"]} >= {"R1", "R2", "S1"}
     for name in ("架构图", "关键技术", "任务对比", "设计与进展", "实验数据", "发起对比任务"):
         assert name in document
-    assert "ases portal serve" in document and "分层筛选全仓检查结果" in document
+    assert "ases portal serve" in document and "全仓分头审计" in document
     assert "发起的任务" in document and "暂无已完成的发起任务" in document
 
 
@@ -659,3 +659,14 @@ def test_rebuild_reports_bash_syntax():
     script = REPO / "scripts/rebuild_reports.sh"
     subprocess.run(["bash", "-n", str(script)], check=True, cwd=REPO)
     assert script.read_text().splitlines()[-1] == "$PY scripts/build_portal.py"
+
+
+def test_replay_drops_zero_cost_upstream_failures():
+    import sys
+    sys.path.insert(0, str(REPO / "scripts"))
+    from portal_replay import attempt_entries
+
+    entries = [{"ts": 1.0, "status": 402, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
+               {"ts": 2.0, "status": 200, "prompt_tokens": 10, "completion_tokens": 2, "cost_usd": 0.1},
+               {"ts": 3.0, "status": 400, "prompt_tokens": 0, "completion_tokens": 0, "rejected": True}]
+    assert [entry["ts"] for entry in attempt_entries(entries, 0.0)] == [2.0, 3.0]

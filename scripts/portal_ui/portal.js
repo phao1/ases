@@ -139,7 +139,7 @@ function markFirstTerms(root) {
     acceptNode(node) {
       const parent = node.parentElement;
       const detail = parent.closest('details:not([open])');
-      return !node.textContent.trim() || parent.closest('svg, pre, code, select, [hidden], [data-value], #glossary-section, .call-table')
+      return !node.textContent.trim() || parent.closest('svg, pre, code, select, [hidden], [data-value], #glossary-section, .call-table, .named-label, .hero-value')
         || (detail && parent.closest('summary')?.parentElement !== detail)
         ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     },
@@ -153,7 +153,8 @@ function markFirstTerms(root) {
     for (const match of text.matchAll(termPattern)) {
       const [term] = match;
       const key = termKeys[term];
-      if (seen.has(key)) continue;
+      // "大窗口" inside the group name "单 Agent · 大窗口" is part of a name, not the term.
+      if (seen.has(key) || /·\s*$/.test(text.slice(0, match.index))) continue;
       seen.add(key);
       const mark = element('span', term, 'term-tip');
       if (!node.parentElement.closest('button, a')) mark.tabIndex = 0;

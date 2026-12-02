@@ -297,7 +297,8 @@ def compare(tasks: Sequence[Task], rows: Sequence[RunResult]) -> tuple[Compariso
 def total_tokens(row: RunResult, entries: list[dict]) -> int | None:
     if row.meta.get("unmetered_calls") or any(entry.get("unmetered") for entry in entries):
         return None
-    if len(entries) == row.n_calls:
+    # Entries exclude zero-cost upstream failures (e.g. HTTP 402) that old result rows still count.
+    if 0 < len(entries) <= row.n_calls:
         calls = call_series(entries)
         if all(used is not None or state != "delivered" for _, used, state in calls):
             return sum(used or 0 for _, used, _ in calls)
@@ -309,7 +310,8 @@ def total_tokens(row: RunResult, entries: list[dict]) -> int | None:
 
 
 def group_metrics(group: str, rows: list[RunResult], task_types: dict[str, str], window: int,
-                  infra: int, tokens: dict[str, int | None]) -> GroupMetrics:
+                  infra: int, tokens: dict[str, int | None],
+                  calls: dict[str, int] | None = None) -> GroupMetrics:
     by_task: dict[str, list[RunResult]] = defaultdict(list)
     by_type: dict[str, list[RunResult]] = defaultdict(list)
     for row in rows:
@@ -328,7 +330,7 @@ def group_metrics(group: str, rows: list[RunResult], task_types: dict[str, str],
     return GroupMetrics(group, outcome(rows),
                         {kind: outcome(reps) for kind, reps in by_type.items()},
                         median(costs) if costs else None, mean(costs), mean(per_task(lambda row: tokens[row.run_id])),
-                        mean(per_task(lambda row: row.n_calls)), mean(per_task(lambda row: row.secs)), len(rows),
+                        mean(per_task(lambda row: (calls or {}).get(row.run_id, row.n_calls))), mean(per_task(lambda row: row.secs)), len(rows),
                         sum(tokens[row.run_id] is not None for row in rows),
                         window, report.window_usage(rows, window), infra)
 
@@ -345,9 +347,11 @@ def ratio_metrics(spec: dict, rows: list[RunResult], tasks: list[Task], root: Pa
     for row in infra:
         infra_counts[row.group] += 1
     small, big = spec["small"], spec["big"]
-    tokens = {row.run_id: total_tokens(row, ledger.attempt(exp, row)[2]) for row in valid}
+    attempts = {row.run_id: ledger.attempt(exp, row)[2] for row in valid}
+    tokens = {row.run_id: total_tokens(row, attempts[row.run_id]) for row in valid}
+    calls = {run_id: len(entries) for run_id, entries in attempts.items() if entries}
     groups = [group_metrics(group, grouped[group], task_types, spec[glossary["groups"][group]["window"]],
-                            infra_counts[group], tokens)
+                            infra_counts[group], tokens, calls)
               for group in task_compare.GROUPS if group in grouped or group in infra_counts]
     medians = {group.group: group.median_usd for group in groups}
     c, b = medians.get("C"), medians.get("B")
@@ -843,10 +847,10 @@ def kpis(data: Snapshot) -> str:
         state = ("warning", "?", "计量不完整")
     regions = next((region.regions for region in data.scale_smoke if region.label == "10M"), None)
     return ('<div class="grid kpis">'
-            f'{stat("通过验证的窗口组合", len(verified) if groups else None)}'
-            f'{stat("超过窗口的运行", violations if groups else None, state_html(state))}'
-            f'{spend_tile(data.spend_usd, data.budget_usd)}{stat("通过的测试数", data.tests_passing)}'
-            f'{stat("10M 区域数", regions)}</div>')
+            f'{stat("已完成的窗口对比轮次", len(verified) if groups else None)}'
+            f'{stat("超出窗口的运行", violations if groups else None, state_html(state))}'
+            f'{spend_tile(data.spend_usd, data.budget_usd)}{stat("代码测试通过数", data.tests_passing)}'
+            f'{stat("10M 仓库分成的区域数", regions)}</div>')
 
 
 def group_label(group: GroupMetrics, glossary: dict) -> str:

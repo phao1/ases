@@ -139,7 +139,8 @@ function taskTakeaway(task, runs) {
     if (run.test) return testResult(run.test);
     return glossary.task_types[task.type].kind === '问答' ? '答对' : '通过测试';
   }
-  return runs.map(run => {
+  const ordered = [...runs].sort((a, b) => mainGroups.indexOf(a.group) - mainGroups.indexOf(b.group));
+  return ordered.map(run => {
     const tokens = run.max_delivered == null ? '' : `，单次最大用量 ${number.format(run.max_delivered)} token`;
     return `${groupName(run.group)} ${outcome(run)}（${number.format(run.calls)} 次调用${tokens}）`;
   }).join('，') + '。';
@@ -246,7 +247,19 @@ function mountComparison(sets, jobs, exportReduced) {
     legacy.checked = false;
     byId('overview-extra').open = false;
     const set = caseSets.get(id);
-    selectOptions(task, (set?.tasks ?? []).map((item, i) => [i, `${glossary.task_types[item.type].name} · ${item.id}`]));
+    const tasks = set?.tasks ?? [];
+    const mark = (item, group) => {
+      const runs = item.attempts.filter(run => run.group === group && run.status !== 'infra');
+      return runs.length ? `${groupName(group)} ${runs.every(run => run.status === 'pass') ? '✓' : '✗'}` : '';
+    };
+    selectOptions(task, tasks.map((item, i) => [i, [`${glossary.task_types[item.type].name} · ${item.id}`,
+      ...mainGroups.map(group => mark(item, group)).filter(Boolean)].join('  ·  ')]));
+    // Open on a question that shows the difference: ASES right, a main opponent wrong (audit questions first).
+    const shows = item => item.attempts.some(run => run.group === 'C' && run.status === 'pass')
+      && item.attempts.some(run => ['B', 'B0'].includes(run.group) && run.status === 'fail');
+    const best = tasks.findIndex(item => shows(item) && item.type === 'T6');
+    const fallback = tasks.findIndex(shows);
+    if (tasks.length) task.value = String(best >= 0 ? best : Math.max(fallback, 0));
     drawRound();
     chooseTask();
   }
