@@ -6,9 +6,9 @@ import json
 import os
 import tokenize
 from collections import defaultdict
+from collections.abc import Collection, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Iterator
 
 from ases.tokens import estimate
 
@@ -279,7 +279,7 @@ def _function_edges(graph: CodeGraph, module: str, package: str, modules: set[st
     graph.const_reads[key] = consts
 
 
-def _paths(root: Path, include_tests: bool) -> Iterator[Path]:
+def source_paths(root: Path, include_tests: bool = False) -> Iterator[Path]:
     excluded = {"__pycache__", "venv", "node_modules"}
     if not include_tests:
         excluded.update({"test", "tests"})
@@ -293,12 +293,13 @@ def _paths(root: Path, include_tests: bool) -> Iterator[Path]:
                 yield path
 
 
-def build(root: Path, include_tests: bool = False) -> CodeGraph:
+def build(root: Path, include_tests: bool = False, *, paths: Collection[Path] | None = None) -> CodeGraph:
     root = root.resolve()
     graph = CodeGraph(root)
-    package_root = (root / "__init__.py").is_file()
+    init = root / "__init__.py"
+    package_root = init.is_file() if paths is None else init in paths
     pending = []
-    for path in _paths(root, include_tests):
+    for path in source_paths(root, include_tests) if paths is None else paths:
         rel = path.relative_to(root)
         parts = list(rel.with_suffix("").parts)
         if package_root:

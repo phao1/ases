@@ -1,9 +1,10 @@
-"""Run Pi in a Docker container with a capped gateway and window guard."""
+"""Run Pi with a capped gateway and window guard."""
 
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -81,33 +82,55 @@ def settings_json(cfg: PiConfig) -> str:
     }, indent=2)
 
 
+def _pi_args(cfg: PiConfig, home: Path, model: str) -> list[str]:
+    args = [
+        "--print", "--mode", "json", "--offline", "--no-approve", "--no-skills",
+        "--no-prompt-templates", "--no-themes", "--no-mcp", "--no-context-files",
+        "--no-extensions", "-e", str(home / "window-guard.ts"), "--provider", "sca",
+        "--model", model,
+    ]
+    if cfg.tools is not None:
+        args.extend(["--tools", cfg.tools])
+    if cfg.system_append is not None:
+        args.extend(["--append-system-prompt", cfg.system_append])
+    return args
+
+
+def _pi_env(cfg: PiConfig, home: Path) -> dict[str, str]:
+    return {
+        "HOME": str(home), "PI_CODING_AGENT_DIR": str(home / "pi"),
+        "PI_OFFLINE": "1", "PI_TELEMETRY": "0", "SCA_MODEL_KEY": "dummy",
+        "PI_GUARD_MAX_CALLS": str(cfg.guard_max_calls),
+        "PI_GUARD_RESULT_CHARS": str(cfg.guard_result_chars),
+    }
+
+
+def _prepare_home(runs_dir: Path, cfg: PiConfig, base_url: str, model: str) -> Path:
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="pi-", dir=runs_dir.resolve()))
+    home = run_dir / "home"
+    pi_dir = home / "pi"
+    pi_dir.mkdir(parents=True)
+    (pi_dir / "models.json").write_text(models_json(cfg, base_url, model), encoding="utf-8")
+    (pi_dir / "settings.json").write_text(settings_json(cfg), encoding="utf-8")
+    shutil.copyfile(Path(__file__).with_name("window-guard.ts"), home / "window-guard.ts")
+    return home
+
+
 def docker_cmd(cfg: PiConfig, *, workdir: Path, home: Path, run_id: str,
                prompt_env_name: str, base_url: str, model: str, image: str) -> list[str]:
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prompt_env_name):
         raise ValueError("Prompt environment variable must be a shell identifier")
 
-    pi_args = [
-        "--print", "--mode", "json", "--offline", "--no-approve", "--no-skills",
-        "--no-prompt-templates", "--no-themes", "--no-mcp", "--no-context-files",
-        "--no-extensions", "-e", "/agent/window-guard.ts", "--provider", "sca",
-        "--model", model,
-    ]
-    if cfg.tools is not None:
-        pi_args.extend(["--tools", cfg.tools])
-    if cfg.system_append is not None:
-        pi_args.extend(["--append-system-prompt", cfg.system_append])
-
+    container_home = Path("/agent")
+    env = [arg for key, value in _pi_env(cfg, container_home).items() for arg in ("-e", f"{key}={value}")]
     script = f'printf "%s" "${{{prompt_env_name}}}" | pi "$@"'
     return [
         "docker", "run", "-d", "--network", config.DOCKER_NETWORK, "--user", f"{os.getuid()}:{os.getgid()}",
         "--label", f"ases.run_id={run_id}", "--label", f"ases.base_url={base_url}",
         "-v", f"{workdir}:/work", "-v", f"{home}:/agent", "-w", "/work",
-        "-e", prompt_env_name,
-        "-e", "HOME=/agent", "-e", "PI_CODING_AGENT_DIR=/agent/pi",
-        "-e", "PI_OFFLINE=1", "-e", "PI_TELEMETRY=0", "-e", "SCA_MODEL_KEY=dummy",
-        "-e", f"PI_GUARD_MAX_CALLS={cfg.guard_max_calls}",
-        "-e", f"PI_GUARD_RESULT_CHARS={cfg.guard_result_chars}",
-        "--entrypoint", "sh", image, "-c", script, "sh", *pi_args,
+        "-e", prompt_env_name, *env,
+        "--entrypoint", "sh", image, "-c", script, "sh", *_pi_args(cfg, container_home, model),
     ]
 
 
@@ -162,18 +185,11 @@ class PiRunner:
         self.image = config.PI_IMAGE if image is None else image
 
     def run(self, workdir: Path, prompt: str, cfg: PiConfig, *, run_id: str) -> AgentResult:
-        self.runs_dir.mkdir(parents=True, exist_ok=True)
-        run_dir = Path(tempfile.mkdtemp(prefix="pi-", dir=self.runs_dir.resolve()))
-        home = run_dir / "home"
-        pi_dir = home / "pi"
-        pi_dir.mkdir(parents=True)
-        log_path = run_dir / "agent.log"
         model = config.MODEL
         base_url = gateway_base_url(run_id, cfg.window, self.port).replace(
             "//127.0.0.1:", f"//{config.CONTAINER_GATEWAY_HOST}:", 1)
-        (pi_dir / "models.json").write_text(models_json(cfg, base_url, model), encoding="utf-8")
-        (pi_dir / "settings.json").write_text(settings_json(cfg), encoding="utf-8")
-        shutil.copyfile(Path(__file__).with_name("window-guard.ts"), home / "window-guard.ts")
+        home = _prepare_home(self.runs_dir, cfg, base_url, model)
+        log_path = home.parent / "agent.log"
 
         command = docker_cmd(
             cfg, workdir=workdir.resolve(), home=home, run_id=run_id,
@@ -216,6 +232,74 @@ class PiRunner:
             log_path=log_path,
             timed_out=timed_out,
         )
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+class LocalPiRunner:
+    """Run Pi inside the caller's sandbox with an isolated Pi home and environment."""
+
+    def __init__(self, pi_bin: str, node_bin: str | None = None, *, runs_dir: Path, port: int,
+                 model: str | None = None, api_key: str | None = None) -> None:
+        self.pi_bin = pi_bin
+        self.node_bin = node_bin
+        self.runs_dir = runs_dir
+        self.port = port
+        self.model = config.MODEL if model is None else model
+        self._secrets = tuple(dict.fromkeys([
+            api_key.encode(), json.dumps(api_key)[1:-1].encode(),
+        ])) if api_key else ()
+
+    def _path(self, home: Path) -> str:
+        path = os.environ.get("PATH", os.defpath)
+        if self.node_bin in (None, "node"):
+            return path
+        node = shutil.which(self.node_bin, path=path)
+        if node is None:
+            raise FileNotFoundError("Node executable was not found")
+        bin_dir = home / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "node").symlink_to(Path(node).absolute())
+        return f"{bin_dir}{os.pathsep}{path}"
+
+    def _redact(self, output: bytes) -> bytes:
+        for secret in self._secrets:
+            output = output.replace(secret, b"[REDACTED]")
+        return output
+
+    def run(self, workdir: Path, prompt: str, cfg: PiConfig, *, run_id: str) -> AgentResult:
+        base_url = gateway_base_url(run_id, cfg.window, self.port)
+        home = _prepare_home(self.runs_dir, cfg, base_url, self.model)
+        log_path = home.parent / "agent.log"
+        path = self._path(home)
+        pi = shutil.which(self.pi_bin, path=path)
+        if pi is None:
+            raise FileNotFoundError("Pi executable was not found")
+        command = [str(Path(pi).absolute()), *_pi_args(cfg, home, self.model)]
+        start = time.monotonic()
+        timed_out = False
+        with subprocess.Popen(command, cwd=workdir, env={"PATH": path, **_pi_env(cfg, home)},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              start_new_session=True) as process:
+            try:
+                stdout, stderr = process.communicate(self._redact(prompt.encode()), timeout=cfg.timeout_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_group(process)
+                stdout, stderr = process.communicate()
+            except BaseException:
+                _kill_group(process)
+                raise
+        log_path.write_bytes(self._redact(stdout))
+        if stderr:
+            log_path.with_name("agent.stderr.log").write_bytes(self._redact(stderr))
+        return AgentResult(_final_text(log_path), process.returncode, time.monotonic() - start,
+                           log_path, timed_out)
 
 
 def cleanup(path: Path) -> None:

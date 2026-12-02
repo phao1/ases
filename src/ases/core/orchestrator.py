@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
+from difflib import unified_diff
 from pathlib import Path
 
 from ases import tokens
@@ -32,6 +33,10 @@ from ases.gateway.client import ContextOverflow, LLMClient
 from ases.index import codegraph, partition, repomap
 
 MAX_OUTPUT = 1500          # tokens reserved for each orchestrator reply
+
+
+class PromptOverflow(ValueError):
+    """The fixed parts of a prompt exceed the available context."""
 
 
 @dataclass(frozen=True)
@@ -59,6 +64,8 @@ class Budgets:
 class SolveOutcome:
     answer_text: str
     meta: dict = field(default_factory=dict)
+    answer: int | str | list[str] | None = None
+    scratchpad: str = ""
 
 
 @dataclass
@@ -69,17 +76,22 @@ class Index:
     budgets: "Budgets"
 
 
-def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: int,
-                cards_dir: Path | None = None, include_tests: bool = False) -> Index:
+def index_for_window(graph: codegraph.CodeGraph, window: int, *, cards: dict[str, str] | None = None) -> Index:
     b = Budgets.for_window(window)
-    graph = codegraph.build(workdir, include_tests=include_tests)
+    regions = partition.regions(graph, cap_tokens=b.region_cap)
+    return Index(graph=graph, repo_map=repomap.render(graph, cards, budget_tokens=b.map_max),
+                 regions=regions, budgets=b)
+
+
+def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: int,
+                cards_dir: Path | None = None, include_tests: bool = False,
+                paths: Collection[Path] | None = None) -> Index:
+    graph = codegraph.build(workdir, include_tests=include_tests, paths=paths)
     cards: dict[str, str] = {}
     if llm is not None and cards_dir is not None:
         from ases.index.cards import build_cards
         cards = build_cards(graph, llm, run_id=f"{run_id}.index", window=window, cache_dir=cards_dir)
-    regions = partition.regions(graph, cap_tokens=b.region_cap)
-    return Index(graph=graph, repo_map=repomap.render(graph, cards, budget_tokens=b.map_max),
-                 regions=regions, budgets=b)
+    return index_for_window(graph, window, cards=cards)
 
 
 # --------------------------------------------------------------------------------------------
@@ -205,13 +217,16 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
         elif obs:
             obs = []
         else:
-            raise ValueError("Task and instructions exceed the available context window")
+            raise PromptOverflow("Task and instructions exceed the available context window")
 
 
-def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int) -> Action:
+def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int,
+                stop_on_overflow: bool = False) -> Action:
     try:
         res = llm.chat(msgs, run_id=run_id, window=window, max_tokens=MAX_OUTPUT, json_mode=True)
     except ContextOverflow:
+        if stop_on_overflow:
+            raise
         return Action("invalid", {"error": "context overflow; observations were trimmed"})
     return parse_action(res.text)
 
@@ -224,6 +239,17 @@ def _remember(st: LoopState, action: Action, b: "Budgets") -> None:
 
 def _observation_head(action: Action) -> str:
     return f"[{action.action} {json.dumps(action.args, ensure_ascii=False)[:200]}]\n"
+
+
+def _activity(on_event: Callable[[dict], None] | None, kind: str, detail: str) -> None:
+    if on_event is not None:
+        on_event({"type": "activity", "kind": kind, "detail": detail[:300]})
+
+
+def _action_event(on_event: Callable[[dict], None] | None, action: Action) -> None:
+    if on_event is not None:
+        _activity(on_event, action.action,
+                  f"{action.action} {json.dumps(action.args, ensure_ascii=False)}")
 
 
 def _observe(st: LoopState, action: Action, text: str, b: "Budgets") -> None:
@@ -263,7 +289,9 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
 # QA flow
 # --------------------------------------------------------------------------------------------
 def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: str, window: int,
-             max_steps: int | None = None, multi_agent: bool = True) -> SolveOutcome:
+             max_steps: int | None = None, multi_agent: bool = True,
+             on_event: Callable[[dict], None] | None = None,
+             stop_on_overflow: bool = False) -> SolveOutcome:
     sweeping = multi_agent and len(idx.regions) > SWEEP_MIN_REGIONS
     step_limit = max_steps or 20 + (0 if sweeping else len(idx.regions))
     region_list, paged = region_directory(idx.regions, idx.budgets.map_max // 2)
@@ -282,7 +310,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
             # Graceful finish: a run that found the answer must not lose it to the step limit.
             st.observations.append(FINAL_STEP_NOTE)
         msgs = _compose(system, idx.repo_map, st, window, idx.budgets)
-        action = _llm_action(llm, msgs, run_id=run_id, window=window)
+        action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow)
+        _action_event(on_event, action)
         _remember(st, action, idx.budgets)
         if action.action == "answer":
             value = action.args.get("value")
@@ -290,7 +319,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
             st.trace.append({"step": st.steps, "action": "answer", "value": value})
             rendered = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
             return SolveOutcome(f"{deriv}\nANSWER={rendered}",
-                                {"steps": st.steps + 1, "trace": st.trace, **sweep_meta})
+                                {"steps": st.steps + 1, "trace": st.trace, **sweep_meta},
+                                answer=value, scratchpad=st.scratchpad)
         if action.action == "sweep" and sweeping:
             result = sweep(idx, workdir, str(action.args.get("question", "")), llm=llm, run_id=run_id,
                            window=window, observation_budget=idx.budgets.obs_max
@@ -306,7 +336,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                    "Reply with one JSON object using the listed tools.")
         _observe(st, action, out, idx.budgets)
         st.steps += 1
-    return SolveOutcome("ANSWER=none", {"steps": st.steps, "trace": st.trace, "error": "step limit", **sweep_meta})
+    return SolveOutcome("ANSWER=none", {"steps": st.steps, "trace": st.trace, "error": "step limit", **sweep_meta},
+                        scratchpad=st.scratchpad)
 
 
 # --------------------------------------------------------------------------------------------
@@ -316,83 +347,127 @@ def _git(workdir: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=workdir, capture_output=True, text=True).stdout
 
 
-def _apply_replace(workdir: Path, file: str, old: str, new: str) -> str:
+def _edit_path(workdir: Path, file: str, standalone: bool) -> Path | None:
     path = (workdir / file).resolve()
-    if not path.is_relative_to(workdir.resolve()) or not path.is_file():
+    root = workdir.resolve()
+    if not path.is_relative_to(root):
+        return None
+    if standalone and any(part in {".git", ".env"} or part.startswith(".env.")
+                          for part in path.relative_to(root).parts):
+        return None
+    return path
+
+
+def _file_diff(file: str, before: str, after: str) -> str:
+    return "".join(unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
+                                fromfile=f"a/{file}", tofile=f"b/{file}"))
+
+
+def _apply_replace(workdir: Path, file: str, old: str, new: str, *, standalone: bool = False) -> str:
+    path = _edit_path(workdir, file, standalone)
+    if path is None or not path.is_file():
         return f"replace failed: no such file {file!r}"
     text = path.read_text()
     n = text.count(old) if old else 0
     if n != 1:
         return (f"replace failed: `old` occurs {n} times in {file} (must be exactly once). "
                 "Copy it verbatim from read_symbol output, with indentation, and include enough context.")
-    path.write_text(text.replace(old, new, 1))
-    diff = _git(workdir, "diff", "--", file)
+    if standalone and old == new:
+        return f"replace failed: replacement leaves {file!r} unchanged"
+    updated = text.replace(old, new, 1)
+    path.write_text(updated)
+    diff = _file_diff(file, text, updated) if standalone else _git(workdir, "diff", "--", file)
     return "replace applied. Diff:\n" + tokens.truncate_to(diff, 800)
 
 
 def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, window: int,
-              graph: codegraph.CodeGraph, n: int = 1) -> str:
+              graph: codegraph.CodeGraph, n: int = 1, *, standalone: bool = False,
+              on_event: Callable[[dict], None] | None = None) -> tuple[str, bool]:
     if pi is None:
-        return "delegate unavailable in this environment; use replace."
+        return "delegate unavailable in this environment; use replace.", False
     from ases.agents.pi import scaled
+    path = _edit_path(workdir, file, standalone) if standalone else None
+    if standalone and (path is None or (path.exists() and not path.is_file())):
+        return f"delegate failed: invalid file {file!r}", False
+    before = path.read_bytes() if path is not None and path.is_file() else None
     ctx = "\n".join(f"- {s.id}: {s.signature}" for s in graph.symbols.values()
                     if s.file == file and s.kind in ("function", "method", "class"))
     prompt = (f"Edit ONLY the file {file}.\nInstruction: {instruction}\n\n"
               f"Symbols in that file:\n{tokens.truncate_to(ctx, 1500)}\n\n"
               "Read the parts of the file you need, make the edit, keep the code style. "
               "Do not modify other files. Reply with a one-line summary.")
-    result = pi.run(workdir, prompt, scaled(window), run_id=f"{run_id}.w{n}")
-    diff = _git(workdir, "diff", "--", file)
+    worker_id = f"{run_id}.w{n}"
+    _activity(on_event, "pi_start", f"{worker_id} {file}")
+    result = None
+    try:
+        result = pi.run(workdir, prompt, scaled(window), run_id=worker_id)
+    finally:
+        if on_event is not None:
+            status = "exit=unavailable" if result is None else f"exit={result.exit_code} timed_out={result.timed_out}"
+            _activity(on_event, "pi_end", f"{worker_id} {status}")
+    if path is None:
+        after = before
+        diff = _git(workdir, "diff", "--", file)
+    else:
+        current = _edit_path(workdir, file, standalone)
+        after = current.read_bytes() if current is not None and current.is_file() else None
+        diff = _file_diff(file, (before or b"").decode(errors="replace"),
+                          (after or b"").decode(errors="replace"))
     return (f"worker finished (exit={result.exit_code}): {tokens.truncate_to(result.final_text, 200)}\n"
-            f"Diff of {file}:\n{tokens.truncate_to(diff, 900)}")
+            f"Diff of {file}:\n{tokens.truncate_to(diff, 900)}"), before != after
 
 
 def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run_id: str,
-               window: int, max_steps: int = 30, multi_agent: bool = True) -> SolveOutcome:
-    def run_tests() -> tools.TestRun:
+               window: int, max_steps: int = 30, multi_agent: bool = True, standalone: bool = False,
+               on_event: Callable[[dict], None] | None = None) -> SolveOutcome:
+    def run_tests(phase: str = "") -> tuple[bool, str]:
+        if phase:
+            _activity(on_event, "run_tests", f"run_tests ({phase})")
         if task.type == "R4":
             ok, detail = check_repair(task, workdir)
-            return tools.TestRun(ok, detail, detail)
-        return tools.run_tests(workdir)
+            result = tools.TestRun(ok, detail, detail)
+        elif standalone and not (workdir / "tests").is_dir():
+            return True, "No visible tests directory."
+        else:
+            result = tools.run_tests(workdir)
+        return result.ok, "All tests pass." if result.ok else tools_summary(result, idx.budgets)
 
-    _git(workdir, "init", "-q")
-    _git(workdir, "add", "-A")
-    _git(workdir, "-c", "user.email=ases@local", "-c", "user.name=ases", "commit", "-qm", "base")
+    if not standalone:
+        _git(workdir, "init", "-q")
+        _git(workdir, "add", "-A")
+        _git(workdir, "-c", "user.email=ases@local", "-c", "user.name=ases", "commit", "-qm", "base")
     system = _system("edit", multi_agent)
     workers = 0
-    first = run_tests()
+    last_ok, first = run_tests("initial")
     st = LoopState(task_text=task.prompt)
-    st.observations.append("[run_tests (initial)]\n" + (
-        "All tests pass." if first.ok else tools_summary(first, idx.budgets)))
-    last_ok = first.ok
+    st.observations.append("[run_tests (initial)]\n" + first)
     edited = False
     while st.steps < max_steps:
         msgs = _compose(system, idx.repo_map, st, window, idx.budgets)
-        action = _llm_action(llm, msgs, run_id=run_id, window=window)
+        action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=standalone)
+        _action_event(on_event, action)
         _remember(st, action, idx.budgets)
         a = action.args
         if action.action == "done":
-            res = run_tests()
-            if res.ok and edited:
+            ok, detail = run_tests("final")
+            if ok and edited:
                 return SolveOutcome(str(a.get("summary", "done")),
-                                    {"steps": st.steps + 1, "trace": st.trace})
-            out = ("Cannot finish: " + ("tests are failing.\n" + tools_summary(res, idx.budgets) if not res.ok
+                                    {"steps": st.steps + 1, "trace": st.trace}, scratchpad=st.scratchpad)
+            out = ("Cannot finish: " + ("tests are failing.\n" + detail if not ok
                                         else "no edit has been made yet."))
         elif action.action == "run_tests":
-            res = run_tests()
-            last_ok = res.ok
-            out = "All tests pass." if res.ok else tools_summary(res, idx.budgets)
+            last_ok, out = run_tests()
         elif action.action == "replace":
             out = _apply_replace(workdir, str(a.get("file", "")), str(a.get("old", "")),
-                                 str(a.get("new", "")))
+                                 str(a.get("new", "")), standalone=standalone)
             edited = edited or out.startswith("replace applied")
             if edited:
                 idx.graph = codegraph.build(workdir, include_tests=task.type == "R4")
         elif action.action == "delegate" and multi_agent:
             workers += 1
-            out = _delegate(workdir, str(a.get("file", "")), str(a.get("instruction", "")), pi,
-                            run_id, window, idx.graph, workers)
-            edited = edited or bool(_git(workdir, "diff", "--stat").strip())
+            out, changed = _delegate(workdir, str(a.get("file", "")), str(a.get("instruction", "")), pi,
+                                     run_id, window, idx.graph, workers, standalone=standalone, on_event=on_event)
+            edited = edited or (changed if standalone else bool(_git(workdir, "diff", "--stat").strip()))
             idx.graph = codegraph.build(workdir, include_tests=task.type == "R4")
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent)
@@ -402,7 +477,7 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
         _observe(st, action, out, idx.budgets)
         st.steps += 1
     return SolveOutcome("step limit reached", {"steps": st.steps, "trace": st.trace,
-                                               "error": "step limit", "tests_ok": last_ok})
+                                               "error": "step limit", "tests_ok": last_ok}, scratchpad=st.scratchpad)
 
 
 def tools_summary(res, b: "Budgets") -> str:
@@ -414,18 +489,22 @@ def tools_summary(res, b: "Budgets") -> str:
 # --------------------------------------------------------------------------------------------
 def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window: int,
           cards_dir: Path | None = None, multi_agent: bool = True,
-          on_region_count: Callable[[int], None] | None = None) -> SolveOutcome:
-    index_options = {"include_tests": True} if task.repo and task.repo.get("kind") == "real" else {}
-    idx = build_index(workdir, llm=llm if cards_dir else None, run_id=run_id, window=window,
-                      cards_dir=cards_dir, **index_options)
+          on_region_count: Callable[[int], None] | None = None,
+          on_event: Callable[[dict], None] | None = None, index: Index | None = None,
+          standalone: bool = False) -> SolveOutcome:
+    idx = index
+    if idx is None:
+        index_options = {"include_tests": True} if task.repo and task.repo.get("kind") == "real" else {}
+        idx = build_index(workdir, llm=llm if cards_dir else None, run_id=run_id, window=window,
+                          cards_dir=cards_dir, **index_options)
     if on_region_count is not None:
         on_region_count(len(idx.regions))
     if task.type in QA_TYPES:
         out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
-                       multi_agent=multi_agent)
+                       multi_agent=multi_agent, on_event=on_event, stop_on_overflow=standalone)
     else:
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
-                         multi_agent=multi_agent)
+                         multi_agent=multi_agent, on_event=on_event, standalone=standalone)
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent,
                     regions=len(idx.regions), map_tokens=tokens.estimate(idx.repo_map))
     return out

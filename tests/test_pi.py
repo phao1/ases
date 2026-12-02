@@ -1,6 +1,7 @@
 import json
+import signal
 
-from ases.agents.pi import docker_cmd, models_json, scaled, settings_json
+from ases.agents.pi import LocalPiRunner, docker_cmd, models_json, scaled, settings_json
 
 
 def test_scaled_window_defaults_and_overrides():
@@ -63,3 +64,75 @@ def test_docker_command(tmp_path):
         "PI_TELEMETRY=0", "SCA_MODEL_KEY=dummy", "PI_GUARD_MAX_CALLS=1",
         "PI_GUARD_RESULT_CHARS=6000",
     }
+
+
+def test_local_pi_uses_shared_home_args_and_environment(tmp_path, monkeypatch, fake_pi):
+    key = "pi-test-placeholder"
+    monkeypatch.setenv("ASES_TEST_KEY", key)
+    monkeypatch.setenv("SCA_MODEL_KEY", key)
+    node = fake_pi("print('custom node')\n", name="custom-node")
+    fake_pi('''
+        import json
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        assert "ASES_TEST_KEY" not in os.environ
+        assert os.environ["SCA_MODEL_KEY"] == "dummy"
+        assert os.environ["PI_OFFLINE"] == "1"
+        assert os.environ["PI_TELEMETRY"] == "0"
+        assert os.environ["PI_GUARD_MAX_CALLS"] == "4"
+        assert os.environ["PI_GUARD_RESULT_CHARS"] == "12000"
+        home = Path(os.environ["HOME"])
+        assert Path(os.environ["PI_CODING_AGENT_DIR"]) == home / "pi"
+        assert sys.argv[1:] == [
+            "--print", "--mode", "json", "--offline", "--no-approve", "--no-skills",
+            "--no-prompt-templates", "--no-themes", "--no-mcp", "--no-context-files",
+            "--no-extensions", "-e", str(home / "window-guard.ts"), "--provider", "sca",
+            "--model", "fixture-model", "--tools", "read", "--append-system-prompt", "Literal $text",
+        ]
+        assert subprocess.check_output(["node"], text=True).strip() == "custom node"
+        Path("received.txt").write_text(sys.stdin.read())
+        print(json.dumps({"type": "agent_end", "messages": [
+            {"role": "assistant", "content": [{"type": "text", "text": "ok pi-test-placeholder"}]}
+        ]}))
+        print("pi-test-placeholder", file=sys.stderr)
+    ''')
+    cfg = scaled(20_000, tools="read", system_append="Literal $text")
+    runner = LocalPiRunner("pi", str(node), port=4123, runs_dir=tmp_path / "runs",
+                           model="fixture-model", api_key=key)
+    prompt = "Fix $values verbatim.\n第二行"
+    result = runner.run(tmp_path, prompt, cfg, run_id="turn.w1")
+    assert (tmp_path / "received.txt").read_text(encoding="utf-8") == prompt
+    assert (result.exit_code, result.timed_out, result.final_text) == (0, False, "ok [REDACTED]")
+    home = result.log_path.parent / "home"
+    assert (home / "pi" / "models.json").read_text() == models_json(
+        cfg, "http://127.0.0.1:4123/r/turn.w1/w/20000/v1", "fixture-model")
+    assert (home / "pi" / "settings.json").read_text() == settings_json(cfg)
+    assert "PI_GUARD_MAX_CALLS" in (home / "window-guard.ts").read_text()
+    assert key not in result.log_path.read_text()
+    assert result.log_path.with_name("agent.stderr.log").read_text() == "[REDACTED]\n"
+
+
+def test_local_pi_timeout_kills_process_group(tmp_path, fake_pi):
+    fake_pi('''
+        import json
+        import subprocess
+        import sys
+        import time
+
+        sys.stdin.read()
+        # This process inherits the captured pipes and keeps them open until killed.
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        print(json.dumps({"type": "message_end", "message": {
+            "role": "assistant", "content": "started pi-test-placeholder"
+        }}), flush=True)
+        time.sleep(10)
+    ''')
+    cfg = scaled(10_000, timeout_s=1)
+    runner = LocalPiRunner("pi", port=4123, runs_dir=tmp_path / "runs", api_key="pi-test-placeholder")
+    result = runner.run(tmp_path, "work", cfg, run_id="stalled")
+    assert (result.exit_code, result.timed_out) == (-signal.SIGKILL, True)
+    assert result.final_text == "started [REDACTED]"
+    assert result.secs < 5

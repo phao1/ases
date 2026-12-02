@@ -1,15 +1,10 @@
-import http.client
 import io
 import json
-import socket
 import threading
 import urllib.error
 import urllib.request
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from http.server import ThreadingHTTPServer
-from queue import SimpleQueue
-from socketserver import BaseServer
 from types import SimpleNamespace
 
 import pytest
@@ -23,72 +18,14 @@ from ases.ledger import Ledger
 _SERVER_TOKEN = "test-proxy-token"
 _MODEL = "deepseek-flash"
 _MESSAGES = [{"role": "user", "content": "hello"}]
-
-
-@pytest.fixture(autouse=True)
-def local_http_transport(monkeypatch):
-    monkeypatch.setenv("no_proxy", "127.0.0.1")
-    try:
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-        return
-    except PermissionError:
-        pass
-
-    # Keep the HTTP client and handler in the test when the sandbox forbids sockets.
-    requests = SimpleQueue()
-    server = None
-
-    class InProcessHTTPServer(ThreadingHTTPServer):
-        server_port = 1
-
-        def __init__(self, address, handler) -> None:
-            nonlocal server
-            assert address == ("127.0.0.1", 0)
-            BaseServer.__init__(self, address, handler)
-            server = self
-
-        def serve_forever(self, poll_interval=0.5) -> None:
-            while (job := requests.get()) is not None:
-                job()
-
-        def shutdown(self) -> None:
-            requests.put(None)
-
-        def server_close(self) -> None:
-            pass
-
-    def connect(client: http.client.HTTPConnection) -> None:
-        assert server is not None and (client.host, client.port) == ("127.0.0.1", server.server_port)
-        request = io.BytesIO()
-
-        def receive(mode: str) -> io.BytesIO:
-            response = io.BytesIO()
-            result = Future()
-            handler_socket = SimpleNamespace(
-                makefile=lambda *_: io.BytesIO(request.getvalue()), sendall=response.write,
-            )
-
-            def handle() -> None:
-                try:
-                    server.finish_request(handler_socket, server.server_address)
-                except Exception as exc:
-                    result.set_exception(exc)
-                else:
-                    result.set_result(response.getvalue())
-
-            requests.put(handle)
-            return io.BytesIO(result.result(timeout=client.timeout))
-
-        client.sock = SimpleNamespace(sendall=request.write, makefile=receive, close=request.close)
-
-    monkeypatch.setattr(proxy, "ThreadingHTTPServer", InProcessHTTPServer)
-    monkeypatch.setattr(http.client.HTTPConnection, "connect", connect)
+pytestmark = pytest.mark.usefixtures("loopback_http")
 
 
 @contextmanager
-def _running(ledger: Ledger, upstream: Upstream, *, budget: float = 10, no_think: bool = True):
-    with make_server(0, _SERVER_TOKEN, ledger, budget, no_think=no_think, upstream=upstream) as server:
+def _running(ledger: Ledger, upstream: Upstream | None = None, *, budget: float = 10,
+             no_think: bool = True, upstream_base_url: str | None = None):
+    with make_server(0, _SERVER_TOKEN, ledger, budget, no_think=no_think, upstream=upstream,
+                     upstream_base_url=upstream_base_url) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
@@ -108,6 +45,34 @@ def _reply(**usage):
 
 def _client(port):
     return ProxyClient(model=_MODEL, port=port, timeout_s=2)
+
+
+@pytest.mark.parametrize(("base", "host", "port", "path"), [
+    (None, config.UPSTREAM_HOST, None, "/v1/chat/completions"),
+    ("https://models.example:8443/gateway/v1/", "models.example", 8443, "/gateway/v1/chat/completions"),
+    ("https://models.example", "models.example", None, "/chat/completions"),
+])
+def test_https_upstream_path_and_authorization(tmp_path, monkeypatch, base, host, port, path):
+    calls = []
+
+    class Connection(proxy.http.client.HTTPSConnection):
+        def __init__(self, host, port=None, *, timeout):
+            calls.append((host, port, timeout))
+
+        def request(self, method, path, *, body, headers):
+            calls.append((method, path, headers["Authorization"]))
+
+        def getresponse(self):
+            status, headers, body = _reply(prompt_tokens=5)
+            return SimpleNamespace(status=status, getheaders=lambda: headers, read=lambda: body)
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(proxy.http.client, "HTTPSConnection", Connection)
+    with _running(Ledger(tmp_path / "ledger.jsonl"), upstream_base_url=base) as proxy_port:
+        assert _client(proxy_port).chat(_MESSAGES, run_id="ssl", window=100).text == "ok"
+    assert calls == [(host, port, 600), ("POST", path, f"Bearer {_SERVER_TOKEN}"), "closed"]
 
 
 def test_chat_rewrite_and_usage_accounting(tmp_path, monkeypatch):

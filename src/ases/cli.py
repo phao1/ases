@@ -104,9 +104,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         subparser = subparsers.add_parser(name, help=help_text)
         add_args(subparser)
         subparser.set_defaults(handler=handler)
+    from ases import cli_solve
     from ases.bench import cli_bench, cli_run
     cli_bench.register(subparsers)
     cli_run.register(subparsers)
+    cli_solve.register(subparsers)
     args = parser.parse_args(argv)
     try:
         return args.handler(args) or 0

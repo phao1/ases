@@ -1,0 +1,239 @@
+"""Run a standalone ASES turn and stream its JSONL events."""
+
+import argparse
+import fcntl
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TextIO
+from uuid import uuid4
+
+from ases import config, tokens
+from ases.agents.pi import LocalPiRunner
+from ases.bench.runners import infra_error
+from ases.bench.schema import Task
+from ases.core import index_cache, orchestrator
+from ases.gateway.client import BudgetExhausted, ContextOverflow, ProxyClient
+from ases.gateway.proxy import make_server
+from ases.ledger import Ledger
+
+
+@dataclass(frozen=True)
+class Turn:
+    prompt: str
+    final_message: str
+    scratchpad: str
+
+
+def register(subparsers: argparse._SubParsersAction) -> None:
+    solve = subparsers.add_parser("solve", help="solve one turn in a local workspace")
+    solve.add_argument("--workdir", type=Path, required=True)
+    prompt = solve.add_mutually_exclusive_group(required=True)
+    prompt.add_argument("--prompt")
+    prompt.add_argument("--prompt-file", type=Path)
+    prompt.add_argument("--prompt-env", metavar="VAR")
+    solve.add_argument("--mode", choices=("edit", "qa"), default="edit")
+    solve.add_argument("--window", type=int, default=200_000)
+    solve.add_argument("--upstream-base-url", required=True)
+    solve.add_argument("--api-key-env", required=True, metavar="VAR")
+    solve.add_argument("--model", default="deepseek-flash")
+    solve.add_argument("--pi-bin", default="pi")
+    solve.add_argument("--node-bin", default="node")
+    solve.add_argument("--state-dir", type=Path)
+    solve.add_argument("--session-id")
+    solve.add_argument("--budget-usd", type=float, default=2.0)
+    solve.add_argument("--max-calls", type=int, default=300)
+    solve.add_argument("--events", default="-", metavar="-|FILE")
+    solve.set_defaults(handler=_run)
+
+
+def _read_prompt(args: argparse.Namespace) -> str:
+    if args.prompt is not None:
+        return args.prompt
+    if args.prompt_file is not None:
+        path = args.prompt_file.resolve()
+        if any(part == ".env" or part.startswith(".env.") for part in path.parts):
+            raise ValueError("Provide the prompt in a separate file")
+        return path.read_text(encoding="utf-8")
+    prompt = os.environ.get(args.prompt_env)
+    if prompt is None:
+        raise ValueError("Prompt environment variable is unset")
+    return prompt
+
+
+def _redact(text: str, key: str | None) -> str:
+    return text.replace(key, "[REDACTED]") if key else text
+
+
+def _redact_json(value: object, key: str | None) -> object:
+    if isinstance(value, str):
+        return _redact(value, key)
+    if isinstance(value, list):
+        return [_redact_json(item, key) for item in value]
+    if isinstance(value, dict):
+        return {_redact(name, key): _redact_json(item, key) for name, item in value.items()}
+    return value
+
+
+def _with_history(prompt: str, turns: list[Turn], window: int) -> str:
+    header = "## Previous turns\n"
+    template = "User: {}\nAssistant: {}\nScratchpad: {}\n\n"
+    labels = tokens.estimate(template.format("", "", ""))
+    remaining = window // 20 - tokens.estimate(header)
+    blocks = []
+    for turn in reversed(turns):
+        if remaining <= labels + 3:
+            break
+        fields = (turn.prompt, turn.final_message, turn.scratchpad)
+        block = template.format(*fields)
+        if tokens.estimate(block) > remaining:
+            limit = (remaining - labels) // 3
+            block = template.format(*(tokens.truncate_to(value, limit) for value in fields))
+        blocks.append(block)
+        remaining -= tokens.estimate(block)
+    if not blocks:
+        return prompt
+    return header + "".join(reversed(blocks)) + "## Current request\n" + prompt
+
+
+def _load_session(path: Path, *, resume: bool) -> list[Turn]:
+    if not resume:
+        return []
+    if path.is_symlink():
+        raise ValueError("Session file must be a regular file")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return [Turn(**turn) for turn in data["turns"]]
+
+
+def _save_session(path: Path, turns: list[Turn]) -> None:
+    with TemporaryDirectory(dir=path.parent) as temp:
+        staged = Path(temp) / "session.json"
+        staged.write_text(json.dumps({"turns": [asdict(turn) for turn in turns]}) + "\n", encoding="utf-8")
+        staged.replace(path)
+
+
+def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path, *,
+           key: str, ledger: Ledger, run_id: str, emit: Callable[[dict], None]) -> orchestrator.SolveOutcome:
+    index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=args.window)
+    with make_server(0, key, ledger, math.inf, upstream_base_url=args.upstream_base_url) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            port = server.server_port
+            llm = ProxyClient(port=port, model=args.model)
+            pi = LocalPiRunner(args.pi_bin, args.node_bin, port=port, runs_dir=state_dir / "pi",
+                               model=args.model, api_key=key)
+            return orchestrator.solve(task, workdir, llm=llm, pi=pi, run_id=run_id, window=args.window,
+                                      index=index, on_event=emit, standalone=True)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _status(exc: Exception | None, outcome: orchestrator.SolveOutcome | None, entries: list[dict],
+            summary: dict, budget: config.Budget, window: int) -> tuple[int, str]:
+    if isinstance(exc, orchestrator.PromptOverflow):
+        return 4, str(exc)
+    if isinstance(exc, ContextOverflow) or summary["rejected"]:
+        return 4, f"A request exceeded the {window}-token context window"
+    if (isinstance(exc, BudgetExhausted) or any(entry.get("budget_exhausted") for entry in entries)
+            or summary["n_calls"] > budget.per_c_run_calls or summary["cost_usd"] > budget.per_c_run_usd):
+        return 3, "ASES budget exhausted"
+    if exc is not None:
+        return 1, infra_error(entries) or str(exc) or type(exc).__name__
+    assert outcome is not None
+    if error := outcome.meta.get("error"):
+        return 1, infra_error(entries) or str(error)
+    return 0, ""
+
+
+def _turn(args: argparse.Namespace, key: str | None, stream: TextIO) -> int:
+    def emit(event: dict) -> None:
+        safe = {name: _redact_json(value, key) if name != "type" else value for name, value in event.items()}
+        if event["type"] == "activity":
+            safe["detail"] = safe["detail"][:300]
+        print(json.dumps(safe, allow_nan=False), file=stream, flush=True)
+
+    session_id = f"ases-{uuid4().hex[:12]}" if args.session_id is None else args.session_id
+    emit({"type": "session_started", "session_id": session_id})
+    summary: dict = {}
+    try:
+        if not key:
+            raise ValueError("API key environment variable is unset or empty")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", session_id):
+            raise ValueError("Invalid session ID")
+        if args.window <= 0:
+            raise orchestrator.PromptOverflow("The context window must be positive")
+        if not math.isfinite(args.budget_usd) or min(args.budget_usd, args.max_calls) < 0:
+            raise ValueError("Budget and call limits must be finite and nonnegative")
+        workdir = args.workdir.resolve()
+        if not workdir.is_dir():
+            raise ValueError("Workdir must be a directory")
+        state_dir = (args.state_dir or workdir / ".ases").resolve()
+        prompt = _redact(_read_prompt(args), key)
+        session = state_dir / "sessions" / f"{session_id}.json"
+        session.parent.mkdir(parents=True, exist_ok=True)
+        with session.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            turns = _load_session(session, resume=args.session_id is not None)
+            qa = args.mode == "qa"
+            task = Task(session_id, "T2" if qa else "T3", repo_seed=0, repo_tokens=0,
+                        prompt=_with_history(prompt, turns, args.window), tools_mode="readonly" if qa else "full")
+            budget = config.Budget(per_c_run_usd=args.budget_usd, per_c_run_calls=args.max_calls)
+            ledger = Ledger(state_dir / "ledger.jsonl")
+            run_id = f"C-solve-{uuid4().hex}-r0"
+            attempt = time.time()
+            ledger.set_attempt_start(run_id, attempt)
+            ledger.set_run_caps(run_id, budget.c_task_caps(0))
+            outcome = exc = None
+            try:
+                outcome = _solve(args, task, workdir, state_dir, key=key, ledger=ledger, run_id=run_id, emit=emit)
+            except Exception as error:
+                exc = error
+            entries = ledger.entries(run_id, family=True, since=attempt)
+            summary = ledger.summary(run_id, family=True, since=attempt)
+            status, message = _status(exc, outcome, entries, summary, budget, args.window)
+            if status == 0:
+                assert outcome is not None
+                json.dumps(outcome.answer, allow_nan=False)
+                turns.append(Turn(prompt, _redact(outcome.answer_text, key), _redact(outcome.scratchpad, key)))
+                _save_session(session, turns)
+    except orchestrator.PromptOverflow as exc:
+        status, message = 4, str(exc)
+    except Exception as exc:
+        status, message = 1, str(exc) or type(exc).__name__
+
+    emit({"type": "usage", "input_tokens": summary.get("prompt_tokens", 0),
+          "cached_input_tokens": summary.get("cache_hit", 0), "output_tokens": summary.get("completion_tokens", 0)})
+    if status:
+        emit({"type": "error", "message": message})
+    else:
+        emit({"type": "message", "text": outcome.answer_text})
+        emit({"type": "turn_completed", "final_message": outcome.answer_text, "answer": outcome.answer,
+              "calls": summary["n_calls"], "cost_usd": summary["cost_usd"],
+              "max_delivered_tokens": summary["max_delivered_tokens"], "window": args.window})
+    return status
+
+
+def _run(args: argparse.Namespace) -> int:
+    key = os.environ.get(args.api_key_env)
+    try:
+        with ExitStack() as stack:
+            stream = sys.stdout
+            if args.events != "-":
+                path = Path(args.events)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                stream = stack.enter_context(path.open("w", encoding="utf-8"))
+            return _turn(args, key, stream)
+    except OSError as exc:
+        print(_redact(f"ases solve: {exc}", key), file=sys.stderr)
+        return 1

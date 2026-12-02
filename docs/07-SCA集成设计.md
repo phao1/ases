@@ -13,7 +13,7 @@
 ## 2. 方案：ASES 作为 SCA 的一个后端 `ases`
 
 ```
-SCA worker ──run_turn──▶ 沙箱: python -m ases solve --events jsonl ...
+SCA worker ──run_turn──▶ 沙箱: python -m ases solve --events - ...
                               │
                               ├─ 本地计量代理（127.0.0.1，ASES 原有 gateway）
                               │     上游 = SCA 模型网关（ctx.model_base_url + 短期密钥）
@@ -35,9 +35,31 @@ SCA worker ──run_turn──▶ 沙箱: python -m ases solve --events jsonl .
 
 | 期 | 内容 | 位置 | 费用 |
 |---|---|---|---|
-| P1 | `ases solve` 命令行：可配置上游的计量代理、本地 Pi 运行器、JSONL 事件、会话文件、索引缓存；封闭测试 | ASES（Codex 任务 10） | 免费 |
+| P1（已实现） | `ases solve` 命令行：可配置上游的计量代理、本地 Pi 运行器、JSONL 事件、会话文件、索引缓存；封闭测试 | ASES（Codex 任务 10） | 免费 |
 | P2 | `sca/agents/ases.py`（约 100 行：拼命令、转发事件）+ 沙箱镜像里装 ASES + 注册到 `SOURCE_BACKENDS` | SCA 仓库，**需要你确认后再改** | 免费 |
 | P3 | 用 SCA 的评测（ADR-18，判分用 Agent 看不到的验收）对比 `ases` 与 `pi` / `codex` 后端 | SCA | 需充值 |
+
+### 如何在 SCA 沙箱里调用
+
+沙箱注入 `SCA_MODEL_BASE_URL` 和短期凭证 `SCA_MODEL_KEY`，并把本轮任务写入 `SCA_PROMPT`。用持久化的 agent home 保存账本、会话和索引。
+
+```sh
+python -m ases solve --workdir /workspace --state-dir /agent_home/ases \
+  --mode qa --prompt-env SCA_PROMPT --window 200000 \
+  --upstream-base-url "$SCA_MODEL_BASE_URL" --api-key-env SCA_MODEL_KEY --events -
+```
+
+stdout 逐行输出 JSONL。下一轮传入 `--session-id ases-23a4e8f08d91` 续接，修改任务用 `--mode edit`。
+
+```jsonl
+{"type":"session_started","session_id":"ases-23a4e8f08d91"}
+{"type":"activity","kind":"answer","detail":"answer {\"value\": 42, \"derivation\": \"读取模块常量得到 42。\"}"}
+{"type":"usage","input_tokens":720,"cached_input_tokens":120,"output_tokens":24}
+{"type":"message","text":"读取模块常量得到 42。\nANSWER=42"}
+{"type":"turn_completed","final_message":"读取模块常量得到 42。\nANSWER=42","answer":42,"calls":1,"cost_usd":0.00010476,"max_delivered_tokens":744,"window":200000}
+```
+
+失败时最后一行是 `error` 事件。预算耗尽退出 `3`，窗口超限退出 `4`，其他运行错误退出 `1`。
 
 ## 4. 风险
 

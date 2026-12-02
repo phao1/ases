@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from ases import config
 from ases.ledger import Ledger
@@ -50,14 +50,35 @@ def _headers_to_forward(headers: list[tuple[str, str]]) -> list[tuple[str, str]]
     return [(name, value) for name, value in headers if name.lower() not in blocked]
 
 
-def _https_upstream(method: str, path: str, body: bytes | None, headers: dict) -> _Response:
-    connection = http.client.HTTPSConnection(config.UPSTREAM_HOST, timeout=600)
+def _request_upstream(connection: http.client.HTTPConnection, method: str, path: str,
+                      body: bytes | None, headers: dict) -> _Response:
     try:
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         return response.status, response.getheaders(), response.read()
     finally:
         connection.close()
+
+
+def _https_upstream(method: str, path: str, body: bytes | None, headers: dict) -> _Response:
+    connection = http.client.HTTPSConnection(config.UPSTREAM_HOST, timeout=600)
+    return _request_upstream(connection, method, path, body, headers)
+
+
+def _url_upstream(url: str) -> Upstream:
+    base = urlsplit(url)
+    host, port = base.hostname, base.port
+    if (base.scheme not in {"http", "https"} or not host or base.username is not None
+            or base.query or base.fragment):
+        raise ValueError("Expected an HTTP or HTTPS upstream base URL with an optional path")
+    connection_type = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
+    prefix = base.path.rstrip("/")
+
+    def forward(method: str, path: str, body: bytes | None, headers: dict) -> _Response:
+        connection = connection_type(host, port, timeout=600)
+        return _request_upstream(connection, method, prefix + path.removeprefix("/v1"), body, headers)
+
+    return forward
 
 
 def _json_object(body: bytes) -> dict:
@@ -134,7 +155,12 @@ def _error(status: int, message: str, kind: str, code: str) -> _Response:
 
 
 def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
-                no_think: bool = True, upstream: Upstream | None = None) -> ThreadingHTTPServer:
+                no_think: bool = True, upstream: Upstream | None = None,
+                upstream_base_url: str | None = None) -> ThreadingHTTPServer:
+    if upstream_base_url is not None:
+        if upstream is not None:
+            raise ValueError("Specify one upstream transport")
+        upstream = _url_upstream(upstream_base_url)
     forward = _https_upstream if upstream is None else upstream
 
     per_run_locks = defaultdict(Lock)
