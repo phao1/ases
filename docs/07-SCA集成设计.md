@@ -66,3 +66,12 @@ stdout 逐行输出 JSONL。下一轮传入 `--session-id ases-23a4e8f08d91` 续
 - SCA 模型网关的 usage 字段格式可能与 DeepSeek 不同。计量代理已经把"无 usage"的响应标记为 unmetered；P2 联调时要确认 usage 字段齐全。
 - 沙箱里的 Python 版本：ASES 需要 3.12。SCA 的沙箱镜像（`sca-sandbox-pi`）已有 Python 3.12。
 - 跑真实任务时窗口怎么取：SCA 任务的仓库大小差异很大。建议默认 200K，按任务覆盖。
+
+## 5. P2 状态（2026-12-02）
+
+SCA 侧的后端已经在 SCA 仓库的**本地分支 `ases-backend`** 上实现（提交 `d86f751`，工作目录 `~/projects/sca-wt-ases-backend`），由 Codex 任务 11 完成，我做了评审：
+
+- 新增 `src/sca/agents/ases.py`：在 Docker 沙箱里运行 `python3.12 -m ases solve`，ASES 源码以只读方式挂载，复用 Pi，把 JSONL 事件映射为 `AgentEvent`，密钥打码；预算或窗口失败会抛 `AgentTurnError`。
+- 在 `config.py` 新增 `ases_src_dir` / `ases_mode` / `ases_window`，在 `worker.py` 中注册。SCA 的默认行为不变；不配置 `ases_src_dir` 时，选用这个后端会给出明确的错误。
+- `tests/unit/test_ases_backend.py` 加上原有的 `test_pi.py` 共 32 个测试全部通过，ruff 检查通过。
+- **没有合并到 `evolve`，也没有推送。** 你看过后可以执行 `git -C ~/projects/SuperCLoudAgent merge ases-backend`；不要的话，删除分支和工作目录即可。
