@@ -77,8 +77,24 @@ def _ledger(args: argparse.Namespace) -> int:
     return 0
 
 
+def _formal_report_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--protocol", required=True, type=Path)
+    parser.add_argument("--root", required=True, type=Path)
+
+
+def _formal_report(args: argparse.Namespace) -> None:
+    from ases.bench.formal import formal_report
+    from ases.bench.protocol import load_protocol
+    from ases.bench.report import write_markdown
+
+    report = formal_report(load_protocol(args.protocol), args.root)
+    write_markdown(args.root / "formal-report.md", report)
+    print(report, end="")
+
+
 register("proxy", "Run the metering gateway", _proxy_args, _proxy)
 register("ledger", "Report gateway usage and cost", _ledger_args, _ledger)
+register("formal-report", "Evaluate a formal ECC protocol", _formal_report_args, _formal_report)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

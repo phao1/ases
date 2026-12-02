@@ -54,7 +54,8 @@ def _image_id(image: str) -> str:
 
 
 def _dirty() -> bool:
-    out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+    # Only code changes make a result non-reproducible; docs/report edits during a run do not.
+    out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no", "--", "src"],
                          cwd=config.REPO_ROOT, capture_output=True, text=True)
     return bool(out.stdout.strip())
 
