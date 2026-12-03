@@ -9,9 +9,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ases.core import orchestrator
+from ases.gateway.client import LLMClient
 from ases.index import codegraph, partition
+from ases.knowledge import IndexProfile, KnowledgeGraph
+from ases.knowledge.sources import source_paths as knowledge_paths
+from ases.knowledge.tree import KnowledgeTree, digest as knowledge_digest
+from ases.knowledge.view import KnowledgeView
 
 _VERSION = 1
+_KNOWLEDGE_VERSION = 1
 _EXCLUDED = {".ases", ".git", "__pycache__"}
 
 
@@ -76,7 +82,105 @@ def _read_index(path: Path, root: Path, window: int, sources: list[Path]) -> tup
         return None
 
 
-def load_or_build(root: Path, state_dir: Path, *, run_id: str, window: int) -> orchestrator.Index:
+def _knowledge_tree(root: Path, omit: tuple[Path, ...]) -> tuple[str, set[str]]:
+    digest = hashlib.sha256()
+    files = set()
+    for path in knowledge_paths(root, omit=omit):
+        rel = path.relative_to(root).as_posix()
+        try:
+            with path.open("rb") as file:
+                content = hashlib.file_digest(file, "sha256").digest()
+        except FileNotFoundError:
+            continue
+        name = os.fsencode(rel)
+        digest.update(len(name).to_bytes(8, "big") + name + content)
+        files.add(rel)
+    return digest.hexdigest(), files
+
+
+def _read_knowledge(path: Path, root: Path, window: int, halo_tokens: int, summarize: bool,
+                    omit: tuple[Path, ...], summary_cache: Path | None,
+                    sources: set[str] | None = None) -> orchestrator.Index | None:
+    try:
+        if path.is_symlink():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (data["version"] != _KNOWLEDGE_VERSION or data["profile"] != "knowledge"
+                or data["window"] != window or data["halo_tokens"] != halo_tokens or data["summarize"] != summarize):
+            return None
+        code = codegraph.CodeGraph.from_json(data["code"])
+        if "__init__.py" in data["knowledge"]["files"] and code.root.name != root.name:
+            return None
+        code.root = root
+        graph = KnowledgeGraph.from_data(code, data["knowledge"])
+        if sources is not None and (not graph.files.keys() <= sources
+                                    or any(symbol.file not in sources for symbol in code.symbols.values())):
+            return None
+        tree = KnowledgeTree.from_data(data["tree"])
+        regions = [partition.Region(**region) for region in data["regions"]]
+        budgets = orchestrator.Budgets.for_window(window)
+        view = KnowledgeView(graph, tree, regions, budgets.region_cap, data["halos"],
+                             halo_tokens=halo_tokens, omit=omit, summarize=summarize, summary_cache=summary_cache)
+        return orchestrator.Index(code, tree.render(budgets.map_max), regions, budgets, view)
+    except (FileNotFoundError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+
+
+def _write_json(path: Path, data: object) -> None:
+    with TemporaryDirectory(dir=path.parent) as temp:
+        staged = Path(temp) / "index.json"
+        with staged.open("w", encoding="utf-8") as stream:
+            json.dump(data, stream)
+        staged.replace(path)
+
+
+def _load_knowledge(root: Path, state_dir: Path, run_id: str, window: int,
+                    halo_tokens: int, summaries: bool, llm: LLMClient | None) -> orchestrator.Index:
+    root, state_dir = root.resolve(), state_dir.resolve()
+    cache = state_dir / "knowledge-index"
+    omit = ()
+    if state_dir == root:
+        omit = (cache, root / "sessions", root / "pi")
+    elif state_dir.is_relative_to(root):
+        omit = (state_dir,)
+    tree_hash, sources = _knowledge_tree(root, omit)
+    options = (_KNOWLEDGE_VERSION, window, halo_tokens, summaries)
+    package = root.name if "__init__.py" in sources else ""
+    path = cache / knowledge_digest("knowledge", tree_hash, package, *options)
+    latest = cache / ("latest-" + knowledge_digest(str(root), *options))
+    summary_cache = cache / "summaries" if summaries else None
+    cached = _read_knowledge(path, root, window, halo_tokens, summaries, omit, summary_cache, sources)
+    if cached is None:
+        previous = None
+        try:
+            prior = json.loads(latest.read_text(encoding="utf-8")) if not latest.is_symlink() else ""
+        except (FileNotFoundError, ValueError):
+            prior = ""
+        if isinstance(prior, str) and len(prior) == 64 and all(char in "0123456789abcdef" for char in prior):
+            previous = _read_knowledge(cache / prior, root, window, halo_tokens, summaries, omit, summary_cache)
+        cached = orchestrator.build_index(root, llm=llm, run_id=run_id, window=window, profile="knowledge",
+                                          halo_tokens=halo_tokens, summaries=summaries, previous=previous,
+                                          cards_dir=summary_cache, omit=omit)
+        if _knowledge_tree(root, omit)[0] != tree_hash:
+            return cached
+        view = cached.knowledge
+        assert view is not None
+        cache.mkdir(parents=True, exist_ok=True)
+        _write_json(path, {"version": _KNOWLEDGE_VERSION, "profile": "knowledge", "window": window,
+                           "halo_tokens": halo_tokens, "summarize": summaries, "code": cached.graph.to_json(),
+                           "knowledge": view.graph.to_data(), "tree": view.tree.to_data(), "halos": view.halos,
+                           "regions": [asdict(region) for region in cached.regions]})
+    _write_json(latest, path.name)
+    return cached
+
+
+def load_or_build(root: Path, state_dir: Path, *, run_id: str, window: int,
+                  profile: IndexProfile = "code", halo_tokens: int = 0,
+                  summaries: bool = False, llm: LLMClient | None = None) -> orchestrator.Index:
+    if profile == "knowledge":
+        return _load_knowledge(root, state_dir, run_id, window, halo_tokens, summaries, llm)
+    if profile != "code":
+        raise ValueError("Unknown index profile")
     digest, sources = _tree(root, state_dir)
     path = state_dir / "index" / digest
     cached = _read_index(path, root, window, sources)

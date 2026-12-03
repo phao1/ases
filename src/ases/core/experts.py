@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal, overload
 
 from ases import tokens
 from ases.gateway.client import ContextOverflow, LLMClient
+from ases.knowledge.sources import read_source, source_path
 
 if TYPE_CHECKING:  # pragma: no cover
     from ases.core.orchestrator import Index
@@ -44,6 +45,13 @@ def _numbered(path: Path, rel: str) -> str:
     return f"### {rel}\n" + "\n".join(f"{i + 1:4d}| {line}" for i, line in enumerate(lines))
 
 
+def _numbered_source(root: Path, rel: str, omit: tuple[Path, ...]) -> str | None:
+    path = source_path(root, rel, omit=omit)
+    if path is None or (source := read_source(path)) is None:
+        return None
+    return f"### {rel}\n" + "\n".join(f"{i:4d}| {line}" for i, line in enumerate(source.splitlines(), 1))
+
+
 @overload
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: Literal[False] = False) -> str: ...
@@ -62,22 +70,44 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         failure = f"Unknown region {region_id!r}. Known regions: {known}"
         return RegionAnswer({}, failure) if for_sweep else failure
     system = SWEEP_SYSTEM if for_sweep else SYSTEM
+    view = idx.knowledge
+    if view is not None:
+        system = system.replace("larger Python repository", "larger repository of code, documents and configuration")
+        system = system.replace("file:line", "path:Lstart-end")
+        system += "\nNeighbour context contains signatures and headings. Use addresses to request the source."
+        workdir = workdir.resolve()
     budget = window - EXPERT_OUTPUT - tokens.estimate(system) - tokens.estimate(question) - 300
     if budget < 0:
         failure = "question too large for the window"
         return RegionAnswer({}, failure) if for_sweep else f"Expert for {region_id} failed: {failure}."
     parts, used, skipped = [], 0, []
+    halo = view.halos.get(region_id, "") if view is not None else ""
     for rel in region.files:
-        text = _numbered(workdir / rel, rel)
-        cost = tokens.estimate(f"{text}\n\n" if for_sweep else text)
+        text = _numbered(workdir / rel, rel) if view is None else _numbered_source(workdir, rel, view.omit)
+        if text is None:
+            skipped.append(rel)
+            continue
+        cost = tokens.estimate(f"{text}\n\n" if for_sweep or view is not None else text)
         if used + cost > budget:
             skipped.append(rel)
             continue
         parts.append(text)
         used += cost
+    if halo:
+        heading, _, signatures = halo.partition("\n")
+        room = budget - used - tokens.estimate(heading + "\n\n\n")
+        rows = []
+        for row in signatures.splitlines():
+            room -= tokens.estimate(row + "\n")
+            if room < 0:
+                break
+            rows.append(row)
+        if rows:
+            parts.append("\n".join([heading, *rows]))
     user = "\n\n".join(parts) + f"\n\n# Question\n{question}"
     if skipped:
-        suffix = f"\n\n(Files not shown due to size: {', '.join(skipped)})"
+        label = "Files not shown due to size" if view is None else "Files not shown"
+        suffix = f"\n\n({label}: {', '.join(skipped)})"
         remaining = window - EXPERT_OUTPUT - tokens.estimate(system) - tokens.estimate(user)
         if for_sweep:
             remaining -= 300
@@ -98,8 +128,9 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         ev = ", ".join(map(str, data.get("evidence", [])))
         dep = ", ".join(map(str, data.get("outside_dependencies", [])))
         unseen = f"\nFiles the expert could not see: {', '.join(skipped)}" if skipped else ""
+        verification = "read_symbol" if view is None else "read"
         return (f"Expert {region_id} answer: {data.get('answer', '')}\nEvidence: {ev or '(none — treat as unverified)'}\n"
-                f"Outside dependencies: {dep or '(none)'}{unseen}\n(Verify critical facts with read_symbol.)")
+                f"Outside dependencies: {dep or '(none)'}{unseen}\n(Verify critical facts with {verification}.)")
     except (json.JSONDecodeError, AttributeError):
         if for_sweep:
             return RegionAnswer({}, "unstructured expert response")

@@ -19,6 +19,7 @@ from ases import config, tokens
 from ases.agents.pi import LocalPiRunner, PiRunner, cleanup, scaled
 from ases.core.tools import TestRun
 from ases.gateway.client import LLMClient
+from ases.knowledge import IndexProfile
 from ases.ledger import Ledger
 from ases.repository import scan_sources
 
@@ -55,6 +56,7 @@ class RunContext:
     port: int = config.PROXY_PORT
     keep_workdirs: bool = False
     git_commit: str = ""
+    index_profile: IndexProfile = "code"
 
 
 def _run_id(group: str, task: Task, rep: int) -> str:
@@ -147,6 +149,11 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
         public_task = replace(task, prompt=prompt, meta=edit_meta, hidden_tests={}, answer=None)
         options = ({"standalone": True, "on_event": on_event, "run_check": run_check}
                    if task.type in {"U1", "U2"} else {})
+        if ctx.index_profile == "knowledge":
+            from ases.core.index_cache import load_or_build
+
+            options["index"] = load_or_build(workdir, ctx.exp_dir, run_id=run_id, window=window,
+                                             profile=ctx.index_profile)
         outcome = solve(public_task, workdir, llm=ctx.llm, pi=ctx.pi, run_id=run_id, window=window,
                         multi_agent=group == "C", on_region_count=set_run_caps, **options)
         result.answer_text = outcome.answer_text

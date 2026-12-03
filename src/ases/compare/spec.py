@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
+from ases.knowledge import PROFILES, IndexProfile
+
 GROUPS = ("C", "B", "B0", "A", "C1")
 SMALL_WINDOW, BIG_WINDOW = 200_000, 1_000_000
 
@@ -22,6 +24,7 @@ class CompareSpec:
     test_command: str = ""
     answer_format: str = ""
     concurrency: int = 2
+    index_profile: IndexProfile = "code"
 
     def __post_init__(self) -> None:
         for name in ("repo", "prompt", "ref", "test_command", "answer_format"):
@@ -34,6 +37,8 @@ class CompareSpec:
             raise ValueError("Invalid Git ref")
         if self.mode not in ("edit", "qa"):
             raise ValueError("mode must be edit or qa")
+        if self.index_profile not in PROFILES:
+            raise ValueError("index_profile must be code or knowledge")
         if isinstance(self.groups, str):
             groups = [group.strip() for group in self.groups.split(",") if group.strip()]
         elif isinstance(self.groups, (tuple, list)):

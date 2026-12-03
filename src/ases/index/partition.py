@@ -1,9 +1,9 @@
-"""Partition related files under a code token budget."""
+"""Partition a weighted file graph under a token budget."""
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
-
-from ases.index.codegraph import CodeGraph
+from typing import Protocol
 
 
 @dataclass
@@ -14,21 +14,24 @@ class Region:
     oversized: bool = False
 
 
-def regions(graph: CodeGraph, cap_tokens: int = 5500) -> list[Region]:
+class FileGraph(Protocol):
+    @property
+    def files(self) -> Mapping[str, int]: ...
+
+    def file_edges(self) -> Iterable[tuple[str, str, int]]: ...
+
+
+def groups(files: Mapping[str, int], edges: Iterable[tuple[str, str, int]],
+           cap_tokens: int) -> list[Region]:
     if cap_tokens < 1:
         raise ValueError("cap_tokens must be positive")
-    clusters = {p: [p] for p in graph.files}
-    sizes = graph.files.copy()
-    neighbors: dict[str, dict[str, int]] = {p: {} for p in graph.files}
-    for edges in (graph.imports, graph.calls, graph.const_reads):
-        for src, targets in edges.items():
-            for target in targets:
-                if src not in graph.symbols or target not in graph.symbols:
-                    continue
-                a, b = graph.symbols[src].file, graph.symbols[target].file
-                if a != b and sizes[a] + sizes[b] <= cap_tokens:
-                    weight = neighbors[a].get(b, 0) + 1
-                    neighbors[a][b] = neighbors[b][a] = weight
+    clusters = {p: [p] for p in files}
+    sizes = dict(files)
+    neighbors: dict[str, dict[str, int]] = {p: {} for p in files}
+    for a, b, weight in edges:
+        if a != b and weight > 0 and sizes[a] + sizes[b] <= cap_tokens:
+            weight += neighbors[a].get(b, 0)
+            neighbors[a][b] = neighbors[b][a] = weight
     heap = [(-weight, (a, b)) for a, edges in neighbors.items()
             for b, weight in edges.items() if a < b]
     heapify(heap)
@@ -52,21 +55,40 @@ def regions(graph: CodeGraph, cap_tokens: int = 5500) -> list[Region]:
             neighbors[a][other] = neighbors[other][a] = weight
             edge = (a, other) if a < other else (other, a)
             heappush(heap, (-weight, edge))
+    # Each subtree tracks its largest remaining capacity. Descend left first to
+    # preserve first-fit order without scanning all existing bins for each file.
+    leaves = 1 << max(0, (len(clusters) - 1).bit_length())
+    remaining = [-1] * (2 * leaves)
     bins: list[Region] = []
     for key in sorted(clusters, key=lambda k: (-sizes[k], k)):
         size = sizes[key]
-        target = next((r for r in bins if r.tokens + size <= cap_tokens), None)
-        if target is None:
+        if remaining[1] >= size:
+            slot = 1
+            while slot < leaves:
+                slot *= 2
+                if remaining[slot] < size:
+                    slot += 1
+            target = bins[slot - leaves]
+        else:
+            slot = leaves + len(bins)
             target = Region("", [], 0, size > cap_tokens)
             bins.append(target)
         target.files.extend(clusters[key])
         target.tokens += size
+        remaining[slot] = cap_tokens - target.tokens
+        while slot > 1:
+            slot //= 2
+            remaining[slot] = max(remaining[slot * 2], remaining[slot * 2 + 1])
     for region in bins:
         region.files.sort()
     bins.sort(key=lambda r: r.files[0])
     for i, region in enumerate(bins):
         region.id = f"r{i}"
     return bins
+
+
+def regions(graph: FileGraph, cap_tokens: int = 5500) -> list[Region]:
+    return groups(graph.files, graph.file_edges(), cap_tokens)
 
 
 def region_of(regions: list[Region], relpath: str) -> str:

@@ -9,6 +9,7 @@ from ases.compare import CompareSpec, ComparisonJob, estimate
 from ases.compare.engine import CompareRuntime
 from ases.compare.privacy import Redactor
 from ases.compare.spec import BIG_WINDOW, SMALL_WINDOW
+from ases.knowledge import PROFILES
 from ases.repository import excluded
 
 
@@ -20,6 +21,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     prompt.add_argument("--prompt")
     prompt.add_argument("--prompt-file", type=Path)
     compare.add_argument("--mode", choices=("edit", "qa"), required=True)
+    compare.add_argument("--index-profile", choices=PROFILES, default="code")
     compare.add_argument("--groups", default="C,B")
     compare.add_argument("--small-window", type=int, default=SMALL_WINDOW)
     compare.add_argument("--big-window", type=int, default=BIG_WINDOW)
