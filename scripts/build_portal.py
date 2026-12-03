@@ -1114,7 +1114,7 @@ def snapshot_json(data: Snapshot, content: dict, displayed: dict, glossary: dict
                if field.name not in {"task_comparisons", "launched_jobs"}}
     payload["content"] = content
     payload["glossary"] = glossary
-    payload["display_content"] = {key: displayed[key] for key in ("layers", "modules", "techniques", "flows")}
+    payload["display_content"] = {key: displayed[key] for key in ("layers", "modules", "techniques", "flows", "questions")}
 
     def pack(limits: task_compare.ExportLimits, task_limit: int | None = None, job_limit: int | None = None) -> str:
         payload["task_comparisons"] = task_compare.export_views(data.task_comparisons, limits, glossary, task_limit)
@@ -1204,7 +1204,7 @@ def build_portal(root: Path, out: Path, now: datetime, design_out: Path | None =
     document = render(collect(root.resolve(), now, glossary), content, glossary)
     write_text(out, document)
     if design_out is not None:
-        write_text(design_out, views.design_markdown(content["design"]))
+        write_text(design_out, views.design_markdown(content["design"], content))
     return out
 
 

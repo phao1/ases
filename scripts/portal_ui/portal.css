@@ -237,6 +237,17 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 .verification.verified { color: var(--good); }
 .verification::before { content: "○ "; }
 .verification.verified::before { content: "✓ "; }
+.verification.partial { color: var(--warning); }
+.verification.partial::before { content: "◐ "; }
+.question-matrix { margin-top: 1.5rem; }
+.question-matrix summary { font-weight: 660; cursor: pointer; }
+.question-matrix table { border-collapse: collapse; font-size: .8rem; min-width: 900px; }
+.question-matrix th, .question-matrix td { border-bottom: 1px solid var(--band-border); padding: .45rem .5rem; vertical-align: top; }
+.question-matrix thead th { font-weight: 660; text-align: center; min-width: 5.5rem; }
+.question-matrix tbody th { text-align: left; font-weight: 450; min-width: 20rem; }
+.question-matrix thead th:first-child { text-align: left; }
+.question-matrix td { text-align: center; color: var(--electric); }
+.question-matrix .q-no { display: inline-block; min-width: 1.6rem; font-weight: 700; color: var(--secondary-ink); }
 .tech-svg { display: block; width: 100%; max-width: 25rem; height: auto; margin: .2rem auto 0; }
 .tech-svg text { fill: var(--ink); dominant-baseline: middle; font-size: 12px; }
 .tech-node { fill: var(--quiet); stroke: var(--band-border); }
@@ -484,3 +495,4 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 @media print {
   .site-head, .map-toolbar, .flow-toolbar, .detail-panel, #flow-wire { display: none; }
 }
+.matrix-scroll { overflow-x: auto; }

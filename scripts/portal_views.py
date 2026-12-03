@@ -14,7 +14,7 @@ TABS = (
     ("design", "设计与进展"), ("dashboard", "实验数据"), ("launch", "发起对比任务"),
 )
 STATUS = {"done": "已实现", "partial": "部分实现", "todo": "尚未实现"}
-VERIFICATION = {"verified": "已验证", "implemented": "已实现未验证"}
+VERIFICATION = {"verified": "已有实验证据", "partial": "部分实现", "todo": "尚未实现"}
 DESIGN_SECTIONS = (
     ("overview", "总体设计"), ("milestones", "已完成里程碑"), ("findings", "结论与局限"), ("next", "下一步计划"),
 )
@@ -190,9 +190,22 @@ def techniques(content: dict) -> str:
             f'<strong>{escape(tech["title"])}</strong><span class="tech-sub">{escape(tech["subtitle"])}</span>'
             f'{technique_diagram(tech)}<small>{escape(tech["diagram"]["caption"])}</small></button>'
         )
+    questions = content.get("questions", [])
+    rows = []
+    for q in questions:
+        cells = "".join(
+            f'<td class="{"hit" if q["id"] in tech.get("questions", []) else ""}">'
+            f'{"●" if q["id"] in tech.get("questions", []) else ""}</td>' for tech in content["techniques"])
+        rows.append(f'<tr><th scope="row"><span class="q-no">{q["id"]}</span>{escape(q["text"])}</th>{cells}</tr>')
+    head = "".join(f'<th scope="col">{escape(tech["title"])}</th>' for tech in content["techniques"])
+    matrix = (f'<details class="card question-matrix" open><summary>研究问题与关键技术的对应</summary>'
+              f'<div class="matrix-scroll"><table><thead><tr><th scope="col">研究问题</th>{head}</tr></thead>'
+              f'<tbody>{"".join(rows)}</tbody></table></div></details>') if questions else ""
     return ('<div class="chapter-title"><h2>关键技术</h2>'
-            '<p>每种做法解决什么问题，实验中有什么效果？</p></div>'
-            f'<div class="tech-grid">{"".join(cards)}</div>')
+            '<p>ASES 是一套 harness（模型外面的系统软件）：不改模型、不改推理引擎，只靠组织多个有限的上下文窗口，'
+            '做到单个大窗口能做的事。下面 8 项是它的关键技术，适用于代码、文档、需求等各类研发知识；代码仓是第一个落地场景。'
+            '每项都标明了实验证据和尚未完成的部分。</p></div>'
+            f'<div class="tech-grid">{"".join(cards)}</div>{matrix}')
 
 
 def repository_link(path: str, label: str) -> str:
@@ -236,8 +249,34 @@ def glossary_html(glossary: dict) -> str:
             f'aria-labelledby="glossary-title"><h3 id="glossary-title">术语表</h3><dl>{items}</dl></section>')
 
 
-def design_markdown(chapter: dict) -> str:
+def techniques_markdown(content: dict) -> list[str]:
+    """The key-technique chapter of docs/08, from the same content.json entries as the portal tab."""
+    questions = {q["id"]: q["text"] for q in content.get("questions", [])}
+    lines = ["", "## 研究问题", "", *(f"{qid}. {text}" for qid, text in questions.items()),
+             "", "## 关键技术（harness 层）", "",
+             "ASES 不改模型、不改推理引擎，只在模型外面组织多个有限的上下文窗口。以下 8 项适用于代码、文档、需求等各类研发知识，代码仓是第一个落地场景。",
+             "", "| # | 关键技术 | 状态 | 回答的研究问题 |", "|---|---|---|---|"]
+    for i, tech in enumerate(content["techniques"], 1):
+        qs = "、".join(str(q) for q in tech.get("questions", []))
+        lines.append(f'| {i} | {tech["title"]} | {VERIFICATION[tech["verification"]]} | {qs} |')
+    for i, tech in enumerate(content["techniques"], 1):
+        lines.extend(("", f'### {i}. {tech["title"]}：{tech["subtitle"]}', "",
+                      f'**状态**：{tech["scope"]}', "",
+                      f'**问题**：{tech["problem"]}', "", "**做法**：", "",
+                      *(f"{n}. {step}" for n, step in enumerate(tech["algorithm"], 1)), "",
+                      f'**为什么这么做**：{tech["why"]}', "", f'**局限**：{tech["limitation"]}', "",
+                      "**已完成**：" + "；".join(tech.get("done", [])), "",
+                      "**还缺**：" + "；".join(tech.get("gaps", []))))
+        if tech.get("related"):
+            lines.extend(("", "**和已有工作的区别**：", "",
+                          *(f'- {rel["work"]}：{rel["difference"]}' for rel in tech["related"])))
+    return lines
+
+
+def design_markdown(chapter: dict, content: dict | None = None) -> str:
     lines = [f'# {chapter["title"]}', "", "<!-- 由 scripts/build_portal.py 从 docs/portal/content.json 生成。 -->"]
+    if content is not None:
+        lines.extend(techniques_markdown(content))
     for key, title in DESIGN_SECTIONS:
         lines.extend(("", f"## {title}"))
         for item in chapter[key]:

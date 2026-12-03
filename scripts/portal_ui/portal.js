@@ -5,7 +5,7 @@ const glossary = snapshot.glossary;
 const number = new Intl.NumberFormat('zh-CN');
 const emptyText = '数据未在本机生成';
 const statusNames = { done: '已实现', partial: '部分实现', todo: '尚未实现' };
-const verificationNames = { verified: '已验证', implemented: '已实现未验证' };
+const verificationNames = { verified: '已有实验证据', partial: '部分实现', todo: '尚未实现' };
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -312,6 +312,21 @@ function mountDetails(activate) {
     evidence(item);
     code(item);
     block('局限', element('p', item.limitation));
+    if (item.done?.length || item.gaps?.length) {
+      block('现在做到哪一步', element('p', '已完成：'), list(item.done ?? []),
+            element('p', '还缺：'), list(item.gaps ?? []));
+    }
+    if (item.related?.length) {
+      block('和已有工作的区别', ...item.related.map(rel => {
+        const row = element('p');
+        row.append(element('strong', rel.work + '：'), rel.difference);
+        return row;
+      }));
+    }
+    if (item.questions?.length) {
+      const names = new Map((content.questions ?? []).map(q => [q.id, q.text]));
+      block('回答哪些研究问题', list(item.questions.map(id => `${id}. ${names.get(id) ?? ''}`)));
+    }
     related('相关模块', item.modules, modules, moduleDetail, 'architecture');
   }
 

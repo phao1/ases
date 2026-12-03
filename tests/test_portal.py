@@ -284,9 +284,19 @@ def test_content_schema_sources_and_generated_design(portal_status):
     techniques = {tech["id"]: tech for tech in content["techniques"]}
     assert len(layers) == len(content["layers"]) == 7
     assert len(modules) == len(content["modules"])
-    assert len(techniques) == len(content["techniques"]) and 10 <= len(techniques) <= 14
+    assert len(techniques) == len(content["techniques"]) == 8
     assert {module["status"] for module in modules.values()} == {"done", "partial", "todo"}
-    assert {tech["verification"] for tech in techniques.values()} == {"verified", "implemented"}
+    assert {tech["verification"] for tech in techniques.values()} <= {"verified", "partial", "todo"}
+    question_ids = {q["id"] for q in content["questions"]}
+    assert question_ids == set(range(1, len(question_ids) + 1))
+    for tech in techniques.values():
+        assert tech["questions"] and set(tech["questions"]) <= question_ids
+        text_list(tech["done"])
+        text_list(tech["gaps"])
+        for rel in tech["related"]:
+            nonempty_text(rel["work"])
+            nonempty_text(rel["difference"])
+    assert set().union(*(tech["questions"] for tech in techniques.values())) == question_ids
     for module in modules.values():
         assert module["layer"] in layers and module["kind"] in layers
         for field in ("title", "subtitle"):
