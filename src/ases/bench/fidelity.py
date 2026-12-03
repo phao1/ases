@@ -1,0 +1,413 @@
+"""Measure information flow using completed attempts and their context records."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import tarfile
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ases import config
+from ases.core.handoff import HandoffEvent, read_events
+from ases.core.handoff_context import FINAL_CONTEXT
+from ases.index import codegraph
+from ases.ledger import Ledger
+
+from .fidelity_code import TASK_TYPES, CodeItems, answer_prose, trace_addresses
+from .fidelity_pi import PiTranscript, archive_transcripts, directory_transcripts
+from .report import latest_results, write_markdown
+from .schema import RunResult, Task, read_tasks
+from .synth.tasks import prepare_workdir
+
+_STAGES = ("s1", "s2", "s3", "s4")
+_LOSSES = {
+    "never_visible": "没看到",
+    "visible_not_surfaced": "看到没认出",
+    "handoff_loss": "交接中丢失",
+    "retained_not_final": "最后没写进答案",
+    "unknown": "阶段未知",
+}
+_CORE_GROUPS = {"C", "C1", "Cv1", "C1v1"}
+_RUN_ID = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def classify_loss(visible: bool | None, surfaced: bool | None,
+                  retained: bool | None, final: bool) -> str | None:
+    if final:
+        return None
+    if visible is False:
+        return "never_visible"
+    if visible and surfaced is False:
+        return "visible_not_surfaced"
+    if surfaced and retained is False:
+        return "handoff_loss"
+    if retained:
+        return "retained_not_final"
+    return "unknown"
+
+
+@dataclass(frozen=True)
+class _Stages:
+    visible: set[str] | None
+    surfaced: set[str] | None
+    retained: set[str] | None
+    final: set[str]
+    extras: set[str]
+    false_claims: set[str] | None = None
+    unverified: set[str] | None = None
+
+
+def logged_stages(code: CodeItems, events: list[HandoffEvent]) -> _Stages:
+    loads = [event for event in events if event.kind == "load"]
+    visible = {item.item for item in code.truth if any(code.loaded(item, event.addresses) for event in loads)}
+    surfaced: set[str] = set()
+    false_claims: set[str] = set()
+    expert_claimed: dict[str, float] = {}
+    retained: set[str] | None = None
+    final: set[str] = set()
+    extras: set[str] = set()
+    for event in events:
+        if event.kind == "answer":
+            final, extras = code.logged_final(event.claims)
+        elif event.kind == "claim":
+            names, others = code.claims(event.claims)
+            if event.dst == FINAL_CONTEXT:
+                retained = names
+            elif event.src != "sweep":
+                surfaced.update(names)
+                false_claims.update(others)
+                if event.src.startswith("expert:"):
+                    asserted, asserted_extra = code.claims(claim for claim in event.claims
+                                                           if claim.verdict != "dependency")
+                    for name in asserted | asserted_extra:
+                        expert_claimed[name] = min(event.ts, expert_claimed.get(name, event.ts))
+    unverified = set()
+    for name in (final | extras) & expert_claimed.keys():
+        unit = code.unit(name)
+        if unit is None or not any(event.ts > expert_claimed[name] and code.loaded(unit, event.addresses)
+                                   for event in loads):
+            unverified.add(name)
+    if retained is None and not any(event.kind == "answer" for event in events):
+        retained = set()  # An unfinished run produced no final context.
+    return _Stages(visible, surfaced, retained, final, extras, false_claims, unverified)
+
+
+def _post_hoc(code: CodeItems, row: RunResult, graph: codegraph.CodeGraph, window: int) -> _Stages:
+    final, extras = code.final(row.answer_text)
+    trace = row.meta.get("trace")
+    visible = None
+    if isinstance(trace, list):
+        addresses = trace_addresses(trace, graph, window)
+        visible = {item.item for item in code.truth if code.loaded(item, addresses)}
+    return _Stages(visible, None, None, final, extras)
+
+
+def _whole_prompt(code: CodeItems, row: RunResult) -> _Stages:
+    final, extras = code.final(row.answer_text)
+    surfaced, false_claims = code.prose(answer_prose(row.answer_text))
+    surfaced.update(final)
+    false_claims.update(extras)
+    delivered = row.error != "repo exceeds window"
+    visible = set(code.by_name) if delivered else set()
+    return _Stages(visible, surfaced, surfaced, final, extras, false_claims, set())
+
+
+def _pi_stages(code: CodeItems, row: RunResult, transcript: PiTranscript | None) -> _Stages:
+    final, extras = code.final(row.answer_text)
+    if transcript is None:
+        return _Stages(None, None, None, final, extras, unverified=set())
+    visible = {item.item for item in code.truth if code.loaded(item, transcript.addresses)}
+    surfaced, false_claims = set(), set()
+    for message in transcript.assistant:
+        names, others = code.prose(answer_prose(message))
+        listed, listed_extras = code.final(message)
+        surfaced.update(names | listed)
+        false_claims.update(others | listed_extras)
+    return _Stages(visible, surfaced, None, final, extras, false_claims, set())
+
+
+def _items_report(code: CodeItems, stages: _Stages) -> list[dict]:
+    records = []
+    for item in code.truth:
+        visible, surfaced, retained = (None if names is None else item.item in names
+                                       for names in (stages.visible, stages.surfaced, stages.retained))
+        final = item.item in stages.final
+        records.append({
+            "item": item.item,
+            "addresses": [str(address) for address in item.addresses],
+            "primary": str(item.primary),
+            "s1": visible, "s2": surfaced, "s3": retained, "s4": final,
+            "loss": classify_loss(visible, surfaced, retained, final),
+        })
+    return records
+
+
+def _ids(values: set[str] | None) -> list[str] | None:
+    return None if values is None else sorted(values)
+
+
+def _run_report(row: RunResult, code: CodeItems, stages: _Stages, mode: str) -> dict:
+    if code.kind == "T2" and row.success is True:
+        # A correct T2 value can only come from following every hop; the answer itself is a
+        # number, so naming each hop in the prose is not required to count it as delivered.
+        stages = replace(stages, final=stages.final | {item.item for item in code.truth})
+    report = {
+        "run_id": row.run_id, "task_id": row.task_id, "task_type": code.kind, "group": row.group,
+        "mode": mode, "items": _items_report(code, stages),
+        "false_items": _ids(stages.false_claims), "final_extras": sorted(stages.extras),
+        "leaked_items": _ids(None if stages.false_claims is None else stages.false_claims & stages.extras),
+        "unverified_items": _ids(stages.unverified),
+    }
+    return {**report, **aggregate([report])}
+
+
+def aggregate(runs: Iterable[dict]) -> dict:
+    rows = list(runs)
+    items = [item for row in rows for item in row["items"]]
+    known = {stage: sum(item[stage] is not None for item in items) for stage in _STAGES}
+    losses = Counter(item["loss"] for item in items)
+    report = {
+        "runs": len(rows), "truth_items": len(items), "modes": dict(Counter(row["mode"] for row in rows)),
+        "final_extra_count": sum(len(row["final_extras"]) for row in rows),
+        "funnel": {stage: sum(item[stage] is True for item in items) if known[stage] else None
+                   for stage in _STAGES},
+        "stage_known": known,
+        "losses": {loss: losses[loss] for loss in _LOSSES},
+        "loss_shares": {loss: losses[loss] / len(items) if items else None for loss in _LOSSES},
+    }
+    for count, key in (("false_claims", "false_items"), ("leaks", "leaked_items"),
+                       ("unverified_acceptances", "unverified_items")):
+        measured = [row[key] for row in rows if row[key] is not None]
+        report[count] = sum(map(len, measured)) if measured else None
+        report[count + "_known_runs"] = len(measured)
+    return report
+
+
+def _read_rows(path: Path) -> list[RunResult]:
+    with path.open(encoding="utf-8") as stream:
+        rows = []
+        for line in stream:
+            if line.strip():
+                try:
+                    rows.append(RunResult(**json.loads(line)))
+                except json.JSONDecodeError:
+                    if line.endswith("\n"):
+                        raise
+        return rows
+
+
+def _resolve(exp: Path, ref: str) -> Path:
+    path = Path(ref)
+    if path.is_absolute():
+        return path
+    return next((root / path for root in (exp, *exp.parents, Path.cwd()) if (root / path).exists()),
+                exp / path)
+
+
+def _source_groups(manifest: dict) -> dict[tuple[str, str], str]:
+    groups = {}
+    for source in manifest.get("combined_from", []):
+        path, _, mapping = source.rpartition(":")
+        for name in mapping.split(","):
+            original, _, renamed = name.partition("=")
+            groups[str(Path(path)), renamed or original] = original
+    return groups
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    origin: Path
+    run_id: str
+    row: RunResult
+    is_latest: bool
+    attempt_count: int
+
+    def handoffs(self) -> list[HandoffEvent]:
+        marker = Ledger(self.origin / "ledger.jsonl").attempt_start(self.run_id)
+        start = self.row.meta.get("attempt_start")
+        if (marker and start != marker) or (start is None and not self.is_latest):
+            return []
+        path = self.origin / "handoffs" / f"{self.run_id}.jsonl"
+        if path.is_file():
+            return [event for event in read_events(path) if event.run_id == self.run_id
+                    and event.ts >= (start or marker)]
+        return []
+
+    def transcript(self, transcripts: list[PiTranscript]) -> PiTranscript | None:
+        if directory := self.row.meta.get("pi_log_dir"):
+            return next((item for item in transcripts if item.directory == directory), None)
+        transcripts = list({item.directory: item for item in transcripts}.values())
+        start = self.row.meta.get("attempt_start")
+        if start is None and self.is_latest:
+            start = Ledger(self.origin / "ledger.jsonl").attempt_start(self.run_id) or None
+        near = []
+        if start is not None:
+            near = [item for item in transcripts if start - 1 <= item.started_at <= start + self.row.secs + 1]
+            if near:
+                transcripts = near
+            elif self.row.meta.get("attempt_start") is not None:
+                return None
+        matching = [item for item in transcripts if item.final_text.strip() == self.row.answer_text.strip()]
+        if len(matching) == 1:
+            return matching[0]
+        if len(transcripts) == 1 and (self.attempt_count == 1 or near):
+            return transcripts[0]
+        return None
+
+
+def _pi_logs(origins: set[Path]) -> dict[tuple[Path, str], list[PiTranscript]]:
+    grouped = defaultdict(list)
+    for origin in sorted(origins):
+        for transcript in directory_transcripts(origin / "pi"):
+            grouped[origin, transcript.run_id].append(transcript)
+        for path in sorted(origin.glob("pi-logs*.tgz")):
+            try:
+                for transcript in archive_transcripts(path):
+                    grouped[origin, transcript.run_id].append(transcript)
+            except tarfile.TarError as exc:
+                raise ValueError(f"Could not read Pi archive {path}: {exc}") from exc
+    return grouped
+
+
+def _run(attempt: _Attempt, code: CodeItems, graph: codegraph.CodeGraph, manifest: dict,
+         logs: dict[tuple[Path, str], list[PiTranscript]]) -> dict:
+    row = attempt.row
+    if row.group in _CORE_GROUPS:
+        if events := attempt.handoffs():
+            return _run_report(row, code, logged_stages(code, events), "handoff")
+        window = int(row.meta.get("window", manifest.get("small_window", config.SMALL_WINDOW)))
+        return _run_report(row, code, _post_hoc(code, row, graph, window), "trace")
+    if row.group == "B0":
+        return _run_report(row, code, _whole_prompt(code, row), "whole_prompt")
+    if row.group in {"A", "B"}:
+        transcript = attempt.transcript(logs.get((attempt.origin, attempt.run_id), []))
+        return _run_report(row, code, _pi_stages(code, row, transcript), "pi" if transcript else "answer_only")
+    final, extras = code.final(row.answer_text)
+    return _run_report(row, code, _Stages(None, None, None, final, extras), "answer_only")
+
+
+def analyze(exp: Path) -> dict:
+    exp = exp.resolve()
+    manifest = json.loads((exp / "exp.json").read_text(encoding="utf-8"))
+    tasks = {task.id: task for task in read_tasks(_resolve(exp, manifest["tasks"]))}
+    rows = _read_rows(exp / "results.jsonl")
+    latest = latest_results(rows)
+    valid = latest_results(row for row in rows if not row.error.startswith("infra:"))
+    copies = Counter(row.run_id for row in rows)
+    source_groups = _source_groups(manifest)
+    by_task: dict[str, list[_Attempt]] = defaultdict(list)
+    for run_id, row in sorted(valid.items()):
+        if row.task_id not in tasks:
+            raise ValueError(f"Task {row.task_id!r} is missing from the experiment manifest's task file")
+        if tasks[row.task_id].type not in TASK_TYPES:
+            continue
+        reference = row.meta.get("source_exp")
+        origin = _resolve(exp, reference) if reference else exp
+        original = source_groups.get((str(Path(reference or "")), row.group), row.group)
+        if not _RUN_ID.fullmatch(run_id) or not _RUN_ID.fullmatch(original):
+            raise ValueError("Invalid run ID in experiment")
+        source_id = original + run_id[len(row.group):] if run_id.startswith(row.group + "-") else run_id
+        by_task[row.task_id].append(_Attempt(origin, source_id, row, latest[run_id] is row, copies[run_id]))
+    logs = _pi_logs({attempt.origin for attempts in by_task.values() for attempt in attempts
+                     if attempt.row.group in {"A", "B"}})
+
+    repos: dict[tuple, list[Task]] = defaultdict(list)
+    for task_id in by_task:
+        task = tasks[task_id]
+        repos[task.repo_seed, task.repo_tokens, task.embedding, json.dumps(task.repo, sort_keys=True)].append(task)
+    reports = {}
+    for repo_tasks in repos.values():
+        with TemporaryDirectory(prefix="ases-fidelity-") as directory:
+            checkout = Path(directory) / "repo"
+            pristine = None
+            for task in sorted(repo_tasks, key=lambda task: bool(task.meta.get("patch"))):
+                attempts = by_task[task.id]
+                workdirs = (attempt.origin / "work" / attempt.run_id for attempt in attempts)
+                existing = next((path for path in workdirs if path.is_dir() and not path.is_symlink()), None)
+                patched = bool(task.meta.get("patch"))
+                if patched and pristine is not None:
+                    shutil.rmtree(checkout)
+                    pristine = None
+                if existing is None and pristine is not None:
+                    graph = pristine
+                else:
+                    root = existing or prepare_workdir(task, checkout)
+                    graph = codegraph.build(root, include_tests=bool(task.repo and task.repo.get("kind") == "real"))
+                    if existing is None and not patched:
+                        pristine = graph
+                code = CodeItems(task, graph)
+                for attempt in attempts:
+                    reports[attempt.row.run_id] = _run(attempt, code, graph, manifest, logs)
+                if existing is None and patched:
+                    shutil.rmtree(checkout)
+    by_group = defaultdict(list)
+    for row in reports.values():
+        by_group[row["group"]].append(row)
+    groups = {}
+    for group, group_rows in sorted(by_group.items()):
+        summaries = {kind: aggregate(row for row in group_rows if row["task_type"] == kind)
+                     for kind in sorted({row["task_type"] for row in group_rows})}
+        groups[group] = {**aggregate(group_rows), "by_task_type": summaries}
+    return {
+        "runs": reports, "groups": groups,
+        "infra_attempts": sum(row.error.startswith("infra:") for row in rows),
+        "infra_excluded": sorted(latest.keys() - valid.keys()),
+    }
+
+
+def render_markdown(report: dict, group_names: dict[str, str]) -> str:
+    lines = [
+        "# 交接保真度", "",
+        "S1 可见，S2 被提出，S3 被保留，S4 作答。分母为已测量的真值项。"
+        "各阶段独立记录，直接猜中的条目也计入 S4。损失占比以该行全部真值项为分母。", "",
+        "历史 C/C1 的 S1 来自工具轨迹回放，S2/S3 缺失。Pi 的 S3 缺少最终上下文记录。"
+        "表中「—」表示缺少观测。T2 答对的题各跳都算作答；答错的题按答复中的函数名或定位证据统计各跳。", "",
+        "| 组别 | 题型 | 运行 | 真值项 | S1 可见 | S2 被提出 | S3 被保留 | S4 作答 | 误报 | 泄漏 | 最终多报 | 未核验采信 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    loss_lines = [
+        "", "## 损失分布", "",
+        "| 组别 | 题型 | " + " | ".join(_LOSSES.values()) + " |",
+        "| --- | --- | " + " | ".join(["---:"] * len(_LOSSES)) + " |",
+    ]
+    for group, summary in sorted(report["groups"].items()):
+        name = group_names.get(group, group)
+        label = f"{name}（{group}）" if name != group else group
+        for kind, data in [("全部", summary), *summary["by_task_type"].items()]:
+            stages = ["—" if data["funnel"][stage] is None
+                      else f"{data['funnel'][stage]}/{data['stage_known'][stage]}" for stage in _STAGES]
+            metrics = [str(data[key]) if data[key] is not None else "—"
+                       for key in ("false_claims", "leaks", "final_extra_count", "unverified_acceptances")]
+            lines.append("| " + " | ".join([label, kind, str(data["runs"]), str(data["truth_items"]),
+                                             *stages, *metrics]) + " |")
+            losses = [f"{data['losses'][key]}（{data['loss_shares'][key]:.1%}）"
+                      if data["loss_shares"][key] is not None else "—" for key in _LOSSES]
+            loss_lines.append("| " + " | ".join([label, kind, *losses]) + " |")
+    lines.extend(loss_lines)
+    lines.extend(["", f"排除 {report['infra_attempts']} 条基础设施失败记录，"
+                  f"其中 {len(report['infra_excluded'])} 个运行没有可用的重试结果。", ""])
+    return "\n".join(lines)
+
+
+def _run_cli(args: argparse.Namespace) -> None:
+    report = analyze(args.exp)
+    glossary = config.REPO_ROOT / "docs" / "portal" / "glossary.json"
+    names = {group: info["name"] for group, info in
+             json.loads(glossary.read_text(encoding="utf-8"))["groups"].items()} if glossary.is_file() else {}
+    out = args.out or args.exp
+    out.mkdir(parents=True, exist_ok=True)
+    write_markdown(out / "fidelity.json", json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    print(write_markdown(out / "fidelity.md", render_markdown(report, names)))
+
+
+def register(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser("fidelity", help="Measure information loss between model contexts")
+    parser.add_argument("--exp", required=True, type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.set_defaults(handler=_run_cli)

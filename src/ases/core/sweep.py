@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 
 from ases import tokens
 from ases.core.experts import RegionAnswer, ask_region
+from ases.core.handoff import Claim, HandoffRecorder
+from ases.core.handoff_context import evidence_addresses, sweep_claims
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 
 if TYPE_CHECKING:
@@ -113,7 +115,7 @@ def lead_batches(candidates: list[Candidate], window: int) -> Iterator[tuple[lis
 
 
 def _reduce(batch: list[Candidate], payload: str, llm: LLMClient, run_id: str,
-            window: int) -> _LeadDecision:
+            window: int, recorder: HandoffRecorder | None = None, step: int = 0) -> _LeadDecision:
     try:
         reply = llm.chat([{"role": "system", "content": LEAD_SYSTEM},
                           {"role": "user", "content": payload}],
@@ -132,10 +134,15 @@ def _reduce(batch: list[Candidate], payload: str, llm: LLMClient, run_id: str,
     keep_names = [name for name in keep if isinstance(name, str)]
     drop_names = [name for record in drop
                   if isinstance(record, dict) and isinstance(name := record.get("candidate"), str)]
-    invented = sum(name not in expected for name in keep_names + drop_names)
+    invented = [name for name in keep_names + drop_names if name not in expected]
     # Explicit drops are the only way to remove a candidate. Keep wins if both lists name it.
     dropped = expected.intersection(drop_names).difference(keep_names)
-    return _LeadDecision(dropped, invented)
+    if recorder is not None and (dropped or invented):
+        claims = [Claim(candidate.candidate, evidence_addresses(candidate.evidence), "dropped")
+                  for candidate in batch if candidate.candidate in dropped]
+        claims.extend(Claim(name, verdict="invented") for name in invented)
+        recorder.record("claim", step=step, src="lead", dst="sweep", call_run_id=f"{run_id}.lead", claims=claims)
+    return _LeadDecision(dropped, len(invented))
 
 
 def _candidate_rows(candidates: list[Candidate], evidence_limit: int | None) -> list[str]:
@@ -199,7 +206,8 @@ def _truncate_observation(header: str, rows: list[str], dropped: list[str], budg
 
 
 def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: str,
-          window: int, observation_budget: int) -> SweepResult:
+          window: int, observation_budget: int, recorder: HandoffRecorder | None = None,
+          step: int = 0) -> SweepResult:
     try:
         concurrency = int(os.environ.get("ASES_SWEEP_CONCURRENCY", "2"))
     except ValueError as exc:
@@ -210,7 +218,7 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
     def ask(region: str) -> RegionAnswer:
         try:
             return ask_region(idx, workdir, region, question, llm=llm, run_id=run_id,
-                              window=window, for_sweep=True)
+                              window=window, for_sweep=True, recorder=recorder, step=step)
         except (BudgetExhausted, LLMError, OSError, RecursionError) as exc:
             return RegionAnswer({}, type(exc).__name__)
 
@@ -230,6 +238,16 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
                 f"{empty} regions: no findings\n")
     batches = invented = 0
     dropped: list[str] = []
+
+    def result(text: str) -> SweepResult:
+        if recorder is not None:
+            retained = sweep_claims(text)
+            names = {claim.item for claim in retained}
+            omitted = [Claim(candidate.candidate, evidence_addresses(candidate.evidence), "omitted")
+                       for candidate in candidates if candidate.candidate not in names]
+            recorder.record("claim", step=step, src="sweep", dst="orchestrator", claims=(*retained, *omitted))
+        return SweepResult(text, batches)
+
     for depth in range(MAX_LEAD_DEPTH + 1):
         candidates = list(_union(candidates).values())
         reported_failures = [f"invented: {invented}", *failures] if invented else failures
@@ -238,7 +256,7 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
             rows = _candidate_rows(candidates, evidence_limit)
             text = _with_dropped(header + "".join(rows), dropped, observation_budget)
             if tokens.estimate(text) <= observation_budget:
-                return SweepResult(text, batches)
+                return result(text)
         if depth == MAX_LEAD_DEPTH:
             break
 
@@ -249,7 +267,7 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
                 kept.extend(batch)
                 continue
             batches += 1
-            decision = _reduce(batch, payload, llm, run_id, window)
+            decision = _reduce(batch, payload, llm, run_id, window, recorder, step)
             invented += decision.invented
             if decision.error:
                 failures.append(f"lead level {depth + 1} batch {batches}: {decision.error}")
@@ -263,4 +281,4 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
         candidates = kept
 
     text = _truncate_observation(header, rows, dropped, observation_budget, invented=invented)
-    return SweepResult(text, batches)
+    return result(text)

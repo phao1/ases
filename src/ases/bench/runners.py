@@ -19,6 +19,7 @@ from typing import BinaryIO
 from ases import config, tokens
 from ases.agents.pi import LocalPiRunner, PiRunner, cleanup, scaled
 from ases.agents.rlm import RLMRunner
+from ases.core.handoff import HandoffRecorder
 from ases.core.tools import TestRun
 from ases.gateway.client import LLMClient
 from ases.ledger import Ledger
@@ -59,6 +60,7 @@ class RunContext:
     git_commit: str = ""
     rlm: RLMRunner | None = None
     cancelled: threading.Event | None = None
+    record_handoffs: bool = False
 
 
 def _run_id(group: str, task: Task, rep: int) -> str:
@@ -125,7 +127,8 @@ def _rlm_sources(task: Task, workdir: Path) -> tuple[dict[str, str], list[str]]:
 
 def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
               on_event: Callable[[dict], None] | None = None,
-              run_check: Callable[[Path], TestRun] | None = None) -> None:
+              run_check: Callable[[Path], TestRun] | None = None,
+              recorder: HandoffRecorder | None = None) -> None:
     group, run_id = result.group, result.run_id
     window = ctx.big_window if group in {"B", "B0"} else ctx.small_window
     result.meta["window"] = window
@@ -136,6 +139,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
         tools = "read,grep,find,ls" if task.tools_mode == "readonly" else None
         outcome = ctx.pi.run(workdir, prompt, scaled(window, tools=tools), run_id=run_id)
         result.answer_text = outcome.final_text
+        if ctx.record_handoffs:
+            result.meta["pi_log_dir"] = outcome.log_path.parent.name
         if outcome.timed_out or outcome.exit_code:
             result.error = "Pi timed out" if outcome.timed_out else f"Pi exited {outcome.exit_code}"
     elif group == "B0":
@@ -195,6 +200,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
         public_task = replace(task, prompt=prompt, meta=edit_meta, hidden_tests={}, answer=None)
         options = ({"standalone": True, "on_event": on_event, "run_check": run_check}
                    if task.type in {"U1", "U2"} else {})
+        if recorder is not None:
+            options["recorder"] = recorder
         outcome = solve(public_task, workdir, llm=ctx.llm, pi=ctx.pi, run_id=run_id, window=window,
                         multi_agent=group == "C", on_region_count=set_run_caps, **options)
         result.answer_text = outcome.answer_text
@@ -214,6 +221,11 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     attempt = time.time()
     ctx.ledger.set_attempt_start(run_id, attempt)
     row = RunResult(task.id, group, run_id, False)
+    recorder = None
+    if ctx.record_handoffs:
+        row.meta["attempt_start"] = attempt
+        if group in {"C", "C1"}:
+            recorder = HandoffRecorder(ctx.exp_dir / "handoffs" / f"{run_id}.jsonl", run_id)
     try:
         # A previous interruption can leave a partially edited worktree.
         if workdir.is_symlink():
@@ -221,7 +233,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
         if workdir.exists():
             remove_workdir(workdir)
         prepare_workdir(task, workdir)
-        run_agent(ctx, task, workdir, row)
+        run_agent(ctx, task, workdir, row, recorder=recorder)
         if not row.error:
             if group == "R" and task.type == "U2":
                 row.success = None
