@@ -20,6 +20,7 @@ from ases import config, tokens
 from ases.agents.pi import LocalPiRunner, PiRunner, cleanup, scaled
 from ases.agents.rlm import RLMRunner
 from ases.core.handoff import HandoffRecorder
+from ases.core.messages import PROTOCOLS, ProtocolVersion
 from ases.core.tools import TestRun
 from ases.gateway.client import LLMClient
 from ases.knowledge import IndexProfile
@@ -63,6 +64,11 @@ class RunContext:
     cancelled: threading.Event | None = None
     record_handoffs: bool = False
     index_profile: IndexProfile = "code"
+    protocol: ProtocolVersion = "v1"
+
+    def __post_init__(self) -> None:
+        if self.protocol not in PROTOCOLS:
+            raise ValueError("protocol must be v1 or v2")
 
 
 def _run_id(group: str, task: Task, rep: int) -> str:
@@ -134,6 +140,7 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
     group, run_id = result.group, result.run_id
     window = ctx.big_window if group in {"B", "B0"} else ctx.small_window
     result.meta["window"] = window
+    result.meta["protocol"] = ctx.protocol
     prompt = task_prompt(task)
     if group in {"A", "B"}:
         if ctx.pi is None:
@@ -204,6 +211,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
                    if task.type in {"U1", "U2"} else {})
         if recorder is not None:
             options["recorder"] = recorder
+        if ctx.protocol == "v2":
+            options.update(protocol=ctx.protocol, state_dir=ctx.exp_dir)
         if ctx.index_profile == "knowledge":
             from ases.core.index_cache import load_or_build
 
@@ -227,7 +236,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     # Ledger entries of earlier attempts (same run_id, e.g. an infra re-run) are not this run's.
     attempt = time.time()
     ctx.ledger.set_attempt_start(run_id, attempt)
-    row = RunResult(task.id, group, run_id, False)
+    row = RunResult(task.id, group, run_id, False, meta={"protocol": ctx.protocol})
     recorder = None
     if ctx.record_handoffs:
         row.meta["attempt_start"] = attempt
@@ -289,7 +298,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     return row
 
 
-def _completed(stream: BinaryIO) -> set[str]:
+def _completed(stream: BinaryIO, protocol: ProtocolVersion | None = None) -> set[str]:
     """Recover an interrupted final append, preserving all complete records."""
     stream.seek(0)
     ids = set()
@@ -298,6 +307,8 @@ def _completed(stream: BinaryIO) -> set[str]:
             continue
         try:
             record = json.loads(line)
+            if protocol is not None and record.get("meta", {}).get("protocol", "v1") != protocol:
+                raise ValueError("Cannot resume results with a different protocol")
             if not str(record.get("error", "")).startswith("infra:"):
                 ids.add(record["run_id"])
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -327,7 +338,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
     with results_path.open("a+b") as stream:
         # One coordinator per results file, including concurrent invocations of the CLI.
         fcntl.flock(stream, fcntl.LOCK_EX)
-        claimed = _completed(stream)
+        claimed = _completed(stream, ctx.protocol)
 
         def execute(group: str, task: Task, rep: int) -> None:
             if ctx.cancelled is not None and ctx.cancelled.is_set():

@@ -15,6 +15,7 @@ from ases import tokens
 from ases.core.experts import RegionAnswer, ask_region
 from ases.core.handoff import Claim, HandoffRecorder
 from ases.core.handoff_context import evidence_addresses, sweep_claims
+from ases.core.messages import ContextMessage, ProtocolVersion
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 
 if TYPE_CHECKING:
@@ -45,6 +46,7 @@ class Candidate:
 class SweepResult:
     text: str
     batches: int
+    messages: tuple[ContextMessage, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -207,7 +209,7 @@ def _truncate_observation(header: str, rows: list[str], dropped: list[str], budg
 
 def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: str,
           window: int, observation_budget: int, recorder: HandoffRecorder | None = None,
-          step: int = 0) -> SweepResult:
+          step: int = 0, protocol: ProtocolVersion = "v1") -> SweepResult:
     try:
         concurrency = int(os.environ.get("ASES_SWEEP_CONCURRENCY", "2"))
     except ValueError as exc:
@@ -217,6 +219,9 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
 
     def ask(region: str) -> RegionAnswer:
         try:
+            if protocol == "v2":
+                return ask_region(idx, workdir, region, question, llm=llm, run_id=run_id, window=window,
+                                  for_sweep=True, recorder=recorder, step=step, protocol="v2")
             return ask_region(idx, workdir, region, question, llm=llm, run_id=run_id,
                               window=window, for_sweep=True, recorder=recorder, step=step)
         except (BudgetExhausted, LLMError, OSError, RecursionError) as exc:
@@ -226,13 +231,29 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
     candidates = []
     failures = []
     empty = 0
+    messages = []
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         for region, answer in zip(regions, pool.map(ask, regions), strict=True):
+            if protocol == "v2":
+                if answer.message is None:
+                    failures.append(f"{region}: {answer.error}")
+                else:
+                    messages.append(answer.message)
+                    empty += not answer.message.claims
+                continue
             found, no_findings = _findings(region, answer.data)
             candidates.extend(found)
             empty += no_findings
             if answer.error or (not found and not no_findings):
                 failures.append(f"{region}: {answer.error or 'empty expert response'}")
+
+    if protocol == "v2":
+        total = sum(len(message.claims) for message in messages)
+        text = (f"Regions asked: {len(regions)}. {total} claims on the board. "
+                f"{empty} experts reported no findings in the source shown. "
+                "Check board coverage and requests for gaps."
+                f"\nFailures: {', '.join(failures) or 'none'}")
+        return SweepResult(tokens.truncate_to(text, observation_budget), 0, tuple(messages))
 
     coverage = (f"Regions asked ({len(regions)}): {', '.join(regions)}\n"
                 f"{empty} regions: no findings\n")

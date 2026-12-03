@@ -18,6 +18,10 @@ _CREDENTIAL = re.compile(r"\b(?:sk-[\w-]{6,}|Bearer[ \t]+[\w./+=-]+)", re.I)
 _LOG = logging.getLogger(__name__)
 
 
+def redact_credentials(text: str) -> str:
+    return _CREDENTIAL.sub("[redacted]", text)
+
+
 @dataclass(frozen=True)
 class Address:
     location: str
@@ -57,6 +61,7 @@ class Claim:
     item: str
     evidence: tuple[Address, ...] = ()
     verdict: str | None = None
+    polarity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -78,7 +83,8 @@ class HandoffEvent:
         for key in ("addresses", "unseen"):
             data[key] = tuple(map(Address.parse, data.get(key, ())))
         data["claims"] = tuple(
-            Claim(claim["item"], tuple(map(Address.parse, claim.get("evidence", ()))), claim.get("verdict"))
+            Claim(claim["item"], tuple(map(Address.parse, claim.get("evidence", ()))),
+                  claim.get("verdict"), claim.get("polarity"))
             for claim in data.get("claims", ())
         )
         return cls(**data)
@@ -103,10 +109,10 @@ class HandoffRecorder:
         self._enabled = False
         _LOG.warning("Could not write handoff log for %s", self.run_id)
 
-    def _safe(self, text: str) -> str:
+    def redact(self, text: str) -> str:
         if self._redact is not None:
             text = self._redact(text)
-        return _CREDENTIAL.sub("[redacted]", text)
+        return redact_credentials(text)
 
     def record(self, kind: EventKind, *, step: int, src: str, dst: str,
                call_run_id: str | None = None, ts: float | None = None,
@@ -116,7 +122,7 @@ class HandoffRecorder:
             return
 
         def locations(values: Iterable[Address]) -> list[str]:
-            return list(dict.fromkeys(self._safe(str(value)) for value in values))
+            return list(dict.fromkeys(self.redact(str(value)) for value in values))
 
         data = {
             "ts": time.time() if ts is None else ts,
@@ -128,8 +134,9 @@ class HandoffRecorder:
             "kind": kind,
             "addresses": locations(addresses),
             "claims": [
-                {"item": self._safe(claim.item)[:300], "evidence": locations(claim.evidence),
-                 **({"verdict": claim.verdict} if claim.verdict is not None else {})}
+                {"item": self.redact(claim.item)[:300], "evidence": locations(claim.evidence),
+                 **({"verdict": claim.verdict} if claim.verdict is not None else {}),
+                 **({"polarity": claim.polarity} if claim.polarity is not None else {})}
                 for claim in dict.fromkeys(claims)
             ],
             "unseen": locations(unseen),

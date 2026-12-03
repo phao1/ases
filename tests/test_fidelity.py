@@ -10,7 +10,11 @@ from ases.bench.fidelity_pi import archive_transcripts
 from ases.bench.schema import RunResult, Task, write_jsonl
 from ases.bench.synth.tasks import make_tasks
 from ases.cli import main
+from ases.core import orchestrator
 from ases.core.handoff import Address, Claim, HandoffRecorder
+from ases.core.messages import Claim as MessageClaim
+from ases.core.messages import ContextMessage
+from ases.gateway.client import FakeClient
 from ases.index import codegraph
 from ases.ledger import Ledger
 
@@ -147,6 +151,47 @@ def test_attempt_rejects_handoff_file_written_by_a_later_retry(tmp_path):
     assert not _Attempt(tmp_path, run_id, row, False, 2).handoffs()
     row.meta["attempt_start"] = 10.0
     assert _Attempt(tmp_path, run_id, row, True, 2).handoffs()[0].claims == (Claim("audit.new"),)
+
+
+def test_fidelity_reports_v1_and_v2_losses_and_uses_the_v2_answer_gate(tmp_path):
+    task = Task("audit", "T6", 0, 0, "Find both candidates.", meta={"violations": ["audit.one", "audit.two"]})
+    write_jsonl(tmp_path / "tasks.jsonl", [task])
+    (tmp_path / "exp.json").write_text(json.dumps({"tasks": "tasks.jsonl", "small_window": 10_000}))
+    rows = []
+    run_id = "C-audit-r0"
+    for rep, protocol in enumerate(("v1", "v2")):
+        origin = tmp_path / protocol
+        checkout = origin / "work" / run_id
+        checkout.mkdir(parents=True)
+        (checkout / "audit.py").write_text("def one():\n    return 1\n\ndef two():\n    return 2\n")
+        idx = orchestrator.build_index(checkout, llm=None, run_id=run_id, window=10_000)
+        claims = [MessageClaim(item, "Candidate", [f"sym:{item}"], "high", "read", item, "positive")
+                  for item in task.meta["violations"]]
+        expert = (ContextMessage("expert", "orchestrator", "finding", claims).to_json() if rep else
+                  json.dumps({"answer": "audit.one, audit.two", "evidence": ["audit.py:1-5"],
+                              "outside_dependencies": []}))
+        llm = FakeClient(replies=[
+            json.dumps({"action": "ask_region", "region": idx.regions[0].id, "question": "What stands out?"}),
+            expert, '{"action":"calc","expr":"1"}', '{"action":"calc","expr":"2"}',
+            *(['{"action":"read_symbol","symbol":"audit.one"}'] if rep else []),
+            json.dumps({"action": "answer", "value": ["audit.one"] if rep else []}),
+        ])
+        recorder = HandoffRecorder(origin / "handoffs" / f"{run_id}.jsonl", run_id)
+        result = orchestrator.solve_qa(task, checkout, idx, llm=llm, run_id=run_id, window=10_000,
+                                       protocol=protocol, state_dir=origin, recorder=recorder)
+        rows.append(RunResult(task.id, "C", run_id, False, result.answer_text,
+                              meta={**result.meta, "source_exp": str(origin)}))
+    write_jsonl(tmp_path / "results.jsonl", rows)
+
+    assert main(["fidelity", "--exp", str(tmp_path)]) == 0
+    report = json.loads((tmp_path / "fidelity.json").read_text())
+    one, two = (report["runs"][f"{protocol}:{run_id}"] for protocol in ("v1", "v2"))
+    assert one["protocol"] == "v1" and one["funnel"] == {"s1": 2, "s2": 2, "s3": 0, "s4": 0}
+    assert two["protocol"] == "v2" and two["funnel"] == {"s1": 2, "s2": 2, "s3": 2, "s4": 1}
+    assert two["unverified_items"] == ["audit.one"]
+    assert report["by_protocol"]["v1"]["losses"]["handoff_loss"] == 2
+    assert report["by_protocol"]["v2"]["groups"]["C"]["losses"]["retained_not_final"] == 1
+    assert "| v2 | C | T6 |" in (tmp_path / "fidelity.md").read_text()
 
 
 def _assistant(text):

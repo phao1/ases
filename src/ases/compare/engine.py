@@ -116,9 +116,12 @@ class ComparisonJob:
         self.lock = RLock()
         self.rows: dict[str, RunResult] = {}
         self.active_trace: dict[str, list[dict]] = {group: [] for group in spec.groups}
+        fields = asdict(spec)
+        if spec.protocol == "v1":
+            del fields["protocol"]
         self.state = {
             "id": self.id, "status": "queued", "created_at": time.time(), "started_at": None, "finished_at": None,
-            "spec": self.redact.json({**asdict(spec), "repo": "pristine", "source": self.source.label, "model": config.MODEL}),
+            "spec": self.redact.json({**fields, "repo": "pristine", "source": self.source.label, "model": config.MODEL}),
             "groups": {group: {"status": "queued", "window": spec.window(group),
                                "run_id": f"{group}-{self.id}-r0", "started_at": None, "finished_at": None}
                        for group in spec.groups},
@@ -170,7 +173,8 @@ class ComparisonJob:
     def _new_row(self, group: str) -> RunResult:
         info = self.state["groups"][group]
         return RunResult(self.id, group, info["run_id"], None, meta={
-            "window": info["window"], "files_changed": [], "diff_stat": "", "diff": "", "diff_truncated": False,
+            "window": info["window"], "protocol": self.spec.protocol,
+            "files_changed": [], "diff_stat": "", "diff": "", "diff_truncated": False,
             "call_series": [], "max_delivered_tokens": 0, "unmetered_calls": 0,
         })
 
@@ -240,7 +244,7 @@ class ComparisonJob:
             ctx = RunContext(self.path, self.ledger, ProxyClient(port=port), pi,
                              small_window=self.spec.small_window, big_window=self.spec.big_window, port=port,
                              rlm=self.runtime.rlm, cancelled=self.cancelled,
-                             index_profile=self.spec.index_profile)
+                             index_profile=self.spec.index_profile, protocol=self.spec.protocol)
             run_agent(ctx, task, workdir, row, on_event=lambda event: self._activity(group, event),
                       run_check=self._check if self.spec.test_command else None, recorder=recorder)
         except _Cancelled:
