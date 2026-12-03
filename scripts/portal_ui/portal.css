@@ -496,3 +496,18 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
   .site-head, .map-toolbar, .flow-toolbar, .detail-panel, #flow-wire { display: none; }
 }
 .matrix-scroll { overflow-x: auto; }
+
+/* Fidelity funnel: where each truth item of an audit task ended up */
+.section-intro { max-width: 60rem; color: var(--secondary-ink); font-size: .9rem; line-height: 1.6; margin: .2rem 0 .6rem; }
+.funnel-bar { display: flex; min-width: 14rem; height: .9rem; border-radius: .3rem; overflow: hidden; background: var(--quiet); }
+.funnel-seg { display: block; min-width: 3px; }
+.funnel-seg + .funnel-seg { border-left: 1px solid var(--surface); }
+.funnel-final { background: var(--good); }
+.funnel-dropped { background: var(--warning); }
+.funnel-handoff { background: #8a63d2; }
+.funnel-missed { background: #e08a4c; }
+.funnel-unseen { background: var(--critical); }
+.funnel-unknown { background: var(--de-emphasis); }
+.funnel-legend { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin: 0 0 .7rem; color: var(--secondary-ink); font-size: .82rem; }
+.funnel-legend span { display: inline-flex; align-items: center; gap: .35rem; }
+.funnel-legend i { display: inline-block; width: .8rem; height: .8rem; border-radius: .2rem; border: 0; }

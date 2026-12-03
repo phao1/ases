@@ -98,6 +98,31 @@ class GroupMetrics:
     infra: int
 
 
+# Where each truth item of a whole-repository audit ended up, from `ases fidelity` (offline).
+FUNNEL_STAGES = (
+    ("final", "写进答案", "funnel-final"),
+    ("retained_not_final", "最后没写进答案", "funnel-dropped"),
+    ("handoff_loss", "交接中丢失", "funnel-handoff"),
+    ("visible_not_surfaced", "看到没认出", "funnel-missed"),
+    ("never_visible", "没看到", "funnel-unseen"),
+    ("unknown", "旧记录无法细分", "funnel-unknown"),
+)
+FUNNEL_TYPE = "T6"
+FUNNEL_HIDDEN = frozenset({"Cv1", "C1v1"})  # historical versions stay out of the default views
+FUNNEL_PHRASES = {"retained_not_final": "看到了但最后没写进答案", "handoff_loss": "在交接中丢失",
+                  "visible_not_surfaced": "看到了没认出", "never_visible": "没看到",
+                  "unknown": "旧记录无法细分"}
+
+
+@dataclass(frozen=True)
+class Funnel:
+    group: str
+    items: int
+    counts: dict[str, int]
+    extras: int
+    runs: int
+
+
 @dataclass(frozen=True)
 class RatioMetrics:
     id: str
@@ -112,6 +137,9 @@ class RatioMetrics:
     b0_prompt_tokens: int | None
     crosses_window: bool | None
     cost_ratio: float | None
+    fidelity: tuple[Funnel, ...] = ()
+
+
 
 
 @dataclass(frozen=True)
@@ -362,7 +390,30 @@ def ratio_metrics(spec: dict, rows: list[RunResult], tasks: list[Task], root: Pa
                         spec.get("repo_tokens") or (next(iter(estimates)) if len(estimates) == 1 else None),
                         tuple(sorted(set(task_types.values()))), tuple(groups), compare(tasks, valid),
                         actual, small < actual <= big if actual is not None else None,
-                        c / b if c is not None and b else None)
+                        c / b if c is not None and b else None,
+                        fidelity_funnels(exp, root, tasks, [group.group for group in groups]))
+
+
+def fidelity_funnels(exp: Path, root: Path, tasks: Sequence[Task], groups: Sequence[str]) -> tuple[Funnel, ...]:
+    path = task_compare.artifact(exp / "fidelity.json", root)
+    if path is None:
+        return ()
+    public = {task.id for task in tasks if task.type == FUNNEL_TYPE}
+    totals: dict[str, dict[str, int]] = {}
+    for run in read_json(path).get("runs", {}).values():
+        if (run.get("task_type") != FUNNEL_TYPE or run.get("task_id") not in public
+                or run.get("group") not in groups or run.get("group") in FUNNEL_HIDDEN):
+            continue
+        total = totals.setdefault(run["group"], defaultdict(int))
+        total["items"] += run["truth_items"]
+        total["runs"] += 1
+        total["final"] += run["funnel"]["s4"] or 0
+        total["extras"] += run.get("final_extra_count", 0)
+        for key, value in run["losses"].items():
+            total[key] += value
+    return tuple(Funnel(group, total["items"], {key: total[key] for key, _, _ in FUNNEL_STAGES}, total["extras"],
+                        total["runs"])
+                 for group in groups if (total := totals.get(group)) and total["items"])
 
 
 def experiment_metrics(exp: Path, rows: list[RunResult] | None, root: Path) -> Experiment:
@@ -946,6 +997,66 @@ def type_charts(ratios: Sequence[RatioMetrics], glossary: dict) -> str:
     return f'<div class="grid type-panels">{"".join(panels)}</div>' if panels else empty()
 
 
+def funnel_bar(funnel: Funnel, round_label: str, name: str) -> str:
+    segments = []
+    for key, label, css in FUNNEL_STAGES:
+        value = funnel.counts[key]
+        if value:
+            hint = f"{round_label}，{name}，{label}"
+            segments.append(f'<span class="funnel-seg {css}" style="flex-grow:{value}" '
+                            f'{tooltip_attrs(f"{value} / {funnel.items} 项", hint)}></span>')
+    return f'<span class="funnel-bar">{"".join(segments)}</span>'
+
+
+def funnel_legend() -> str:
+    items = "".join(f'<span><i class="funnel-seg {css}" aria-hidden="true"></i>{html(label)}</span>'
+                    for _, label, css in FUNNEL_STAGES)
+    return f'<p class="funnel-legend">{items}</p>'
+
+
+def funnel_takeaway(funnels: Sequence[Funnel], glossary: dict) -> str:
+    parts = []
+    for funnel in funnels:
+        name = glossary["groups"][funnel.group]["name"]
+        if funnel.counts["final"] == funnel.items:
+            parts.append(f"{name} {funnel.items} 项全部写进答案")
+            continue
+        count, key = max((funnel.counts[key], key) for key, _, _ in FUNNEL_STAGES[1:])
+        parts.append(f"{name} 有 {count} 项{FUNNEL_PHRASES[key]}")
+    return "；".join(parts) + "。"
+
+
+def fidelity_charts(ratios: Sequence[RatioMetrics], glossary: dict) -> str:
+    panels = []
+    for ratio in ratios:
+        if not ratio.fidelity:
+            continue
+        visible, values = [], []
+        most = max(funnel.runs for funnel in ratio.fidelity)
+        for funnel in ratio.fidelity:
+            partial = f"（只统计到 {funnel.runs} 道题）" if funnel.runs < most else ""
+            name = glossary["groups"][funnel.group]["name"]
+            label = name_markup(glossary, "groups", funnel.group)
+            visible.append([label, funnel_bar(funnel, ratio.label, name),
+                            f"{funnel.counts['final']} / {funnel.items}{partial}",
+                            str(funnel.extras) if funnel.extras else "0"])
+            values.append([label, str(funnel.runs), *(str(funnel.counts[key]) for key, _, _ in FUNNEL_STAGES),
+                           str(funnel.extras)])
+        headers = ("做法", "每个标准答案项停在哪一步", "写进答案", "多报")
+        data_headers = ("做法", "有效题数", *(label for _, label, _ in FUNNEL_STAGES), "多报")
+        panels.append(figure(ratio.label, funnel_takeaway(ratio.fidelity, glossary),
+                             table(headers, visible, markup_headers=True),
+                             table(data_headers, values, markup_headers=True)))
+    if not panels:
+        return empty()
+    intro = ('<p class="section-intro">全仓审计题要找出所有违反同一条规则的函数，每个这样的函数就是一个“标准答案项”。'
+             '下面把每一项最后停在哪一步画出来：没看到（从没读到它所在的代码）→ 看到没认出 → 交接中丢失 → '
+             '最后没写进答案 → 写进答案。“多报”是答案里多写的、其实没问题的函数。'
+             '数据由已有实验记录离线分析得到，没有额外花钱；旧记录没有逐步的交接日志，'
+             'ASES 两组只能区分“看到”和“写进答案”。</p>')
+    return intro + funnel_legend() + f'<div class="grid type-panels">{"".join(panels)}</div>'
+
+
 def cost_ticks(peak: float) -> tuple[tuple[float, str], ...]:
     half = max(peak / 2, 0.0001)
     unit = 10 ** floor(log10(half))
@@ -1099,6 +1210,7 @@ def dashboard(data: Snapshot, glossary: dict, plain: PlainText) -> str:
 {section("成功率", success_charts(data, glossary))}
 {section("同题比较", forest(data.ratios, glossary))}
 {section("按题型", type_charts(data.ratios, glossary))}
+{section("信息在哪里丢失（全仓审计题）", fidelity_charts(data.ratios, glossary))}
 {section("每题费用", cost_charts(data.ratios, glossary))}
 {section("每次调用是否都在窗口内", window_charts(data.ratios, glossary))}
 {section("实验状态", experiments(data))}

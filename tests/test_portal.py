@@ -680,3 +680,30 @@ def test_replay_drops_zero_cost_upstream_failures():
                {"ts": 2.0, "status": 200, "prompt_tokens": 10, "completion_tokens": 2, "cost_usd": 0.1},
                {"ts": 3.0, "status": 400, "prompt_tokens": 0, "completion_tokens": 0, "rejected": True}]
     assert [entry["ts"] for entry in attempt_entries(entries, 0.0)] == [2.0, 3.0]
+
+
+def test_fidelity_funnels_aggregate_public_audit_runs(tmp_path):
+    sys.path.insert(0, str(REPO / "scripts"))
+    import build_portal
+
+    exp = tmp_path / "runs" / "exp"
+    exp.mkdir(parents=True)
+    losses = {"never_visible": 0, "visible_not_surfaced": 0, "handoff_loss": 0, "retained_not_final": 0, "unknown": 0}
+
+    def run(group, task, final, **lost):
+        return {"group": group, "task_id": task, "task_type": "T6", "truth_items": 3,
+                "funnel": {"s1": 3, "s2": None, "s3": None, "s4": final}, "final_extra_count": 0,
+                "losses": losses | lost}
+
+    (exp / "fidelity.json").write_text(json.dumps({"runs": {
+        "C-a": run("C", "a", 3), "B-a": run("B", "a", 1, never_visible=2),
+        "B-b": run("B", "b", 3), "Cv1-a": run("Cv1", "a", 0, unknown=3),
+        "C-secret": run("C", "formal", 0, never_visible=3),
+    }}))
+    tasks = [Task(id=name, type="T6", repo_seed=1, repo_tokens=1, prompt="") for name in ("a", "b")]
+    funnels = build_portal.fidelity_funnels(exp, tmp_path, tasks, ["C", "B", "Cv1"])
+    assert [(f.group, f.items, f.counts["final"], f.counts["never_visible"], f.runs) for f in funnels] == [
+        ("C", 3, 3, 0, 1), ("B", 6, 4, 2, 2)]
+    glossary = json.loads((REPO / "docs/portal/glossary.json").read_text())
+    assert build_portal.funnel_takeaway(funnels, glossary) == "ASES 3 项全部写进答案；单 Agent · 大窗口 有 2 项没看到。"
+    assert build_portal.fidelity_funnels(tmp_path / "runs" / "missing", tmp_path, tasks, ["C"]) == ()
