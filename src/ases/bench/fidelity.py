@@ -22,7 +22,7 @@ from ases.ledger import Ledger
 from .fidelity_code import TASK_TYPES, CodeItems, answer_prose, trace_addresses
 from .fidelity_pi import PiTranscript, archive_transcripts, directory_transcripts
 from .report import write_markdown
-from .schema import RunResult, Task, read_tasks
+from .schema import SYNTHDOCS_TYPES, RunResult, Task, read_tasks
 from .synth.tasks import prepare_workdir
 
 _STAGES = ("s1", "s2", "s3", "s4")
@@ -111,7 +111,7 @@ def _post_hoc(code: CodeItems, row: RunResult, graph: codegraph.CodeGraph, windo
     final, extras = code.final(row.answer_text)
     trace = row.meta.get("trace")
     visible = None
-    if isinstance(trace, list):
+    if isinstance(trace, list) and code.kind not in SYNTHDOCS_TYPES:
         addresses = trace_addresses(trace, graph, window)
         visible = {item.item for item in code.truth if code.loaded(item, addresses)}
     return _Stages(visible, None, None, final, extras)
@@ -162,9 +162,8 @@ def _ids(values: set[str] | None) -> list[str] | None:
 
 
 def _run_report(row: RunResult, code: CodeItems, stages: _Stages, mode: str) -> dict:
-    if code.kind == "T2" and row.success is True:
-        # A correct T2 value can only come from following every hop; the answer itself is a
-        # number, so naming each hop in the prose is not required to count it as delivered.
+    if code.kind in {"T2", "T8"} and row.success is True:
+        # Count successful numeric answers as delivering the result of the whole chain.
         stages = replace(stages, final=stages.final | {item.item for item in code.truth})
     protocol = row.meta.get("protocol", "v1")
     board_audit = row.meta.get("unverified_items") if protocol == "v2" else None
@@ -398,7 +397,7 @@ def render_markdown(report: dict, group_names: dict[str, str]) -> str:
         "S1 可见，S2 被提出，S3 被保留，S4 作答。分母为已测量的真值项。"
         "各阶段独立记录，直接猜中的条目也计入 S4。损失占比以该行全部真值项为分母。", "",
         "历史 C/C1 的 S1 来自工具轨迹回放，S2/S3 缺失。Pi 的 S3 缺少最终上下文记录。"
-        "表中「—」表示缺少观测。T2 答对的题各跳都算作答；答错的题按答复中的函数名或定位证据统计各跳。", "",
+        "表中「—」表示缺少观测。T2、T8 答对的题各跳都算作答；答错的题按答复中的名称或定位证据统计各跳。", "",
         "| 组别 | 题型 | 运行 | 真值项 | S1 可见 | S2 被提出 | S3 被保留 | S4 作答 | 误报 | 泄漏 | 最终多报 | 未核验采信 |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]

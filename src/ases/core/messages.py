@@ -40,6 +40,8 @@ class Claim:
     basis: Basis
     item: str = ""
     polarity: Polarity | None = None
+    rule_ids: tuple[str, ...] = ()
+    refutes: str = ""
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=True, separators=(",", ":"))
@@ -54,11 +56,16 @@ class Claim:
             raise ValueError("Expected a claim object")
         name, text, item = value.get("id"), value.get("text"), value.get("item", "")
         confidence, basis, polarity = value.get("confidence"), value.get("basis"), value.get("polarity")
+        rule_ids, refutes = value.get("rule_ids", []), value.get("refutes", "")
         if (not isinstance(name, str) or not name.strip() or not isinstance(text, str)
                 or not isinstance(item, str) or confidence not in _CONFIDENCE or basis not in ("read", "inferred")
-                or polarity not in (None, "positive", "negative") or (polarity and not normalize_item(item))):
+                or polarity not in (None, "positive", "negative") or (polarity and not normalize_item(item))
+                or not isinstance(rule_ids, list) or any(not isinstance(rule, str) or not rule.strip()
+                                                        for rule in rule_ids)
+                or not isinstance(refutes, str)):
             raise ValueError("Invalid claim fields")
-        return cls(name, text, _addresses(value.get("addresses")), confidence, basis, item, polarity)
+        return cls(name, text, _addresses(value.get("addresses")), confidence, basis, item, polarity,
+                   tuple(dict.fromkeys(rule.strip() for rule in rule_ids)), refutes.strip())
 
 
 @dataclass(frozen=True)
@@ -120,20 +127,28 @@ class ContextMessage:
             for i, claim in enumerate(self.claims):
                 if i not in kept:
                     continue
-                label = f" {claim.item}" if claim.item else ""
+                label = f" {' '.join(claim.item.split())}" if claim.item else ""
                 verdict = f"/{claim.polarity}" if claim.polarity else ""
+                rules = f" rules={', '.join(' '.join(rule.split()) for rule in claim.rule_ids)}" if claim.rule_ids else ""
+                dispute = f" refutes={claim.refutes}" if claim.refutes else ""
                 evidence = f" @ {', '.join(claim.addresses)}" if claim.addresses else ""
                 snippet = tokens.truncate_to(" ".join(claim.text.split()), limit, marker="…")
                 detail = f" — {snippet}" if snippet else ""
-                lines.append(f"- {claim.id}{label} [{claim.confidence}/{claim.basis}{verdict}]{evidence}{detail}")
+                lines.append(f"- {claim.id}{label} [{claim.confidence}/{claim.basis}{verdict}]"
+                             f"{rules}{dispute}{evidence}{detail}")
             return "\n".join(lines)
 
         kept = set(range(len(self.claims)))
         drop_order = sorted(kept, key=lambda i: (_CONFIDENCE.index(self.claims[i].confidence), i), reverse=True)
-        for i in drop_order:
-            if tokens.estimate(display(kept)) <= budget_tokens:
-                break
-            kept.remove(i)
+        if tokens.estimate(display(kept)) > budget_tokens:
+            first, last = 0, len(drop_order)
+            while first < last:
+                count = (first + last) // 2
+                if tokens.estimate(display(kept.difference(drop_order[:count]))) <= budget_tokens:
+                    last = count
+                else:
+                    first = count + 1
+            kept.difference_update(drop_order[:first])
         low, high = 0, max((tokens.estimate(self.claims[i].text) for i in kept), default=0)
         while low < high:
             middle = (low + high + 1) // 2

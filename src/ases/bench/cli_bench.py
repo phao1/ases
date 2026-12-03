@@ -44,7 +44,29 @@ def _gen_real(args: argparse.Namespace) -> int:
     return 0
 
 
+def _gen_synthdocs(args: argparse.Namespace) -> int:
+    from .synthdocs import make_tasks
+    from .synthdocs.generator import PRESETS
+
+    requested = args.tokens.casefold()
+    target = PRESETS[requested] if requested in PRESETS else int(requested)
+    tasks = make_tasks(args.seed, target)
+    out = args.out if args.out.suffix == ".jsonl" else args.out / "tasks.jsonl"
+    write_jsonl(out, tasks)
+    print(f"Wrote {len(tasks)} SynthDocs tasks to {out}")
+    return 0
+
+
 def register(subparsers: argparse._SubParsersAction) -> None:
+    bench = subparsers.add_parser("bench", help="generate benchmark task suites")
+    commands = bench.add_subparsers(dest="bench_command", required=True)
+    docs = commands.add_parser("gen-synthdocs", help="generate read-only SynthDocs tasks")
+    docs.add_argument("--seed", required=True, type=int)
+    docs.add_argument("--tokens", required=True, help="token target or preset: 150k, 750k, 10m")
+    docs.add_argument("--out", default=Path("bench/data/synthdocs/dev/tasks.jsonl"), type=Path,
+                      help="output JSONL path or directory")
+    docs.set_defaults(handler=_gen_synthdocs)
+
     repo = subparsers.add_parser("gen-repo", help="generate a SynthShop repo")
     repo.add_argument("--seed", required=True, type=int)
     repo.add_argument("--tokens", required=True, type=int)

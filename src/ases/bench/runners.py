@@ -10,7 +10,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from itertools import product
 from pathlib import Path
@@ -29,7 +29,7 @@ from ases.repository import excluded, scan_sources, source_documents
 
 from .grade import grade
 from .real import python_files
-from .schema import QA_ONLY_GROUPS, QA_TYPES, RunResult, Task
+from .schema import QA_ONLY_GROUPS, QA_TYPES, SYNTHDOCS_TYPES, RunResult, Task
 from .synth.tasks import prepare_workdir
 
 GROUPS = ("A", "B", "B0", "C", "C1", "R")
@@ -85,6 +85,10 @@ def task_prompt(task: Task) -> str:
         suffix = "Ground your answer in the repository."
         if answer_format := task.meta.get("answer_format"):
             suffix += f" Use this answer format: {answer_format}"
+    elif task.type == "T7":
+        suffix = ('Briefly explain your findings, then give a final line with the complete set, for example '
+                  'ANSWER=["shop.module.function", "key:config/module.toml#section.setting"]. Use ANSWER=[] '
+                  'if you find no violations.')
     elif task.type in QA_TYPES:
         answer_format = {
             "T6": "<comma-separated list of module.name>",
@@ -106,7 +110,7 @@ def _b0_paths(task: Task, workdir: Path) -> list[Path]:
 
 def _rlm_sources(task: Task, workdir: Path) -> tuple[dict[str, str], list[str]]:
     context, skipped = {}, []
-    if task.type == "U2":
+    if task.type == "U2" or task.type in SYNTHDOCS_TYPES:
         for relative, text in source_documents(workdir):
             if text is None:
                 skipped.append(relative.as_posix())
@@ -133,6 +137,10 @@ def _rlm_sources(task: Task, workdir: Path) -> tuple[dict[str, str], list[str]]:
     return context, skipped
 
 
+def _run_protocol(ctx: RunContext, group: str, task: Task) -> ProtocolVersion:
+    return "v2" if group in {"C", "C1"} and task.type in SYNTHDOCS_TYPES else ctx.protocol
+
+
 def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
               on_event: Callable[[dict], None] | None = None,
               run_check: Callable[[Path], TestRun] | None = None,
@@ -140,7 +148,9 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
     group, run_id = result.group, result.run_id
     window = ctx.big_window if group in {"B", "B0"} else ctx.small_window
     result.meta["window"] = window
-    result.meta["protocol"] = ctx.protocol
+    protocol = _run_protocol(ctx, group, task)
+    result.meta["protocol"] = protocol
+    synthdocs = task.type in SYNTHDOCS_TYPES
     prompt = task_prompt(task)
     if group in {"A", "B"}:
         if ctx.pi is None:
@@ -154,13 +164,14 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
             result.error = "Pi timed out" if outcome.timed_out else f"Pi exited {outcome.exit_code}"
     elif group == "B0":
         max_tokens = B0_MAX_OUTPUT
-        if task.type == "U2":
+        if task.type == "U2" or synthdocs:
             max_tokens = user_b0_output(window)
             scan = scan_sources(workdir, prompt, limit=window - max_tokens)
             result.meta.update(skipped_files=scan.skipped_files, estimated_prompt_tokens=scan.prompt_tokens)
             content = scan.content
             if content is None:
-                result.error = (f"B0 whole-repository prompt exceeds the {window:,}-token big window "
+                result.error = ("repo exceeds window" if synthdocs else
+                                f"B0 whole-repository prompt exceeds the {window:,}-token big window "
                                 f"({scan.prompt_tokens:,} estimated input + {max_tokens:,} reserved output)")
                 return
         else:
@@ -199,7 +210,7 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
 
         def set_run_caps(regions: int) -> None:
             caps = None
-            if regions > config.SWEEP_MIN_REGIONS:
+            if synthdocs or regions > config.SWEEP_MIN_REGIONS:
                 calls, usd = config.Budget().c_task_caps(regions)
                 caps = calls, usd
                 result.meta.update(max_llm_calls=calls, max_cost_usd=usd)
@@ -211,13 +222,13 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
                    if task.type in {"U1", "U2"} else {})
         if recorder is not None:
             options["recorder"] = recorder
-        if ctx.protocol == "v2":
-            options.update(protocol=ctx.protocol, state_dir=ctx.exp_dir)
-        if ctx.index_profile == "knowledge":
+        if protocol == "v2":
+            options.update(protocol=protocol, state_dir=ctx.exp_dir)
+        if synthdocs or ctx.index_profile == "knowledge":
             from ases.core.index_cache import load_or_build
 
             options["index"] = load_or_build(workdir, ctx.exp_dir, run_id=run_id, window=window,
-                                             profile=ctx.index_profile)
+                                             profile="knowledge")
         outcome = solve(public_task, workdir, llm=ctx.llm, pi=ctx.pi, run_id=run_id, window=window,
                         multi_agent=group == "C", on_region_count=set_run_caps, **options)
         result.answer_text = outcome.answer_text
@@ -236,7 +247,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     # Ledger entries of earlier attempts (same run_id, e.g. an infra re-run) are not this run's.
     attempt = time.time()
     ctx.ledger.set_attempt_start(run_id, attempt)
-    row = RunResult(task.id, group, run_id, False, meta={"protocol": ctx.protocol})
+    row = RunResult(task.id, group, run_id, False, meta={"protocol": _run_protocol(ctx, group, task)})
     recorder = None
     if ctx.record_handoffs:
         row.meta["attempt_start"] = attempt
@@ -298,7 +309,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     return row
 
 
-def _completed(stream: BinaryIO, protocol: ProtocolVersion | None = None) -> set[str]:
+def _completed(stream: BinaryIO, protocols: Mapping[tuple[str, str], ProtocolVersion] | None = None) -> set[str]:
     """Recover an interrupted final append, preserving all complete records."""
     stream.seek(0)
     ids = set()
@@ -307,6 +318,7 @@ def _completed(stream: BinaryIO, protocol: ProtocolVersion | None = None) -> set
             continue
         try:
             record = json.loads(line)
+            protocol = protocols.get((record["task_id"], record["group"])) if protocols is not None else None
             if protocol is not None and record.get("meta", {}).get("protocol", "v1") != protocol:
                 raise ValueError("Cannot resume results with a different protocol")
             if not str(record.get("error", "")).startswith("infra:"):
@@ -335,10 +347,11 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
     results_path.parent.mkdir(parents=True, exist_ok=True)
     rows: list[RunResult] = []
     lock = threading.Lock()
+    protocols = {(task.id, group): _run_protocol(ctx, group, task) for task in tasks for group in groups}
     with results_path.open("a+b") as stream:
         # One coordinator per results file, including concurrent invocations of the CLI.
         fcntl.flock(stream, fcntl.LOCK_EX)
-        claimed = _completed(stream, ctx.protocol)
+        claimed = _completed(stream, protocols)
 
         def execute(group: str, task: Task, rep: int) -> None:
             if ctx.cancelled is not None and ctx.cancelled.is_set():

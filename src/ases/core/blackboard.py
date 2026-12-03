@@ -43,6 +43,8 @@ class Entry:
     confidence: Confidence = "medium"
     basis: Basis = "inferred"
     reason: str = ""
+    rule_ids: tuple[str, ...] = ()
+    refutes: str = ""
 
     def handoff(self, verdict: str | None = None) -> HandoffClaim:
         return HandoffClaim(self.item or self.claim, tuple(map(log_address, self.addresses)),
@@ -91,9 +93,11 @@ def _row(entry: Entry) -> str:
     label = " ".join(entry.item.split())
     text = " ".join(entry.claim.split())
     polarity = f"/{entry.polarity}" if entry.polarity else ""
+    rules = f" rules={', '.join(entry.rule_ids)}" if entry.rule_ids else ""
+    dispute = f" refutes={entry.refutes}" if entry.refutes else ""
     evidence = " @ " + ", ".join(entry.addresses) if entry.addresses else ""
     return (f"{entry.id} [{entry.status}{polarity}] {label + ' — ' if label else ''}{text}"
-            f" [{entry.confidence}/{entry.basis}]{evidence}")
+            f" [{entry.confidence}/{entry.basis}]{rules}{dispute}{evidence}")
 
 
 class Blackboard:
@@ -108,7 +112,11 @@ class Blackboard:
 
     def _record(self, entry: Entry, step: int, actor: str) -> None:
         if self.recorder is not None:
-            call = f"{self.recorder.run_id}.expert" if actor.startswith("expert:") else self.recorder.run_id
+            call = self.recorder.run_id
+            if actor.startswith("expert:consult:"):
+                call += ".consult"
+            elif actor.startswith("expert:"):
+                call += ".expert"
             self.recorder.record("claim", step=step, src=actor, dst="board", call_run_id=call,
                                  claims=(entry.handoff(),))
 
@@ -123,7 +131,9 @@ class Blackboard:
                       {value: dep.digest for value, dep in dependencies.items()}, author, step,
                       version=prior.version + 1 if prior is not None else 1, supersedes=supersedes,
                       item=self.redact(claim.item)[:300], polarity=claim.polarity,
-                      confidence=claim.confidence, basis=claim.basis, reason=self.redact(reason)[:300])
+                      confidence=claim.confidence, basis=claim.basis, reason=self.redact(reason)[:300],
+                      rule_ids=tuple(self.redact(" ".join(rule.split()))[:120] for rule in claim.rule_ids),
+                      refutes=claim.refutes if claim.refutes in self.entries else "")
         self.entries[entry_id] = entry
         self._statuses[entry_id] = entry.status
         self._dependencies[entry_id] = dependencies
@@ -152,6 +162,10 @@ class Blackboard:
         items: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         conflicts: set[str] = set()
         for entry in self.entries.values():
+            if self._statuses[entry.id] in {"proposed", "verified"} and self._statuses.get(entry.refutes) in {
+                "proposed", "verified"
+            }:
+                conflicts.update((entry.id, entry.refutes))
             if entry.item and entry.polarity and self._statuses[entry.id] in {"proposed", "verified"}:
                 items[self._items[entry.id]][entry.polarity].append(entry.id)
         for sides in items.values():

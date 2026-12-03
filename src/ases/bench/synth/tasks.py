@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 
 from .._patches import Patch as _Patch, apply_patches, patched_files
 from ..real import copy_tree, verified_source
-from ..schema import Task
+from ..schema import SYNTHDOCS_TYPES, Task
 from ._filler import HelperCheck
 from ._model import EU_REGIONS, Case, Chain, Promotion, Symbol, sample_case
 from .generator import _Repository, _build_repo, _shop_imports, generate
@@ -110,6 +110,11 @@ def prepare_workdir(task: Task, dest: Path) -> Path:
     if is_real:
         repo = verified_source(task.repo)
         dest.parent.mkdir(parents=True, exist_ok=True)
+    elif task.type in SYNTHDOCS_TYPES:
+        from ..synthdocs import generate as generate_synthdocs
+
+        cached = dest.parent / "repos" / f"synthdocs-{task.repo_seed}-{task.repo_tokens}"
+        repo = _cache_repo(cached, lambda path: generate_synthdocs(task.repo_seed, task.repo_tokens, path))
     elif task.embedding is None:
         repo = _clean_repo(dest.parent, task.repo_seed, task.repo_tokens)
     else:

@@ -7,7 +7,7 @@ constants and call edges come from deterministic tools (`read_symbol`, `grep`, `
 so numbers are always read from the code itself, not from paraphrases.
 
 Flows
-- QA (T2/T6/R6): read/trace loop → `answer`.
+- QA (T2/T6/T7/T8/R6): read/trace loop → `answer`.
 - Edit (T1/T3/T4/R4): tests → trace → `replace` (exact edit applied deterministically) or `delegate`
   (a Pi worker edits one file) → `run_tests` → `done`.
 """
@@ -24,8 +24,9 @@ from pathlib import Path
 from ases import tokens
 from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, Task
-from ases.config import SWEEP_MIN_REGIONS
+from ases.config import SWEEP_MIN_REGIONS, Budget
 from ases.core import repository_tools, tools
+from ases.core.consult import CONSULT_TOOL, consult
 from ases.core.experts import ask_region
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.handoff_context import OrchestratorHandoff, PromptView, text_claims, worker_claims
@@ -230,7 +231,7 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
                 tools_text += region_tools
             tools_text += "Use the region identifier shown in the hierarchy when calling ask_region.\n"
             if sweeping:
-                tools_text += "For a whole-repository audit, use sweep and verify its leads with read.\n"
+                tools_text += "Use sweep to search for similar implementation findings across regions. Verify leads with read.\n"
     if user_task:
         role = role.replace("a Python repository", "a repository")
         tools_text += "\n" + repository_tools.QA_FILE_TOOLS
@@ -251,6 +252,8 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
             if kind == "edit" and multi_agent:
                 tools_text += ASK_REGION_TOOL
         tools_text += BOARD_TOOLS
+        if multi_agent:
+            tools_text += CONSULT_TOOL
     return f"{role}\n\n{rules}\n{tools_text}"
 
 
@@ -374,7 +377,8 @@ def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budget
         text = result.text
     else:
         text = result
-    if handoff is not None and not (context is not None and action.action in {"read_symbol", "ask_region", "sweep"}):
+    if handoff is not None and not (context is not None and action.action in {"read_symbol", "ask_region", "sweep",
+                                                                              "consult"}):
         handoff.observe(len(st.observations), action.action, heading)
     st.observations.append(tokens.truncate_to(heading + text, b.obs_max))
     st.trace.append({"step": st.steps, "action": action.action,
@@ -392,6 +396,17 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
             return context.read(action.action, a, g, budget)
         if action.action == "board":
             return context.tool(a, g, step=step, budget=budget)
+        if action.action == "consult" and multi_agent:
+            limit, _ = Budget().c_task_caps(len(idx.regions))
+            try:
+                result = consult(idx, workdir, a.get("question"), a.get("rounds"), llm=llm, run_id=run_id,
+                                 window=window, observation_budget=budget, board=context.board,
+                                 max_calls=limit - context.consult_calls, recorder=recorder, step=step,
+                                 omit=context.omit)
+            except ValueError as exc:
+                return f"Consult: {exc}"
+            context.consult_calls += result.calls
+            return ToolResult(result.text, entries=result.entries)
         if action.action == "ask_region" and multi_agent:
             result = ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")),
                                 llm=llm, run_id=run_id, window=window, recorder=recorder, step=step, protocol="v2")
@@ -483,6 +498,11 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                    "Verify each item on the board against its primary source.")
     if task.type == "R6" and multi_agent:
         system += "\n" + LOCALISATION_GUIDANCE
+    if context is not None and multi_agent and task.type == "T7":
+        system += "\nUse consult without rounds for the policy audit. Read the cited sources to verify the findings."
+    if context is not None and multi_agent and task.type == "T8":
+        system += ("\nUse consult to carry the checkout profile from docs into config and then check the "
+                   "calculation in code. Read the cited sources and use calc for the final number.")
     task_text = task.prompt
     if paged:
         task_text += f"\n\nRegions\n{region_list}"
@@ -504,13 +524,12 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
             deriv = str(action.args.get("derivation", ""))
             st.trace.append({"step": st.steps, "action": "answer", "value": value})
             rendered = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
+            if task.type == "T7" and isinstance(value, list):
+                rendered = json.dumps(value, ensure_ascii=False)
             text = rendered if user_task else f"{deriv}\nANSWER={rendered}"
             if handoff is not None and view is not None:
-                if task.type in {"T6", "R6"}:
-                    from ases.bench.grade import _AUDIT_NAME, _DOTTED_NAME, _audit_entries
-
-                    pattern = _AUDIT_NAME if task.type == "T6" else _DOTTED_NAME
-                    claims = tuple(Claim(name, verdict="final") for name in _audit_entries(text, pattern))
+                if task.type in {"T6", "T7", "R6"}:
+                    claims = tuple(Claim(name, verdict="final") for name in answer_items(task.type, value, text) or ())
                 else:
                     claims = text_claims(rendered) if user_task else (*text_claims(deriv), Claim(rendered, verdict="final"))
                 handoff.finish(view, st.steps, claims)

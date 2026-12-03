@@ -24,7 +24,9 @@ class SourcePage:
     rows: tuple[tuple[int, Span], ...] = ()
 
 
-def _rows(text: str, offsets: list[int], spans: tuple[Span, ...], budget: int) -> Iterator[tuple[str, Span | None]]:
+def numbered_rows(source: SourceSpan, budget: int) -> Iterator[tuple[str, Span | None]]:
+    """Yield numbered source rows, splitting a long physical line at the given budget."""
+    text, offsets, spans = source.file.text, source.file.offsets, source.spans
     width = max(1, ceil(budget * max(tokens.CHARS_PER_TOKEN, 1.2)))
     for start, end in spans:
         line = bisect_right(offsets, start)
@@ -50,7 +52,7 @@ def _rows(text: str, offsets: list[int], spans: tuple[Span, ...], budget: int) -
 
 
 def page_source(source: SourceSpan, header: str, page: int, limit: int) -> SourcePage:
-    text, offsets, spans = source.file.text, source.file.offsets, source.spans
+    text, spans = source.file.text, source.spans
     hint = f"\nNext page: read with page={page + 1} and the same address."
     reserve = tokens.estimate(f"\nNext page: read with page={len(text) + 1} and the same address.")
     if tokens.estimate(header) + reserve + 12 > limit:
@@ -73,7 +75,7 @@ def page_source(source: SourceSpan, header: str, page: int, limit: int) -> Sourc
 
     used = 0
     current = 1
-    for row, span in _rows(text, offsets, spans, budget):
+    for row, span in numbered_rows(source, budget):
         cost = tokens.estimate(row)
         if used + cost > budget and lines:
             if current == page:
