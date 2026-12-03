@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from difflib import unified_diff
@@ -26,6 +27,8 @@ from ases.bench.schema import QA_TYPES, Task
 from ases.config import SWEEP_MIN_REGIONS
 from ases.core import repository_tools, tools
 from ases.core.experts import ask_region
+from ases.core.handoff import Address, Claim, HandoffRecorder
+from ases.core.handoff_context import OrchestratorHandoff, PromptView, text_claims, worker_claims
 from ases.core.protocol import Action, parse_action
 from ases.core.region_directory import LIST_REGIONS_TOOL, list_regions, region_directory
 from ases.core.sweep import sweep
@@ -198,7 +201,8 @@ class LoopState:
     trace: list[dict] = field(default_factory=list)
 
 
-def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets") -> list[dict]:
+def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets", *,
+             view: PromptView | None = None) -> list[dict]:
     """Assemble the prompt under budget: drop old observations, then shrink the map."""
     budget = window - MAX_OUTPUT - 200
     obs = st.observations[-b.obs_keep:]
@@ -212,6 +216,11 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
                 + f"# Step {st.steps + 1}. Reply with one JSON object.")
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if tokens.estimate(system) + tokens.estimate(user) <= budget:
+            if view is not None:
+                view.observations = obs
+                view.offset = len(st.observations) - len(obs)
+                view.scratchpad = st.scratchpad
+                view.has_map = bool(the_map)
             return msgs
         if len(obs) > 1:
             obs = obs[1:]
@@ -227,13 +236,15 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
 
 
 def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int,
-                stop_on_overflow: bool = False) -> Action:
+                stop_on_overflow: bool = False, on_delivered: Callable[[], None] | None = None) -> Action:
     try:
         res = llm.chat(msgs, run_id=run_id, window=window, max_tokens=MAX_OUTPUT, json_mode=True)
     except ContextOverflow:
         if stop_on_overflow:
             raise
         return Action("invalid", {"error": "context overflow; observations were trimmed"})
+    if on_delivered is not None:
+        on_delivered()
     return parse_action(res.text)
 
 
@@ -258,15 +269,38 @@ def _action_event(on_event: Callable[[dict], None] | None, action: Action) -> No
                   f"{action.action} {json.dumps(action.args, ensure_ascii=False)}")
 
 
-def _observe(st: LoopState, action: Action, text: str, b: "Budgets") -> None:
-    st.observations.append(tokens.truncate_to(_observation_head(action) + text, b.obs_max))
+def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id: str, window: int,
+               stop_on_overflow: bool, on_event: Callable[[dict], None] | None,
+               handoff: OrchestratorHandoff | None) -> tuple[Action, PromptView | None]:
+    view = PromptView() if handoff is not None else None
+    msgs = _compose(system, idx.repo_map, st, window, idx.budgets, view=view)
+    delivered = None
+    if handoff is not None and view is not None:
+        started = time.time()
+        delivered = lambda: handoff.prompt(view, st.steps, started)
+    action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow,
+                         on_delivered=delivered)
+    _action_event(on_event, action)
+    _remember(st, action, idx.budgets)
+    if handoff is not None and isinstance(action.scratchpad, str):
+        handoff.notes(st.steps, action.scratchpad)
+    return action, view
+
+
+def _observe(st: LoopState, action: Action, text: str, b: "Budgets",
+             handoff: OrchestratorHandoff | None = None) -> None:
+    heading = _observation_head(action)
+    if handoff is not None:
+        handoff.observe(len(st.observations), action.action, heading)
+    st.observations.append(tokens.truncate_to(heading + text, b.obs_max))
     st.trace.append({"step": st.steps, "action": action.action,
                      "args": {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()}})
 
 
 def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_id: str,
                  window: int, multi_agent: bool = True, *, paged_regions: bool = False,
-                 user_task: bool = False) -> str | None:
+                 user_task: bool = False, recorder: HandoffRecorder | None = None,
+                 step: int = 0) -> str | None:
     a, g = action.args, idx.graph
     if user_task and action.action in {"list_files", "read_file"}:
         try:
@@ -296,7 +330,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         return f"{action.action} of {sym}:\n" + ("\n".join(lines) or "(none)")
     if action.action == "ask_region" and multi_agent:
         return ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")),
-                          llm=llm, run_id=run_id, window=window)
+                          llm=llm, run_id=run_id, window=window, recorder=recorder, step=step)
     if action.action == "list_regions" and paged_regions:
         return list_regions(idx.regions, a.get("page"), idx.budgets.obs_max)
     return None
@@ -308,7 +342,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
 def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: str, window: int,
              max_steps: int | None = None, multi_agent: bool = True,
              on_event: Callable[[dict], None] | None = None,
-             stop_on_overflow: bool = False) -> SolveOutcome:
+             stop_on_overflow: bool = False, recorder: HandoffRecorder | None = None) -> SolveOutcome:
     sweeping = multi_agent and len(idx.regions) > SWEEP_MIN_REGIONS
     step_limit = max_steps or 20 + (0 if sweeping else len(idx.regions))
     region_list, paged = region_directory(idx.regions, idx.budgets.map_max // 2)
@@ -324,39 +358,47 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
     elif multi_agent:
         task_text += f"\n\n(Regions for ask_region — {region_list})"
     st = LoopState(task_text=task_text)
+    handoff = OrchestratorHandoff(recorder, has_regions=bool(region_list) and (paged or multi_agent)) if recorder else None
     sweep_meta: dict[str, int] = {}
     while st.steps < step_limit:
         if st.steps == step_limit - 1:
             # Graceful finish: a run that found the answer must not lose it to the step limit.
             st.observations.append(FINAL_STEP_NOTE)
-        msgs = _compose(system, idx.repo_map, st, window, idx.budgets)
-        action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow)
-        _action_event(on_event, action)
-        _remember(st, action, idx.budgets)
+        action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
+                                  stop_on_overflow=stop_on_overflow, on_event=on_event, handoff=handoff)
         if action.action == "answer":
             value = action.args.get("value")
             deriv = str(action.args.get("derivation", ""))
             st.trace.append({"step": st.steps, "action": "answer", "value": value})
             rendered = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
             text = rendered if user_task else f"{deriv}\nANSWER={rendered}"
+            if handoff is not None and view is not None:
+                if task.type in {"T6", "R6"}:
+                    from ases.bench.grade import _AUDIT_NAME, _DOTTED_NAME, _audit_entries
+
+                    pattern = _AUDIT_NAME if task.type == "T6" else _DOTTED_NAME
+                    claims = tuple(Claim(name, verdict="final") for name in _audit_entries(text, pattern))
+                else:
+                    claims = text_claims(rendered) if user_task else (*text_claims(deriv), Claim(rendered, verdict="final"))
+                handoff.finish(view, st.steps, claims)
             return SolveOutcome(text,
                                 {"steps": st.steps + 1, "trace": st.trace, **sweep_meta},
                                 answer=value, scratchpad=st.scratchpad)
         if action.action == "sweep" and sweeping:
             result = sweep(idx, workdir, str(action.args.get("question", "")), llm=llm, run_id=run_id,
                            window=window, observation_budget=idx.budgets.obs_max
-                           - tokens.estimate(_observation_head(action)))
+                           - tokens.estimate(_observation_head(action)), recorder=recorder, step=st.steps)
             out = result.text
             sweep_meta["sweep_batches"] = max(sweep_meta.get("sweep_batches", 0), result.batches)
             if not max_steps:
                 step_limit = 20 + 2 * sweep_meta["sweep_batches"]
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
-                               paged_regions=paged, user_task=user_task)
+                               paged_regions=paged, user_task=user_task, recorder=recorder, step=st.steps)
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
                    "Reply with one JSON object using the listed tools.")
-        _observe(st, action, out, idx.budgets)
+        _observe(st, action, out, idx.budgets, handoff)
         st.steps += 1
     return SolveOutcome("ANSWER=none", {"steps": st.steps, "trace": st.trace, "error": "step limit", **sweep_meta},
                         scratchpad=st.scratchpad)
@@ -404,7 +446,8 @@ def _apply_replace(workdir: Path, file: str, old: str, new: str, *, standalone: 
 
 def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, window: int,
               graph: codegraph.CodeGraph, n: int = 1, *, standalone: bool = False,
-              on_event: Callable[[dict], None] | None = None) -> tuple[str, bool]:
+              on_event: Callable[[dict], None] | None = None,
+              recorder: HandoffRecorder | None = None, step: int = 0) -> tuple[str, bool]:
     if pi is None:
         return "delegate unavailable in this environment; use replace.", False
     from ases.agents.pi import scaled
@@ -419,6 +462,10 @@ def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, windo
               "Read the parts of the file you need, make the edit, keep the code style. "
               "Do not modify other files. Reply with a one-line summary.")
     worker_id = f"{run_id}.w{n}"
+    worker = f"worker:{n}"
+    if recorder is not None:
+        recorder.record("query", step=step, src="orchestrator", dst=worker,
+                        call_run_id=worker_id, addresses=(Address(file),))
     _activity(on_event, "pi_start", f"{worker_id} {file}")
     result = None
     try:
@@ -435,14 +482,19 @@ def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, windo
         after = current.read_bytes() if current is not None and current.is_file() else None
         diff = _file_diff(file, (before or b"").decode(errors="replace"),
                           (after or b"").decode(errors="replace"))
-    return (f"worker finished (exit={result.exit_code}): {tokens.truncate_to(result.final_text, 200)}\n"
-            f"Diff of {file}:\n{tokens.truncate_to(diff, 900)}"), before != after
+    observation = (f"worker finished (exit={result.exit_code}): {tokens.truncate_to(result.final_text, 200)}\n"
+                   f"Diff of {file}:\n{tokens.truncate_to(diff, 900)}")
+    if recorder is not None:
+        recorder.record("claim", step=step, src=worker, dst="orchestrator",
+                        call_run_id=worker_id, claims=worker_claims(observation))
+    return observation, before != after
 
 
 def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run_id: str,
                window: int, max_steps: int = 30, multi_agent: bool = True, standalone: bool = False,
                on_event: Callable[[dict], None] | None = None,
-               run_check: Callable[[Path], tools.TestRun] | None = None) -> SolveOutcome:
+               run_check: Callable[[Path], tools.TestRun] | None = None,
+               recorder: HandoffRecorder | None = None) -> SolveOutcome:
     user_task = task.type == "U1"
 
     def run_tests(phase: str = "") -> tuple[bool, str]:
@@ -469,20 +521,22 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
     workers = 0
     last_ok, first = run_tests("initial")
     st = LoopState(task_text=task.prompt)
+    handoff = OrchestratorHandoff(recorder) if recorder is not None else None
     st.observations.append("[run_tests (initial)]\n" + first)
     edited = False
     while st.steps < max_steps:
-        msgs = _compose(system, idx.repo_map, st, window, idx.budgets)
-        action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=standalone)
-        _action_event(on_event, action)
-        _remember(st, action, idx.budgets)
+        action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
+                                  stop_on_overflow=standalone, on_event=on_event, handoff=handoff)
         a = action.args
         if action.action == "done":
             ok, detail = run_tests("final")
             if ok and (edited or user_task):
                 if user_task:
                     st.trace.append({"step": st.steps, "action": "done"})
-                return SolveOutcome(str(a.get("summary", "done")),
+                summary = str(a.get("summary", "done"))
+                if handoff is not None and view is not None:
+                    handoff.finish(view, st.steps, text_claims(summary))
+                return SolveOutcome(summary,
                                     {"steps": st.steps + 1, "trace": st.trace}, scratchpad=st.scratchpad)
             out = ("Cannot finish: " + ("tests are failing.\n" + detail if not ok
                                         else "no edit has been made yet."))
@@ -508,15 +562,17 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
         elif action.action == "delegate" and multi_agent:
             workers += 1
             out, changed = _delegate(workdir, str(a.get("file", "")), str(a.get("instruction", "")), pi,
-                                     run_id, window, idx.graph, workers, standalone=standalone, on_event=on_event)
+                                     run_id, window, idx.graph, workers, standalone=standalone, on_event=on_event,
+                                     recorder=recorder, step=st.steps)
             edited = edited or (changed if standalone else bool(_git(workdir, "diff", "--stat").strip()))
             idx.graph = _user_graph(workdir) if user_task else codegraph.build(workdir, include_tests=task.type == "R4")
         else:
-            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent, user_task=user_task)
+            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
+                               user_task=user_task, recorder=recorder, step=st.steps)
             if out is None:
                 out = (f"Invalid or unknown action {action.action!r}: {a.get('error', '')}. "
                        "Reply with one JSON object using the listed tools.")
-        _observe(st, action, out, idx.budgets)
+        _observe(st, action, out, idx.budgets, handoff)
         st.steps += 1
     return SolveOutcome("step limit reached", {"steps": st.steps, "trace": st.trace,
                                                "error": "step limit", "tests_ok": last_ok}, scratchpad=st.scratchpad)
@@ -540,7 +596,8 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window:
           cards_dir: Path | None = None, multi_agent: bool = True,
           on_region_count: Callable[[int], None] | None = None,
           on_event: Callable[[dict], None] | None = None, index: Index | None = None,
-          standalone: bool = False, run_check: Callable[[Path], tools.TestRun] | None = None) -> SolveOutcome:
+          standalone: bool = False, run_check: Callable[[Path], tools.TestRun] | None = None,
+          recorder: HandoffRecorder | None = None) -> SolveOutcome:
     idx = index
     if idx is None and task.type in {"U1", "U2"}:
         workdir = workdir.resolve()
@@ -555,10 +612,12 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window:
         on_region_count(len(idx.regions))
     if task.type in QA_TYPES:
         out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
-                       multi_agent=multi_agent, on_event=on_event, stop_on_overflow=standalone)
+                       multi_agent=multi_agent, on_event=on_event, stop_on_overflow=standalone,
+                       recorder=recorder)
     else:
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
-                         multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check)
+                         multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check,
+                         recorder=recorder)
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent,
                     regions=len(idx.regions), map_tokens=tokens.estimate(idx.repo_map))
     return out

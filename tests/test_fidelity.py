@@ -1,0 +1,198 @@
+import io
+import json
+import tarfile
+
+import pytest
+
+from ases.bench.fidelity import _Attempt, _items_report, _whole_prompt, classify_loss
+from ases.bench.fidelity_code import CodeItems, trace_addresses
+from ases.bench.fidelity_pi import archive_transcripts
+from ases.bench.schema import RunResult, Task, write_jsonl
+from ases.bench.synth.tasks import make_tasks
+from ases.cli import main
+from ases.core.handoff import Address, Claim, HandoffRecorder
+from ases.index import codegraph
+from ases.ledger import Ledger
+
+
+@pytest.mark.parametrize(("stages", "loss"), [
+    ((False, False, False, False), "never_visible"),
+    ((True, False, False, False), "visible_not_surfaced"),
+    ((True, True, False, False), "handoff_loss"),
+    ((True, True, True, False), "retained_not_final"),
+    ((True, None, None, False), "unknown"),
+    ((False, False, False, True), None),
+])
+def test_loss_classification(stages, loss):
+    assert classify_loss(*stages) == loss
+
+
+def test_b0_classifies_audit_items_and_uses_mutated_lines(tmp_path):
+    (tmp_path / "audit.py").write_text(
+        "def one():\n    return 1\n\ndef two():\n    return 2\n\ndef three():\n    return 3\n")
+    task = Task("audit", "T6", 1, 0, "Find the violations.", meta={
+        "violations": ["audit.one", "audit.two", "audit.three"],
+        "patch": [{"file": "audit.py", "old": "def two():\n    return 20\n",
+                   "new": "def two():\n    return 2\n"}],
+    })
+    items = CodeItems(task, codegraph.build(tmp_path))
+    item = items.by_name["audit.two"]
+    assert item.primary == Address("audit.py", 5, 5)
+    assert not items.loaded(item, [Address.symbol("audit.two"), Address("audit.py", 4, 4)])
+    assert items.loaded(item, [Address("audit.py", 5, 5)])
+
+    row = RunResult(task.id, "B0", "B0-audit-r0", False,
+                    answer_text="I found audit.one and audit.two.\nANSWER=audit.one")
+    report = _items_report(items, _whole_prompt(items, row))
+    assert [part["loss"] for part in report] == [None, "retained_not_final", "visible_not_surfaced"]
+
+
+def test_audit_distinguishes_a_class_violation_from_examples_under_review(tmp_path):
+    (tmp_path / "audit.py").write_text(
+        "class BadLimit:\n    def allows(self):\n        return False\n"
+        "def example():\n    return 1\ndef wrong():\n    return 2\n")
+    task = Task("audit", "T6", 1, 0, "Find the violations.", meta={"violations": ["audit.BadLimit"]})
+    items = CodeItems(task, codegraph.build(tmp_path))
+    text = ("I'll scan for anomalies. Let me check audit.example. audit.BadLimit.allows returns False. "
+            "Deviation. Candidate: audit.wrong.")
+    assert items.prose(text) == ({"audit.BadLimit"}, {"wrong"})
+    assert items.final("ANSWER=audit.BadLimit.allows") == (set(), {"allows"})
+
+
+def test_real_mutation_truth_uses_span_and_unique_dotted_suffix(tmp_path):
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "a.py").write_text("class C:\n    def run(self):\n        return False\n")
+    task = Task("real", "R6", 1, 0, "Locate the mutated function.", meta={
+        "mutations": [{"function": "pkg.a.C.run", "file": "pkg/a.py", "line": 3}],
+        "patch": [{"file": "pkg/a.py", "old": "        return True\n", "new": "        return False\n"}],
+    })
+    items = CodeItems(task, codegraph.build(tmp_path))
+    item = items.by_name["pkg.a.C.run"]
+    assert item.addresses == (Address("pkg/a.py", 2, 3), Address.symbol("pkg.a.C.run"))
+    assert item.primary == Address("pkg/a.py", 3, 3)
+    assert items.final("ANSWER=C.run, other.fake") == ({"pkg.a.C.run"}, {"other.fake"})
+    assert items.final("ANSWER=run") == (set(), {"run"})
+
+
+def test_t2_false_hops_exclude_constants_and_arithmetic(tmp_path):
+    (tmp_path / "rules.py").write_text(
+        "RATE = 2\ndef entry():\n    return step()\n"
+        "def step():\n    return RATE\ndef other():\n    return 0\n")
+    task = Task("chain", "T2", 1, 0, "Follow the chain.", meta={
+        "chain": {"entry": "rules.entry", "steps": ["rules.step"], "files": ["rules.py"]},
+    })
+    items = CodeItems(task, codegraph.build(tmp_path))
+    assert items.final("rules.entry → rules.other → rules.step.\n"
+                       "rules.RATE = 2 → amount = 4.\nANSWER=4") == (
+        {"rules.entry", "rules.step"}, {"rules.other"},
+    )
+
+
+def test_trace_reads_only_regions_and_source_hits(tmp_path):
+    for name in ("entry", "first", "second", "last"):
+        (tmp_path / f"{name}.py").write_text(f"def {name}():\n    return '{name}'\n# " + "x" * 14000)
+    graph = codegraph.build(tmp_path)
+    trace = [
+        {"action": "ask_region", "args": {"region": "r1"}},
+        {"action": "read_symbol", "args": {"symbol": "entry.entry"}},
+        {"action": "grep", "args": {"pattern": "return 'second'"}},
+    ]
+    addresses = trace_addresses(trace, graph, 10000)
+    assert {str(address) for address in addresses} == {
+        "entry.py:1-2", "first.py:1-3", "symbol:entry.entry", "second.py:2-2",
+    }
+    sweep = trace_addresses([{"action": "sweep"}], graph, 10000)
+    assert {address.location for address in sweep} == set(graph.files)
+
+
+def test_fidelity_cli_rebuilds_repo_and_uses_latest_non_infra_attempt(tmp_path):
+    [task, *_] = make_tasks(1001, 8000, tmp_path / "generated")
+    exp, out = tmp_path / "exp", tmp_path / "out"
+    write_jsonl(exp / "tasks.jsonl", [task])
+    (exp / "exp.json").write_text(json.dumps({"tasks": "tasks.jsonl", "small_window": 10000}))
+    run_id = f"C-{task.id}-r0"
+    entry = "shop." + task.meta["chain"]["entry"]
+    write_jsonl(exp / "results.jsonl", [
+        RunResult(task.id, "C", run_id, False, "no response",
+                  meta={"trace": [{"action": "sweep"}]}),
+        RunResult(task.id, "C", run_id, True, f"{entry}\nANSWER={task.answer}",
+                  meta={"trace": [{"action": "read_symbol", "args": {"symbol": entry}}]}),
+        RunResult(task.id, "C", run_id, False, error="infra: upstream 402"),
+        RunResult(task.id, "B0", f"B0-{task.id}-r0", False, error="infra: upstream 402"),
+    ])
+    assert main(["fidelity", "--exp", str(exp), "--out", str(out)]) == 0
+    report = json.loads((out / "fidelity.json").read_text())
+    assert set(report["runs"]) == {run_id}
+    assert report["infra_attempts"] == 2
+    assert report["infra_excluded"] == [f"B0-{task.id}-r0"]
+    run = report["runs"][run_id]
+    assert run["mode"] == "trace"
+    # The graded-correct T2 answer delivers every hop, even though only the entry is named.
+    assert run["funnel"] == {"s1": 1, "s2": None, "s3": None, "s4": 3}
+    assert run["items"][0]["item"] == entry
+    assert run["items"][0]["addresses"][1] == f"symbol:{entry}"
+    assert "ASES（C）" in (out / "fidelity.md").read_text()
+    assert not (exp / "work").exists()
+
+
+def test_attempt_rejects_handoff_file_written_by_a_later_retry(tmp_path):
+    run_id = "C-audit-r0"
+    row = RunResult("audit", "C", run_id, True, meta={"attempt_start": 5.0})
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    ledger.set_attempt_start(run_id, 10.0)
+    recorder = HandoffRecorder(tmp_path / "handoffs" / f"{run_id}.jsonl", run_id)
+    recorder.record("answer", ts=11.0, step=1, src="orchestrator", dst="user",
+                    claims=[Claim("audit.new")])
+    assert not _Attempt(tmp_path, run_id, row, False, 2).handoffs()
+    row.meta["attempt_start"] = 10.0
+    assert _Attempt(tmp_path, run_id, row, True, 2).handoffs()[0].claims == (Claim("audit.new"),)
+
+
+def _assistant(text):
+    return {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+
+
+def _tool(tool, call_id, args, returned, *, error=False):
+    return [
+        {"type": "tool_execution_start", "toolName": tool, "toolCallId": call_id, "args": args},
+        {"type": "tool_execution_end", "toolName": tool, "toolCallId": call_id, "isError": error,
+         "result": {"content": [{"type": "text", "text": returned}]}},
+    ]
+
+
+def test_stream_pi_archive_with_scoped_grep_paged_reads_and_retries(tmp_path):
+    run_id = "A-fixture-r0"
+    members = {"early": [
+        _assistant("Candidate: shop.a.one"),
+        *_tool("read", "read-1", {"path": "/work/shop/a.py", "offset": 10, "limit": 5},
+               "one\ntwo\n\n[2 more lines in file. Use offset=12 to continue.]"),
+        *_tool("grep", "grep-1", {"path": "/work/shop"}, "a.py:7: hit\na.py-8- context\n(a summary)"),
+        *_tool("read", "read-2", {"path": "shop/skipped.py"}, "Could not read", error=True),
+        _assistant("ANSWER=shop.a.one"),
+    ], "later": [_assistant("ANSWER=shop.b.two")]}
+    archive_path = tmp_path / "pi-logs.tgz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        for index, (name, events) in enumerate(members.items(), 1):
+            files = {
+                f"pi/pi-{name}/agent.log": "\n".join(json.dumps(event) for event in events),
+                f"pi/pi-{name}/home/pi/models.json": json.dumps({"providers": {"sca": {
+                    "baseUrl": f"http://127.0.0.1:18080/r/{run_id}/w/10000/v1",
+                }}}),
+            }
+            for filename, content in files.items():
+                data = content.encode()
+                info = tarfile.TarInfo(filename)
+                info.size, info.mtime = len(data), index
+                archive.addfile(info, io.BytesIO(data))
+
+    transcripts = list(archive_transcripts(archive_path))
+    assert [log.run_id for log in transcripts] == [run_id, run_id]
+    row = RunResult("fixture", "A", run_id, True, "ANSWER=shop.a.one")
+    attempt = _Attempt(tmp_path, run_id, row, False, 2)
+    log = attempt.transcript(transcripts)
+    assert log.directory == "pi-early"
+    assert log.assistant == ("Candidate: shop.a.one", "ANSWER=shop.a.one")
+    assert log.addresses == {Address("shop/a.py", 10, 11), Address("shop/a.py", 7, 7),
+                             Address("shop/a.py", 8, 8)}
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["pi-logs.tgz"]

@@ -7,11 +7,14 @@ critical facts with `read_symbol` (experts contribute analysis, never writes).
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, overload
 
 from ases import tokens
+from ases.core.handoff import Address, Claim, HandoffRecorder
+from ases.core.handoff_context import evidence_addresses, expert_answer_claims, text_claims
 from ases.gateway.client import ContextOverflow, LLMClient
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -44,18 +47,37 @@ def _numbered(path: Path, rel: str) -> str:
     return f"### {rel}\n" + "\n".join(f"{i + 1:4d}| {line}" for i, line in enumerate(lines))
 
 
-@overload
-def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
-               run_id: str, window: int, for_sweep: Literal[False] = False) -> str: ...
+def _claims(data: dict) -> tuple[Claim, ...]:
+    evidence = evidence_addresses(data.get("evidence"))
+    candidates = data.get("candidates")
+    structured = []
+    if isinstance(candidates, list):
+        for candidate in candidates:
+            if isinstance(candidate, dict) and isinstance(name := candidate.get("candidate"), str) and name.strip():
+                structured.append(Claim(name.strip(), evidence_addresses(candidate.get("evidence")) or evidence,
+                                        "candidate"))
+    answer = expert_answer_claims(str(data.get("answer", "")), evidence)
+    dependencies = data.get("outside_dependencies")
+    mentions = ([Claim(name, verdict="dependency") for name in dependencies if isinstance(name, str)]
+                if isinstance(dependencies, list) else [])
+    return (*structured, *answer, *mentions)
 
 
 @overload
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
-               run_id: str, window: int, for_sweep: Literal[True]) -> RegionAnswer: ...
+               run_id: str, window: int, for_sweep: Literal[False] = False,
+               recorder: HandoffRecorder | None = None, step: int = 0) -> str: ...
+
+
+@overload
+def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
+               run_id: str, window: int, for_sweep: Literal[True],
+               recorder: HandoffRecorder | None = None, step: int = 0) -> RegionAnswer: ...
 
 
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
-               run_id: str, window: int, for_sweep: bool = False) -> str | RegionAnswer:
+               run_id: str, window: int, for_sweep: bool = False,
+               recorder: HandoffRecorder | None = None, step: int = 0) -> str | RegionAnswer:
     region = next((r for r in idx.regions if r.id == region_id), None)
     if region is None:
         known = ", ".join(r.id for r in idx.regions)
@@ -67,6 +89,7 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         failure = "question too large for the window"
         return RegionAnswer({}, failure) if for_sweep else f"Expert for {region_id} failed: {failure}."
     parts, used, skipped = [], 0, []
+    shown = []
     for rel in region.files:
         text = _numbered(workdir / rel, rel)
         cost = tokens.estimate(f"{text}\n\n" if for_sweep else text)
@@ -75,6 +98,8 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
             continue
         parts.append(text)
         used += cost
+        if recorder is not None:
+            shown.append(Address(rel, 1, text.count("\n")) if text.partition("\n")[2] else Address(rel))
     user = "\n\n".join(parts) + f"\n\n# Question\n{question}"
     if skipped:
         suffix = f"\n\n(Files not shown due to size: {', '.join(skipped)})"
@@ -82,15 +107,29 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         if for_sweep:
             remaining -= 300
         user += tokens.truncate_to(suffix, remaining)
+    context = f"expert:{region_id}"
+    call_run_id = f"{run_id}.expert"
+    started = time.time() if recorder is not None else None
     try:
         res = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                       run_id=f"{run_id}.expert", window=window, max_tokens=EXPERT_OUTPUT,
+                       run_id=call_run_id, window=window, max_tokens=EXPERT_OUTPUT,
                        json_mode=True)
     except ContextOverflow:
         failure = "region too large for the window"
         return RegionAnswer({}, failure) if for_sweep else f"Expert for {region_id} failed: {failure}."
+    if recorder is not None:
+        recorder.record("load", step=step, ts=started, src="repository", dst=context,
+                        call_run_id=call_run_id, addresses=shown, unseen=map(Address, skipped))
+
+    def record_claims(claims: tuple[Claim, ...]) -> None:
+        if recorder is not None and claims:
+            recorder.record("claim", step=step, src=context, dst="sweep" if for_sweep else "orchestrator",
+                            call_run_id=call_run_id, claims=claims)
+
     try:
         data = json.loads(res.text)
+        if recorder is not None and isinstance(data, dict):
+            record_claims(_claims(data))
         if for_sweep:
             if not isinstance(data, dict):
                 return RegionAnswer({}, "unstructured expert response")
@@ -101,6 +140,8 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         return (f"Expert {region_id} answer: {data.get('answer', '')}\nEvidence: {ev or '(none — treat as unverified)'}\n"
                 f"Outside dependencies: {dep or '(none)'}{unseen}\n(Verify critical facts with read_symbol.)")
     except (json.JSONDecodeError, AttributeError):
+        if recorder is not None:
+            record_claims(text_claims(res.text))
         if for_sweep:
             return RegionAnswer({}, "unstructured expert response")
         return f"Expert {region_id} (unstructured): {tokens.truncate_to(res.text, 800)}"

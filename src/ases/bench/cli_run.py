@@ -120,7 +120,7 @@ def _run(args: argparse.Namespace) -> int:
         meta_path.write_text(json.dumps(settings, indent=2) + "\n")
         ctx = RunContext(exp, ledger, ProxyClient(port=port), PiRunner(port=port, runs_dir=exp / "pi"),
                          small_window=config.SMALL_WINDOW, big_window=config.BIG_WINDOW, port=port,
-                         git_commit=revision + ("+dirty" if _dirty() else ""))
+                         git_commit=revision + ("+dirty" if _dirty() else ""), record_handoffs=True)
         run_many(groups, tasks, ctx, reps=args.reps, concurrency=args.concurrency,
                  budget_usd=args.budget, results_path=exp / "results.jsonl", keep_workdirs=args.keep_workdirs)
     print(write_report(exp))

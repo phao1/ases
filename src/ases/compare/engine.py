@@ -21,6 +21,7 @@ from ases.agents.pi import LocalPiRunner, PiRunner
 from ases.bench.runners import RunContext, infra_error, run_agent, task_prompt, user_b0_output
 from ases.bench.schema import RunResult, Task
 from ases.bench.synth.tasks import prepare_workdir
+from ases.core.handoff import HandoffRecorder
 from ases.core.tools import TestRun
 from ases.gateway.client import BudgetExhausted, ProxyClient
 from ases.gateway.proxy import make_server
@@ -217,6 +218,8 @@ class ComparisonJob:
             self._save()
         started = time.monotonic()
         workdir = self.path / "work" / row.run_id / self.source.package_name
+        recorder = (HandoffRecorder(self.path / "handoffs" / f"{row.run_id}.jsonl", row.run_id,
+                                    redact=self.redact.text) if group in {"C", "C1"} else None)
         pi = None
         try:
             pi = self._pi(group, port)
@@ -233,7 +236,7 @@ class ComparisonJob:
             ctx = RunContext(self.path, self.ledger, ProxyClient(port=port), pi,
                              small_window=self.spec.small_window, big_window=self.spec.big_window, port=port)
             run_agent(ctx, task, workdir, row, on_event=lambda event: self._activity(group, event),
-                      run_check=self._check if self.spec.test_command else None)
+                      run_check=self._check if self.spec.test_command else None, recorder=recorder)
         except _Cancelled:
             pass
         except _PiUnavailable as exc:

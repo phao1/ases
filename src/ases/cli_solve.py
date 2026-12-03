@@ -22,6 +22,7 @@ from ases.agents.pi import LocalPiRunner
 from ases.bench.runners import infra_error
 from ases.bench.schema import Task
 from ases.core import index_cache, orchestrator
+from ases.core.handoff import HandoffRecorder
 from ases.gateway.client import BudgetExhausted, ContextOverflow, ProxyClient
 from ases.gateway.proxy import make_server
 from ases.ledger import Ledger
@@ -123,6 +124,8 @@ def _save_session(path: Path, turns: list[Turn]) -> None:
 
 def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path, *,
            key: str, ledger: Ledger, run_id: str, emit: Callable[[dict], None]) -> orchestrator.SolveOutcome:
+    recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id,
+                               redact=lambda text: _redact(text, key))
     index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=args.window)
     with make_server(0, key, ledger, math.inf, upstream_base_url=args.upstream_base_url) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -133,7 +136,7 @@ def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path,
             pi = LocalPiRunner(args.pi_bin, args.node_bin, port=port, runs_dir=state_dir / "pi",
                                model=args.model, api_key=key)
             return orchestrator.solve(task, workdir, llm=llm, pi=pi, run_id=run_id, window=args.window,
-                                      index=index, on_event=emit, standalone=True)
+                                      index=index, on_event=emit, standalone=True, recorder=recorder)
         finally:
             server.shutdown()
             thread.join()
