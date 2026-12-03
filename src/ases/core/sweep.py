@@ -40,6 +40,8 @@ class Candidate:
     candidate: str
     evidence: tuple[str, ...]
     regions: tuple[str, ...]
+    rule_ids: tuple[str, ...] = ()
+    details: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -82,26 +84,32 @@ def _findings(region: str, data: dict) -> tuple[list[Candidate], bool]:
     return [], False
 
 
-def _union(candidates: list[Candidate]) -> dict[str, Candidate]:
+def merge_candidates(candidates: list[Candidate]) -> dict[str, Candidate]:
     merged: dict[str, Candidate] = {}
     for candidate in candidates:
         name = candidate.candidate
         if name in merged:
             prior = merged[name]
             candidate = Candidate(name, tuple(dict.fromkeys(prior.evidence + candidate.evidence)),
-                                  tuple(dict.fromkeys(prior.regions + candidate.regions)))
+                                  tuple(dict.fromkeys(prior.regions + candidate.regions)),
+                                  tuple(dict.fromkeys(prior.rule_ids + candidate.rule_ids)),
+                                  tuple(dict.fromkeys(prior.details + candidate.details)))
         else:
-            candidate = Candidate(name, tuple(dict.fromkeys(candidate.evidence)), candidate.regions)
+            candidate = Candidate(name, tuple(dict.fromkeys(candidate.evidence)), candidate.regions,
+                                  candidate.rule_ids, candidate.details)
         merged[name] = candidate
     return merged
 
 
-def lead_batches(candidates: list[Candidate], window: int) -> Iterator[tuple[list[Candidate], str | None]]:
+def lead_batches(candidates: list[Candidate], window: int, *, system: str = LEAD_SYSTEM,
+                 output: int = LEAD_OUTPUT) -> Iterator[tuple[list[Candidate], str | None]]:
     """Pack in input order. An oversized record travels unchanged through the reduction."""
-    budget = window - LEAD_OUTPUT - tokens.estimate(LEAD_SYSTEM) - 300 - tokens.estimate("[]")
+    budget = window - output - tokens.estimate(system) - 300 - tokens.estimate("[]")
     batch, rows, used = [], [], 0
     for candidate in candidates:
-        row = json.dumps(asdict(candidate), ensure_ascii=False, separators=(",", ":"))
+        data = {key: value for key, value in asdict(candidate).items()
+                if value or key not in {"rule_ids", "details"}}
+        row = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         cost = tokens.estimate(row + ",")
         if batch and used + cost > budget:
             yield batch, "[" + ",".join(rows) + "]"
@@ -116,16 +124,21 @@ def lead_batches(candidates: list[Candidate], window: int) -> Iterator[tuple[lis
         yield batch, "[" + ",".join(rows) + "]"
 
 
-def _reduce(batch: list[Candidate], payload: str, llm: LLMClient, run_id: str,
-            window: int, recorder: HandoffRecorder | None = None, step: int = 0) -> _LeadDecision:
+def reduce_candidates(batch: list[Candidate], payload: str, llm: LLMClient, run_id: str,
+                      window: int, recorder: HandoffRecorder | None = None, step: int = 0, *,
+                      system: str = LEAD_SYSTEM, output: int = LEAD_OUTPUT, call_run_id: str | None = None,
+                      stop_on_budget: bool = False) -> _LeadDecision:
+    lead_run = call_run_id or f"{run_id}.lead"
     try:
-        reply = llm.chat([{"role": "system", "content": LEAD_SYSTEM},
+        reply = llm.chat([{"role": "system", "content": system},
                           {"role": "user", "content": payload}],
-                         run_id=f"{run_id}.lead", window=window, max_tokens=LEAD_OUTPUT, json_mode=True)
+                         run_id=lead_run, window=window, max_tokens=output, json_mode=True)
         data = json.loads(reply.text)
     except ContextOverflow:
         return _LeadDecision(error="context overflow")
     except (BudgetExhausted, LLMError, OSError, ValueError, RecursionError) as exc:
+        if stop_on_budget and isinstance(exc, BudgetExhausted):
+            raise
         return _LeadDecision(error=type(exc).__name__)
     keep = data.get("keep") if isinstance(data, dict) else None
     drop = data.get("drop") if isinstance(data, dict) else None
@@ -143,7 +156,7 @@ def _reduce(batch: list[Candidate], payload: str, llm: LLMClient, run_id: str,
         claims = [Claim(candidate.candidate, evidence_addresses(candidate.evidence), "dropped")
                   for candidate in batch if candidate.candidate in dropped]
         claims.extend(Claim(name, verdict="invented") for name in invented)
-        recorder.record("claim", step=step, src="lead", dst="sweep", call_run_id=f"{run_id}.lead", claims=claims)
+        recorder.record("claim", step=step, src="lead", dst="sweep", call_run_id=lead_run, claims=claims)
     return _LeadDecision(dropped, len(invented))
 
 
@@ -207,15 +220,20 @@ def _truncate_observation(header: str, rows: list[str], dropped: list[str], budg
     return _with_dropped(text, dropped, budget)
 
 
-def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: str,
-          window: int, observation_budget: int, recorder: HandoffRecorder | None = None,
-          step: int = 0, protocol: ProtocolVersion = "v1") -> SweepResult:
+def expert_concurrency() -> int:
     try:
         concurrency = int(os.environ.get("ASES_SWEEP_CONCURRENCY", "2"))
     except ValueError as exc:
         raise ValueError("ASES_SWEEP_CONCURRENCY must be a positive integer") from exc
     if concurrency < 1:
         raise ValueError("ASES_SWEEP_CONCURRENCY must be a positive integer")
+    return concurrency
+
+
+def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: str,
+          window: int, observation_budget: int, recorder: HandoffRecorder | None = None,
+          step: int = 0, protocol: ProtocolVersion = "v1") -> SweepResult:
+    concurrency = expert_concurrency()
 
     def ask(region: str) -> RegionAnswer:
         try:
@@ -270,7 +288,7 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
         return SweepResult(text, batches)
 
     for depth in range(MAX_LEAD_DEPTH + 1):
-        candidates = list(_union(candidates).values())
+        candidates = list(merge_candidates(candidates).values())
         reported_failures = [f"invented: {invented}", *failures] if invented else failures
         header = f"{coverage}Failures: {', '.join(reported_failures) or 'none'}\nCandidates:"
         for evidence_limit in (None, 2):
@@ -288,7 +306,7 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
                 kept.extend(batch)
                 continue
             batches += 1
-            decision = _reduce(batch, payload, llm, run_id, window, recorder, step)
+            decision = reduce_candidates(batch, payload, llm, run_id, window, recorder, step)
             invented += decision.invented
             if decision.error:
                 failures.append(f"lead level {depth + 1} batch {batches}: {decision.error}")

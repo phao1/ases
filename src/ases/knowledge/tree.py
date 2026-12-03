@@ -16,7 +16,7 @@ from ases.index.partition import Region, groups
 from .address import Address
 from .graph import KnowledgeGraph
 from .settings import CONFIG_SUFFIXES
-from .sources import DOC_SUFFIXES, Unit
+from .sources import Unit, has_headings
 
 FANOUT = 12
 _CODE_SUFFIXES = {".py", ".pyi", ".pyx", ".js", ".jsx", ".mjs", ".ts", ".tsx", ".java", ".kt", ".go", ".rs", ".c",
@@ -26,9 +26,9 @@ Edge = tuple[str, str, int]
 Links = tuple[tuple[str, int], ...]
 
 
-def _kind(path: str) -> str:
+def source_kind(path: str) -> str:
     suffix = PurePosixPath(path).suffix.lower()
-    if suffix in DOC_SUFFIXES:
+    if has_headings(path):
         return "docs"
     if suffix in CONFIG_SUFFIXES:
         return "config"
@@ -56,7 +56,7 @@ def describe(files: Iterable[str], sizes: Mapping[str, int]) -> str:
             place += f" + {len(by_dir) - 2} more"
     if len(files) == 1:
         return place
-    kinds = Counter(_kind(file) for file in files)
+    kinds = Counter(source_kind(file) for file in files)
     mix = ", ".join(f"{count} {kind}" for kind, count in sorted(kinds.items(), key=lambda pair: (-pair[1], pair[0])))
     return f"{place} · {len(files)} files ({mix})"
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from ases.knowledge.address import Address
 
 from .real.suite import check_repair
 from .schema import Task
@@ -91,16 +94,59 @@ def _grade_localisation(task: Task, answer_text: str) -> tuple[bool, str]:
     return not (missing or extra), f"missed={missing}, extra={sorted(extra)}"
 
 
+def synthdocs_item(name: str) -> bool:
+    if name.startswith("key:"):
+        try:
+            return Address.parse(name).kind == "key"
+        except ValueError:
+            return False
+    return _DOTTED_NAME.fullmatch(name) is not None
+
+
+def synthdocs_audit_entries(answer_text: str) -> list[str] | None:
+    """Read the final T7 list. JSON preserves punctuation in canonical key addresses."""
+    markers = list(_AUDIT_MARKER.finditer(answer_text))
+    if not markers:
+        return None
+    marker = markers[-1]
+    wrapper = marker[0].lstrip().partition("ANSWER")[0][::-1]
+    body = answer_text[marker.end():].lstrip(" \t")
+    if body.startswith("["):
+        try:
+            names, end = json.JSONDecoder().raw_decode(body)
+        except (ValueError, RecursionError):
+            return None
+        trailer = body[end:].partition("\n")[0].strip()
+        if trailer not in {"", wrapper} or not all(isinstance(name, str) for name in names):
+            return None
+        return names
+    line = body.partition("\n")[0].strip().removesuffix(wrapper)
+    names = [name.strip().strip("`") for name in line.split(",")]
+    return names if all(names) else None
+
+
+def _grade_synthdocs_audit(task: Task, answer_text: str) -> tuple[bool, str]:
+    names = synthdocs_audit_entries(answer_text)
+    if names is None:
+        return False, "Missing or invalid ANSWER list"
+    expected = set(task.meta["violations"])
+    actual = set(names)
+    return (actual == expected and all(map(synthdocs_item, names)),
+            f"missed={sorted(expected - actual)}, extra={sorted(actual - expected)}")
+
+
 def _tail(output: str) -> str:
     return "\n".join(output.strip().splitlines()[-12:])[-1500:]
 
 
 def grade(task: Task, answer_text: str, workdir: Path) -> tuple[bool, str]:
     """Grade a read-only answer or run the appropriate test suite."""
-    if task.type == "T2":
+    if task.type in {"T2", "T8"}:
         return _grade_answer(task, answer_text)
     if task.type == "T6":
         return _grade_audit(task, answer_text)
+    if task.type == "T7":
+        return _grade_synthdocs_audit(task, answer_text)
     if task.type == "R6":
         return _grade_localisation(task, answer_text)
     if task.type == "R4":

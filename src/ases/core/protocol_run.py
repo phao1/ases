@@ -68,6 +68,7 @@ class ProtocolRun:
         self._read: dict[str, tuple[Span, ...]] = {}
         self._generations: dict[str, int] = {}
         self._observations: dict[int, _Observation] = {}
+        self.consult_calls = 0
 
     def _reader(self, graph: CodeGraph) -> SourceReader:
         return SourceReader(self.root, graph, omit=self.omit, large_python=self.large_python, strict_lines=True)
@@ -192,6 +193,10 @@ class ProtocolRun:
 
 
 def answer_items(kind: str, value: object, answer: str) -> list[str] | None:
+    if kind == "T7":
+        from ases.bench.grade import synthdocs_audit_entries
+
+        return synthdocs_audit_entries(answer)
     if kind in {"T6", "R6"}:
         from ases.bench.grade import _AUDIT_NAME, _DOTTED_NAME, _audit_entries
 
