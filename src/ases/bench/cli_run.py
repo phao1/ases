@@ -17,6 +17,7 @@ from ases.agents.rlm import DockerRepl, configured_runner
 from ases.bench.report import write_report
 from ases.bench.runners import GROUPS, RunContext, run_many
 from ases.bench.schema import TaskType, read_tasks
+from ases.core.messages import PROTOCOLS
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
 from ases.ledger import Ledger
@@ -26,6 +27,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     run = subparsers.add_parser("run", help="run benchmark tasks and write an ECC report")
     run.add_argument("--tasks", type=Path, default=Path("bench/data/s0/dev.jsonl"))
     run.add_argument("--groups", default="A,B,B0,C")
+    run.add_argument("--protocol", choices=PROTOCOLS, default="v1")
     run.add_argument("--exp", type=Path, required=True)
     run.add_argument("--reps", type=int, default=1)
     run.add_argument("--concurrency", type=int, default=2)
@@ -96,6 +98,8 @@ def _run(args: argparse.Namespace) -> int:
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=config.REPO_ROOT,
                               capture_output=True, text=True).stdout.strip()
     settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k != "handler"}
+    if args.protocol == "v1":
+        del settings["protocol"]
     settings.update(tasks=str(args.tasks.resolve()), tasks_sha256=hashlib.sha256(args.tasks.read_bytes()).hexdigest(),
                     git_commit=revision, small_window=config.SMALL_WINDOW, big_window=config.BIG_WINDOW,
                     model=config.MODEL)
@@ -111,6 +115,8 @@ def _run(args: argparse.Namespace) -> int:
         settings["rlm_image"] = rlm.repl.image
     if meta_path.exists():
         previous = json.loads(meta_path.read_text())
+        if args.protocol != previous.get("protocol", "v1"):
+            raise ValueError("Cannot resume this experiment with a different protocol")
         keys = ["tasks_sha256", "small_window", "big_window", "model", "pi_image"]
         if not args.allow_code_change:
             keys.append("git_commit")
@@ -134,7 +140,7 @@ def _run(args: argparse.Namespace) -> int:
         ctx = RunContext(exp, ledger, ProxyClient(port=port), PiRunner(port=port, runs_dir=exp / "pi"),
                          small_window=config.SMALL_WINDOW, big_window=config.BIG_WINDOW, port=port,
                          git_commit=revision + ("+dirty" if _dirty() else ""), rlm=rlm,
-                         record_handoffs=True)
+                         record_handoffs=True, protocol=args.protocol)
         run_many(groups, tasks, ctx, reps=args.reps, concurrency=args.concurrency,
                  budget_usd=args.budget, results_path=exp / "results.jsonl", keep_workdirs=args.keep_workdirs)
     print(write_report(exp))

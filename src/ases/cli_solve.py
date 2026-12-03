@@ -23,6 +23,7 @@ from ases.bench.runners import infra_error
 from ases.bench.schema import Task
 from ases.core import index_cache, orchestrator
 from ases.core.handoff import HandoffRecorder
+from ases.core.messages import PROTOCOLS
 from ases.gateway.client import BudgetExhausted, ContextOverflow, ProxyClient
 from ases.gateway.proxy import make_server
 from ases.knowledge import PROFILES
@@ -45,6 +46,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     prompt.add_argument("--prompt-env", metavar="VAR")
     solve.add_argument("--mode", choices=("edit", "qa"), default="edit")
     solve.add_argument("--index-profile", choices=PROFILES, default="code")
+    solve.add_argument("--protocol", choices=PROTOCOLS, default="v1")
     solve.add_argument("--window", type=int, default=200_000)
     solve.add_argument("--upstream-base-url", required=True)
     solve.add_argument("--api-key-env", required=True, metavar="VAR")
@@ -138,8 +140,9 @@ def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path,
             llm = ProxyClient(port=port, model=args.model)
             pi = LocalPiRunner(args.pi_bin, args.node_bin, port=port, runs_dir=state_dir / "pi",
                                model=args.model, api_key=key)
+            options = {"protocol": args.protocol, "state_dir": state_dir} if args.protocol == "v2" else {}
             return orchestrator.solve(task, workdir, llm=llm, pi=pi, run_id=run_id, window=args.window,
-                                      index=index, on_event=emit, standalone=True, recorder=recorder)
+                                      index=index, on_event=emit, standalone=True, recorder=recorder, **options)
         finally:
             server.shutdown()
             thread.join()
@@ -224,9 +227,15 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO) -> int:
         emit({"type": "error", "message": message})
     else:
         emit({"type": "message", "text": outcome.answer_text})
-        emit({"type": "turn_completed", "final_message": outcome.answer_text, "answer": outcome.answer,
-              "calls": summary["n_calls"], "cost_usd": summary["cost_usd"],
-              "max_delivered_tokens": summary["max_delivered_tokens"], "window": args.window})
+        completed = {"type": "turn_completed", "final_message": outcome.answer_text, "answer": outcome.answer,
+                     "calls": summary["n_calls"], "cost_usd": summary["cost_usd"],
+                     "max_delivered_tokens": summary["max_delivered_tokens"], "window": args.window}
+        if args.protocol == "v2":
+            meta = {"protocol": args.protocol}
+            if "unverified_items" in outcome.meta:
+                meta["unverified_items"] = outcome.meta["unverified_items"]
+            completed.update(run_id=run_id, meta=meta)
+        emit(completed)
     return status
 
 

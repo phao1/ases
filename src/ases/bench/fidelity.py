@@ -21,7 +21,7 @@ from ases.ledger import Ledger
 
 from .fidelity_code import TASK_TYPES, CodeItems, answer_prose, trace_addresses
 from .fidelity_pi import PiTranscript, archive_transcripts, directory_transcripts
-from .report import latest_results, write_markdown
+from .report import write_markdown
 from .schema import RunResult, Task, read_tasks
 from .synth.tasks import prepare_workdir
 
@@ -63,7 +63,7 @@ class _Stages:
     unverified: set[str] | None = None
 
 
-def logged_stages(code: CodeItems, events: list[HandoffEvent]) -> _Stages:
+def logged_stages(code: CodeItems, events: list[HandoffEvent], *, protocol: str = "v1") -> _Stages:
     loads = [event for event in events if event.kind == "load"]
     visible = {item.item for item in code.truth if any(code.loaded(item, event.addresses) for event in loads)}
     surfaced: set[str] = set()
@@ -76,15 +76,24 @@ def logged_stages(code: CodeItems, events: list[HandoffEvent]) -> _Stages:
         if event.kind == "answer":
             final, extras = code.logged_final(event.claims)
         elif event.kind == "claim":
-            names, others = code.claims(event.claims)
+            candidates = [claim for claim in event.claims if claim.polarity != "negative"]
+            if event.dst == "board":
+                candidates = [replace(claim, verdict="candidate") for claim in candidates
+                              if claim.verdict == "proposed"]
+            names, others = code.claims(candidates)
+            if protocol == "v2" and code.kind == "T2":
+                names.update(item.item for item in code.truth
+                             if any(code.loaded(item, claim.evidence) for claim in candidates))
             if event.dst == FINAL_CONTEXT:
                 retained = names
             elif event.src != "sweep":
                 surfaced.update(names)
                 false_claims.update(others)
                 if event.src.startswith("expert:"):
-                    asserted, asserted_extra = code.claims(claim for claim in event.claims
+                    asserted, asserted_extra = code.claims(claim for claim in candidates
                                                            if claim.verdict != "dependency")
+                    if protocol == "v2" and event.dst == "board":
+                        asserted.update(names)
                     for name in asserted | asserted_extra:
                         expert_claimed[name] = min(event.ts, expert_claimed.get(name, event.ts))
     unverified = set()
@@ -157,12 +166,14 @@ def _run_report(row: RunResult, code: CodeItems, stages: _Stages, mode: str) -> 
         # A correct T2 value can only come from following every hop; the answer itself is a
         # number, so naming each hop in the prose is not required to count it as delivered.
         stages = replace(stages, final=stages.final | {item.item for item in code.truth})
+    protocol = row.meta.get("protocol", "v1")
+    board_audit = row.meta.get("unverified_items") if protocol == "v2" else None
     report = {
         "run_id": row.run_id, "task_id": row.task_id, "task_type": code.kind, "group": row.group,
-        "mode": mode, "items": _items_report(code, stages),
+        "protocol": protocol, "mode": mode, "items": _items_report(code, stages),
         "false_items": _ids(stages.false_claims), "final_extras": sorted(stages.extras),
         "leaked_items": _ids(None if stages.false_claims is None else stages.false_claims & stages.extras),
-        "unverified_items": _ids(stages.unverified),
+        "unverified_items": list(board_audit) if isinstance(board_audit, list) else _ids(stages.unverified),
     }
     return {**report, **aggregate([report])}
 
@@ -280,7 +291,8 @@ def _run(attempt: _Attempt, code: CodeItems, graph: codegraph.CodeGraph, manifes
     row = attempt.row
     if row.group in _CORE_GROUPS:
         if events := attempt.handoffs():
-            return _run_report(row, code, logged_stages(code, events), "handoff")
+            return _run_report(row, code, logged_stages(code, events, protocol=row.meta.get("protocol", "v1")),
+                               "handoff")
         window = int(row.meta.get("window", manifest.get("small_window", config.SMALL_WINDOW)))
         return _run_report(row, code, _post_hoc(code, row, graph, window), "trace")
     if row.group == "B0":
@@ -292,17 +304,39 @@ def _run(attempt: _Attempt, code: CodeItems, graph: codegraph.CodeGraph, manifes
     return _run_report(row, code, _Stages(None, None, None, final, extras), "answer_only")
 
 
+def _group_reports(rows: Iterable[dict]) -> dict:
+    by_group = defaultdict(list)
+    for row in rows:
+        by_group[row["group"]].append(row)
+    groups = {}
+    for group, group_rows in sorted(by_group.items()):
+        summaries = {kind: aggregate(row for row in group_rows if row["task_type"] == kind)
+                     for kind in sorted({row["task_type"] for row in group_rows})}
+        groups[group] = {**aggregate(group_rows), "by_task_type": summaries}
+    return groups
+
+
+def _identity(row: RunResult) -> tuple[str, str]:
+    return row.meta.get("protocol", "v1"), row.run_id
+
+
 def analyze(exp: Path) -> dict:
     exp = exp.resolve()
     manifest = json.loads((exp / "exp.json").read_text(encoding="utf-8"))
     tasks = {task.id: task for task in read_tasks(_resolve(exp, manifest["tasks"]))}
     rows = _read_rows(exp / "results.jsonl")
-    latest = latest_results(rows)
-    valid = latest_results(row for row in rows if not row.error.startswith("infra:"))
-    copies = Counter(row.run_id for row in rows)
+    latest = {_identity(row): row for row in rows}
+    valid = {_identity(row): row for row in rows if not row.error.startswith("infra:")}
+    copies = Counter(map(_identity, rows))
+    protocols_per_run = Counter(run_id for _, run_id in latest)
+
+    def report_key(protocol: str, run_id: str) -> str:
+        return f"{protocol}:{run_id}" if protocols_per_run[run_id] > 1 else run_id
+
     source_groups = _source_groups(manifest)
     by_task: dict[str, list[_Attempt]] = defaultdict(list)
-    for run_id, row in sorted(valid.items()):
+    for key, row in sorted(valid.items(), key=lambda item: (item[0][1], item[0][0])):
+        _, run_id = key
         if row.task_id not in tasks:
             raise ValueError(f"Task {row.task_id!r} is missing from the experiment manifest's task file")
         if tasks[row.task_id].type not in TASK_TYPES:
@@ -313,7 +347,7 @@ def analyze(exp: Path) -> dict:
         if not _RUN_ID.fullmatch(run_id) or not _RUN_ID.fullmatch(original):
             raise ValueError("Invalid run ID in experiment")
         source_id = original + run_id[len(row.group):] if run_id.startswith(row.group + "-") else run_id
-        by_task[row.task_id].append(_Attempt(origin, source_id, row, latest[run_id] is row, copies[run_id]))
+        by_task[row.task_id].append(_Attempt(origin, source_id, row, latest[key] is row, copies[key]))
     logs = _pi_logs({attempt.origin for attempts in by_task.values() for attempt in attempts
                      if attempt.row.group in {"A", "B"}})
 
@@ -343,21 +377,18 @@ def analyze(exp: Path) -> dict:
                         pristine = graph
                 code = CodeItems(task, graph)
                 for attempt in attempts:
-                    reports[attempt.row.run_id] = _run(attempt, code, graph, manifest, logs)
+                    reports[report_key(*_identity(attempt.row))] = _run(attempt, code, graph, manifest, logs)
                 if existing is None and patched:
                     shutil.rmtree(checkout)
-    by_group = defaultdict(list)
+    by_protocol = defaultdict(list)
     for row in reports.values():
-        by_group[row["group"]].append(row)
-    groups = {}
-    for group, group_rows in sorted(by_group.items()):
-        summaries = {kind: aggregate(row for row in group_rows if row["task_type"] == kind)
-                     for kind in sorted({row["task_type"] for row in group_rows})}
-        groups[group] = {**aggregate(group_rows), "by_task_type": summaries}
+        by_protocol[row["protocol"]].append(row)
     return {
-        "runs": reports, "groups": groups,
+        "runs": reports, "groups": _group_reports(reports.values()),
+        "by_protocol": {protocol: {**aggregate(protocol_rows), "groups": _group_reports(protocol_rows)}
+                        for protocol, protocol_rows in sorted(by_protocol.items())},
         "infra_attempts": sum(row.error.startswith("infra:") for row in rows),
-        "infra_excluded": sorted(latest.keys() - valid.keys()),
+        "infra_excluded": sorted(report_key(*key) for key in latest.keys() - valid.keys()),
     }
 
 
@@ -390,6 +421,17 @@ def render_markdown(report: dict, group_names: dict[str, str]) -> str:
                       if data["loss_shares"][key] is not None else "—" for key in _LOSSES]
             loss_lines.append("| " + " | ".join([label, kind, *losses]) + " |")
     lines.extend(loss_lines)
+    protocols = report.get("by_protocol", {})
+    if protocols.keys() - {"v1"}:
+        lines.extend(["", "## 按协议的损失分布", "",
+                      "| 协议 | 组别 | 题型 | " + " | ".join(_LOSSES.values()) + " |",
+                      "| --- | --- | --- | " + " | ".join(["---:"] * len(_LOSSES)) + " |"])
+        for protocol, summary in sorted(protocols.items()):
+            for group, by_group in sorted(summary["groups"].items()):
+                for kind, data in [("全部", by_group), *by_group["by_task_type"].items()]:
+                    losses = [f"{data['losses'][key]}（{data['loss_shares'][key]:.1%}）"
+                              if data['loss_shares'][key] is not None else "—" for key in _LOSSES]
+                    lines.append("| " + " | ".join([protocol, group, kind, *losses]) + " |")
     lines.extend(["", f"排除 {report['infra_attempts']} 条基础设施失败记录，"
                   f"其中 {len(report['infra_excluded'])} 个运行没有可用的重试结果。", ""])
     return "\n".join(lines)

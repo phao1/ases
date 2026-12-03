@@ -13,8 +13,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, overload
 
 from ases import tokens
+from ases.core import expert_messages
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.handoff_context import evidence_addresses, expert_answer_claims, text_claims
+from ases.core.messages import ContextMessage, ProtocolVersion
 from ases.gateway.client import ContextOverflow, LLMClient
 from ases.knowledge.sources import read_source, source_path
 
@@ -41,6 +43,7 @@ If you have no findings, use "answer": "no findings" and empty evidence and cand
 class RegionAnswer:
     data: dict
     error: str = ""
+    message: ContextMessage | None = None
 
 
 def _numbered(path: Path, rel: str) -> str:
@@ -75,23 +78,40 @@ def _numbered_source(root: Path, rel: str, omit: tuple[Path, ...]) -> str | None
 @overload
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: Literal[False] = False,
-               recorder: HandoffRecorder | None = None, step: int = 0) -> str: ...
+               recorder: HandoffRecorder | None = None, step: int = 0,
+               protocol: Literal["v1"] = "v1") -> str: ...
 
 
 @overload
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: Literal[True],
-               recorder: HandoffRecorder | None = None, step: int = 0) -> RegionAnswer: ...
+               recorder: HandoffRecorder | None = None, step: int = 0,
+               protocol: Literal["v1"] = "v1") -> RegionAnswer: ...
+
+
+@overload
+def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
+               run_id: str, window: int, for_sweep: bool = False, recorder: HandoffRecorder | None = None,
+               step: int = 0, protocol: Literal["v2"], request_limit: int = 3) -> RegionAnswer: ...
 
 
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: bool = False,
-               recorder: HandoffRecorder | None = None, step: int = 0) -> str | RegionAnswer:
+               recorder: HandoffRecorder | None = None, step: int = 0,
+               protocol: ProtocolVersion = "v1", request_limit: int = 3) -> str | RegionAnswer:
     region = next((r for r in idx.regions if r.id == region_id), None)
     if region is None:
         known = ", ".join(r.id for r in idx.regions)
         failure = f"Unknown region {region_id!r}. Known regions: {known}"
-        return RegionAnswer({}, failure) if for_sweep else failure
+        return RegionAnswer({}, failure) if for_sweep or protocol == "v2" else failure
+    if protocol == "v2":
+        try:
+            message = expert_messages.ask(idx, workdir, region, question, llm=llm, run_id=run_id,
+                                          window=window, output=EXPERT_OUTPUT, request_limit=request_limit,
+                                          for_sweep=for_sweep, recorder=recorder, step=step)
+        except ContextOverflow as exc:
+            return RegionAnswer({}, str(exc) or "region too large for the window")
+        return RegionAnswer({}, message=message)
     system = SWEEP_SYSTEM if for_sweep else SYSTEM
     view = idx.knowledge
     if view is not None:

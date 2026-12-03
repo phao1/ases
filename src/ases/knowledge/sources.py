@@ -90,11 +90,12 @@ def source_paths(root: Path, *, omit: tuple[Path, ...] = ()) -> Iterator[Path]:
             yield path
 
 
-def read_source(path: Path) -> str | None:
+def read_source(path: Path, *, max_bytes: int | None = MAX_SOURCE_BYTES,
+                normalize_newlines: bool = True) -> str | None:
     try:
         with path.open("rb") as file:
-            data = file.read(MAX_SOURCE_BYTES + 1)
-        if len(data) > MAX_SOURCE_BYTES or b"\0" in data:
+            data = file.read() if max_bytes is None else file.read(max_bytes + 1)
+        if (max_bytes is not None and len(data) > max_bytes) or b"\0" in data:
             return None
         encoding = "utf-8-sig"
         if path.suffix == ".py":
@@ -102,7 +103,8 @@ def read_source(path: Path) -> str | None:
                 encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
             except SyntaxError:
                 pass
-        return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+        text = data.decode(encoding)
+        return text.replace("\r\n", "\n").replace("\r", "\n") if normalize_newlines else text
     except (OSError, UnicodeError):
         return None
 

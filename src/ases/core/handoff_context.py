@@ -108,6 +108,7 @@ class PromptView:
     offset: int = 0
     scratchpad: str = ""
     has_map: bool = False
+    board_claims: list[Claim] = field(default_factory=list)
 
 
 @dataclass
@@ -167,7 +168,7 @@ class OrchestratorHandoff:
             self.recorder.record("claim", step=step, src="orchestrator", dst="orchestrator", claims=claims)
 
     def finish(self, view: PromptView, step: int, claims: tuple[Claim, ...]) -> None:
-        retained = list(text_claims(view.scratchpad))
+        retained = [*text_claims(view.scratchpad), *view.board_claims]
         for i, text in enumerate(view.observations, view.offset):
             if (obs := self.observations.get(i)) is not None and text.startswith(obs.heading):
                 retained.extend(obs.claims(text))

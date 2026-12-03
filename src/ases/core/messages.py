@@ -1,0 +1,145 @@
+"""The opt-in protocol for messages between model contexts."""
+
+from __future__ import annotations
+
+import json
+import unicodedata
+from dataclasses import asdict, dataclass, field
+from typing import Literal
+
+from ases import tokens
+from ases.knowledge.address import Address
+
+ProtocolVersion = Literal["v1", "v2"]
+PROTOCOLS = ("v1", "v2")
+Confidence = Literal["high", "medium", "low"]
+Basis = Literal["read", "inferred"]
+Polarity = Literal["positive", "negative"]
+MessageKind = Literal["finding", "answer", "request", "refute"]
+_CONFIDENCE = ("high", "medium", "low")
+_KINDS = ("finding", "answer", "request", "refute")
+
+
+def normalize_item(value: str) -> str:
+    bare = unicodedata.normalize("NFKC", value).casefold().strip(" \t\n`*\"'")
+    return " ".join(bare.removeprefix("sym:").split())
+
+
+def _addresses(value: object) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError("Expected a list of addresses")
+    return [str(Address.parse(address)) for address in value]
+
+
+@dataclass(frozen=True)
+class Claim:
+    id: str
+    text: str
+    addresses: list[str]
+    confidence: Confidence
+    basis: Basis
+    item: str = ""
+    polarity: Polarity | None = None
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), ensure_ascii=True, separators=(",", ":"))
+
+    @classmethod
+    def from_json(cls, text: str) -> Claim:
+        return cls.from_dict(json.loads(text))
+
+    @classmethod
+    def from_dict(cls, value: object) -> Claim:
+        if not isinstance(value, dict):
+            raise ValueError("Expected a claim object")
+        name, text, item = value.get("id"), value.get("text"), value.get("item", "")
+        confidence, basis, polarity = value.get("confidence"), value.get("basis"), value.get("polarity")
+        if (not isinstance(name, str) or not name.strip() or not isinstance(text, str)
+                or not isinstance(item, str) or confidence not in _CONFIDENCE or basis not in ("read", "inferred")
+                or polarity not in (None, "positive", "negative") or (polarity and not normalize_item(item))):
+            raise ValueError("Invalid claim fields")
+        return cls(name, text, _addresses(value.get("addresses")), confidence, basis, item, polarity)
+
+
+@dataclass(frozen=True)
+class Coverage:
+    seen: list[str] = field(default_factory=list)
+    unseen: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ContextMessage:
+    src: str
+    dst: str
+    kind: MessageKind
+    claims: list[Claim] = field(default_factory=list)
+    coverage: Coverage = field(default_factory=Coverage)
+    requests: list[str] = field(default_factory=list)
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), ensure_ascii=True, separators=(",", ":"))
+
+    @classmethod
+    def _parse(cls, data: object, src: str, dst: str, coverage: Coverage) -> ContextMessage:
+        if not isinstance(data, dict) or data.get("kind") not in _KINDS or not isinstance(data.get("claims"), list):
+            raise ValueError("Expected a context message object")
+        claims = [Claim.from_dict(value) for value in data["claims"]]
+        if len({claim.id for claim in claims}) != len(claims):
+            raise ValueError("Claim IDs must be unique within a message")
+        return cls(src, dst, data["kind"], claims, coverage, _addresses(data.get("requests")))
+
+    @classmethod
+    def from_json(cls, text: str) -> ContextMessage:
+        data = json.loads(text)
+        if not isinstance(data, dict) or any(not isinstance(data.get(key), str) for key in ("src", "dst")):
+            raise ValueError("Expected a context message with src and dst")
+        coverage = data.get("coverage")
+        if not isinstance(coverage, dict):
+            raise ValueError("Expected a coverage object")
+        return cls._parse(data, data["src"], data["dst"],
+                          Coverage(_addresses(coverage.get("seen")), _addresses(coverage.get("unseen"))))
+
+    @classmethod
+    def from_model(cls, text: str, *, src: str, dst: str, coverage: Coverage) -> ContextMessage:
+        try:
+            return cls._parse(json.loads(text), src, dst, coverage)
+        except (ValueError, RecursionError):
+            return cls(src, dst, "finding", [Claim("raw", text[:300], [], "low", "inferred")], coverage)
+
+    def render(self, budget_tokens: int) -> str:
+        """Always include unseen addresses and requests, even if they alone exceed the budget."""
+        signals = (f"{self.src} → {self.dst} ({self.kind})\n"
+                   f"Unseen: {', '.join(self.coverage.unseen) or '(none)'}\n"
+                   f"Requests: {', '.join(self.requests) or '(none)'}")
+        seen = f"\nSeen: {', '.join(self.coverage.seen) or '(none)'}"
+
+        def display(kept: set[int], limit: int = 0) -> str:
+            lines = [signals]
+            if cut := len(self.claims) - len(kept):
+                lines.append(f"Claims cut: {cut}")
+            for i, claim in enumerate(self.claims):
+                if i not in kept:
+                    continue
+                label = f" {claim.item}" if claim.item else ""
+                verdict = f"/{claim.polarity}" if claim.polarity else ""
+                evidence = f" @ {', '.join(claim.addresses)}" if claim.addresses else ""
+                snippet = tokens.truncate_to(" ".join(claim.text.split()), limit, marker="…")
+                detail = f" — {snippet}" if snippet else ""
+                lines.append(f"- {claim.id}{label} [{claim.confidence}/{claim.basis}{verdict}]{evidence}{detail}")
+            return "\n".join(lines)
+
+        kept = set(range(len(self.claims)))
+        drop_order = sorted(kept, key=lambda i: (_CONFIDENCE.index(self.claims[i].confidence), i), reverse=True)
+        for i in drop_order:
+            if tokens.estimate(display(kept)) <= budget_tokens:
+                break
+            kept.remove(i)
+        low, high = 0, max((tokens.estimate(self.claims[i].text) for i in kept), default=0)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if tokens.estimate(display(kept, middle)) <= budget_tokens:
+                low = middle
+            else:
+                high = middle - 1
+        text = display(kept, low)
+        return text + seen if tokens.estimate(text + seen) <= budget_tokens else text

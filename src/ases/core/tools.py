@@ -11,15 +11,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ases import tokens
-from ases.index.codegraph import CodeGraph
+from ases.index.codegraph import CodeGraph, Symbol
 
 
-def read_symbol(graph: CodeGraph, sym_id: str, max_tokens: int = 1500) -> str:
+def symbol_header(sym: Symbol) -> str:
+    return f"# {sym.id}  ({sym.file}:{sym.lineno}-{sym.end_lineno})"
+
+
+def read_symbol(graph: CodeGraph, sym_id: str, max_tokens: int = 1500, *, source: str | None = None) -> str:
     sym = graph.symbols.get(sym_id)
     if sym is None:
         suggestions = ", ".join(graph.resolve(sym_id)[:10])
         return tokens.truncate_to(f"Unknown symbol {sym_id!r}. Suggestions: {suggestions}", max_tokens)
-    parts = [f"# {sym.id}  ({sym.file}:{sym.lineno}-{sym.end_lineno})", graph.source(sym.id)]
+    parts = [symbol_header(sym), graph.source(sym.id) if source is None else source]
     parts.append("Constants used:")
     for const in graph.consts_used(sym.id):
         parts.append(f"{const.id.split('.')[-1]} = {const.value}   [{const.id} @ {const.file}:{const.lineno}]")
