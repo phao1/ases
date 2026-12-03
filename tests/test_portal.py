@@ -286,7 +286,7 @@ def test_content_schema_sources_and_generated_design(portal_status):
     assert len(modules) == len(content["modules"])
     assert len(techniques) == len(content["techniques"]) == 8
     assert {module["status"] for module in modules.values()} == {"done", "partial", "todo"}
-    assert {tech["verification"] for tech in techniques.values()} <= {"verified", "partial", "todo"}
+    assert {tech["verification"] for tech in techniques.values()} <= {"verified", "implemented", "partial", "todo"}
     question_ids = {q["id"] for q in content["questions"]}
     assert question_ids == set(range(1, len(question_ids) + 1))
     for tech in techniques.values():

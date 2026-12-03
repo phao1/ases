@@ -239,6 +239,8 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 .verification.verified::before { content: "✓ "; }
 .verification.partial { color: var(--warning); }
 .verification.partial::before { content: "◐ "; }
+.verification.implemented { color: var(--electric); }
+.verification.implemented::before { content: "● "; }
 .question-matrix { margin-top: 1.5rem; }
 .question-matrix summary { font-weight: 660; cursor: pointer; }
 .question-matrix table { border-collapse: collapse; font-size: .8rem; min-width: 900px; }

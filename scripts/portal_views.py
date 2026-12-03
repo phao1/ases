@@ -14,7 +14,7 @@ TABS = (
     ("design", "设计与进展"), ("dashboard", "实验数据"), ("launch", "发起对比任务"),
 )
 STATUS = {"done": "已实现", "partial": "部分实现", "todo": "尚未实现"}
-VERIFICATION = {"verified": "已有实验证据", "partial": "部分实现", "todo": "尚未实现"}
+VERIFICATION = {"verified": "已有实验证据", "implemented": "已实现，待实验验证", "partial": "部分实现", "todo": "尚未实现"}
 DESIGN_SECTIONS = (
     ("overview", "总体设计"), ("milestones", "已完成里程碑"), ("findings", "结论与局限"), ("next", "下一步计划"),
 )

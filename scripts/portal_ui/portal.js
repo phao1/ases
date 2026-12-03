@@ -5,7 +5,7 @@ const glossary = snapshot.glossary;
 const number = new Intl.NumberFormat('zh-CN');
 const emptyText = '数据未在本机生成';
 const statusNames = { done: '已实现', partial: '部分实现', todo: '尚未实现' };
-const verificationNames = { verified: '已有实验证据', partial: '部分实现', todo: '尚未实现' };
+const verificationNames = { verified: '已有实验证据', implemented: '已实现，待实验验证', partial: '部分实现', todo: '尚未实现' };
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
