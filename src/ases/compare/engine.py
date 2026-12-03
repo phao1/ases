@@ -239,7 +239,8 @@ class ComparisonJob:
                 self._activity(group, {"kind": "pi_start", "detail": "Starting Pi"})
             ctx = RunContext(self.path, self.ledger, ProxyClient(port=port), pi,
                              small_window=self.spec.small_window, big_window=self.spec.big_window, port=port,
-                             rlm=self.runtime.rlm, cancelled=self.cancelled)
+                             rlm=self.runtime.rlm, cancelled=self.cancelled,
+                             index_profile=self.spec.index_profile)
             run_agent(ctx, task, workdir, row, on_event=lambda event: self._activity(group, event),
                       run_check=self._check if self.spec.test_command else None, recorder=recorder)
         except _Cancelled:

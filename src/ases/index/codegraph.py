@@ -6,7 +6,7 @@ import json
 import os
 import tokenize
 from collections import defaultdict
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -101,6 +101,13 @@ class CodeGraph:
             ranks = updated
         return ranks
 
+    def file_edges(self) -> Iterator[tuple[str, str, int]]:
+        for edges in (self.imports, self.calls, self.const_reads):
+            for source, targets in edges.items():
+                for target in targets:
+                    if source in self.symbols and target in self.symbols:
+                        yield self.symbols[source].file, self.symbols[target].file, 1
+
     def to_json(self) -> str:
         data = {key: {name: sorted(targets) for name, targets in getattr(self, key).items()}
                 for key in ("imports", "calls", "unresolved_calls", "const_reads")}
@@ -155,6 +162,22 @@ def _signature(node: Function | ast.ClassDef) -> str:
     return f"{prefix} {node.name}{type_params}({ast.unparse(node.args)}){ret}"
 
 
+def _definitions(body: list[ast.stmt], parent: str, *, in_class: bool = False,
+                 module_scope: bool = False) -> Iterator[tuple[str, str, Function | ast.ClassDef | ast.Assign | ast.AnnAssign]]:
+    top_level = set(body) if module_scope else set()
+    for node in scope_nodes(body):
+        if isinstance(node, (*_FUNCTION_TYPES, ast.ClassDef)):
+            key = f"{parent}.{node.name}"
+            kind = "class" if isinstance(node, ast.ClassDef) else "method" if in_class else "function"
+            yield key, kind, node
+            yield from _definitions(node.body, key, in_class=kind == "class")
+        elif node in top_level and isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    yield f"{parent}.{target.id}", "const", node
+
+
 def _index_symbols(graph: CodeGraph, module: str, file: str, source: str,
                    tree: ast.Module) -> dict[str, Function]:
     lines = source.splitlines(keepends=True)
@@ -164,36 +187,16 @@ def _index_symbols(graph: CodeGraph, module: str, file: str, source: str,
                                    _doc(tree), total)
     functions: dict[str, Function] = {}
 
-    def record(node: Function | ast.ClassDef, parent: str, kind: str) -> None:
-        key = f"{parent}.{node.name}"
+    for key, kind, node in _definitions(tree.body, module, module_scope=True):
         first, last = node.lineno, node.end_lineno or node.lineno
-        graph.symbols[key] = Symbol(key, kind, file, first, last, _signature(node), _doc(node),
-                                    estimate("".join(lines[first - 1:last])))
-        if not isinstance(node, ast.ClassDef):
-            functions[key] = node
-        for child in scope_nodes(node.body):
-            if isinstance(child, _FUNCTION_TYPES):
-                record(child, key, "method" if isinstance(node, ast.ClassDef) else "function")
-            elif isinstance(child, ast.ClassDef):
-                record(child, key, "class")
-
-    top_level = set(tree.body)
-    for node in scope_nodes(tree.body):
-        if isinstance(node, ast.ClassDef):
-            record(node, module, "class")
-        elif isinstance(node, _FUNCTION_TYPES):
-            record(node, module, "function")
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node in top_level:
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    key = f"{module}.{target.id}"
-                    first, last = node.lineno, node.end_lineno or node.lineno
-                    graph.symbols[key] = Symbol(
-                        key, "const", file, first, last, target.id, "",
-                        estimate("".join(lines[first - 1:last])),
-                        ast.unparse(node.value)[:200] if node.value is not None else "",
-                    )
+        count = estimate("".join(lines[first - 1:last]))
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = ast.unparse(node.value)[:200] if node.value is not None else ""
+            graph.symbols[key] = Symbol(key, kind, file, first, last, key.rpartition(".")[2], "", count, value)
+        else:
+            graph.symbols[key] = Symbol(key, kind, file, first, last, _signature(node), _doc(node), count)
+            if not isinstance(node, ast.ClassDef):
+                functions[key] = node
     return functions
 
 
@@ -293,6 +296,63 @@ def source_paths(root: Path, include_tests: bool = False) -> Iterator[Path]:
                 yield path
 
 
+def _module_name(root: Path, rel: Path, package_root: bool) -> str:
+    parts = list(rel.with_suffix("").parts)
+    if package_root:
+        parts.insert(0, root.name)
+    if parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
+def _module_imports(tree: ast.Module) -> list[ast.Import | ast.ImportFrom]:
+    return [node for node in scope_nodes(tree.body) if isinstance(node, (ast.Import, ast.ImportFrom))]
+
+
+def _module_edges(graph: CodeGraph, module: str, package: str, imports: list[ast.Import | ast.ImportFrom],
+                  functions: dict[str, Function], modules: set[str]) -> None:
+    aliases = {}
+    graph.imports[module] = set()
+    for node in imports:
+        for name, target, dep in _imports(node, package, modules):
+            aliases[name] = target
+            if dep in modules:
+                graph.imports[module].add(dep)
+    for key, func in functions.items():
+        _function_edges(graph, module, package, modules, aliases, key, func)
+
+
+def build_sources(root: Path, sources: Callable[[], Iterable[tuple[Path, str]]], *,
+                  package_root: bool = False) -> CodeGraph:
+    """Index a repeatable stream of decoded Python files, retaining one AST at a time."""
+    graph = CodeGraph(root)
+    for rel, source in sources():
+        module = _module_name(root, rel, package_root)
+        indexed = CodeGraph(root)
+        try:
+            tree = ast.parse(source, filename=str(rel))
+            _index_symbols(indexed, module, rel.as_posix(), source, tree)
+        except (SyntaxError, UnicodeError, RecursionError):
+            continue
+        graph.symbols.update(indexed.symbols)
+        graph.files.update(indexed.files)
+
+    modules = {symbol.id for symbol in graph.symbols.values() if symbol.kind == "module"}
+    for rel, source in sources():
+        if rel.as_posix() not in graph.files:
+            continue
+        module = _module_name(root, rel, package_root)
+        try:
+            tree = ast.parse(source, filename=str(rel))
+            package = module if rel.name == "__init__.py" else module.rpartition(".")[0]
+            functions = {key: node for key, _, node in _definitions(tree.body, module)
+                         if isinstance(node, _FUNCTION_TYPES)}
+            _module_edges(graph, module, package, _module_imports(tree), functions, modules)
+        except (SyntaxError, UnicodeError, RecursionError):
+            continue
+    return graph
+
+
 def build(root: Path, include_tests: bool = False, *, paths: Collection[Path] | None = None,
           skip_invalid: bool = False) -> CodeGraph:
     root = root.resolve()
@@ -302,12 +362,7 @@ def build(root: Path, include_tests: bool = False, *, paths: Collection[Path] | 
     pending = []
     for path in source_paths(root, include_tests) if paths is None else paths:
         rel = path.relative_to(root)
-        parts = list(rel.with_suffix("").parts)
-        if package_root:
-            parts.insert(0, root.name)
-        if parts[-1] == "__init__":
-            parts.pop()
-        module = ".".join(parts)
+        module = _module_name(root, rel, package_root)
         try:
             with tokenize.open(path) as src:
                 source = src.read()
@@ -318,19 +373,9 @@ def build(root: Path, include_tests: bool = False, *, paths: Collection[Path] | 
             continue
         functions = _index_symbols(graph, module, rel.as_posix(), source, tree)
         package = module if path.name == "__init__.py" else module.rpartition(".")[0]
-        imports = [node for node in scope_nodes(tree.body)
-                   if isinstance(node, (ast.Import, ast.ImportFrom))]
-        pending.append((module, package, imports, functions))
+        pending.append((module, package, _module_imports(tree), functions))
 
     modules = {module for module, *_ in pending}
     for module, package, imports, functions in pending:
-        aliases = {}
-        graph.imports[module] = set()
-        for node in imports:
-            for name, target, dep in _imports(node, package, modules):
-                aliases[name] = target
-                if dep in modules:
-                    graph.imports[module].add(dep)
-        for key, func in functions.items():
-            _function_edges(graph, module, package, modules, aliases, key, func)
+        _module_edges(graph, module, package, imports, functions, modules)
     return graph

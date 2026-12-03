@@ -25,6 +25,7 @@ from ases.core import index_cache, orchestrator
 from ases.core.handoff import HandoffRecorder
 from ases.gateway.client import BudgetExhausted, ContextOverflow, ProxyClient
 from ases.gateway.proxy import make_server
+from ases.knowledge import PROFILES
 from ases.ledger import Ledger
 
 
@@ -43,6 +44,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     prompt.add_argument("--prompt-file", type=Path)
     prompt.add_argument("--prompt-env", metavar="VAR")
     solve.add_argument("--mode", choices=("edit", "qa"), default="edit")
+    solve.add_argument("--index-profile", choices=PROFILES, default="code")
     solve.add_argument("--window", type=int, default=200_000)
     solve.add_argument("--upstream-base-url", required=True)
     solve.add_argument("--api-key-env", required=True, metavar="VAR")
@@ -126,7 +128,8 @@ def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path,
            key: str, ledger: Ledger, run_id: str, emit: Callable[[dict], None]) -> orchestrator.SolveOutcome:
     recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id,
                                redact=lambda text: _redact(text, key))
-    index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=args.window)
+    index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=args.window,
+                                      profile=args.index_profile)
     with make_server(0, key, ledger, math.inf, upstream_base_url=args.upstream_base_url) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()

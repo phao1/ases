@@ -34,6 +34,9 @@ from ases.core.region_directory import LIST_REGIONS_TOOL, list_regions, region_d
 from ases.core.sweep import sweep
 from ases.gateway.client import ContextOverflow, LLMClient
 from ases.index import codegraph, partition, repomap
+from ases.knowledge import IndexProfile, resolve
+from ases.knowledge.graph import build as build_knowledge_graph
+from ases.knowledge.view import KnowledgeView, build_view
 from ases.repository import MAX_SOURCE_BYTES
 
 MAX_OUTPUT = 1500          # tokens reserved for each orchestrator reply
@@ -78,6 +81,11 @@ class Index:
     repo_map: str
     regions: list[partition.Region]
     budgets: "Budgets"
+    knowledge: KnowledgeView | None = None
+
+    @property
+    def profile(self) -> IndexProfile:
+        return "knowledge" if self.knowledge is not None else "code"
 
 
 def index_for_window(graph: codegraph.CodeGraph, window: int, *, cards: dict[str, str] | None = None) -> Index:
@@ -89,7 +97,25 @@ def index_for_window(graph: codegraph.CodeGraph, window: int, *, cards: dict[str
 
 def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: int,
                 cards_dir: Path | None = None, include_tests: bool = False,
-                paths: Collection[Path] | None = None) -> Index:
+                paths: Collection[Path] | None = None, profile: IndexProfile = "code",
+                halo_tokens: int = 0, summaries: bool = False, previous: Index | None = None,
+                omit: tuple[Path, ...] = ()) -> Index:
+    if profile == "knowledge":
+        if cards_dir is not None:
+            cards_dir = cards_dir.resolve()
+            root = workdir.resolve()
+            if cards_dir == root:
+                cards_dir = cards_dir / ".ases" / "knowledge-summaries"
+            if cards_dir.is_relative_to(root):
+                omit = tuple(dict.fromkeys((*omit, cards_dir)))
+        graph = build_knowledge_graph(workdir, paths=paths, omit=omit)
+        b = Budgets.for_window(window)
+        view = build_view(graph, region_cap=b.region_cap, window=window, run_id=run_id,
+                          halo_tokens=halo_tokens, omit=omit, summaries=summaries, llm=llm,
+                          summary_cache=cards_dir, previous=previous.knowledge if previous else None)
+        return Index(graph.code, view.tree.render(b.map_max), view.regions, b, view)
+    if profile != "code":
+        raise ValueError("Unknown index profile")
     graph = codegraph.build(workdir, include_tests=include_tests, paths=paths)
     cards: dict[str, str] = {}
     if llm is not None and cards_dir is not None:
@@ -163,15 +189,24 @@ FINAL_STEP_NOTE = ("SYSTEM: this is your last step. Reply now with the answer ac
                    "scratchpad and observations already establish.")
 DELEGATE_TOOL = ('- delegate {"file": "relpath.py", "instruction": "..."}  -> a coding agent edits '
                  "that one file\n")
+KNOWLEDGE_TOOLS = """\
+- expand {"node": "node ID from the map", "page": 1} -> child outlines and their addresses (page optional)
+- read {"address": "path#heading", "page": 1} -> numbered original source (page optional)
+Browse from the map to an outline, then read the original source before drawing conclusions.
+Cite evidence by address: path:L10-42, path#heading/sub-heading, sym:pkg.mod.func, key:path#a.b.c, or path.
+"""
 
 
 def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
-            paged_regions: bool = False, user_task: bool = False) -> str:
+            paged_regions: bool = False, user_task: bool = False, knowledge: bool = False) -> str:
     """`multi_agent=False` is the C1 ablation: same tools and loop, no helper agents."""
     role = ("You are the orchestrator of ASES, answering questions about a Python repository."
             if kind == "qa" else
             "You are the orchestrator of ASES, changing a Python repository to complete a task.")
     region_tools = ASK_REGION_TOOL if multi_agent else ""
+    if knowledge:
+        region_tools = region_tools.replace('"r3"', '"region ID from the tree"').replace(
+            "verify its claims with read_symbol", "verify its claims with read")
     if sweeping and multi_agent:
         region_tools += SWEEP_TOOL
     if paged_regions:
@@ -179,14 +214,26 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
     tools_text = (QA_TOOLS if kind == "qa" else EDIT_TOOLS).replace(
         "{ask_region}", region_tools).replace(
         "{delegate}", DELEGATE_TOOL if multi_agent else "")
-    if kind == "qa" and multi_agent:
+    if kind == "qa" and multi_agent and not knowledge:
         tools_text += (SWEEP_AUDIT_GUIDANCE if sweeping else AUDIT_GUIDANCE) + "\n"
+    rules = COMMON_RULES
+    if knowledge:
+        role = role.replace("a Python repository", "a repository containing code, documents and configuration")
+        rules = rules.replace("file:line evidence", "source addresses")
+        tools_text = tools_text.replace("reasoning with file:line", "reasoning with source addresses")
+        tools_text += "\n" + KNOWLEDGE_TOOLS
+        if multi_agent:
+            if kind == "edit":
+                tools_text += region_tools
+            tools_text += "Use the region identifier shown in the hierarchy when calling ask_region.\n"
+            if sweeping:
+                tools_text += "For a whole-repository audit, use sweep and verify its leads with read.\n"
     if user_task:
         role = role.replace("a Python repository", "a repository")
         tools_text += "\n" + repository_tools.QA_FILE_TOOLS
         if kind == "edit":
             tools_text += '- create_file {"file": "relative/path", "content": "..."} -> create a new text file\n'
-    return f"{role}\n\n{COMMON_RULES}\n{tools_text}"
+    return f"{role}\n\n{rules}\n{tools_text}"
 
 
 # --------------------------------------------------------------------------------------------
@@ -302,6 +349,12 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                  user_task: bool = False, recorder: HandoffRecorder | None = None,
                  step: int = 0) -> str | None:
     a, g = action.args, idx.graph
+    if idx.knowledge is not None and action.action in {"read", "expand"}:
+        budget = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
+        if action.action == "expand":
+            return idx.knowledge.tree.expand(str(a.get("node", "")), page=a.get("page", 1), max_tokens=budget)
+        return resolve(workdir, a.get("address", ""), page=a.get("page", 1), max_tokens=budget,
+                       graph=g, omit=idx.knowledge.omit)
     if user_task and action.action in {"list_files", "read_file"}:
         try:
             if action.action == "list_files":
@@ -345,9 +398,11 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
              stop_on_overflow: bool = False, recorder: HandoffRecorder | None = None) -> SolveOutcome:
     sweeping = multi_agent and len(idx.regions) > SWEEP_MIN_REGIONS
     step_limit = max_steps or 20 + (0 if sweeping else len(idx.regions))
-    region_list, paged = region_directory(idx.regions, idx.budgets.map_max // 2)
+    knowledge = idx.knowledge is not None
+    region_list, paged = ("", False) if knowledge else region_directory(idx.regions, idx.budgets.map_max // 2)
     user_task = task.type == "U2"
-    system = _system("qa", multi_agent, sweeping=sweeping, paged_regions=paged, user_task=user_task)
+    system = _system("qa", multi_agent, sweeping=sweeping, paged_regions=paged, user_task=user_task,
+                     knowledge=knowledge)
     if user_task:
         system += "\nPlace your full final response in the answer action's string value, in the task's requested format."
     if task.type == "R6" and multi_agent:
@@ -355,7 +410,7 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
     task_text = task.prompt
     if paged:
         task_text += f"\n\nRegions\n{region_list}"
-    elif multi_agent:
+    elif multi_agent and not knowledge:
         task_text += f"\n\n(Regions for ask_region — {region_list})"
     st = LoopState(task_text=task_text)
     handoff = OrchestratorHandoff(recorder, has_regions=bool(region_list) and (paged or multi_agent)) if recorder else None
@@ -497,6 +552,16 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
                recorder: HandoffRecorder | None = None) -> SolveOutcome:
     user_task = task.type == "U1"
 
+    def refresh_index() -> None:
+        view = idx.knowledge
+        if view is None:
+            idx.graph = _user_graph(workdir) if user_task else codegraph.build(workdir, include_tests=task.type == "R4")
+            return
+        fresh = build_index(workdir, llm=llm, run_id=run_id, window=window, profile="knowledge",
+                            halo_tokens=view.halo_tokens, summaries=view.summarize, cards_dir=view.summary_cache,
+                            previous=idx, omit=view.omit)
+        idx.graph, idx.repo_map, idx.regions, idx.knowledge = fresh.graph, fresh.repo_map, fresh.regions, fresh.knowledge
+
     def run_tests(phase: str = "") -> tuple[bool, str]:
         if phase:
             _activity(on_event, "run_tests", f"run_tests ({phase})")
@@ -517,7 +582,7 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
         _git(workdir, "init", "-q")
         _git(workdir, "add", "-A")
         _git(workdir, "-c", "user.email=ases@local", "-c", "user.name=ases", "commit", "-qm", "base")
-    system = _system("edit", multi_agent, user_task=user_task)
+    system = _system("edit", multi_agent, user_task=user_task, knowledge=idx.knowledge is not None)
     workers = 0
     last_ok, first = run_tests("initial")
     st = LoopState(task_text=task.prompt)
@@ -545,9 +610,10 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
         elif action.action == "replace":
             out = _apply_replace(workdir, str(a.get("file", "")), str(a.get("old", "")),
                                  str(a.get("new", "")), standalone=standalone)
-            edited = edited or out.startswith("replace applied")
-            if edited:
-                idx.graph = _user_graph(workdir) if user_task else codegraph.build(workdir, include_tests=task.type == "R4")
+            changed = out.startswith("replace applied")
+            edited = edited or changed
+            if changed or (edited and idx.knowledge is None):
+                refresh_index()
         elif action.action == "create_file" and user_task:
             path = repository_tools.repo_path(workdir, str(a.get("file", "")))
             if path is None or path.exists() or not isinstance(a.get("content"), str):
@@ -558,14 +624,14 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run
                     file.write(a["content"])
                 edited = True
                 out = f"Created {path.relative_to(workdir)}."
-                idx.graph = _user_graph(workdir)
+                refresh_index()
         elif action.action == "delegate" and multi_agent:
             workers += 1
             out, changed = _delegate(workdir, str(a.get("file", "")), str(a.get("instruction", "")), pi,
                                      run_id, window, idx.graph, workers, standalone=standalone, on_event=on_event,
                                      recorder=recorder, step=st.steps)
             edited = edited or (changed if standalone else bool(_git(workdir, "diff", "--stat").strip()))
-            idx.graph = _user_graph(workdir) if user_task else codegraph.build(workdir, include_tests=task.type == "R4")
+            refresh_index()
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
                                user_task=user_task, recorder=recorder, step=st.steps)
@@ -597,9 +663,15 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window:
           on_region_count: Callable[[int], None] | None = None,
           on_event: Callable[[dict], None] | None = None, index: Index | None = None,
           standalone: bool = False, run_check: Callable[[Path], tools.TestRun] | None = None,
-          recorder: HandoffRecorder | None = None) -> SolveOutcome:
+          recorder: HandoffRecorder | None = None,
+          profile: IndexProfile = "code", halo_tokens: int = 0, summaries: bool = False) -> SolveOutcome:
+    if profile not in {"code", "knowledge"}:
+        raise ValueError("Unknown index profile")
     idx = index
-    if idx is None and task.type in {"U1", "U2"}:
+    if idx is None and profile == "knowledge":
+        idx = build_index(workdir, llm=llm, run_id=run_id, window=window, profile=profile,
+                          halo_tokens=halo_tokens, summaries=summaries, cards_dir=cards_dir)
+    elif idx is None and task.type in {"U1", "U2"}:
         workdir = workdir.resolve()
         idx = index_for_window(_user_graph(workdir), window)
         paths = tokens.truncate_to(repository_tools.list_paths(workdir), idx.budgets.map_max // 3)
@@ -620,4 +692,6 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window:
                          recorder=recorder)
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent,
                     regions=len(idx.regions), map_tokens=tokens.estimate(idx.repo_map))
+    if idx.knowledge is not None:
+        out.meta["index_profile"] = idx.profile
     return out
