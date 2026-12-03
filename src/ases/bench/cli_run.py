@@ -13,8 +13,9 @@ from typing import get_args
 
 from ases import config
 from ases.agents.pi import PiRunner
+from ases.agents.rlm import DockerRepl, configured_runner
 from ases.bench.report import write_report
-from ases.bench.runners import RunContext, run_many
+from ases.bench.runners import GROUPS, RunContext, run_many
 from ases.bench.schema import TaskType, read_tasks
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
@@ -35,6 +36,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     run.add_argument("--env-file", type=Path, default=Path(".env"))
     run.add_argument("--proxy-port", type=int, help="existing gateway using EXP/ledger.jsonl")
     run.add_argument("--keep-workdirs", action="store_true")
+    run.add_argument("--rlm-local", action="store_true", help="use the local RLM subprocess for trusted runs")
+    run.add_argument("--rlm-batch", action="store_true", help="enable bounded parallel RLM sub-calls")
     run.add_argument("--allow-code-change", action="store_true",
                      help="resume although HEAD changed (each row records its own git commit)")
     run.set_defaults(handler=_run)
@@ -68,8 +71,8 @@ def _run(args: argparse.Namespace) -> int:
     from ases.cli import _key_from_file
 
     groups = _csv(args.groups)
-    if not groups or set(groups) - {"A", "B", "B0", "C", "C1"}:
-        raise ValueError("groups must be selected from A,B,B0,C,C1")
+    if not groups or set(groups).difference(GROUPS):
+        raise ValueError(f"groups must be selected from {','.join(GROUPS)}")
     if min(args.reps, args.concurrency) < 1 or args.budget < 0 or (args.limit is not None and args.limit < 1):
         raise ValueError("reps, concurrency and limit must be positive and budget nonnegative")
     tasks = read_tasks(args.tasks)
@@ -95,14 +98,24 @@ def _run(args: argparse.Namespace) -> int:
     settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k != "handler"}
     settings.update(tasks=str(args.tasks.resolve()), tasks_sha256=hashlib.sha256(args.tasks.read_bytes()).hexdigest(),
                     git_commit=revision, small_window=config.SMALL_WINDOW, big_window=config.BIG_WINDOW,
-                    model=config.MODEL, pi_image=_image_id(config.PI_IMAGE))
+                    model=config.MODEL)
+    if set(groups) - {"R"}:
+        try:
+            settings["pi_image"] = _image_id(config.PI_IMAGE)
+        except FileNotFoundError:
+            if "R" not in groups:
+                raise
+            settings["pi_image"] = "unknown"
+    rlm = configured_runner(local=args.rlm_local, batch=args.rlm_batch) if "R" in groups else None
+    if rlm is not None and isinstance(rlm.repl, DockerRepl):
+        settings["rlm_image"] = rlm.repl.image
     if meta_path.exists():
         previous = json.loads(meta_path.read_text())
         keys = ["tasks_sha256", "small_window", "big_window", "model", "pi_image"]
         if not args.allow_code_change:
             keys.append("git_commit")
         for k in keys:
-            if k in previous and settings[k] != previous[k]:
+            if k in previous and k in settings and settings[k] != previous[k]:
                 raise ValueError(f"Cannot resume this experiment with a different {k}")
     with ExitStack() as stack:
         port = args.proxy_port
@@ -120,7 +133,7 @@ def _run(args: argparse.Namespace) -> int:
         meta_path.write_text(json.dumps(settings, indent=2) + "\n")
         ctx = RunContext(exp, ledger, ProxyClient(port=port), PiRunner(port=port, runs_dir=exp / "pi"),
                          small_window=config.SMALL_WINDOW, big_window=config.BIG_WINDOW, port=port,
-                         git_commit=revision + ("+dirty" if _dirty() else ""))
+                         git_commit=revision + ("+dirty" if _dirty() else ""), rlm=rlm)
         run_many(groups, tasks, ctx, reps=args.reps, concurrency=args.concurrency,
                  budget_usd=args.budget, results_path=exp / "results.jsonl", keep_workdirs=args.keep_workdirs)
     print(write_report(exp))

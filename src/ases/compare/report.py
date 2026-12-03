@@ -19,7 +19,7 @@ CALL_LABELS = {"delivered": "成功交付", "rejected": "超窗拒绝", "unmeter
 def trace_view(trace: Sequence[dict]) -> list[dict]:
     steps = []
     for index, item in enumerate(trace, 1):
-        detail = item.get("detail")
+        detail = item.get("detail", item.get("code"))
         if detail is None:
             args = item.get("args") or {}
             detail = " · ".join(str(value) for key, value in args.items() if key not in {"old", "new", "content"})
@@ -198,7 +198,8 @@ def markdown(report: dict) -> str:
             if run["diff_truncated"]:
                 lines.extend(["", "差异已截断至 200 KB。"])
         if run["skipped_files"]:
-            lines.extend(["", "### 未纳入整仓提示的文件", "", _block("\n".join(run["skipped_files"]))])
+            heading = "### REPL 未载入的文件" if run["group"] == "R" else "### 未纳入整仓提示的文件"
+            lines.extend(["", heading, "", _block("\n".join(run["skipped_files"]))])
         if run["series"]:
             lines.extend(["", "### 逐调用令牌用量", "",
                           "| 调用序号 | 输入 | 输出 | 缓存命中输入 | 状态 |", "|---:|---:|---:|---:|---|"])

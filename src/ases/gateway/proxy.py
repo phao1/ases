@@ -126,8 +126,8 @@ def _token_count(usage: dict, field: str, default: int = 0) -> int:
 # worst case), so bytes / this is a safe lower bound used to refuse gross overflows before any
 # upstream cost is incurred. The exact check uses the upstream usage afterwards.
 _MAX_BYTES_PER_TOKEN = 10
-_FUSED_GROUPS = {"C", "C1"}
-_TASK_FAMILY = re.compile(r"(C1?-.+-r[0-9]+)(?:\.[A-Za-z0-9_]+)?")
+_FUSED_GROUPS = {"C", "C1", "R"}
+_TASK_FAMILY = re.compile(r"((?:C1?|R)-.+-r[0-9]+)(?:\.[A-Za-z0-9_]+)?")
 
 
 def _family(run_id: str) -> str:

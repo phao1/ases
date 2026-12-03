@@ -5,6 +5,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+from ases.agents.rlm import configured_runner
 from ases.compare import CompareSpec, ComparisonJob, estimate
 from ases.compare.engine import CompareRuntime
 from ases.compare.privacy import Redactor
@@ -28,6 +29,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     compare.add_argument("--answer-format", default="")
     compare.add_argument("--job-dir", type=Path)
     compare.add_argument("--concurrency", type=int, default=2)
+    compare.add_argument("--rlm-local", action="store_true", help="use the local RLM subprocess for trusted runs")
+    compare.add_argument("--rlm-batch", action="store_true", help="enable bounded parallel RLM sub-calls")
     compare.add_argument("--confirm-cost", action="store_true")
     compare.add_argument("--env-file", type=Path, default=Path(".env"))
     compare.set_defaults(handler=_compare)
@@ -57,7 +60,10 @@ def _compare(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             raise ValueError(Redactor(None).text(str(exc))) from None
         return 0
-    job = ComparisonJob(spec, args.job_dir, runtime=_runtime(args.env_file))
+    runtime = _runtime(args.env_file)
+    if "R" in spec.groups:
+        runtime = replace(runtime, rlm=configured_runner(local=args.rlm_local, batch=args.rlm_batch))
+    job = ComparisonJob(spec, args.job_dir, runtime=runtime)
     report = job.run()
     if report["error"]:
         print(report["error"])

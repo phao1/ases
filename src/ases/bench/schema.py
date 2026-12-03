@@ -9,7 +9,8 @@ from typing import Iterable, Literal
 TaskType = Literal["T1", "T2", "T3", "T4", "T6", "R4", "R6", "U1", "U2"]
 QA_TYPES: tuple[TaskType, ...] = ("T2", "T6", "R6", "U2")
 ToolsMode = Literal["readonly", "full"]
-Group = Literal["A", "B", "B0", "C", "C1", "D"]
+Group = Literal["A", "B", "B0", "C", "C1", "D", "R"]
+QA_ONLY_GROUPS = frozenset({"B0", "R"})
 
 
 @dataclass(frozen=True)

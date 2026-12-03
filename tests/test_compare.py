@@ -143,6 +143,51 @@ def test_cli_estimate_does_not_call_upstream(repo, upstream, monkeypatch, capsys
     assert not fake.calls
 
 
+def test_cli_compares_c_and_rlm_for_qa(repo, upstream, monkeypatch, tmp_path, capsys):
+    (repo / "broken.py").write_bytes(b"\0\xff")
+    (repo / "large.txt").write_text("x" * 200_001)
+    (repo / ".env").mkdir()
+    (repo / "alias.py").symlink_to("amount.py")
+    job = tmp_path / "rlm-job"
+    args = ["compare", "--repo", str(repo), "--prompt", "What is VALUE?", "--groups", "C,R",
+            "--budget-usd", "1", "--small-window", "5000", "--answer-format", "JSON",
+            "--env-file", str(tmp_path / "unused-env-file")]
+    with pytest.raises(SystemExit) as exc:
+        main([*args, "--mode", "edit"])
+    assert exc.value.code == 2 and "R is available only for QA" in capsys.readouterr().err
+    assert main([*args, "--mode", "qa"]) == 0
+    assert [group["group"] for group in json.loads(capsys.readouterr().out)["groups"]] == ["C", "R"]
+
+    answer = '  {"value": 1}\n'
+
+    def respond(messages):
+        if messages[0]["role"] == "user":
+            assert messages[0]["content"] == "VALUE = 1\n"
+            return answer
+        if "persistent Python REPL" in messages[0]["content"]:
+            if len(messages) > 2:
+                assert "['amount.py']" in messages[-1]["content"]
+                return "FINAL_VAR(answer)"
+            assert "Use this answer format: JSON" in messages[1]["content"]
+            assert "VALUE = 1" not in messages[1]["content"]
+            return '```repl\nprint(sorted(context))\nanswer = llm_query(context["amount.py"])\n```'
+        return action("answer", value=answer)
+
+    with upstream(FakeClient(responder=respond)) as port:
+        monkeypatch.setenv("DEEPSEEK_API_KEY", TEST_TOKEN)
+        monkeypatch.setenv("ASES_UPSTREAM_BASE_URL", f"http://127.0.0.1:{port}/v1")
+        assert main([*args, "--mode", "qa", "--confirm-cost", "--job-dir", str(job), "--rlm-local"]) == 0
+
+    report = json.loads((job / "report.json").read_text())
+    c, r = report["groups"]
+    assert c["answer"] == r["answer"] == answer and c["status"] == r["status"] == "ungraded"
+    assert r["window_compliant"] and r["calls"] == 3
+    assert r["call_series"][1]["run_id"].endswith(".sub") and r["call_series"][1]["window"] == 5000
+    assert r["skipped_files"] == ["alias.py", "broken.py", "large.txt"] and not r["files_changed"]
+    assert r["trace"][0]["detail"].startswith("print(sorted(context))")
+    assert rows(job)["R"].meta["trace"][0]["sub_calls"] == 1
+
+
 def test_edit_compares_fake_local_pi_and_ases_through_proxy(repo, upstream, fake_pi, tmp_path):
     pi = fake_pi('''
         import json
