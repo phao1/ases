@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from ases import config, tokens
 from ases.agents.pi import LocalPiRunner, PiRunner
+from ases.agents.rlm import RLMRunner
 from ases.bench.runners import RunContext, infra_error, run_agent, task_prompt, user_b0_output
 from ases.bench.schema import RunResult, Task
 from ases.bench.synth.tasks import prepare_workdir
@@ -41,6 +42,7 @@ class CompareRuntime:
     api_key: str | None = field(default=None, repr=False)
     upstream_base_url: str | None = None
     pi_factory: PiFactory | None = None
+    rlm: RLMRunner | None = None
 
     @classmethod
     def from_env(cls) -> CompareRuntime:
@@ -62,7 +64,7 @@ def estimate(spec: CompareSpec) -> dict:
     groups = []
     for group in spec.groups:
         window = spec.window(group)
-        calls = {"C": 8, "C1": 8, "A": 5, "B": 5, "B0": 1}[group]
+        calls = {"C": 8, "C1": 8, "A": 5, "B": 5, "B0": 1, "R": 8}[group]
         output = user_b0_output(window) if group == "B0" else min(1500, window // 5)
         input_tokens = scan.prompt_tokens if group == "B0" else min(window - output, scan.repo_tokens + tokens.estimate(prompt) + 1024)
         cost = config.cost_usd(config.MODEL, 0, calls * input_tokens, calls * output, peak=peak)
@@ -228,10 +230,13 @@ class ComparisonJob:
                 self._activity(group, {"kind": "map", "detail": "Building the repository index"})
             elif group == "B0":
                 self._activity(group, {"kind": "assemble", "detail": "Assembling the whole-repository prompt"})
+            elif group == "R":
+                self._activity(group, {"kind": "repl_start", "detail": "Starting the RLM REPL"})
             else:
                 self._activity(group, {"kind": "pi_start", "detail": "Starting Pi"})
             ctx = RunContext(self.path, self.ledger, ProxyClient(port=port), pi,
-                             small_window=self.spec.small_window, big_window=self.spec.big_window, port=port)
+                             small_window=self.spec.small_window, big_window=self.spec.big_window, port=port,
+                             rlm=self.runtime.rlm, cancelled=self.cancelled)
             run_agent(ctx, task, workdir, row, on_event=lambda event: self._activity(group, event),
                       run_check=self._check if self.spec.test_command else None)
         except _Cancelled:
@@ -270,7 +275,7 @@ class ComparisonJob:
         if any(entry.get("budget_exhausted") for entry in entries):
             row.error = "Budget exhausted"
             return row, "budget_exhausted"
-        if group in {"C", "C1"}:
+        if group in {"C", "C1", "R"}:
             calls, usd = config.Budget().c_task_caps(row.meta.get("regions", 0))
             if row.n_calls > calls or row.cost_usd > usd:
                 row.error = "Task budget exhausted"

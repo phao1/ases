@@ -15,7 +15,7 @@ from tempfile import NamedTemporaryFile
 from ases import config
 from ases.ledger import Ledger
 
-from .schema import QA_TYPES, RunResult, Task, read_results, read_tasks
+from .schema import QA_ONLY_GROUPS, QA_TYPES, RunResult, Task, read_results, read_tasks
 
 
 def bootstrap_interval(strata: Sequence[Sequence[float]], seed: int, n_boot: int, *,
@@ -36,7 +36,8 @@ def bootstrap_interval(strata: Sequence[Sequence[float]], seed: int, n_boot: int
 
 
 MIN_PAIRS = 10  # below this a comparison is reported as a pilot, never as an ECC verdict
-COMPARISONS = (("C", "B"), ("C", "B0"), ("C", "A"), ("B", "A"), ("C", "C1"), ("C1", "B"), ("C1", "A"))
+COMPARISONS = (("C", "B"), ("C", "B0"), ("C", "A"), ("B", "A"), ("C", "C1"),
+               ("C1", "B"), ("C1", "A"), ("C", "R"))
 
 
 def _sign_test(first_only: int, second_only: int) -> float:
@@ -80,7 +81,8 @@ def _comparison_lines(tasks: list[Task], results: list[RunResult], eps: float,
                       seed: int, n_boot: int) -> list[str]:
     scores: dict[str, dict[str, list[bool]]] = defaultdict(lambda: defaultdict(list))
     for row in results:
-        scores[row.group][row.task_id].append(row.success)
+        if row.success is not None:
+            scores[row.group][row.task_id].append(row.success)
     lines = [
         "## Paired comparisons", "",
         f"Each task contributes its mean over repetitions. The paired bootstrap uses {n_boot} "
@@ -95,11 +97,11 @@ def _comparison_lines(tasks: list[Task], results: list[RunResult], eps: float,
     ]
     for scope in [*sorted({t.type for t in tasks}), "Overall"]:
         for first, second in COMPARISONS:
-            if second == "B0" and scope != "Overall" and scope not in QA_TYPES:
+            if second in QA_ONLY_GROUPS and scope != "Overall" and scope not in QA_TYPES:
                 continue
             common = sorted(t.id for t in tasks
                             if (scope == "Overall" or t.type == scope)
-                            and (second != "B0" or t.type in QA_TYPES)
+                            and (second not in QA_ONLY_GROUPS or t.type in QA_TYPES)
                             and t.id in scores[first] and t.id in scores[second])
             if not common:
                 continue
@@ -117,6 +119,8 @@ def _comparison_lines(tasks: list[Task], results: list[RunResult], eps: float,
                 f"| {scope} | {comparison} | {len(common)} | {fmean(a):.0%} / {fmean(b):.0%} "
                 f"| {both} | {neither} | {only_a} | {only_b} | {100*fmean(deltas):+.1f} "
                 f"| [{100*lo:+.1f}, {100*hi:+.1f}] | {_sign_test(only_a, only_b):.2f} | {verdict} |")
+    if scores.get("R"):
+        lines.extend(["", "C vs R is a secondary comparison on QA tasks."])
     return lines
 
 
@@ -229,14 +233,17 @@ def build_report(tasks: list[Task], results: list[RunResult], *, eps: float = 0.
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for (group, kind), rows in sorted(grouped.items()):
-        lines.append(f"| {group} | {kind} | {len(rows)} | {fmean(r.success for r in rows):.1%} "
+        scores = [row.success for row in rows if row.success is not None]
+        rate = f"{fmean(scores):.1%}" if scores else "—"
+        lines.append(f"| {group} | {kind} | {len(rows)} | {rate} "
                      f"| {fmean(r.cost_usd for r in rows):.6f} | {fmean(r.secs for r in rows):.2f} "
                      f"| {fmean(r.n_calls for r in rows):.2f} | {max(r.max_prompt_tokens for r in rows)} "
                      f"| {sum(r.rejected_calls for r in rows)} |")
+    infra_reason = "infrastructure reasons" if any(row.group == "R" for row in infra) else "provider-side reasons"
     lines += ["", *_comparison_lines(tasks, results, eps, seed, n_boot),
               "", *_window_lines(results, small_window, big_window), "",
               "## Infrastructure errors", "",
-              (f"{len(infra)} runs failed for provider-side reasons and are excluded from every table "
+              (f"{len(infra)} runs failed for {infra_reason} and are excluded from every table "
                "above (they are re-run on resume): " + ", ".join(f"{r.run_id} ({r.error[7:]})" for r in infra)
                if infra else "None."), "", "## Cost", "",
               f"Total recorded in results: ${fsum(r.cost_usd for r in results):.6f}.",

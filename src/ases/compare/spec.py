@@ -5,7 +5,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-GROUPS = ("C", "B", "B0", "A", "C1")
+from ases.bench.schema import QA_ONLY_GROUPS
+
+GROUPS = ("C", "B", "B0", "A", "C1", "R")
 SMALL_WINDOW, BIG_WINDOW = 200_000, 1_000_000
 
 
@@ -41,9 +43,11 @@ class CompareSpec:
         else:
             groups = []
         if "C" not in groups or any(group not in GROUPS for group in groups):
-            raise ValueError("Select C and any of B, B0, A, C1")
-        if "B0" in groups and self.mode != "qa":
-            raise ValueError("B0 is available only for QA")
+            raise ValueError("Select C and any of B, B0, A, C1, R")
+        if self.mode != "qa":
+            for group in groups:
+                if group in QA_ONLY_GROUPS:
+                    raise ValueError(f"{group} is available only for QA")
         object.__setattr__(self, "groups", tuple(dict.fromkeys(groups)))
         if any(type(value) is not int or value < 1 for value in (self.small_window, self.big_window, self.concurrency)):
             raise ValueError("Windows and concurrency must be positive integers")

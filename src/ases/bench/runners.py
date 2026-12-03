@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import re
+import shutil
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -17,17 +18,18 @@ from typing import BinaryIO
 
 from ases import config, tokens
 from ases.agents.pi import LocalPiRunner, PiRunner, cleanup, scaled
+from ases.agents.rlm import RLMRunner
 from ases.core.tools import TestRun
 from ases.gateway.client import LLMClient
 from ases.ledger import Ledger
-from ases.repository import scan_sources
+from ases.repository import excluded, scan_sources, source_documents
 
 from .grade import grade
 from .real import python_files
-from .schema import QA_TYPES, RunResult, Task
+from .schema import QA_ONLY_GROUPS, QA_TYPES, RunResult, Task
 from .synth.tasks import prepare_workdir
 
-_GROUPS = {"A", "B", "B0", "C", "C1"}  # C1 = C without helper agents (ablation)
+GROUPS = ("A", "B", "B0", "C", "C1", "R")
 _READ_SUFFIX = "Reply with your reasoning briefly, then a final line ANSWER={answer_format}."
 _EDIT_SUFFIX = "When finished, reply with a one-paragraph summary of the change."
 _LOG = logging.getLogger(__name__)
@@ -55,10 +57,12 @@ class RunContext:
     port: int = config.PROXY_PORT
     keep_workdirs: bool = False
     git_commit: str = ""
+    rlm: RLMRunner | None = None
+    cancelled: threading.Event | None = None
 
 
 def _run_id(group: str, task: Task, rep: int) -> str:
-    if group not in _GROUPS:
+    if group not in GROUPS:
         raise ValueError(f"Unknown benchmark group: {group!r}")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", task.id) or rep < 0:
         raise ValueError(f"Invalid task id or repetition: {task.id!r}, {rep}")
@@ -82,6 +86,41 @@ def task_prompt(task: Task) -> str:
 
 def user_b0_output(window: int) -> int:
     return min(B0_MAX_OUTPUT, max(1, window // 5))
+
+
+def _b0_paths(task: Task, workdir: Path) -> list[Path]:
+    if task.repo and task.repo.get("kind") == "real":
+        return python_files(workdir, task.repo["name"])
+    return sorted(path for path in (workdir / "shop").rglob("*") if path.is_file())
+
+
+def _rlm_sources(task: Task, workdir: Path) -> tuple[dict[str, str], list[str]]:
+    context, skipped = {}, []
+    if task.type == "U2":
+        for relative, text in source_documents(workdir):
+            if text is None:
+                skipped.append(relative.as_posix())
+            else:
+                context[relative.as_posix()] = text
+        return context, skipped
+
+    root = workdir.resolve()
+    for path in _b0_paths(task, workdir):
+        relative = path.relative_to(workdir)
+        target = path.resolve()
+        if (not target.is_relative_to(root) or any(excluded(part) for part in relative.parts)
+                or any(excluded(part) for part in target.relative_to(root).parts)):
+            skipped.append(relative.as_posix())
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeError:
+            text = None
+        if text is None or "\0" in text:
+            skipped.append(relative.as_posix())
+        else:
+            context[relative.as_posix()] = text
+    return context, skipped
 
 
 def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
@@ -111,12 +150,9 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
                                 f"({scan.prompt_tokens:,} estimated input + {max_tokens:,} reserved output)")
                 return
         else:
-            paths = (python_files(workdir, task.repo["name"])
-                     if task.repo and task.repo.get("kind") == "real"
-                     else sorted(p for p in (workdir / "shop").rglob("*") if p.is_file()))
             blocks = [
                 f"### {p.relative_to(workdir).as_posix()}\n{p.read_text(encoding='utf-8')}"
-                for p in paths
+                for p in _b0_paths(task, workdir)
             ]
             content = "\n\n".join([*blocks, prompt])
             if tokens.estimate(content) + max_tokens > window:
@@ -128,6 +164,18 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
         choices = reply.raw.get("choices") if isinstance(reply.raw, dict) else None
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             result.meta["finish_reason"] = choices[0].get("finish_reason")
+    elif group == "R":
+        if task.type not in QA_TYPES:
+            raise ValueError("R is available only for QA")
+        calls, usd = config.Budget().c_task_caps(0)
+        ctx.ledger.set_run_caps(run_id, (calls, usd))
+        result.meta.update(max_llm_calls=calls, max_cost_usd=usd)
+        context, skipped = _rlm_sources(task, workdir)
+        runner = ctx.rlm or RLMRunner()
+        outcome = runner.run(context, prompt, llm=ctx.llm, run_id=run_id, window=window,
+                             answer_line=task.type != "U2", cancelled=ctx.cancelled, on_event=on_event)
+        result.answer_text, result.error = outcome.answer_text, outcome.error
+        result.meta.update(trace=outcome.trace, skipped_files=skipped)
     else:
         try:
             from ases.core.orchestrator import solve
@@ -155,11 +203,12 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
 
 
 def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResult | None:
-    """Run and grade one condition. B0 has no edit-task condition."""
+    """Run and grade one condition, skipping QA-only groups for edit tasks."""
     run_id = _run_id(group, task, rep)
-    if group == "B0" and task.type not in QA_TYPES:
+    if group in QA_ONLY_GROUPS and task.type not in QA_TYPES:
         return None
     workdir = ctx.exp_dir / "work" / run_id
+    remove_workdir = shutil.rmtree if group == "R" else cleanup
     started = time.monotonic()
     # Ledger entries of earlier attempts (same run_id, e.g. an infra re-run) are not this run's.
     attempt = time.time()
@@ -170,24 +219,27 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
         if workdir.is_symlink():
             raise ValueError("Run directory is a symlink")
         if workdir.exists():
-            cleanup(workdir)
+            remove_workdir(workdir)
         prepare_workdir(task, workdir)
         run_agent(ctx, task, workdir, row)
         if not row.error:
-            row.success, detail = grade(task, row.answer_text, workdir)
-            row.meta["grade_detail"] = detail[-500:]
+            if group == "R" and task.type == "U2":
+                row.success = None
+            else:
+                row.success, detail = grade(task, row.answer_text, workdir)
+                row.meta["grade_detail"] = detail[-500:]
     except Exception as exc:
         row.error = repr(exc)[:500]
     finally:
         if not ctx.keep_workdirs and workdir.is_dir() and not workdir.is_symlink():
             try:
-                cleanup(workdir)
+                remove_workdir(workdir)
             except OSError as exc:
                 # Preserve a completed grading decision even if the checkout needs manual cleanup.
                 row.meta["cleanup_error"] = repr(exc)[:500]
                 _LOG.warning("Could not clean run directory %s", workdir)
 
-    # Worker, expert, lead and index calls are charged to the parent task.
+    # All helper calls are charged to the parent task.
     summary = ctx.ledger.summary(run_id, family=True, since=attempt)
     row.n_calls = summary["n_calls"]
     row.cost_usd = summary["cost_usd"]
@@ -207,7 +259,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     row.meta["cache_hit_total"] = summary["cache_hit"]
     if ctx.git_commit:
         row.meta["git_commit"] = ctx.git_commit
-    if group in {"C", "C1"}:
+    if group in {"C", "C1", "R"}:
         limits = config.Budget()
         if (row.cost_usd > row.meta.get("max_cost_usd", limits.per_c_run_usd)
                 or row.n_calls > row.meta.get("max_llm_calls", limits.per_c_run_calls)
@@ -247,6 +299,8 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
         raise ValueError("Expected positive reps and concurrency and nonnegative budget")
     if keep_workdirs is not None:
         ctx = replace(ctx, keep_workdirs=keep_workdirs)
+    if "R" in groups and ctx.cancelled is None:
+        ctx = replace(ctx, cancelled=threading.Event())
     jobs = product(range(reps), tasks, groups)
     results_path.parent.mkdir(parents=True, exist_ok=True)
     rows: list[RunResult] = []
@@ -257,11 +311,13 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
         claimed = _completed(stream)
 
         def execute(group: str, task: Task, rep: int) -> None:
+            if ctx.cancelled is not None and ctx.cancelled.is_set():
+                return
             if ctx.ledger.total_cost() >= budget_usd:
                 _LOG.warning("Experiment budget exhausted before %s-%s-r%s", group, task.id, rep)
                 return
             row = run_one(group, task, ctx, rep=rep)
-            if row is not None:
+            if row is not None and not (group == "R" and row.error == "RLM cancelled"):
                 encoded = (json.dumps(asdict(row), ensure_ascii=False) + "\n").encode("utf-8")
                 with lock:
                     stream.write(encoded)
@@ -270,19 +326,26 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
 
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             pending = set()
-            for rep, task, group in jobs:
-                run_id = _run_id(group, task, rep)
-                if run_id in claimed or (group == "B0" and task.type not in QA_TYPES):
-                    continue
-                if ctx.ledger.total_cost() >= budget_usd:
-                    _LOG.warning("Experiment budget exhausted; stopping scheduling")
-                    break
-                pending.add(pool.submit(execute, group, task, rep))
-                claimed.add(run_id)
-                if len(pending) == concurrency:
-                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                    for completed in done:
-                        completed.result()
-            for future in pending:
-                future.result()
+            try:
+                for rep, task, group in jobs:
+                    if ctx.cancelled is not None and ctx.cancelled.is_set():
+                        break
+                    run_id = _run_id(group, task, rep)
+                    if run_id in claimed or (group in QA_ONLY_GROUPS and task.type not in QA_TYPES):
+                        continue
+                    if ctx.ledger.total_cost() >= budget_usd:
+                        _LOG.warning("Experiment budget exhausted; stopping scheduling")
+                        break
+                    pending.add(pool.submit(execute, group, task, rep))
+                    claimed.add(run_id)
+                    if len(pending) == concurrency:
+                        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for completed in done:
+                            completed.result()
+                for future in pending:
+                    future.result()
+            except KeyboardInterrupt:
+                if ctx.cancelled is not None:
+                    ctx.cancelled.set()
+                raise
     return rows

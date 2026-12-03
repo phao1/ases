@@ -61,7 +61,7 @@ def cost_usd(model: str, cache_hit: int, cache_miss: int, output: int, *, peak: 
 @dataclass
 class Budget:
     total_usd: float = float(os.environ.get("ASES_BUDGET_USD", "10"))
-    # Per-task fuse for C / C1 (all sub-runs included). Larger windows need more headroom.
+    # Per-task fuse for C / C1 / R (all sub-runs included). Larger windows need more headroom.
     per_c_run_usd: float = field(default_factory=lambda: float(os.environ.get("ASES_C_RUN_USD", "0.15")))
     per_c_run_calls: int = field(default_factory=lambda: int(os.environ.get("ASES_C_RUN_CALLS", "60")))
 
