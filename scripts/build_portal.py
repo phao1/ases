@@ -31,6 +31,7 @@ from ases.ledger import Ledger
 
 import portal_comparison as task_compare
 import portal_jobs
+import portal_showcase
 from portal_language import PlainText, display_content, name_markup, window_phrase
 import portal_views as views
 
@@ -206,6 +207,7 @@ class Snapshot:
     reports: tuple[str, ...]
     task_comparisons: tuple[task_compare.TaskSet, ...]
     launched_jobs: tuple[portal_jobs.LaunchedJob, ...]
+    showcase: dict
 
 
 def public_text(text: str, root: Path) -> str:
@@ -459,6 +461,13 @@ def collect(root: Path, now: datetime, glossary: dict) -> Snapshot:
     def clean(value: str) -> str:
         return public_text(value, root)
 
+    showcase = portal_showcase.build_showcase(
+        root,
+        (portal_showcase.Experiment(spec["exp"], spec["id"], spec["small"], spec["big"], spec.get("repo_tokens"),
+                                    public_tasks[spec["exp"]], public_results[spec["exp"]]) for spec in specs),
+        SOURCE_ROOT / "bench/data/synthdocs/dev/tasks.jsonl", formal_seeds, ledger,
+        read_json(SOURCE_ROOT / PORTAL / "showcase.json"), clean,
+    )
     return Snapshot(
         generated_at=now.isoformat(), goal=clean(status.get("goal", "")),
         budget_usd=status.get("budget_usd"), tests_passing=status.get("tests_passing"),
@@ -480,6 +489,7 @@ def collect(root: Path, now: datetime, glossary: dict) -> Snapshot:
                       if path.is_file() and clean(path.name) == path.name),
         task_comparisons=task_compare.ratio_views(specs, public_results, public_tasks, ledger, glossary, clean),
         launched_jobs=portal_jobs.launched_jobs(root, glossary, clean),
+        showcase=showcase,
     )
 
 
@@ -1258,13 +1268,14 @@ def render(data: Snapshot, content: dict, glossary: dict) -> str:
     displayed = display_content(content, plain)
     payload = snapshot_json(data, content, displayed, glossary, plain)
     chapters = (
-        views.architecture(displayed, glossary), views.techniques(displayed), views.COMPARISON,
+        views.architecture(displayed, glossary), views.techniques(displayed, data.showcase["copy"]), views.COMPARISON,
         views.design_html(displayed["design"], glossary), dashboard(data, glossary, plain), views.launch(glossary),
     )
     panels = "\n".join(views.panel(key, chapter) for (key, _), chapter in zip(views.TABS, chapters, strict=True))
     style = (ASSETS / "portal.css").read_text(encoding="utf-8")
     script = "\n".join((ASSETS / name).read_text(encoding="utf-8")
-                       for name in ("portal.js", "architecture.js", "overview.js", "replay.js", "comparison.js", "launch.js"))
+                       for name in ("portal.js", "architecture.js", "overview.js", "replay.js", "comparison.js",
+                                    "launch.js", "showcase.js"))
     return f'''<!doctype html>
 <html lang="zh-CN" data-theme="auto" data-portal-mode="static">
 <head>

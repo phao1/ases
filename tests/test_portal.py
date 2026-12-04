@@ -206,8 +206,9 @@ def test_determinism_json_and_privacy(synthetic):
         "status": "available=True funded=False peak=True",
     }
     assert "2026-12-02 12:15:00" in document and "旧状态" not in document and "waiting:" not in document
-    for private in ("balance=", BALANCE_MARKER, "sk-", "/home/", EMAIL_MARKER, str(root)):
+    for private in ("balance=", BALANCE_MARKER, KEY_MARKER, "/home/", EMAIL_MARKER, str(root)):
         assert private not in document
+    assert not re.search(r"\bsk-[\w-]+", document)
 
 
 def test_figures_have_tables_and_bounded_svg_labels(synthetic):

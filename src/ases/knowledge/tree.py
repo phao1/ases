@@ -56,9 +56,13 @@ def describe(files: Iterable[str], sizes: Mapping[str, int]) -> str:
             place += f" + {len(by_dir) - 2} more"
     if len(files) == 1:
         return place
+    largest = nsmallest(3, files, key=lambda file: (-sizes.get(file, 1), file))
+    names = ", ".join(PurePosixPath(file).stem for file in largest)
+    if len(files) > len(largest):
+        names += f" +{len(files) - len(largest)}"
     kinds = Counter(source_kind(file) for file in files)
     mix = ", ".join(f"{count} {kind}" for kind, count in sorted(kinds.items(), key=lambda pair: (-pair[1], pair[0])))
-    return f"{place} · {len(files)} files ({mix})"
+    return f"{place} ({names}) · {len(files)} files ({mix})"
 
 
 def _common_parts(files: list[str]) -> tuple[str, ...]:

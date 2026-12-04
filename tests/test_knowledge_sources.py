@@ -179,7 +179,7 @@ def test_tree_titles_describe_contents_not_first_file():
 
     sizes = {"src/a/x.py": 10, "src/a/y.py": 10, "src/a/README.md": 5, "tests/test_x.py": 1}
     assert describe(["src/a/x.py"], sizes) == "src/a/x.py"
-    assert describe(["src/a/x.py", "src/a/y.py", "src/a/README.md"], sizes) == "src/a/ · 3 files (2 code, 1 docs)"
+    assert describe(["src/a/x.py", "src/a/y.py", "src/a/README.md"], sizes) == "src/a/ (x, y, README) · 3 files (2 code, 1 docs)"
     mixed = describe(["src/a/x.py", "tests/test_x.py", "docs/b.md", "conf/c.toml"],
                      {"src/a/x.py": 5, "tests/test_x.py": 5, "docs/b.md": 5, "conf/c.toml": 5})
-    assert mixed == "conf/ + docs/ + 2 more · 4 files (2 code, 1 config, 1 docs)"
+    assert mixed == "conf/ + docs/ + 2 more (c, b, x +1) · 4 files (2 code, 1 config, 1 docs)"

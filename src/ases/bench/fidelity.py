@@ -20,7 +20,7 @@ from ases.index import codegraph
 from ases.ledger import Ledger
 
 from .fidelity_code import TASK_TYPES, CodeItems, answer_prose, trace_addresses
-from .fidelity_pi import PiTranscript, archive_transcripts, directory_transcripts
+from .fidelity_pi import PiTranscript, archive_transcripts, directory_transcripts, match_transcript
 from .report import write_markdown
 from .schema import SYNTHDOCS_TYPES, RunResult, Task, read_tasks
 from .synth.tasks import prepare_workdir
@@ -250,25 +250,10 @@ class _Attempt:
         return []
 
     def transcript(self, transcripts: list[PiTranscript]) -> PiTranscript | None:
-        if directory := self.row.meta.get("pi_log_dir"):
-            return next((item for item in transcripts if item.directory == directory), None)
-        transcripts = list({item.directory: item for item in transcripts}.values())
         start = self.row.meta.get("attempt_start")
-        if start is None and self.is_latest:
+        if start is None and self.is_latest and not self.row.meta.get("pi_log_dir"):
             start = Ledger(self.origin / "ledger.jsonl").attempt_start(self.run_id) or None
-        near = []
-        if start is not None:
-            near = [item for item in transcripts if start - 1 <= item.started_at <= start + self.row.secs + 1]
-            if near:
-                transcripts = near
-            elif self.row.meta.get("attempt_start") is not None:
-                return None
-        matching = [item for item in transcripts if item.final_text.strip() == self.row.answer_text.strip()]
-        if len(matching) == 1:
-            return matching[0]
-        if len(transcripts) == 1 and (self.attempt_count == 1 or near):
-            return transcripts[0]
-        return None
+        return match_transcript(transcripts, self.row, start, single_attempt=self.attempt_count == 1)
 
 
 def _pi_logs(origins: set[Path]) -> dict[tuple[Path, str], list[PiTranscript]]:

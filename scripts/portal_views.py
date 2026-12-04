@@ -180,7 +180,7 @@ def technique_diagram(technique: dict) -> str:
             f'role="img" aria-label="{caption}">{visual}</svg>')
 
 
-def techniques(content: dict) -> str:
+def techniques(content: dict, showcase: dict) -> str:
     cards, support = [], []
     for tech in content["techniques"]:
         target = support if tech.get("role") == "foundation" else cards
@@ -211,7 +211,12 @@ def techniques(content: dict) -> str:
             + (('<h3 class="support-title">支撑点</h3><p class="support-note">不算关键技术，但所有结论都建立在它之上：'
                 '每次调用都不超窗口、可审计，比较规则事先锁定。</p>'
                 f'<div class="tech-grid support-grid">{"".join(support)}</div>') if support else "")
-            + matrix)
+            + matrix
+            + f'<section class="section showcase" id="technique-showcase" aria-labelledby="showcase-title">'
+            f'<h3 id="showcase-title">{escape(showcase["title"])}</h3>'
+            f'<p class="section-intro">{escape(showcase["intro"])}</p>'
+            f'<div id="showcase-picker" role="group" aria-label="{escape(showcase["picker"])}"></div>'
+            '<div id="showcase-case"></div></section>')
 
 
 def repository_link(path: str, label: str) -> str:

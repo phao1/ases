@@ -64,6 +64,7 @@ def test_live_mode_static_placeholder_and_api_validation(serve_portal, repo):
         portal.make_server("0.0.0.0", 0)
     static = (config.REPO_ROOT / "docs/portal/index.html").read_text()
     assert 'data-portal-mode="static"' in static and "需要本地运行服务" in static
+    assert 'id="technique-showcase"' in static
     with serve_portal() as request:
         status, live = request("GET", "/")
         assert status == 200 and live == static.replace('data-portal-mode="static"', 'data-portal-mode="live"', 1)

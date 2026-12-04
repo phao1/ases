@@ -232,7 +232,7 @@ function mountTabs() {
   return activate;
 }
 
-function mountDetails(activate) {
+function mountDetails(activate, openShowcase) {
   const dialog = byId('detail-panel');
   const body = byId('detail-body');
   const modules = new Map(content.modules.map(item => [item.id, item]));
@@ -242,7 +242,7 @@ function mountDetails(activate) {
     Array.isArray(data) ? data.find(item => [item.id, item.label, item.group, item.second].includes(key))
       : data?.[key]
   ), snapshot);
-  let opener;
+  let opener, afterClose;
 
   function open(item, description) {
     if (!dialog.open) opener = document.activeElement;
@@ -327,6 +327,13 @@ function mountDetails(activate) {
       const names = new Map((content.questions ?? []).map(q => [q.id, q.text]));
       block('回答哪些研究问题', list(item.questions.map(id => `${id}. ${names.get(id) ?? ''}`)));
     }
+    block(showcaseCopy.drawer.title, showcaseEvidence(item.id, (id, step) => {
+      afterClose = () => {
+        activate('techniques');
+        openShowcase(id, step);
+      };
+      dialog.close();
+    }));
     related('相关模块', item.modules, modules, moduleDetail, 'architecture');
   }
 
@@ -338,7 +345,11 @@ function mountDetails(activate) {
     refreshTerms();
   });
   dialog.addEventListener('close', () => {
-    if (opener?.getClientRects().length) opener.focus();
+    if (afterClose) {
+      const navigate = afterClose;
+      afterClose = undefined;
+      navigate();
+    } else if (opener?.getClientRects().length) opener.focus();
     else document.querySelector('[role="tab"][aria-selected="true"]')?.focus();
   });
 }
@@ -357,7 +368,7 @@ function mountPortal() {
     section.focus({preventScroll: true});
     section.scrollIntoView({block: 'start'});
   });
-  mountDetails(activate);
+  mountDetails(activate, mountShowcase());
   mountArchitecture(content);
   mountCallLegends();
   mountComparison(snapshot.task_comparisons, snapshot.launched_jobs, snapshot.comparison_export);
