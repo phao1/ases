@@ -10,6 +10,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from ases.bench.schema import RunResult
 from ases.core.handoff import Address
 
 _ROUTE = re.compile(rb'"baseUrl"\s*:\s*"[^"]*/r/([\w.-]+)/w/\d+/v1(?:/[^"]*)?"')
@@ -82,6 +83,12 @@ def _tool_addresses(tool: str, args: dict, output: str, cwd: str) -> tuple[Addre
 
 
 @dataclass(frozen=True)
+class PiSourceStep:
+    tool: str
+    addresses: tuple[Address, ...]
+
+
+@dataclass(frozen=True)
 class PiTranscript:
     run_id: str
     directory: str
@@ -89,21 +96,42 @@ class PiTranscript:
     addresses: frozenset[Address]
     assistant: tuple[str, ...]
     final_text: str
+    source_steps: tuple[PiSourceStep, ...] = ()
+
+
+def match_transcript(transcripts: Iterable[PiTranscript], row: RunResult, start: float | None,
+                     *, single_attempt: bool) -> PiTranscript | None:
+    if directory := row.meta.get("pi_log_dir"):
+        return next((item for item in transcripts if item.directory == directory), None)
+    candidates = list({item.directory: item for item in transcripts}.values())
+    near = []
+    if start is not None:
+        near = [item for item in candidates if start - 1 <= item.started_at <= start + row.secs + 1]
+        if near:
+            candidates = near
+        elif row.meta.get("attempt_start") is not None:
+            return None
+    matching = [item for item in candidates if item.final_text.strip() == row.answer_text.strip()]
+    if len(matching) == 1:
+        return matching[0]
+    if len(candidates) == 1 and (single_attempt or near):
+        return candidates[0]
+    return None
 
 
 @dataclass
 class _Log:
     cwd: str = "/work"
     calls: dict[str, tuple[str, dict]] = field(default_factory=dict)
-    results: dict[str, tuple[Address, ...]] = field(default_factory=dict)
+    results: dict[str, PiSourceStep] = field(default_factory=dict)
     assistant: dict[str, None] = field(default_factory=dict)
     final: str = ""
 
     def tool(self, call_id: str, name: str, payload: dict, fallback: dict, error: bool) -> None:
         tool, args = self.calls.get(call_id, (name, fallback))
         if tool in {"read", "grep"} and isinstance(args, dict) and isinstance(payload, dict):
-            self.results[call_id] = (() if error else
-                                     _tool_addresses(tool, args, _text(payload.get("content")), self.cwd))
+            addresses = () if error else _tool_addresses(tool, args, _text(payload.get("content")), self.cwd)
+            self.results[call_id] = PiSourceStep(tool, addresses)
 
     def message(self, message: object, *, record_results: bool = True) -> None:
         if not isinstance(message, dict):
@@ -160,9 +188,10 @@ def _run_id(lines: Iterable[bytes]) -> str | None:
 
 def _transcript(directory: str, identity: tuple[str, float], log: _Log) -> PiTranscript:
     run_id, started = identity
+    steps = tuple(step for step in log.results.values() if step.addresses)
     return PiTranscript(run_id, PurePosixPath(directory).name, started,
-                        frozenset(address for result in log.results.values() for address in result),
-                        tuple(log.assistant), log.final)
+                        frozenset(address for step in steps for address in step.addresses),
+                        tuple(log.assistant), log.final, steps)
 
 
 def archive_transcripts(path: Path) -> Iterator[PiTranscript]:
