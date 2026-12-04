@@ -274,9 +274,13 @@ def techniques_markdown(content: dict) -> list[str]:
                       f'**为什么这么做**：{tech["why"]}', "", f'**局限**：{tech["limitation"]}', "",
                       "**已完成**：" + "；".join(tech.get("done", [])), "",
                       "**还缺**：" + "；".join(tech.get("gaps", []))))
+        if tech.get("borrowed"):
+            lines.extend(("", "**借鉴了什么**：", "", *(f"- {item}" for item in tech["borrowed"])))
         if tech.get("related"):
-            lines.extend(("", "**和已有工作的区别**：", "",
+            lines.extend(("", "**和相关工作的区别**：", "",
                           *(f'- {rel["work"]}：{rel["difference"]}' for rel in tech["related"])))
+        if tech.get("expected"):
+            lines.extend(("", "**期待达到的效果**：", "", *(f"- {item}" for item in tech["expected"])))
     return lines
 
 

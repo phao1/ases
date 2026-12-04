@@ -515,3 +515,4 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 .funnel-legend i { display: inline-block; width: .8rem; height: .8rem; border-radius: .2rem; border: 0; }
 .support-title { margin: 1.6rem 0 .2rem; font-size: 1.05rem; }
 .support-note { margin: 0 0 .7rem; color: var(--secondary-ink); font-size: .88rem; max-width: 60rem; }
+.support-grid { grid-template-columns: minmax(0, 25rem); }

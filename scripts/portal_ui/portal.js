@@ -316,13 +316,15 @@ function mountDetails(activate) {
       block('现在做到哪一步', element('p', '已完成：'), list(item.done ?? []),
             element('p', '还缺：'), list(item.gaps ?? []));
     }
+    if (item.borrowed?.length) block('借鉴了什么', list(item.borrowed));
     if (item.related?.length) {
-      block('和已有工作的区别', ...item.related.map(rel => {
+      block('和相关工作的区别', ...item.related.map(rel => {
         const row = element('p');
         row.append(element('strong', rel.work + '：'), rel.difference);
         return row;
       }));
     }
+    if (item.expected?.length) block('期待达到的效果', list(item.expected));
     if (item.questions?.length) {
       const names = new Map((content.questions ?? []).map(q => [q.id, q.text]));
       block('回答哪些研究问题', list(item.questions.map(id => `${id}. ${names.get(id) ?? ''}`)));
