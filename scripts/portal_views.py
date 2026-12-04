@@ -181,10 +181,11 @@ def technique_diagram(technique: dict) -> str:
 
 
 def techniques(content: dict) -> str:
-    cards = []
+    cards, support = [], []
     for tech in content["techniques"]:
+        target = support if tech.get("role") == "foundation" else cards
         verified = VERIFICATION[tech["verification"]]
-        cards.append(
+        target.append(
             f'<button type="button" class="tech-card card" data-technique="{tech["id"]}" aria-haspopup="dialog">'
             f'<span class="verification {tech["verification"]}">{verified}</span>'
             f'<strong>{escape(tech["title"])}</strong><span class="tech-sub">{escape(tech["subtitle"])}</span>'
@@ -197,15 +198,20 @@ def techniques(content: dict) -> str:
             f'<td class="{"hit" if q["id"] in tech.get("questions", []) else ""}">'
             f'{"●" if q["id"] in tech.get("questions", []) else ""}</td>' for tech in content["techniques"])
         rows.append(f'<tr><th scope="row"><span class="q-no">{q["id"]}</span>{escape(q["text"])}</th>{cells}</tr>')
-    head = "".join(f'<th scope="col">{escape(tech["title"])}</th>' for tech in content["techniques"])
+    head = "".join(f'<th scope="col">{"支撑点：" if tech.get("role") == "foundation" else ""}{escape(tech["title"])}</th>'
+                   for tech in content["techniques"])
     matrix = (f'<details class="card question-matrix" open><summary>研究问题与关键技术的对应</summary>'
               f'<div class="matrix-scroll"><table><thead><tr><th scope="col">研究问题</th>{head}</tr></thead>'
               f'<tbody>{"".join(rows)}</tbody></table></div></details>') if questions else ""
     return ('<div class="chapter-title"><h2>关键技术</h2>'
             '<p>ASES 是一套 harness（模型外面的系统软件）：不改模型、不改推理引擎，只靠组织多个有限的上下文窗口，'
-            '做到单个大窗口能做的事。下面 8 项是它的关键技术，适用于代码、文档、需求等各类研发知识；代码仓是第一个落地场景。'
-            '每项都标明了实验证据和尚未完成的部分。</p></div>'
-            f'<div class="tech-grid">{"".join(cards)}</div>{matrix}')
+            f'做到单个大窗口能做的事。下面 {len(cards)} 项是它的关键技术，适用于代码、文档、需求等各类研发知识；'
+            '代码仓是第一个落地场景。每项都标明了实验证据和尚未完成的部分。</p></div>'
+            f'<div class="tech-grid">{"".join(cards)}</div>'
+            + (('<h3 class="support-title">支撑点</h3><p class="support-note">不算关键技术，但所有结论都建立在它之上：'
+                '每次调用都不超窗口、可审计，比较规则事先锁定。</p>'
+                f'<div class="tech-grid support-grid">{"".join(support)}</div>') if support else "")
+            + matrix)
 
 
 def repository_link(path: str, label: str) -> str:
@@ -254,11 +260,12 @@ def techniques_markdown(content: dict) -> list[str]:
     questions = {q["id"]: q["text"] for q in content.get("questions", [])}
     lines = ["", "## 研究问题", "", *(f"{qid}. {text}" for qid, text in questions.items()),
              "", "## 关键技术（harness 层）", "",
-             "ASES 不改模型、不改推理引擎，只在模型外面组织多个有限的上下文窗口。以下 8 项适用于代码、文档、需求等各类研发知识，代码仓是第一个落地场景。",
+             "ASES 不改模型、不改推理引擎，只在模型外面组织多个有限的上下文窗口。以下 7 项关键技术适用于代码、文档、需求等各类研发知识，代码仓是第一个落地场景；最后一项是支撑点（评测方法），不算关键技术。",
              "", "| # | 关键技术 | 状态 | 回答的研究问题 |", "|---|---|---|---|"]
     for i, tech in enumerate(content["techniques"], 1):
         qs = "、".join(str(q) for q in tech.get("questions", []))
-        lines.append(f'| {i} | {tech["title"]} | {VERIFICATION[tech["verification"]]} | {qs} |')
+        title = ("支撑点：" if tech.get("role") == "foundation" else "") + tech["title"]
+        lines.append(f'| {i} | {title} | {VERIFICATION[tech["verification"]]} | {qs} |')
     for i, tech in enumerate(content["techniques"], 1):
         lines.extend(("", f'### {i}. {tech["title"]}：{tech["subtitle"]}', "",
                       f'**状态**：{tech["scope"]}', "",
