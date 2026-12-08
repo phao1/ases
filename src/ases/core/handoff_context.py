@@ -7,7 +7,7 @@ import textwrap
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from ases.core.context_sources import log_address, log_spans
+from ases.core.context_sources import log_address
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.knowledge.spans import merge_spans
 
@@ -180,7 +180,7 @@ class OrchestratorHandoff:
             else:
                 shown, spans = obs.source.delivered_spans(body, obs.delivered)
                 obs.delivered = max(shown, obs.delivered)
-                addresses = log_spans(obs.source.path, obs.source.offsets, merge_spans(spans))
+                addresses = obs.source.addresses(merge_spans(spans))
             new = tuple(address for address in addresses
                         if not any(previous.contains(address) for previous in obs.loaded))
             if new:

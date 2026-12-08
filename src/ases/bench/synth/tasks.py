@@ -123,7 +123,10 @@ def prepare_workdir(task: Task, dest: Path, *, omit: tuple[Path, ...] = ()) -> P
         repo = _clean_repo(dest.parent, task.repo_seed, task.repo_tokens)
     else:
         from .embed import embedded_repo
-        repo = embedded_repo(dest.parent, task.repo_seed, task.repo_tokens, task.embedding)
+        if (task.repo or {}).get("kind") == "synth-edit":
+            repo = embedded_repo(dest.parent, task.repo_seed, task.repo_tokens, task.embedding, edits=True)
+        else:
+            repo = embedded_repo(dest.parent, task.repo_seed, task.repo_tokens, task.embedding)
     with TemporaryDirectory(prefix=".preparing-", dir=dest.parent) as temp:
         staged = Path(temp) / "repo"
         if is_real:

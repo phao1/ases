@@ -18,7 +18,7 @@ from ases.knowledge.view import KnowledgeView
 from ases.models import LOCAL_MODELS
 
 _VERSION = 2
-_KNOWLEDGE_VERSION = 2
+_KNOWLEDGE_VERSION = 3
 _EXCLUDED = {".ases", ".git", "__pycache__", LOCAL_MODELS}
 
 

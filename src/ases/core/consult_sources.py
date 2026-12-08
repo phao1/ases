@@ -9,10 +9,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ases import tokens
-from ases.core.context_sources import log_spans
+from ases.core.context_sources import source_addresses
 from ases.core.handoff import Address as LogAddress
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
+from ases.knowledge.logs import LogRange, is_log
 from ases.knowledge.resolve import numbered_rows
 from ases.knowledge.spans import SourceReader, SourceSpan, merge_spans
 from ases.knowledge.tree import source_kind
@@ -37,7 +38,7 @@ def scoped_regions(idx: Index, scope: str, *, allow_nodes: bool = True) -> list[
         selected[path][address] = None
 
     def add_file(path: str) -> None:
-        add(Address("file", path), path)
+        add(Address("log", path, ("summary",)) if view is not None and is_log(path) else Address("file", path), path)
 
     def add_node(node_id: str) -> None:
         assert view is not None
@@ -60,7 +61,8 @@ def scoped_regions(idx: Index, scope: str, *, allow_nodes: bool = True) -> list[
             add_node(selector)
         elif selector in {"docs", "config", "code"}:
             for path in owners:
-                if source_kind(path) != selector:
+                kind = view.graph.kinds.get(path) if view is not None else None
+                if (kind or source_kind(path)) != selector:
                     continue
                 if selector == "docs" and view is not None:
                     for unit in view.graph.units[path]:
@@ -112,13 +114,13 @@ class SourceChunk:
     def spans(self) -> dict[str, tuple[Span, ...]]:
         by_path = defaultdict(list)
         for piece in self.pieces:
-            by_path[piece.source.file.name].extend(piece.source.spans)
+            by_path[piece.source.file.coverage_key].extend(piece.source.spans)
         return {path: merge_spans(spans) for path, spans in by_path.items()}
 
     def log_addresses(self) -> Iterator[LogAddress]:
-        offsets = {piece.source.file.name: piece.source.file.offsets for piece in self.pieces}
+        files = {piece.source.file.coverage_key: piece.source.file for piece in self.pieces}
         for path, spans in self.spans().items():
-            yield from log_spans(path, offsets[path], spans)
+            yield from source_addresses(files[path], spans)
 
 
 def _pieces(address: Address, source: SourceSpan, budget: int) -> Iterator[_Piece]:
@@ -135,8 +137,9 @@ def _pieces(address: Address, source: SourceSpan, budget: int) -> Iterator[_Piec
 
     def piece(rows: list[str], spans: list[Span]) -> _Piece:
         stitched = merge_spans(spans)
-        locs = log_spans(file.name, file.offsets, stitched)
-        seen = tuple(str(Address("lines", file.name, start=loc.start, end=loc.end)) for loc in locs)
+        locs = source_addresses(file, stitched)
+        seen = tuple(str(Address("lines", file.name, start=loc.start, end=loc.end))
+                     if loc.start is not None else str(loc) for loc in locs)
         return _Piece(header + "".join(rows) + "\n", SourceSpan(file, stitched), seen, (str(address),))
 
     rows, spans, used = [], [], 0
@@ -160,6 +163,8 @@ def source_chunks(regions: list[ScopedRegion], reader: SourceReader, budget: int
         for address in region.addresses:
             try:
                 source = reader.read(address)
+                if isinstance(source, LogRange):
+                    raise ValueError("Use a log summary or template in consult.")
                 for piece in _pieces(address, source, budget):
                     cost = tokens.estimate(piece.text)
                     if parts and used + cost > budget:

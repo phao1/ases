@@ -11,7 +11,10 @@ from ases.core.messages import PROTOCOLS, ProtocolVersion
 from ases.knowledge.address import PROFILES, IndexProfile
 
 Toggle = Literal["auto", "on", "off"]
+SplitMode = Literal["auto", "static", "question"]
+SPLIT_MODES = ("auto", "static", "question")
 _OPTIONS = {"index": ("auto", *PROFILES), "protocol": ("auto", *PROTOCOLS),
+            "split": SPLIT_MODES,
             **dict.fromkeys(("consult", "sweep", "verify", "global_view"), ("auto", "on", "off"))}
 
 
@@ -23,6 +26,7 @@ class Techniques:
     sweep: Toggle = "auto"
     verify: Toggle = "auto"
     global_view: Toggle = "auto"
+    split: SplitMode = "auto"
 
     def __post_init__(self) -> None:
         for name, options in _OPTIONS.items():
@@ -84,7 +88,11 @@ class Techniques:
             _toggle(self.sweep, multi_agent and qa and regions > SWEEP_MIN_REGIONS),
             _toggle(self.verify, multi_agent or protocol == "v2" or index == "knowledge"),
             _toggle(self.global_view, index == "knowledge"),
+            self.split if qa else "auto",
         )
+
+    def for_resume(self) -> Techniques:
+        return replace(self, split="auto") if self.split == "static" else self
 
 
 def _toggle(value: Toggle, enabled: bool) -> Toggle:

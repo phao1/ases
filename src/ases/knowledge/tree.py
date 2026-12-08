@@ -35,7 +35,7 @@ def source_kind(path: str) -> str:
     return "code" if suffix in _CODE_SUFFIXES else "other"
 
 
-def describe(files: Iterable[str], sizes: Mapping[str, int]) -> str:
+def describe(files: Iterable[str], sizes: Mapping[str, int], kinds: Mapping[str, str] | None = None) -> str:
     """Name a group of files by where its content lives and what kind it is, not by its first file."""
     files = sorted(files)
     by_dir: Counter[str] = Counter()
@@ -55,13 +55,19 @@ def describe(files: Iterable[str], sizes: Mapping[str, int]) -> str:
         if len(by_dir) > 2:
             place += f" + {len(by_dir) - 2} more"
     if len(files) == 1:
-        return place
+        kind = kinds.get(files[0]) if kinds else None
+        return f"{kind} · {place}" if kind else place
     largest = nsmallest(3, files, key=lambda file: (-sizes.get(file, 1), file))
     names = ", ".join(PurePosixPath(file).stem for file in largest)
     if len(files) > len(largest):
         names += f" +{len(files) - len(largest)}"
-    kinds = Counter(source_kind(file) for file in files)
-    mix = ", ".join(f"{count} {kind}" for kind, count in sorted(kinds.items(), key=lambda pair: (-pair[1], pair[0])))
+    labels = kinds or {}
+    specialized = {labels[file] for file in files if file in labels}
+    counts = Counter(labels.get(file) or source_kind(file) for file in files)
+    ordered = sorted(counts.items(), key=lambda pair: (pair[0] not in specialized, -pair[1], pair[0]))
+    mix = ", ".join(f"{count} {kind}" for kind, count in ordered)
+    if specialized:
+        return f"{len(files)} files ({mix}) · {place} ({names})"
     return f"{place} ({names}) · {len(files)} files ({mix})"
 
 
@@ -247,7 +253,7 @@ class _Builder:
                 addresses = tuple(unit for _, units in batch for unit in units)
                 inside = set(addresses)
                 links = Counter(ref for unit in addresses for ref in self.units[unit].refs if ref not in inside)
-                title = describe({self.file_of[unit] for unit in addresses}, self.graph.files)
+                title = describe({self.file_of[unit] for unit in addresses}, self.graph.files, self.graph.kinds)
                 parent = self.node("unit_group", title, sum(child.tokens for child in nodes),
                                    children=nodes, links=_top_links(links))
                 parents.append((parent, addresses))
@@ -261,7 +267,7 @@ def build_tree(graph: KnowledgeGraph, regions: list[Region], *, previous: Knowle
     edges = _collapse(graph.file_edges(), membership)
     nodes: dict[str, Node] = {}
     files_of: dict[str, list[str]] = {region.files[0]: list(region.files) for region in regions}
-    titles = {key: describe(files, graph.files) for key, files in files_of.items()}
+    titles = {key: describe(files, graph.files, graph.kinds) for key, files in files_of.items()}
 
     def links(key: str) -> Links:
         return _top_links({titles[target]: weight for target, weight in edges.get(key, {}).items()})
@@ -284,7 +290,7 @@ def build_tree(graph: KnowledgeGraph, regions: list[Region], *, previous: Knowle
         membership = {child: batch.files[0] for batch in batches for child in batch.files}
         edges = _collapse(weights, membership)
         files_of = {batch.files[0]: [file for child in batch.files for file in files_of[child]] for batch in batches}
-        titles = {key: describe(files, graph.files) for key, files in files_of.items()}
+        titles = {key: describe(files, graph.files, graph.kinds) for key, files in files_of.items()}
         parents = {}
         for batch in batches:
             key = batch.files[0]

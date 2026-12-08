@@ -20,6 +20,7 @@ from ases.core.messages import Basis, Claim, Confidence, ContextMessage, Polarit
 from ases.index.codegraph import CodeGraph
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
+from ases.knowledge.logs import LogRange
 from ases.knowledge.spans import SourceReader, covers
 
 Status = Literal["proposed", "verified", "refuted", "stale", "conflict"]
@@ -56,6 +57,7 @@ class Dependency:
     path: str
     spans: tuple[Span, ...] = ()
     digest: str | None = None
+    coverage_key: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,10 +70,13 @@ def _dependency(value: str, reader: SourceReader) -> Dependency:
     address = Address.parse(value)
     try:
         source = reader.read(address)
+        if isinstance(source, LogRange):
+            spans, digest = source.snapshot()
+            return Dependency(source.name, spans, digest)
     except ValueError:
         return Dependency(reader.path(address))
     digest = hashlib.sha256(source.file.exact(source.spans).encode("utf-8")).hexdigest()
-    return Dependency(source.file.name, source.spans, digest)
+    return Dependency(source.file.name, source.spans, digest, source.file.virtual)
 
 
 def _item_key(item: str, graph: CodeGraph | None) -> str:
@@ -84,7 +89,8 @@ def _item_key(item: str, graph: CodeGraph | None) -> str:
 
 
 def _overlap(a: Iterable[Dependency], b: Iterable[Dependency]) -> bool:
-    return any(left.path == right.path and start < other_end and other_start < end
+    return any(left.path == right.path and left.coverage_key == right.coverage_key
+               and start < other_end and other_start < end
                for left in a for right in b
                for start, end in left.spans for other_start, other_end in right.spans)
 
@@ -190,7 +196,7 @@ class Blackboard:
         if entry.status in {"stale", "refuted"}:
             raise ValueError(f"{entry_id} is {entry.status}. Read the current source and add a replacement note.")
         dependencies = self._dependencies[entry_id].values()
-        if not dependencies or not all(covers(read.get(dependency.path, ()), dependency.spans)
+        if not dependencies or not all(covers(read.get(dependency.coverage_key or dependency.path, ()), dependency.spans)
                                        for dependency in dependencies):
             raise ValueError(f"Read the primary source covering every address of {entry_id} before reviewing it.")
         self._statuses[entry_id] = status
