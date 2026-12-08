@@ -79,7 +79,7 @@ def _numbered_source(root: Path, rel: str, omit: tuple[Path, ...]) -> str | None
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: Literal[False] = False,
                recorder: HandoffRecorder | None = None, step: int = 0,
-               protocol: Literal["v1"] = "v1") -> str: ...
+               protocol: Literal["v1"] = "v1", verify: bool = True) -> str: ...
 
 
 @overload
@@ -98,7 +98,7 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: bool = False,
                recorder: HandoffRecorder | None = None, step: int = 0,
-               protocol: ProtocolVersion = "v1", request_limit: int = 3) -> str | RegionAnswer:
+               protocol: ProtocolVersion = "v1", request_limit: int = 3, verify: bool = True) -> str | RegionAnswer:
     region = next((r for r in idx.regions if r.id == region_id), None)
     if region is None:
         known = ", ".join(r.id for r in idx.regions)
@@ -189,8 +189,9 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         dep = ", ".join(map(str, data.get("outside_dependencies", [])))
         unseen = f"\nFiles the expert could not see: {', '.join(skipped)}" if skipped else ""
         verification = "read_symbol" if view is None else "read"
+        guidance = f"\n(Verify critical facts with {verification}.)" if verify else ""
         return (f"Expert {region_id} answer: {data.get('answer', '')}\nEvidence: {ev or '(none — treat as unverified)'}\n"
-                f"Outside dependencies: {dep or '(none)'}{unseen}\n(Verify critical facts with {verification}.)")
+                f"Outside dependencies: {dep or '(none)'}{unseen}{guidance}")
     except (json.JSONDecodeError, AttributeError):
         if recorder is not None:
             record_claims(text_claims(res.text))

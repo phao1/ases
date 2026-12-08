@@ -23,18 +23,28 @@ from ases.knowledge.resolve import SourcePage, page_source
 from ases.knowledge.sources import source_path
 from ases.knowledge.spans import SourceFile, SourceReader, merge_spans
 
-BOARD_TOOLS = """\
+_VERIFY_TOOL = """\
+- board {"op": "verify", "id": "c000001", "reason": "how the source supports this verdict"}
+  -> review an entry after read or read_symbol has shown the source at all its addresses.
+  Use op "refute" to reject an unsupported claim and resolve a conflict.
+"""
+BOARD_TOOLS = ("""\
 - board {"op": "query", "filter": "all", "page": 1} -> page through board entries by ID, status or text.
   Use filter "requests", "unseen", "seen" or "coverage" for expert source coverage.
 - board {"op": "note", "text": "fact", "addresses": ["sym:pkg.mod.func"], "item": "pkg.mod.func", "polarity": "positive"}
   -> propose a fact. Set item and polarity for list verdicts (positive includes it, negative excludes it).
   To replace a stale or refuted entry, pass its id and the current claim and addresses.
-- board {"op": "verify", "id": "c000001", "reason": "how the source supports this verdict"}
-  -> review an entry after read or read_symbol has shown the source at all its addresses.
-  Use op "refute" to reject an unsupported claim and resolve a conflict.
+""" + _VERIFY_TOOL + """\
 Use the current BOARD statuses. If an edit made a claim stale, read the new source and record an updated claim.
 Check unanswered requests and unseen files before declaring a region has no findings.
-"""
+""")
+
+
+def board_tools(verifying: bool) -> str:
+    if verifying:
+        return BOARD_TOOLS
+    return BOARD_TOOLS.replace(_VERIFY_TOOL, '- board {"op": "refute", "id": "c000001", "reason": "..."}\n'
+                               '  -> reject an unsupported claim after reading its source and resolve a conflict.\n')
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +59,10 @@ class ToolResult:
     def source(cls, file: SourceFile, page: SourcePage) -> ToolResult:
         return cls(page.text, file.name, tuple(file.offsets), page.rows)
 
+    def delivered_spans(self, body: str, since: int = 0) -> tuple[int, tuple[Span, ...]]:
+        shown = len(body) if body == self.text else len(body.removesuffix("\n[...truncated]"))
+        return shown, tuple(span for end, span in self.rows if since < end <= shown)
+
 
 @dataclass(slots=True)
 class _Observation:
@@ -61,10 +75,11 @@ class _Observation:
 
 class ProtocolRun:
     def __init__(self, workdir: Path, recorder: HandoffRecorder | None, *, omit: tuple[Path, ...],
-                 large_python: bool) -> None:
+                 large_python: bool, verify: bool = True) -> None:
         self.root, self.omit, self.large_python = workdir.resolve(), omit, large_python
         self.board = Blackboard(recorder)
         self.recorder = recorder
+        self.verify = verify
         self._read: dict[str, tuple[Span, ...]] = {}
         self._generations: dict[str, int] = {}
         self._observations: dict[int, _Observation] = {}
@@ -113,6 +128,8 @@ class ProtocolRun:
     def tool(self, args: dict, graph: CodeGraph, *, step: int, budget: int) -> ToolResult:
         op = args.get("op")
         try:
+            if op == "verify" and not self.verify:
+                raise ValueError("Verification is disabled for this run.")
             if op == "query":
                 page, label = args.get("page", 1), args.get("filter", "all")
                 if type(page) is not int or page < 1 or not isinstance(label, str):
@@ -158,8 +175,7 @@ class ProtocolRun:
                                          if self.board.entries[entry.id].status not in {"stale", "refuted"})
             if self._generations.get(result.path, 0) != obs.generation:
                 continue
-            shown = len(body) if body == result.text else len(body.removesuffix("\n[...truncated]"))
-            spans = tuple(span for end, span in result.rows if obs.delivered < end <= shown)
+            shown, spans = result.delivered_spans(body, obs.delivered)
             if not spans:
                 continue
             obs.delivered = shown
@@ -227,7 +243,7 @@ def answer_items(kind: str, value: object, answer: str) -> list[str] | None:
 @contextmanager
 def protocol_run(protocol: ProtocolVersion, workdir: Path, run_id: str, state_dir: Path | None,
                  recorder: HandoffRecorder | None, *, omit: tuple[Path, ...],
-                 large_python: bool) -> Iterator[ProtocolRun | None]:
+                 large_python: bool, verify: bool = True) -> Iterator[ProtocolRun | None]:
     if protocol not in PROTOCOLS:
         raise ValueError("protocol must be v1 or v2")
     if protocol == "v1":
@@ -235,7 +251,7 @@ def protocol_run(protocol: ProtocolVersion, workdir: Path, run_id: str, state_di
         return
     state = (state_dir or workdir / ".ases").resolve()
     blocked = (*omit, state) if state.is_relative_to(workdir.resolve()) and state != workdir.resolve() else omit
-    ctx = ProtocolRun(workdir, recorder, omit=blocked, large_python=large_python)
+    ctx = ProtocolRun(workdir, recorder, omit=blocked, large_python=large_python, verify=verify)
     try:
         yield ctx
     finally:

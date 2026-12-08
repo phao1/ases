@@ -27,7 +27,7 @@ class ScopedRegion:
     addresses: tuple[Address, ...]
 
 
-def scoped_regions(idx: Index, scope: str) -> list[ScopedRegion]:
+def scoped_regions(idx: Index, scope: str, *, allow_nodes: bool = True) -> list[ScopedRegion]:
     view = idx.knowledge
     regions = {region.id: region for region in idx.regions}
     owners = {path: region.id for region in idx.regions for path in region.files}
@@ -56,7 +56,7 @@ def scoped_regions(idx: Index, scope: str) -> list[ScopedRegion]:
         if selector in regions:
             for path in regions[selector].files:
                 add_file(path)
-        elif view is not None and selector in view.tree.nodes:
+        elif allow_nodes and view is not None and selector in view.tree.nodes:
             add_node(selector)
         elif selector in {"docs", "config", "code"}:
             for path in owners:
@@ -68,7 +68,8 @@ def scoped_regions(idx: Index, scope: str) -> list[ScopedRegion]:
                 else:
                     add_file(path)
         else:
-            raise ValueError(f"Unknown consult scope {selector!r}. Use a node, region, docs, config or code.")
+            choices = "a node, region" if allow_nodes else "a region"
+            raise ValueError(f"Unknown consult scope {selector!r}. Use {choices}, docs, config or code.")
 
     result = []
     for region in idx.regions:

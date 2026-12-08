@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ases.bench.schema import QA_ONLY_GROUPS
-from ases.core.messages import PROTOCOLS, ProtocolVersion
-from ases.knowledge import PROFILES, IndexProfile
+from ases.core.messages import ProtocolVersion
+from ases.core.techniques import Techniques
+from ases.knowledge import IndexProfile
 
 GROUPS = ("C", "B", "B0", "A", "C1", "R")
 SMALL_WINDOW, BIG_WINDOW = 200_000, 1_000_000
@@ -26,8 +27,9 @@ class CompareSpec:
     test_command: str = ""
     answer_format: str = ""
     concurrency: int = 2
-    index_profile: IndexProfile = "code"
-    protocol: ProtocolVersion = "v1"
+    index_profile: IndexProfile | None = None
+    protocol: ProtocolVersion | None = None
+    techniques: Techniques | Mapping[str, str] = Techniques()
 
     def __post_init__(self) -> None:
         for name in ("repo", "prompt", "ref", "test_command", "answer_format"):
@@ -40,10 +42,6 @@ class CompareSpec:
             raise ValueError("Invalid Git ref")
         if self.mode not in ("edit", "qa"):
             raise ValueError("mode must be edit or qa")
-        if self.index_profile not in PROFILES:
-            raise ValueError("index_profile must be code or knowledge")
-        if self.protocol not in PROTOCOLS:
-            raise ValueError("protocol must be v1 or v2")
         if isinstance(self.groups, str):
             groups = [group.strip() for group in self.groups.split(",") if group.strip()]
         elif isinstance(self.groups, (tuple, list)):
@@ -57,6 +55,14 @@ class CompareSpec:
                 if group in QA_ONLY_GROUPS:
                     raise ValueError(f"{group} is available only for QA")
         object.__setattr__(self, "groups", tuple(dict.fromkeys(groups)))
+        techniques = Techniques.parse(self.techniques).with_aliases(index_profile=self.index_profile,
+                                                                  protocol=self.protocol)
+        resolved = techniques.resolve(multi_agent=True, qa=self.mode == "qa")
+        if "C1" in self.groups:
+            techniques.resolve(multi_agent=False, qa=self.mode == "qa")
+        object.__setattr__(self, "techniques", techniques)
+        object.__setattr__(self, "index_profile", resolved.index)
+        object.__setattr__(self, "protocol", resolved.protocol)
         if any(type(value) is not int or value < 1 for value in (self.small_window, self.big_window, self.concurrency)):
             raise ValueError("Windows and concurrency must be positive integers")
         if self.small_window > self.big_window:

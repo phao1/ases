@@ -11,6 +11,7 @@ from ases.compare.engine import CompareRuntime
 from ases.compare.privacy import Redactor
 from ases.compare.spec import BIG_WINDOW, SMALL_WINDOW
 from ases.core.messages import PROTOCOLS
+from ases.core.techniques import Techniques
 from ases.knowledge import PROFILES
 from ases.repository import excluded
 
@@ -23,8 +24,9 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     prompt.add_argument("--prompt")
     prompt.add_argument("--prompt-file", type=Path)
     compare.add_argument("--mode", choices=("edit", "qa"), required=True)
-    compare.add_argument("--index-profile", choices=PROFILES, default="code")
-    compare.add_argument("--protocol", choices=PROTOCOLS, default="v1")
+    compare.add_argument("--index-profile", choices=PROFILES)
+    compare.add_argument("--protocol", choices=PROTOCOLS)
+    compare.add_argument("--tech", action="append", default=[], metavar="NAME=VALUE[,NAME=VALUE]")
     compare.add_argument("--groups", default="C,B")
     compare.add_argument("--small-window", type=int, default=SMALL_WINDOW)
     compare.add_argument("--big-window", type=int, default=BIG_WINDOW)
@@ -57,7 +59,8 @@ def _compare(args: argparse.Namespace) -> int:
         if any(excluded(part) for part in (*args.prompt_file.parts, *path.parts)):
             raise ValueError("Provide the prompt in a separate file")
         prompt = path.read_text(encoding="utf-8")
-    spec = CompareSpec.parse({**{key: getattr(args, key) for key in CompareSpec.__dataclass_fields__}, "prompt": prompt})
+    fields = {key: getattr(args, key) for key in CompareSpec.__dataclass_fields__ if key != "techniques"}
+    spec = CompareSpec.parse({**fields, "prompt": prompt, "techniques": Techniques.from_flags(args.tech)})
     if not args.confirm_cost:
         try:
             print(json.dumps(estimate(spec), ensure_ascii=False, indent=2))

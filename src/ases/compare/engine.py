@@ -19,7 +19,7 @@ from uuid import uuid4
 from ases import config, tokens
 from ases.agents.pi import LocalPiRunner, PiRunner
 from ases.agents.rlm import RLMRunner
-from ases.bench.runners import RunContext, infra_error, run_agent, task_prompt, user_b0_output
+from ases.bench.runners import RunContext, infra_error, run_agent, run_techniques, task_prompt, user_b0_output
 from ases.bench.schema import RunResult, Task
 from ases.bench.synth.tasks import prepare_workdir
 from ases.core.handoff import HandoffRecorder
@@ -174,6 +174,7 @@ class ComparisonJob:
         info = self.state["groups"][group]
         return RunResult(self.id, group, info["run_id"], None, meta={
             "window": info["window"], "protocol": self.spec.protocol,
+            "techniques": asdict(run_techniques(self.spec.techniques, group, _task(self.spec, self.id))),
             "files_changed": [], "diff_stat": "", "diff": "", "diff_truncated": False,
             "call_series": [], "max_delivered_tokens": 0, "unmetered_calls": 0,
         })
@@ -244,7 +245,7 @@ class ComparisonJob:
             ctx = RunContext(self.path, self.ledger, ProxyClient(port=port), pi,
                              small_window=self.spec.small_window, big_window=self.spec.big_window, port=port,
                              rlm=self.runtime.rlm, cancelled=self.cancelled,
-                             index_profile=self.spec.index_profile, protocol=self.spec.protocol)
+                             techniques=self.spec.techniques)
             run_agent(ctx, task, workdir, row, on_event=lambda event: self._activity(group, event),
                       run_check=self._check if self.spec.test_command else None, recorder=recorder)
         except _Cancelled:

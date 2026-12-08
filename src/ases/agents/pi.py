@@ -187,11 +187,12 @@ class PiRunner:
     """Store each invocation's Pi home and log in a dedicated run directory."""
 
     def __init__(self, port: int | None = None, *, runs_dir: Path | None = None,
-                 image: str | None = None, cancelled: Event | None = None) -> None:
+                 image: str | None = None, cancelled: Event | None = None, model: str | None = None) -> None:
         self.port = port
         self.runs_dir = config.RUNS_DIR if runs_dir is None else runs_dir
         self.image = config.PI_IMAGE if image is None else image
         self.cancelled = cancelled
+        self.model = config.MODEL if model is None else model
 
     def availability_error(self) -> str:
         if shutil.which("docker") is None:
@@ -208,7 +209,7 @@ class PiRunner:
         return ""
 
     def run(self, workdir: Path, prompt: str, cfg: PiConfig, *, run_id: str) -> AgentResult:
-        model = config.MODEL
+        model = self.model
         base_url = gateway_base_url(run_id, cfg.window, self.port).replace(
             "//127.0.0.1:", f"//{config.CONTAINER_GATEWAY_HOST}:", 1)
         home = _prepare_home(self.runs_dir, cfg, base_url, model)

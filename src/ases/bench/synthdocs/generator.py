@@ -12,7 +12,8 @@ from ases.bench.synth.generator import _build_repo
 
 from .model import Domain, domains
 
-PRESETS = {"150k": 150_000, "750k": 750_000, "10m": 10_000_000}
+PRESETS = {"150k": 150_000, "750k": 750_000, "900k": 900_000, "10m": 10_000_000}
+SUITES = ("dev", "cross")
 _SHARD_TOKENS = 3_800
 
 _SETTINGS_SOURCE = '''"""Load checkout settings from the repository's deployment overlays."""
@@ -249,10 +250,18 @@ def _sources(seed: int, target: int, policies: tuple[Domain, ...]) -> Iterator[t
         shard += 1
 
 
-def generate(seed: int, target_tokens: int, out_dir: Path) -> RepoMeta:
+def generate(seed: int, target_tokens: int, out_dir: Path, *, suite: str = "dev") -> RepoMeta:
     """Write a clean SynthDocs tree. Tasks apply their own mutations on checkout."""
+    if suite == "dev":
+        sources = _sources(seed, target_tokens, domains(seed, target_tokens))
+    elif suite == "cross":
+        from .cross_repo import sources as cross_sources
+
+        sources = cross_sources(seed, target_tokens)
+    else:
+        raise ValueError(f"Unknown SynthDocs suite {suite!r}")
     files = {}
-    for name, source in _sources(seed, target_tokens, domains(seed, target_tokens)):
+    for name, source in sources:
         path = out_dir / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8", newline="\n")
@@ -260,6 +269,8 @@ def generate(seed: int, target_tokens: int, out_dir: Path) -> RepoMeta:
     meta = RepoMeta(seed, target_tokens, files)
     data = {"kind": "synthdocs", "seed": seed, "target_tokens": target_tokens,
             "actual_tokens": meta.actual_tokens, "doc_tokens": meta.doc_tokens, "files": files}
+    if suite != "dev":
+        data["suite"] = suite
     (out_dir / ".synth_meta.json").write_text(json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n",
                                              encoding="utf-8", newline="\n")
     return meta
