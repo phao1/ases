@@ -1,9 +1,11 @@
 """Read-only file tools for user repositories, including non-Python projects."""
 
 import re
+from io import StringIO
 from pathlib import Path
 
 from ases import tokens
+from ases.java_source import read_java
 from ases.repository import excluded, repo_files, source_documents
 
 QA_FILE_TOOLS = """\
@@ -38,7 +40,7 @@ def read_file(root: Path, name: str, start: int, end: int, limit: int) -> str:
     end = min(max(start, end), start + 239)
     lines = []
     try:
-        with path.open(encoding="utf-8-sig") as file:
+        with (StringIO(read_java(path)) if path.suffix == ".java" else path.open(encoding="utf-8-sig")) as file:
             for number, line in enumerate(file, 1):
                 if "\0" in line:
                     return f"File is not text: {name!r}"
@@ -57,11 +59,12 @@ def grep(root: Path, pattern: str) -> str:
     except re.error as exc:
         return f"Invalid regular expression: {exc}"
     hits = []
-    for path, text in source_documents(root):
+    for path, text in source_documents(root, for_grep=True):
         if text is None:
             continue
-        for number, line in enumerate(text.splitlines(), 1):
-            if regex.search(line[:4000]):
+        lines = StringIO(text) if path.suffix == ".java" else text.splitlines()
+        for number, line in enumerate(lines, 1):
+            if regex.search(line.removesuffix("\n")[:4000]):
                 hits.append(f"{path}:{number}: {line.strip()[:160]}")
                 if len(hits) == 25:
                     return "\n".join([*hits, "(first 25 matches)"])

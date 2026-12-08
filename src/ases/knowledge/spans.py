@@ -6,6 +6,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass
+from io import StringIO
 from itertools import accumulate
 from pathlib import Path
 
@@ -43,7 +44,8 @@ class SourceFile:
     @classmethod
     def from_text(cls, name: str, original: str) -> SourceFile:
         text = original.replace("\r\n", "\n").replace("\r", "\n")
-        offsets = list(accumulate(map(len, text.splitlines(keepends=True)), initial=0))
+        lines = StringIO(text) if name.endswith(".java") else text.splitlines(keepends=True)
+        offsets = list(accumulate(map(len, lines), initial=0))
         crlfs = [match.start() - i for i, match in enumerate(re.finditer("\r\n", original))]
         return cls(name, text, offsets, original, crlfs)
 
@@ -52,9 +54,13 @@ class SourceFile:
                                      end + bisect_left(self.crlfs, end)] for start, end in spans)
 
     def numbered(self, spans: tuple[Span, ...]) -> str:
-        return "\n".join(f"{bisect_right(self.offsets, start) + i:4d}| {line}"
-                         for start, end in spans
-                         for i, line in enumerate(self.text[start:end].splitlines()))
+        rows = []
+        for start, end in spans:
+            text = self.text[start:end]
+            lines = StringIO(text) if self.name.endswith(".java") else text.splitlines()
+            for i, line in enumerate(lines, bisect_right(self.offsets, start)):
+                rows.append(f"{i:4d}| " + line.removesuffix("\n"))
+        return "\n".join(rows)
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +90,8 @@ class SourceReader:
                 path = source_path(self.root, name, omit=self.omit)
             except OSError:
                 path = None
-            unlimited = self.large_python and self.graph is not None and name in self.graph.files
+            unlimited = (self.graph is not None and name in self.graph.files
+                         and (self.large_python or name.endswith(".java")))
             text = read_source(path, max_bytes=None if unlimited else MAX_SOURCE_BYTES,
                                normalize_newlines=False) if path is not None else None
             self.files[name] = SourceFile.from_text(name, text) if text is not None else None

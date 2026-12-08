@@ -13,7 +13,7 @@ from ases.index import codegraph
 
 from .address import Address
 from .headings import Span
-from .sources import read_source, source_paths
+from .sources import read_index_source, source_paths
 from .spans import SourceReader, SourceSpan
 
 
@@ -92,7 +92,7 @@ def page_source(source: SourceSpan, header: str, page: int, limit: int) -> Sourc
 
 def resolve(workdir: Path, address: Address | str, *, max_tokens: int = 1500, page: int = 1,
             graph: codegraph.CodeGraph | None = None, omit: tuple[Path, ...] = ()) -> str:
-    """Return original source from the selected UTF-8 or Python text file."""
+    """Return original source from the selected text file."""
     def error(message: str) -> str:
         return tokens.truncate_to(message, max_tokens, marker="")
 
@@ -104,11 +104,11 @@ def resolve(workdir: Path, address: Address | str, *, max_tokens: int = 1500, pa
         return error(f"Invalid address: {exc}")
     root = workdir.resolve()
     if address.kind == "symbol" and graph is None:
-        paths = [path for path in source_paths(root, omit=omit) if path.suffix == ".py"]
+        paths = [path for path in source_paths(root, omit=omit) if path.suffix in codegraph.CODE_SUFFIXES]
 
         def sources() -> Iterator[tuple[Path, str]]:
             for path in paths:
-                if (text := read_source(path)) is not None:
+                if (text := read_index_source(path)) is not None:
                     yield path.relative_to(root), text
 
         graph = codegraph.build_sources(root, sources, package_root=root / "__init__.py" in paths)
