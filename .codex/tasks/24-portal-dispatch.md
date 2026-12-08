@@ -1,6 +1,6 @@
 # Codex task 24 — Portal: dispatch tasks (eval set × kernel × model), batch progress and report
 
-Prerequisites merged: 22 (model profiles), 23 (kernels/source mode); possibly 25 (technique switches) and 27 (Java set) — check the tree and use what is there.
+Prerequisites merged: 22 (model profiles), 23 (kernels/source mode); possibly 25 (technique switches) — check the tree and use what is there.
 Read `AGENTS.md`, `src/ases/portal.py`, `src/ases/compare/*.py`, `src/ases/bench/{cli_run,runners,report,schema}.py`, `src/ases/models.py`, `src/ases/agents/kernels.py`,
 `scripts/build_portal.py`, `scripts/portal_*.py`, `scripts/portal_ui/*`, `docs/portal/glossary.json`, `docs/portal/content.json`, `tests/test_portal*.py`, `tests/*launch*`.
 
@@ -10,11 +10,11 @@ All visible text: plain Chinese for a non-expert; names only from `glossary.json
 
 ## 1. Suites registry
 `src/ases/bench/suites.py` + tracked `bench/suites.json`: id, title, one-line plain description ("考什么"), path or generator, number of tasks, languages, default groups, default windows, estimated model calls per task, requirements (`none` / `jdk` / …).
-Built-in: 看懂代码与找问题·小 (s0-180k? use the actual data: s0 = ?, s0-180k, s0-900k), 真实项目 docutils (s1), 规格对照 (synthdocs dev, and the new cross set if present), Java 修 bug 128 题 (msb, only validated ids; shows why unavailable if data/JDK is missing). Never list held-out sets.
+Built-in: 看懂代码与找问题·小 (s0-180k? use the actual data: s0 = ?, s0-180k, s0-900k), 真实项目 docutils (s1), 规格对照 (synthdocs dev, and the new cross set if present). **Do not** add the Java 128 set: the user put it on hold (the company may offer it through a platform API); keep the registry open so that an external-platform suite could be added later. Never list held-out sets.
 `ases suites` CLI lists them. A suite entry's availability check is cheap and returns a plain reason. User-provided suite: a `.jsonl` path under `bench/data` or `$ASES_SUITES_DIR` with the Task schema.
 
 ## 2. Batch jobs (server)
-`src/ases/batch.py`: `BatchSpec` (suite id, task selection: all / first N / types / ids, groups incl. C, model profile name, kernel, isolation, small/big window, reps, concurrency, budget (ignored if the model is free), techniques, `include_unvalidated`=false) validated server-side; `BatchJob` runs `run_many` in an experiment directory `runs/portal-batches/<id>/` (same files as `ases run`,
+`src/ases/batch.py`: `BatchSpec` (suite id, task selection: all / first N / types / ids, groups incl. C, model profile name, kernel, isolation, small/big window, reps, concurrency, budget (ignored if the model is free), techniques) validated server-side; `BatchJob` runs `run_many` in an experiment directory `runs/portal-batches/<id>/` (same files as `ases run`,
 so `ases report` / `ases export` work), in the same single-worker `JobQueue` (kinds: compare, batch). Cancel (stops scheduling, kills running agents), **resume** (continue the remaining tasks after cancel, crash or portal restart: a job found `running` on startup is shown as 已中断 and can be resumed), retry of infra failures only.
 Progress: done/total per group, passes, failures, infra errors, running items with elapsed time, calls/tokens, max tokens in one call vs window, ETA (median seconds × remaining / concurrency, only after ≥ 3 done). Progress reads must be cheap for 128 tasks × 4 groups (no re-reading of a 50 MB ledger each second: incremental/cached).
 Report on completion (and a live partial): per group success rate, paired difference vs. ASES with CI/p as `ases report` computes, time/tokens multiples, per-type or per-repo table, failures list (task, group, reason), sample-size honesty ("题数太少，不下结论"). Reuse `report.py`; don't invent new statistics.
