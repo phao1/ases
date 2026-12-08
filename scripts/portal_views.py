@@ -452,6 +452,11 @@ def batch_launch(glossary: dict) -> str:
   <div class="launch-actions"><button type="submit" id="batch-start" class="primary" disabled>开始运行</button></div>
   <p id="batch-error" class="launch-error" role="alert" hidden></p>
 </form>
+"""
+
+
+def batch_job() -> str:
+    return """
 <section id="batch-job" aria-labelledby="batch-job-title" hidden>
   <div class="launch-job-head">
     <div><h3 id="batch-job-title"></h3><p id="batch-job-status" role="status"></p></div>
@@ -557,6 +562,7 @@ def launch(glossary: dict) -> str:
       <div id="launch-estimate" role="status"></div>
       <p id="launch-error" class="launch-error" role="alert" hidden></p>
     </form>
+{batch_job().strip()}
     <section id="launch-job" aria-labelledby="launch-job-title" hidden>
       <div class="launch-job-head">
         <div><h3 id="launch-job-title"></h3><p id="launch-job-status" role="status"></p></div>
