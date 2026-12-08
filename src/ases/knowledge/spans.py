@@ -14,9 +14,13 @@ from ases.index.codegraph import CodeGraph
 from ases.repository import MAX_SOURCE_BYTES
 
 from .address import Address
+from .definitions import Declaration
 from .headings import Span, sections
+from .interfaces import interface_declarations
+from .logs import LogRange, is_log, summarize_log
 from .settings import CONFIG_SUFFIXES, config_keys
 from .sources import has_headings, read_source, source_path
+from .sql import sql_declarations
 
 
 def merge_spans(spans: Iterable[Span]) -> tuple[Span, ...]:
@@ -40,14 +44,19 @@ class SourceFile:
     offsets: list[int]
     original: str
     crlfs: list[int]
+    virtual: str = ""
 
     @classmethod
-    def from_text(cls, name: str, original: str) -> SourceFile:
+    def from_text(cls, name: str, original: str, *, virtual: str = "") -> SourceFile:
         text = original.replace("\r\n", "\n").replace("\r", "\n")
         lines = StringIO(text) if name.endswith(".java") else text.splitlines(keepends=True)
         offsets = list(accumulate(map(len, lines), initial=0))
         crlfs = [match.start() - i for i, match in enumerate(re.finditer("\r\n", original))]
-        return cls(name, text, offsets, original, crlfs)
+        return cls(name, text, offsets, original, crlfs, virtual)
+
+    @property
+    def coverage_key(self) -> str:
+        return self.virtual or self.name
 
     def exact(self, spans: tuple[Span, ...]) -> str:
         return "".join(self.original[start + bisect_left(self.crlfs, start):
@@ -69,14 +78,19 @@ class SourceSpan:
     spans: tuple[Span, ...]
 
 
+ReadableSource = SourceSpan | LogRange
+
+
 class SourceReader:
     """Reuse decoded files during a read, handoff or invalidation batch."""
 
     def __init__(self, root: Path, graph: CodeGraph | None, *, omit: tuple[Path, ...] = (),
-                 large_python: bool = False, strict_lines: bool = False) -> None:
+                 large_python: bool = False, strict_lines: bool = False, extended: bool = True) -> None:
         self.root, self.graph, self.omit = root.resolve(), graph, omit
         self.large_python, self.strict_lines = large_python, strict_lines
+        self.extended = extended
         self.files: dict[str, SourceFile | None] = {}
+        self.declarations: dict[tuple[str, str], dict[tuple[str, ...], Declaration]] = {}
 
     def path(self, address: Address) -> str:
         if address.kind != "symbol":
@@ -100,13 +114,58 @@ class SourceReader:
             raise ValueError(f"No readable source file: {name!r}.")
         return file
 
-    def read(self, address: Address) -> SourceSpan:
+    def coverage_key(self, address: Address) -> str:
+        if address.kind == "log" and address.parts:
+            return str(Address("log", address.path, ("summary",)))
+        return self.path(address)
+
+    def covered(self, address: Address, loaded: tuple[Span, ...]) -> bool:
+        if not loaded:
+            return False
+        try:
+            source = self.read(address)
+            if isinstance(source, LogRange):
+                return all(covers(loaded, ((chunk.start, chunk.start + len(chunk.text)),))
+                           for chunk in source.chunks())
+            return covers(loaded, source.spans)
+        except ValueError:
+            return False
+
+    def _log(self, address: Address) -> ReadableSource:
+        name = address.path
+        try:
+            path = source_path(self.root, name, omit=self.omit)
+        except OSError:
+            path = None
+        if path is None:
+            raise ValueError(f"No readable source file: {name!r}.")
+        if address.kind == "file" or address.kind in {"log", "lines"} and address.start:
+            return LogRange(name, path, address.start or 1, address.end or None, self.strict_lines)
+        if address.kind != "log":
+            raise ValueError(f"No source at {str(address)!r}.")
+        if name not in self.files:
+            summary = summarize_log(path)
+            self.files[name] = SourceFile.from_text(name, summary.text, virtual=self.coverage_key(address))
+        file = self.files[name]
+        assert file is not None
+        if address.parts == ("summary",):
+            return SourceSpan(file, ((0, len(file.text)),))
+        template = int(address.parts[1])
+        if template + 1 >= len(file.offsets):
+            raise ValueError(f"No source at {str(address)!r}.")
+        return SourceSpan(file, ((file.offsets[template], file.offsets[template + 1]),))
+
+    def read(self, address: Address) -> ReadableSource:
+        if not self.extended and address.kind in {"api", "table", "log"}:
+            raise ValueError(f"No source at {str(address)!r}.")
         symbol = None
         if address.kind == "symbol":
             symbol = self.graph.definition(address.symbol) if self.graph is not None else None
             if symbol is None:
                 raise ValueError(f"Unknown symbol {address.symbol!r}.")
         name = symbol.file if symbol is not None else address.path
+        if self.extended and is_log(name):
+            return self._log(address)
         file = self._file(name)
         offsets, text = file.offsets, file.text
         spans = [(0, len(text))]
@@ -123,6 +182,18 @@ class SourceReader:
         elif address.kind == "key":
             suffix = Path(name).suffix.lower()
             spans = config_keys(suffix, text).locate(address.parts) if suffix in CONFIG_SUFFIXES else []
+        elif address.kind in {"api", "table"}:
+            cache = (name, address.kind)
+            if cache not in self.declarations:
+                if address.kind == "api":
+                    declarations = interface_declarations(name, text) or []
+                else:
+                    declarations = sql_declarations(text) if Path(name).suffix.lower() == ".sql" else []
+                self.declarations[cache] = {entry.parts: entry for entry in declarations}
+            entry = self.declarations[cache].get(address.parts)
+            spans = list(entry.spans) if entry is not None else []
+        elif address.kind == "log":
+            spans = []
         if not spans:
             raise ValueError(f"No source at {str(address)!r}.")
         return SourceSpan(file, tuple(spans))

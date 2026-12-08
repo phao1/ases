@@ -89,14 +89,19 @@ def _extend(base: Path, repo: Path, target: int, seed: int) -> None:
                         encoding="utf-8", newline="\n")
 
 
-def embedded_repo(work_dir: Path, base_seed: int, target: int, embedding: Embedding) -> Path:
+def embedded_repo(work_dir: Path, base_seed: int, target: int, embedding: Embedding, *, edits: bool = False) -> Path:
     if target <= 0:
         raise ValueError("Embedding target must be positive")
     base_tokens, seed = embedding.base_tokens, embedding.seed
-    cached = work_dir / "repos" / f"{base_seed}-{base_tokens}-embed-{seed}-{target}"
+    variant = "-edit" if edits else ""
+    cached = work_dir / "repos" / f"{base_seed}-{base_tokens}-embed-{seed}-{target}{variant}"
 
     def generate(repo: Path) -> None:
         _extend(_clean_repo(work_dir, base_seed, base_tokens), repo, target, seed)
+        if edits:
+            from .edit_tasks import add_edit_sources
+
+            add_edit_sources(repo, base_seed)
 
     return _cache_repo(cached, generate)
 

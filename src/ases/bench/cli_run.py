@@ -142,8 +142,9 @@ def experiment_lock(exp: Path) -> Iterator[None]:
 
 
 def _same_techniques(previous: dict, techniques: Techniques, groups: list[str], tasks: list[Task]) -> bool:
+    techniques = techniques.for_resume()
     if "techniques" in previous:
-        return Techniques.parse(previous["techniques"]) == techniques
+        return Techniques.parse(previous["techniques"]).for_resume() == techniques
     # Before technique flags, SynthDocs always used knowledge and v2 in the core groups.
     legacy = Techniques(index=previous.get("index_profile", "auto"), protocol=previous.get("protocol", "auto"))
     if replace(techniques, index=legacy.index, protocol=legacy.protocol) != legacy:

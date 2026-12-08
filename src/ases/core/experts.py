@@ -15,12 +15,16 @@ from typing import TYPE_CHECKING, Literal, overload
 
 from ases import tokens
 from ases.core import expert_messages
+from ases.core.context_sources import source_addresses
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.handoff_context import evidence_addresses, expert_answer_claims, text_claims
 from ases.core.messages import ContextMessage, ProtocolVersion
 from ases.gateway.client import ContextOverflow, LLMClient
 from ases.java_source import read_java
+from ases.knowledge.address import Address as SourceAddress
+from ases.knowledge.logs import is_log
 from ases.knowledge.sources import read_index_source, source_path
+from ases.knowledge.spans import SourceReader, SourceSpan
 
 if TYPE_CHECKING:  # pragma: no cover
     from ases.core.orchestrator import Index
@@ -121,6 +125,8 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         system = system.replace("larger Python repository", "larger repository of code, documents and configuration")
         system = system.replace("file:line", "path:Lstart-end")
         system += "\nNeighbour context contains signatures and headings. Use addresses to request the source."
+        if view.graph.kinds:
+            system += expert_messages.STRUCTURED_ADDRESSES
         workdir = workdir.resolve()
     if idx.graph.java_packages:
         system = (system.replace("larger Python repository", "larger repository with Java source")
@@ -133,8 +139,20 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     parts, used, skipped = [], 0, []
     shown = []
     halo = view.halos.get(region_id, "") if view is not None else ""
+    reader = SourceReader(workdir, idx.graph, omit=view.omit) if view is not None else None
     for rel in region.files:
-        text = _numbered(workdir / rel, rel) if view is None else _numbered_source(workdir, rel, view.omit)
+        summary = None
+        if reader is not None and is_log(rel):
+            address = SourceAddress("log", rel, ("summary",))
+            try:
+                summary = reader.read(address)
+            except ValueError:
+                text = None
+            else:
+                assert isinstance(summary, SourceSpan)
+                text = f"### {address}\n" + summary.file.numbered(summary.spans)
+        else:
+            text = _numbered(workdir / rel, rel) if view is None else _numbered_source(workdir, rel, view.omit)
         if text is None:
             skipped.append(rel)
             continue
@@ -145,7 +163,10 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         parts.append(text)
         used += cost
         if recorder is not None:
-            shown.append(Address(rel, 1, text.count("\n")) if text.partition("\n")[2] else Address(rel))
+            if summary is not None:
+                shown.extend(source_addresses(summary.file, summary.spans))
+            else:
+                shown.append(Address(rel, 1, text.count("\n")) if text.partition("\n")[2] else Address(rel))
     if halo:
         heading, _, signatures = halo.partition("\n")
         room = budget - used - tokens.estimate(heading + "\n\n\n")

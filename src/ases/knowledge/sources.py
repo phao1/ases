@@ -19,6 +19,7 @@ from ases.repository import MAX_SOURCE_BYTES, excluded, is_source, repo_files
 
 from .address import Address
 from .headings import Section, sections
+from .logs import is_log
 from .references import References
 from .settings import Config, config_keys
 
@@ -93,7 +94,7 @@ def source_paths(root: Path, *, omit: tuple[Path, ...] = (), include_tests: bool
         if java_file and not java.allowed(relative, include_tests=include_tests):
             continue
         path = source_path(root, relative.as_posix(), omit=omit)
-        if path is not None and (java_file or path.stat().st_size <= MAX_SOURCE_BYTES):
+        if path is not None and (java_file or is_log(relative) or path.stat().st_size <= MAX_SOURCE_BYTES):
             yield path
 
 
@@ -130,14 +131,17 @@ class CodeSource:
         for symbol in graph.symbols.values():
             self.by_file[symbol.file].append(symbol)
 
-    def units(self, path: str, text: str) -> list[Unit]:
+    def units(self, path: str, text: str, structured_refs: list[str] | None = None) -> list[Unit]:
         units = []
         lines = io.StringIO(text).readlines() if path.endswith(".java") else text.splitlines(keepends=True)
         for symbol in self.by_file.get(path, ()):
             refs = self.graph.calls.get(symbol.id, set()) | self.graph.imports.get(symbol.id, set())
             refs.update(self.graph.const_reads.get(symbol.id, ()))
+            addresses = [str(Address("symbol", symbol=ref)) for ref in sorted(refs)]
+            if not units and structured_refs:
+                addresses.extend(structured_refs)
             units.append(Unit(str(Address("symbol", symbol=symbol.id)), symbol.kind, symbol.signature,
-                              symbol.tokens, [str(Address("symbol", symbol=ref)) for ref in sorted(refs)],
+                              symbol.tokens, addresses,
                               content_hash("".join(lines[symbol.lineno - 1:symbol.end_lineno]))))
         return units
 

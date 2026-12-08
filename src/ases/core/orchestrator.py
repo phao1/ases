@@ -30,12 +30,14 @@ from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task
 from ases.config import Budget
 from ases.core import repository_tools, tools
 from ases.core.consult import CONSULT_TOOL, consult
+from ases.core.expert_messages import STRUCTURED_ADDRESSES
 from ases.core.experts import ask_region
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.handoff_context import OrchestratorHandoff, PromptView, evidence_addresses, text_claims, worker_claims
 from ases.core.messages import ProtocolVersion
 from ases.core.protocol import Action, parse_action
 from ases.core.protocol_run import ProtocolRun, ToolResult, answer_items, board_tools, protocol_run
+from ases.core.question_split import QuestionSplit, split_for_question
 from ases.core.region_directory import LIST_REGIONS_TOOL, list_regions, region_directory
 from ases.core.sweep import sweep
 from ases.core.techniques import Techniques
@@ -43,7 +45,9 @@ from ases.gateway.client import ContextOverflow, LLMClient
 from ases.index import codegraph, partition, repomap
 from ases.java_source import decode_java, normalize_newlines
 from ases.knowledge import IndexProfile, resolve
+from ases.knowledge.address import Address as SourceAddress
 from ases.knowledge.graph import build as build_knowledge_graph
+from ases.knowledge.logs import is_log
 from ases.knowledge.resolve import resolve_page
 from ases.knowledge.spans import SourceFile
 from ases.knowledge.view import KnowledgeView, build_view
@@ -92,6 +96,7 @@ class Index:
     regions: list[partition.Region]
     budgets: "Budgets"
     knowledge: KnowledgeView | None = None
+    question_splits: dict[str, QuestionSplit] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @property
     def profile(self) -> IndexProfile:
@@ -493,7 +498,8 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
     if action.action == "expand" and view is not None and techniques.global_view == "on":
         return view.tree.expand(str(a.get("node", "")), page=a.get("page", 1), max_tokens=budget)
     if action.action == "read" and (view is not None or file_tools):
-        options = {"page": a.get("page", 1), "max_tokens": budget, "graph": g, "omit": view.omit if view else ()}
+        options = {"page": a.get("page", 1), "max_tokens": budget, "graph": g, "omit": view.omit if view else (),
+                   "extended": view is not None}
         address = a.get("address", "")
         if recorder is None:
             return resolve(workdir, address, **options)
@@ -503,15 +509,24 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         try:
             if action.action == "list_files":
                 return repository_tools.list_paths(workdir, str(a.get("prefix", "")), int(a.get("page", 1)))
-            start = int(a.get("start_line", 1))
-            return repository_tools.read_file(workdir, str(a.get("file", "")), start,
-                                              int(a.get("end_line", start + 79)), idx.budgets.obs_max)
+            name, start = str(a.get("file", "")), int(a.get("start_line", 1))
+            end = int(a.get("end_line", start + 79))
+            if view is not None and is_log(name):
+                start = max(1, start)
+                address = SourceAddress("log", Path(name).as_posix(), start=start, end=min(max(start, end), start + 239))
+                if context is not None:
+                    return context.read("read", {"address": str(address)}, g, budget)
+                page, source = resolve_page(workdir, address, max_tokens=budget, graph=g, omit=view.omit)
+                return ToolResult.source(source, page) if source is not None else page.text
+            return repository_tools.read_file(workdir, name, start, end, idx.budgets.obs_max)
         except (TypeError, ValueError, OverflowError):
             return "Provide integer line numbers or a page number."
     if action.action == "read_symbol":
         return tools.read_symbol(g, str(a.get("symbol", "")), max_tokens=idx.budgets.obs_max - 100)
     if action.action == "grep":
         pattern = str(a.get("pattern", ""))
+        if view is not None and user_task:
+            return repository_tools.grep(workdir, pattern, omit=view.omit, skip_logs=True)
         return repository_tools.grep(workdir, pattern) if user_task or file_tools else tools.grep(workdir, pattern, max_hits=25)
     if action.action == "calc":
         return tools.calc(str(a.get("expr", a.get("expression", ""))))
@@ -548,9 +563,16 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
              on_event: Callable[[dict], None] | None = None,
              stop_on_overflow: bool = False, recorder: HandoffRecorder | None = None,
              protocol: ProtocolVersion | None = None, state_dir: Path | None = None,
-             techniques: Techniques = Techniques()) -> SolveOutcome:
-    view = idx.knowledge
+             techniques: Techniques = Techniques(),
+             on_region_count: Callable[[int], None] | None = None) -> SolveOutcome:
+    split = None
+    if techniques.split == "question":
+        split = split_for_question(idx, task.prompt)
+        idx = split.index
     selected = _indexed_techniques(techniques, idx, protocol, multi_agent=multi_agent, qa=True)
+    if on_region_count is not None:
+        on_region_count(len(idx.regions))
+    view = idx.knowledge
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
                       large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window, max_steps=max_steps,
@@ -560,6 +582,11 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
     outcome.meta["techniques"] = asdict(selected)
+    if split is not None:
+        shown = _flat_map(idx) if view is not None and selected.global_view == "off" else idx.repo_map
+        outcome.meta.update(split={"mode": "question", "moved_files": split.moved_files,
+                                   "top_files": list(split.top_files)},
+                            regions=len(idx.regions), map_tokens=tokens.estimate(shown))
     return outcome
 
 
@@ -580,6 +607,8 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                      knowledge=knowledge, protocol=techniques.protocol, consulting=consulting,
                      verifying=verifying, hierarchy=not flat, file_tools=file_tools,
                      java=_has_java(idx.graph, workdir))
+    if idx.knowledge is not None and idx.knowledge.graph.kinds:
+        system += STRUCTURED_ADDRESSES
     if user_task and context is None:
         system += "\nPlace your full final response in the answer action's string value, in the task's requested format."
     elif user_task:
@@ -807,11 +836,13 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 fresh = index_for_window(fresh_graph, window)
                 idx.repo_map, idx.regions = fresh.repo_map, fresh.regions
             idx.graph = fresh_graph
+            idx.question_splits.clear()
             return
         fresh = build_index(workdir, llm=llm, run_id=run_id, window=window, profile="knowledge",
                             halo_tokens=view.halo_tokens, summaries=view.summarize, cards_dir=view.summary_cache,
                             previous=idx, omit=view.omit)
         idx.graph, idx.repo_map, idx.regions, idx.knowledge = fresh.graph, fresh.repo_map, fresh.regions, fresh.knowledge
+        idx.question_splits.clear()
         if flat:
             flat_map = _flat_map(idx)
 
@@ -839,6 +870,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                      protocol=techniques.protocol, consulting=techniques.consult == "on",
                      verifying=techniques.verify == "on", hierarchy=not flat, paged_regions=flat,
                      java=_has_java(idx.graph, workdir))
+    if idx.knowledge is not None and idx.knowledge.graph.kinds:
+        system += STRUCTURED_ADDRESSES
     workers = 0
     last_ok, first = run_tests("initial")
     st = LoopState(task_text=task.prompt)
@@ -978,19 +1011,21 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
         index_options = {"include_tests": True} if task.repo and task.repo.get("kind") == "real" else {}
         idx = build_index(workdir, llm=llm if cards_dir else None, run_id=run_id, window=window,
                           cards_dir=cards_dir, **index_options)
-    if on_region_count is not None:
-        on_region_count(len(idx.regions))
     if task.type in QA_TYPES:
         out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
                        multi_agent=multi_agent, on_event=on_event, stop_on_overflow=standalone,
-                       recorder=recorder, techniques=selection, state_dir=state_dir)
+                       recorder=recorder, techniques=selection, state_dir=state_dir,
+                       on_region_count=on_region_count)
     else:
+        if on_region_count is not None:
+            on_region_count(len(idx.regions))
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
                          multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check,
                          recorder=recorder, techniques=selection, state_dir=state_dir, test_isolation=test_isolation)
     shown = _flat_map(idx) if idx.knowledge is not None and selected.global_view == "off" else idx.repo_map
-    out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent,
-                    regions=len(idx.regions), map_tokens=tokens.estimate(shown))
+    out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent)
+    out.meta.setdefault("regions", len(idx.regions))
+    out.meta.setdefault("map_tokens", tokens.estimate(shown))
     if idx.knowledge is not None:
         out.meta["index_profile"] = idx.profile
     return out
