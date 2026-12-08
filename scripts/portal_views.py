@@ -414,8 +414,10 @@ def batch_launch(glossary: dict) -> str:
     <label><input type="radio" name="amount" value="all"> 全部</label>
   </div></fieldset>
   <div class="launch-fields">
-    <div><label>模型<select name="model_profile" required></select></label></div>
-    <div class="launch-model-action"><button type="button" id="batch-model-test">测一下</button></div>
+    <label>模型配置文件<select name="model_config" required></select></label>
+    <label>模型<select name="model_profile" required></select></label>
+    <div class="launch-wide launch-actions"><button type="button" id="batch-model-test">测一下</button>
+    <button type="button" data-configure-model hidden>配置连接</button></div>
     <div id="batch-model-result" class="launch-wide" role="status" hidden></div>
     <label class="launch-wide">内核<select name="kernel" required></select></label>
     <ul class="launch-wide launch-hints" id="batch-kernel-hints" hidden></ul>
@@ -525,8 +527,37 @@ def launch(glossary: dict) -> str:
     <p id="launch-connection" class="note" role="status">正在连接本地服务</p>
     <div class="card launch-first-run" id="launch-first-run" hidden>
       <h3>添加公司模型</h3>
-      <p>在「跑一个自己的任务」中展开「配置模型连接」，填入接口地址、模型 ID 和窗口，再保存并自检。</p>
+      <p>点「配置连接」，填入代理地址、鉴权方式和模型信息，再保存并自检。</p>
     </div>
+    <details class="card launch-form launch-advanced" id="launch-model-editor" hidden>
+      <summary>配置模型连接</summary>
+      <div class="launch-fields">
+        <label>Profile 名称<input name="connection_name" placeholder="例如 inferhub" autocomplete="off"></label>
+        <label>接口地址<input name="connection_url" placeholder="http://127.0.0.1:8787" autocomplete="off"></label>
+        <label>模型 ID<input name="connection_model" list="launch-discovered-models" autocomplete="off"></label>
+        <datalist id="launch-discovered-models"></datalist>
+        <label>上下文窗口（token）<input name="connection_window" inputmode="numeric"></label>
+        <label>鉴权方式<select name="connection_auth">
+          <option value="none">无需密钥</option>
+          <option value="key">输入 API Key</option>
+          <option value="env">从环境变量读取</option>
+          <option value="file" disabled>保留已配置的密钥文件</option>
+        </select></label>
+        <label id="launch-connection-key" hidden>API Key<input name="connection_key" type="password" autocomplete="new-password"></label>
+        <label id="launch-connection-key-env" hidden>密钥环境变量名<input name="connection_key_env" placeholder="例如 INFERHUB_API_KEY" autocomplete="off"></label>
+        <div class="launch-wide launch-choice-row">
+          <label><input type="checkbox" name="connection_stream">要求 SSE 流式</label>
+          <label><input type="checkbox" name="connection_shared">同时更新使用原地址的本地 Profile</label>
+        </div>
+        <div class="launch-wide launch-actions">
+          <button type="button" id="launch-read-model">载入所选 Profile</button>
+          <button type="button" id="launch-find-models">读取模型列表</button>
+          <button type="button" id="launch-import-models" hidden>导入全部模型</button>
+          <button type="button" id="launch-save-model">保存到本地配置</button>
+        </div>
+        <p id="launch-model-editor-status" class="launch-wide note" role="status" hidden></p>
+      </div>
+    </details>
 {batch_launch(glossary).strip()}
     <form id="launch-form" class="card launch-form" hidden>
       <h3>发起对比任务</h3>
@@ -546,33 +577,13 @@ def launch(glossary: dict) -> str:
           <label>Harness（执行内核）<select name="kernel" required></select></label>
           <label>模型配置文件<select name="model_config" required aria-describedby="launch-model-config-hint"></select></label>
           <label>模型 Profile<select name="model_profile" required></select></label>
-          <div class="launch-model-action"><button type="button" id="launch-model-test" disabled>测一下</button></div>
+          <div class="launch-model-action launch-actions"><button type="button" id="launch-model-test" disabled>测一下</button>
+          <button type="button" data-configure-model hidden>配置连接</button></div>
           <p class="launch-wide note" id="launch-model-config-hint" hidden></p>
           <ul class="launch-wide launch-hints" id="launch-kernel-hints" hidden></ul>
           <div class="launch-wide" id="launch-model-result" role="status" hidden></div>
         </div>
       </fieldset>
-      <details class="launch-advanced" id="launch-model-editor" hidden>
-        <summary>配置模型连接</summary>
-        <div class="launch-fields">
-          <label>Profile 名称<input name="connection_name" placeholder="例如 inferhub" autocomplete="off"></label>
-          <label>接口地址<input name="connection_url" placeholder="http://127.0.0.1:8787" autocomplete="off"></label>
-          <label>模型 ID<input name="connection_model" list="launch-discovered-models" autocomplete="off"></label>
-          <datalist id="launch-discovered-models"></datalist>
-          <label>上下文窗口（token）<input name="connection_window" inputmode="numeric"></label>
-          <label>密钥环境变量名（可选）<input name="connection_key_env" placeholder="免密接口留空" autocomplete="off"></label>
-          <div class="launch-choice-row">
-            <label><input type="checkbox" name="connection_stream">要求 SSE 流式</label>
-            <label><input type="checkbox" name="connection_shared">同时更新使用原地址的本地 Profile</label>
-          </div>
-          <div class="launch-wide launch-actions">
-            <button type="button" id="launch-read-model">载入所选 Profile</button>
-            <button type="button" id="launch-find-models">读取模型列表</button>
-            <button type="button" id="launch-save-model">保存到本地配置</button>
-          </div>
-          <p id="launch-model-editor-status" class="launch-wide note" role="status" hidden></p>
-        </div>
-      </details>
       <fieldset class="launch-groups"><legend>要比较的做法</legend>
         <div class="launch-group-grid">{"".join(groups)}</div>
       </fieldset>

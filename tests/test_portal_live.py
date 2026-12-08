@@ -156,6 +156,22 @@ def test_portal_discovers_and_updates_local_gateway_profiles(serve_portal, tmp_p
                        {**fields, "base_url": "http://user:secret@invalid.test"}, authorized=True)[0] == 400
         assert json.loads(local.read_text())["profiles"] == saved
 
+        bulk = {**address, "stream_only": True, "models": [
+            {"id": "after", "context_window": 96_000},
+            {"id": "provider/vision", "context_window": 192_000, "modalities": ["text", "image"]},
+            {"id": "fallback", "context_window": None},
+        ]}
+        assert request("POST", "/api/models/configure", bulk, authorized=True)[0] == 400
+        assert json.loads(local.read_text())["profiles"] == saved
+        status, imported = request("POST", "/api/models/configure", {**bulk, "context_window": 32_000}, authorized=True)
+        assert status == 200 and imported == {"model_config": "default", "model_profile": "old", "imported": 3}
+        options = request("GET", "/api/options")[1]
+        profiles = {item["name"]: item for item in options["model_profiles"]}
+        assert profiles["old"]["window"] == 96_000 and profiles["old"]["free"]
+        assert profiles["fallback"]["window"] == 32_000 and profiles["fallback"]["stream_only"]
+        vision = next(item for name, item in profiles.items() if name.startswith("provider-vision-"))
+        assert vision["window"] == 192_000 and vision["modalities"] == ["text", "image"]
+
 
 def test_portal_uses_default_kernel_for_queued_jobs(serve_portal, upstream, repo, fake_pi, local_workspace, monkeypatch):
     opencode = fake_pi('''

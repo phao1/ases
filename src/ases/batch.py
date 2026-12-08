@@ -109,6 +109,7 @@ class BatchSpec:
     concurrency: int = 2
     budget_usd: float | None = None
     techniques: Techniques = Techniques()
+    model_config: str | None = None
 
     @classmethod
     def parse(cls, fields: Mapping) -> BatchSpec:
@@ -118,6 +119,8 @@ class BatchSpec:
         for key in ("suite", "model_profile"):
             if not isinstance(value.get(key), str) or not value[key].strip() or "\0" in value[key]:
                 raise ValueError("请选择评测集和模型。")
+        if value.get("model_config") is not None and not isinstance(value["model_config"], str):
+            raise ValueError("请选择门户列出的模型配置文件。")
         if "selection" in value:
             value["selection"] = TaskSelection.parse(value["selection"])
         if "groups" in value:

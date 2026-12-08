@@ -19,7 +19,8 @@ from ases.core.techniques import Techniques
 from ases.gateway.proxy import _url_upstream
 from ases.model_options import read_key
 from ases.models import (
-    LOCAL_MODELS, ModelProfile, _local_profiles, _models_path, completion_base_url, load_profiles, save_local_profile,
+    LOCAL_MODELS, ModelProfile, _local_profiles, _models_path, completion_base_url, load_profiles, save_local_profiles,
+    submitted_api_key,
 )
 from ases.privacy import SecretRedactor
 
@@ -35,6 +36,7 @@ class ModelConfig:
         return {"label": self.label, "default_profile": self.default_profile, "issue": self.issue,
                 "model_profiles": [{"name": profile.name, "label": profile.label or profile.name,
                                     "window": profile.context_window, "free": not profile.has_price,
+                                    **({"builtin": True} if profile.builtin else {}),
                                     **({"modalities": profile.modalities} if profile.modalities else {}),
                                     **({"stream_only": True} if profile.stream_only else {}),
                                     **({"pricing_unknown": True} if profile.pricing_unknown else {})}
@@ -43,11 +45,14 @@ class ModelConfig:
 
 def discover_models(data: dict) -> list[dict]:
     key_env = data.get("api_key_env", "")
-    if data.keys() - {"base_url", "api_key_env"} or not isinstance(key_env, str):
-        raise ValueError("请填写接口地址和可选的密钥环境变量名。")
+    if data.keys() - {"base_url", "api_key", "api_key_env"} or not isinstance(key_env, str):
+        raise ValueError("请填写接口地址和鉴权方式。")
+    key = submitted_api_key(data)
+    if key and key_env.strip():
+        raise ValueError("请选择一种密钥配置方式。")
     url = completion_base_url(data.get("base_url", ""))
     profile = ModelProfile("portal-discovery", url, "discovery", 1, api_key_env=key_env.strip() or None, timeout_s=8)
-    key = profile.read_key()
+    key = key or profile.read_key()
     if profile.needs_key and not key:
         raise ValueError("门户进程中未找到该密钥环境变量。")
     headers = {"Authorization": f"Bearer {key}"} if key else {}
@@ -64,11 +69,18 @@ def discover_models(data: dict) -> list[dict]:
     except (ValueError, KeyError, TypeError, RecursionError):
         raise ValueError("模型列表格式不兼容。请手动填写模型 ID。") from None
     models = {}
+    redact = SecretRedactor(key)
     for item in rows:
         if not isinstance(item, dict) or not isinstance(name := item.get("id"), str) or not name.strip():
             continue
+        if redact.text(name) != name:
+            continue
         limit = item.get("context_window", item.get("context_length", item.get("max_input_tokens")))
         models[name] = {"id": name, "context_window": limit if type(limit) is int and limit > 0 else None}
+        if isinstance(modalities := item.get("modalities"), list) and all(
+            isinstance(value, str) and redact.text(value) == value for value in modalities
+        ):
+            models[name]["modalities"] = modalities
     return list(models.values())
 
 
@@ -121,14 +133,16 @@ class PortalOptions:
 
     def editable_profile(self, name: str | None, model_config: str | None) -> dict:
         profile = self.profile(name, model_config)
+        is_local = profile._source is not None and profile._source.resolve() == self._local_path.resolve()
         return {"name": "" if profile.builtin else profile.name, "base_url": profile.base_url,
                 "model": profile.model, "context_window": profile.context_window, "stream_only": profile.stream_only,
+                "builtin": profile.builtin, "has_key_file": is_local and profile.api_key_file is not None,
                 "api_key_env": "" if profile.builtin else profile.api_key_env or ""}
 
     def configure_local(self, data: dict) -> dict:
         with self._profile_lock:
             path = self._local_path.resolve()
-            profiles, default = save_local_profile(path, data)
+            profiles, default, names = save_local_profiles(path, data)
             key = "local"
             if self._default_path is not None and self._default_path.resolve() == path:
                 key = "default"
@@ -137,10 +151,12 @@ class PortalOptions:
                 default = previous.default_profile
             self.model_configs = {**self.model_configs, key: ModelConfig(LOCAL_MODELS, profiles, default)}
             self._refresh_profile_metadata()
-            return {"model_config": key, "model_profile": data["name"].strip()}
+            return {"model_config": key, "model_profile": names[0], **({"imported": len(names)} if "models" in data else {})}
 
     def profile(self, name: str | None, model_config: str | None = None) -> ModelProfile:
         key = "default" if model_config is None else model_config
+        if key == "local" and key not in self.model_configs and self._default_path == self._local_path:
+            key = "default"
         if not isinstance(key, str) or key not in self.model_configs:
             raise ValueError("请选择门户列出的模型配置文件。")
         source = self.model_configs[key]
@@ -190,6 +206,15 @@ class PortalOptions:
 
     def test(self, name: str, model_config: str | None = None) -> dict:
         runtime = self.runtime_for(name, model_config)
+        profile = runtime.profile
+        if profile.needs_key and not runtime.api_key:
+            if profile.builtin:
+                hint = "内置 DeepSeek Profile 需要 DEEPSEEK_API_KEY。使用本地代理时，请选择或配置本地 Profile。"
+            elif profile.api_key_env:
+                hint = f"门户进程未设置 {profile.api_key_env}。免密代理可在「配置连接」中选择无需密钥。"
+            else:
+                hint = "未读到已配置的密钥文件。请在「配置连接」中重新设置鉴权。"
+            return {"ok": False, "lines": [f"✗ 未发送模型请求。{hint}"]}
         checks = test_profile(runtime.profile, runtime.api_key, upstream_base_url=runtime.upstream_base_url)
         return {"ok": all(check.status == "pass" for check in checks if check.required), "lines": check_lines(checks)}
 

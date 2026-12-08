@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 
 import pytest
 
-from ases import cli, portal
+from ases import cli, portal, portal_options
 from ases.agents.isolation import Isolation
 from ases.agents.kernels import KERNELS, KernelSelection
 from ases.agents.pi import LocalPiRunner, PiRunner, scaled
@@ -122,6 +122,62 @@ def test_models_test_fails_when_short_completion_has_no_answer(tmp_path, http_up
         assert cli.main(["models", "test", "work", "--models-file", str(models), "--json"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["checks"][0]["required"] and report["checks"][0]["status"] == "fail"
+
+
+def test_portal_local_model_auth_can_be_configured_and_removed(tmp_path, http_upstream, serve_portal, monkeypatch):
+    root = tmp_path / "portal-repo"
+    root.mkdir()
+    for directory in ("bench", "docs"):
+        (root / directory).symlink_to(portal.config.REPO_ROOT / directory, target_is_directory=True)
+    monkeypatch.setattr(portal.config, "REPO_ROOT", root)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    startup = tmp_path / "startup.json"
+    startup.write_text('{"profiles": {}}')
+
+    def respond(request):
+        if request.get("tools"):
+            return _reply(None, finish_reason="tool_calls",
+                          tool_calls=[{"function": {"name": "ases_probe", "arguments": "{}"}}])
+        if request.get("stream"):
+            chunk = {"choices": [{"delta": {"content": "OK"}}], "usage": _USAGE}
+            return 200, "text/event-stream", b"data: " + json.dumps(chunk).encode() + b"\n\n"
+        return _reply("{}" if request.get("response_format") else "OK")
+
+    def models_list(address, profile):
+        def get(method, path, body, headers):
+            assert address == url and headers == {"Authorization": f"Bearer {_KEY}"}
+            return 200, [], json.dumps({"data": [{"id": _MODEL}, {"id": _KEY}]}).encode()
+        return get
+
+    monkeypatch.setattr(portal_options, "_url_upstream", models_list)
+    with http_upstream(respond) as (url, calls), serve_portal(models_file=startup) as request:
+        status, missing = request("POST", "/api/models/test", {"name": "deepseek-flash"}, authorized=True)
+        assert status == 200 and not missing["ok"] and not calls
+        assert "DEEPSEEK_API_KEY" in missing["lines"][0]
+        fields = {"name": "proxy", "base_url": url, "model": _MODEL, "context_window": 30_000}
+        status, discovered = request("POST", "/api/models/discover", {"base_url": url, "api_key": _KEY}, authorized=True)
+        assert status == 200 and discovered == {"models": [{"id": _MODEL, "context_window": None}]}
+        status, selected = request("POST", "/api/models/configure", {**fields, "api_key": _KEY}, authorized=True)
+        assert status == 200 and selected == {"model_profile": "proxy", "model_config": "local"}
+        local_file = root / "models.local.json"
+        saved = local_file.read_text()
+        assert _KEY not in saved and "api_key_file" in saved
+        key_file = select_profile(local_file).api_key_file
+        assert key_file is not None and key_file.is_file()
+        status, loaded = request("GET", "/api/models/edit?" + urlencode(selected))
+        assert status == 200 and loaded["has_key_file"] and _KEY not in json.dumps(loaded)
+
+        test_data = {"name": "proxy", "model_config": "local"}
+        status, check = request("POST", "/api/models/test", test_data, authorized=True)
+        assert status == 200 and check["ok"] and _KEY not in json.dumps(check)
+        assert len(calls) == 4 and all(headers["Authorization"] == f"Bearer {_KEY}" for _, headers, _ in calls)
+
+        status, _ = request("POST", "/api/models/configure", {**fields, "api_key_env": ""}, authorized=True)
+        assert status == 200 and not key_file.exists()
+        assert not select_profile(local_file).needs_key
+        status, check = request("POST", "/api/models/test", test_data, authorized=True)
+        assert status == 200 and check["ok"] and len(calls) == 8
+        assert all("Authorization" not in headers for _, headers, _ in calls[4:])
 
 
 def test_run_free_profile_windows_index_manifest_resume_and_redaction(tmp_path, monkeypatch, http_upstream, capsys):

@@ -112,13 +112,12 @@ class JobQueue:
             **data, "suite": suite.id,
         })
         tasks = spec.selection.select(self.options.suites.tasks(suite))
-        profile = self.options.profile(spec.model_profile)
-        spec.validate(profile, tasks, max_usd=self.max_usd, confirmed=confirmed)
-        if not profile.has_price:
+        runtime = self.options.runtime_for(spec.model_profile, spec.model_config)
+        spec.validate(runtime.profile, tasks, max_usd=self.max_usd, confirmed=confirmed)
+        if not runtime.profile.has_price:
             spec = replace(spec, budget_usd=None)
         kernel = self.options.kernel(spec.kernel)
         isolation = resolve_isolation(spec.isolation, warn=False) if kernel.local else Isolation()
-        runtime = self.options.runtime_for(spec.model_profile)
         return self._enqueue(BatchJob.create(self.batches / uuid4().hex, suite, spec, tasks, runtime,
                                              kernel, isolation, self.options.glossary))
 
@@ -127,7 +126,7 @@ class JobQueue:
         state = batch_state(path)
         if state["status"] in ACTIVE:
             raise ValueError("这项任务仍在运行或排队。")
-        runtime = self.options.runtime_for(state["spec"]["model_profile"])
+        runtime = self.options.runtime_for(state["spec"]["model_profile"], state["spec"].get("model_config"))
         if runtime.profile.has_price and (state["spec"].get("budget_usd") or 0) > self.max_usd:
             raise ValueError("原费用上限超过当前门户允许的上限。")
         kernel = self.options.kernel(state["kernel"])

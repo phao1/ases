@@ -1023,8 +1023,37 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
     <p id="launch-connection" class="note" role="status">正在连接本地服务</p>
     <div class="card launch-first-run" id="launch-first-run" hidden>
       <h3>添加公司模型</h3>
-      <p>在「跑一个自己的任务」中展开「配置模型连接」，填入接口地址、模型 ID 和窗口，再保存并自检。</p>
+      <p>点「配置连接」，填入代理地址、鉴权方式和模型信息，再保存并自检。</p>
     </div>
+    <details class="card launch-form launch-advanced" id="launch-model-editor" hidden>
+      <summary>配置模型连接</summary>
+      <div class="launch-fields">
+        <label>Profile 名称<input name="connection_name" placeholder="例如 inferhub" autocomplete="off"></label>
+        <label>接口地址<input name="connection_url" placeholder="http://127.0.0.1:8787" autocomplete="off"></label>
+        <label>模型 ID<input name="connection_model" list="launch-discovered-models" autocomplete="off"></label>
+        <datalist id="launch-discovered-models"></datalist>
+        <label>上下文窗口（token）<input name="connection_window" inputmode="numeric"></label>
+        <label>鉴权方式<select name="connection_auth">
+          <option value="none">无需密钥</option>
+          <option value="key">输入 API Key</option>
+          <option value="env">从环境变量读取</option>
+          <option value="file" disabled>保留已配置的密钥文件</option>
+        </select></label>
+        <label id="launch-connection-key" hidden>API Key<input name="connection_key" type="password" autocomplete="new-password"></label>
+        <label id="launch-connection-key-env" hidden>密钥环境变量名<input name="connection_key_env" placeholder="例如 INFERHUB_API_KEY" autocomplete="off"></label>
+        <div class="launch-wide launch-choice-row">
+          <label><input type="checkbox" name="connection_stream">要求 SSE 流式</label>
+          <label><input type="checkbox" name="connection_shared">同时更新使用原地址的本地 Profile</label>
+        </div>
+        <div class="launch-wide launch-actions">
+          <button type="button" id="launch-read-model">载入所选 Profile</button>
+          <button type="button" id="launch-find-models">读取模型列表</button>
+          <button type="button" id="launch-import-models" hidden>导入全部模型</button>
+          <button type="button" id="launch-save-model">保存到本地配置</button>
+        </div>
+        <p id="launch-model-editor-status" class="launch-wide note" role="status" hidden></p>
+      </div>
+    </details>
 <form id="batch-form" class="card launch-form">
   <fieldset class="launch-groups"><legend>评测集</legend><div id="batch-suites" class="launch-group-grid"></div></fieldset>
   <fieldset class="launch-groups"><legend>跑多少</legend><div class="launch-choice-row">
@@ -1033,8 +1062,10 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
     <label><input type="radio" name="amount" value="all"> 全部</label>
   </div></fieldset>
   <div class="launch-fields">
-    <div><label>模型<select name="model_profile" required></select></label></div>
-    <div class="launch-model-action"><button type="button" id="batch-model-test">测一下</button></div>
+    <label>模型配置文件<select name="model_config" required></select></label>
+    <label>模型<select name="model_profile" required></select></label>
+    <div class="launch-wide launch-actions"><button type="button" id="batch-model-test">测一下</button>
+    <button type="button" data-configure-model hidden>配置连接</button></div>
     <div id="batch-model-result" class="launch-wide" role="status" hidden></div>
     <label class="launch-wide">内核<select name="kernel" required></select></label>
     <ul class="launch-wide launch-hints" id="batch-kernel-hints" hidden></ul>
@@ -1089,33 +1120,13 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
           <label>Harness（执行内核）<select name="kernel" required></select></label>
           <label>模型配置文件<select name="model_config" required aria-describedby="launch-model-config-hint"></select></label>
           <label>模型 Profile<select name="model_profile" required></select></label>
-          <div class="launch-model-action"><button type="button" id="launch-model-test" disabled>测一下</button></div>
+          <div class="launch-model-action launch-actions"><button type="button" id="launch-model-test" disabled>测一下</button>
+          <button type="button" data-configure-model hidden>配置连接</button></div>
           <p class="launch-wide note" id="launch-model-config-hint" hidden></p>
           <ul class="launch-wide launch-hints" id="launch-kernel-hints" hidden></ul>
           <div class="launch-wide" id="launch-model-result" role="status" hidden></div>
         </div>
       </fieldset>
-      <details class="launch-advanced" id="launch-model-editor" hidden>
-        <summary>配置模型连接</summary>
-        <div class="launch-fields">
-          <label>Profile 名称<input name="connection_name" placeholder="例如 inferhub" autocomplete="off"></label>
-          <label>接口地址<input name="connection_url" placeholder="http://127.0.0.1:8787" autocomplete="off"></label>
-          <label>模型 ID<input name="connection_model" list="launch-discovered-models" autocomplete="off"></label>
-          <datalist id="launch-discovered-models"></datalist>
-          <label>上下文窗口（token）<input name="connection_window" inputmode="numeric"></label>
-          <label>密钥环境变量名（可选）<input name="connection_key_env" placeholder="免密接口留空" autocomplete="off"></label>
-          <div class="launch-choice-row">
-            <label><input type="checkbox" name="connection_stream">要求 SSE 流式</label>
-            <label><input type="checkbox" name="connection_shared">同时更新使用原地址的本地 Profile</label>
-          </div>
-          <div class="launch-wide launch-actions">
-            <button type="button" id="launch-read-model">载入所选 Profile</button>
-            <button type="button" id="launch-find-models">读取模型列表</button>
-            <button type="button" id="launch-save-model">保存到本地配置</button>
-          </div>
-          <p id="launch-model-editor-status" class="launch-wide note" role="status" hidden></p>
-        </div>
-      </details>
       <fieldset class="launch-groups"><legend>要比较的做法</legend>
         <div class="launch-group-grid"><div class="launch-group"><div><label><input type="checkbox" name="groups" value="C" checked disabled><span class="named-label"><span>ASES</span> <small class="code-tag">C</small></span></label><button type="button" class="name-info" aria-label="了解ASES" data-value="多个小窗口 Agent 分工协作" data-label="我们要验证的方法。一个“编排器”负责决策，需要时请“区域专家”分头阅读仓库的不同部分，再用精确的查找工具核对原文。每一次模型调用都不超过小窗口。">ⓘ</button></div><span data-launch-window="small">每次最多 200K token</span><p>由多个小窗口助手分头找证据，再汇总作答。</p></div><div class="launch-group"><div><label><input type="checkbox" name="groups" value="B" checked><span class="named-label"><span>单 Agent · 大窗口</span> <small class="code-tag">B</small></span></label><button type="button" class="name-info" aria-label="了解单 Agent · 大窗口" data-value="同一个编程 Agent，窗口放大" data-label="开源编程 Agent Pi，给它大窗口，让它自己用读文件、搜索等工具找答案、改代码。代表“直接换一个上下文更大的模型”的做法。">ⓘ</button></div><span data-launch-window="big">每次最多 1M token</span><p>只用一个助手，给它更大的窗口。</p></div><div class="launch-group"><div><label><input type="checkbox" name="groups" value="B0" disabled aria-describedby="launch-b0-hint"><span class="named-label"><span>整仓一次读入</span> <small class="code-tag">B0</small></span></label><button type="button" class="name-info" aria-label="了解整仓一次读入" data-value="把整个仓库一次塞进大窗口问一次" data-label="把仓库全部代码拼进一个提示，只调用模型一次。代表“窗口够大就全部读进去”的做法。它不能修改代码，所以只参加问答题。">ⓘ</button></div><span data-launch-window="big">每次最多 1M token</span><p>把整套代码一次交给模型来回答问题。</p><small id="launch-b0-hint">只能用于代码问答</small></div><div class="launch-group"><div><label><input type="checkbox" name="groups" value="A" ><span class="named-label"><span>单 Agent · 小窗口</span> <small class="code-tag">A</small></span></label><button type="button" class="name-info" aria-label="了解单 Agent · 小窗口" data-value="同一个编程 Agent，只给小窗口" data-label="与“单 Agent · 大窗口”相同，只是窗口和 ASES 一样小。用来说明：只缩小窗口、不用 ASES 的方法，效果会怎样。">ⓘ</button></div><span data-launch-window="small">每次最多 200K token</span><p>只用一个助手，在小窗口内独立解题。</p></div><div class="launch-group"><div><label><input type="checkbox" name="groups" value="C1" ><span class="named-label"><span>ASES 去掉区域专家</span> <small class="code-tag">C1</small></span></label><button type="button" class="name-info" aria-label="了解ASES 去掉区域专家" data-value="ASES 的其它部分不变，只是不能请区域专家" data-label="工具、流程、步数、预算都和 ASES 一样，唯一区别是编排器不能请区域专家分头阅读。和 ASES 对比，就能看出“分区阅读”这一个部件贡献了多少。">ⓘ</button></div><span data-launch-window="small">每次最多 200K token</span><p>保留 ASES 的查找工具，由一个助手完成。</p></div></div>
       </fieldset>
@@ -2554,7 +2565,8 @@ function mountBatchForm(request, choose) {
   let kernelLocal = true;
 
   const currentSuite = () => options?.suites.find(suite => suite.id === fields.suite?.value);
-  const currentModel = () => options?.model_profiles.find(model => model.name === fields.model_profile.value);
+  const modelSource = () => options?.model_configs.find(source => source.id === fields.model_config.value);
+  const currentModel = () => modelSource()?.model_profiles.find(model => model.name === fields.model_profile.value);
   const selection = () => fields.amount.value === 'all' ? {mode: 'all'} : {mode: 'first', limit: +fields.amount.value};
   const chosenGroups = () => groups.filter(input => input.checked && (input.value === 'C' || !input.disabled))
     .map(input => input.value);
@@ -2642,9 +2654,10 @@ function mountBatchForm(request, choose) {
     update();
   }
 
-  function configure(newOptions) {
+  function configure(newOptions, selection) {
     const previousSuite = currentSuite()?.id;
-    const previousModel = fields.model_profile.value;
+    const previousModel = selection?.model_profile ?? fields.model_profile.value;
+    const previousConfig = selection?.model_config ?? fields.model_config.value;
     const previousKernel = fields.kernel.value;
     const previousTechniques = techniqueValues();
     const first = !options;
@@ -2675,7 +2688,10 @@ function mountBatchForm(request, choose) {
       if (fallback) fallback.checked = true;
     }
 
-    configureModel(fields.model_profile, options.model_profiles, options.defaults.model_profile, previousModel);
+    configureModelSources(fields.model_config, options.model_configs, previousConfig);
+    const source = modelSource();
+    configureModel(fields.model_profile, source.model_profiles, source.default_profile, previousModel);
+    if (selection) modelResult.hidden = true;
     configureKernel(fields.kernel, byId('batch-kernel-hints'), options, previousKernel);
     techniques.replaceChildren(...options.techniques.map(technique => {
       const field = element('div', undefined, 'batch-technique');
@@ -2716,7 +2732,11 @@ function mountBatchForm(request, choose) {
   form.addEventListener('input', event => {
     const name = event.target.name;
     if (name === 'suite') selectSuite(true);
-    if (name === 'model_profile') {
+    if (name === 'model_config') {
+      const source = modelSource();
+      configureModel(fields.model_profile, source.model_profiles, source.default_profile);
+    }
+    if (name === 'model_profile' || name === 'model_config') {
       setWindows(currentSuite()?.default_windows, true);
       modelResult.hidden = true;
       fields.confirm_cost.checked = false;
@@ -2726,11 +2746,12 @@ function mountBatchForm(request, choose) {
     update();
   });
   checkModel.addEventListener('click', async () => {
-    const name = fields.model_profile.value;
+    const selection = {name: fields.model_profile.value, model_config: fields.model_config.value};
     testing = true;
     update();
     try {
-      await showModelTest(request, {name}, modelResult, () => fields.model_profile.value === name);
+      await showModelTest(request, selection, modelResult, () =>
+        fields.model_profile.value === selection.name && fields.model_config.value === selection.model_config);
     } finally {
       testing = false;
       update();
@@ -2745,7 +2766,8 @@ function mountBatchForm(request, choose) {
     try {
       const [small_window, big_window] = windowValues();
       const spec = {suite: currentSuite().id, selection: selection(), groups: chosenGroups(),
-                    model_profile: fields.model_profile.value, kernel: fields.kernel.value,
+                    model_config: fields.model_config.value, model_profile: fields.model_profile.value,
+                    kernel: fields.kernel.value,
                     isolation: kernelLocal ? fields.isolation.value : 'none', small_window, big_window,
                     concurrency: fields.concurrency.valueAsNumber, reps: fields.reps.valueAsNumber,
                     techniques: techniqueValues()};
@@ -2947,11 +2969,21 @@ function noPriceLabel(model) {
 
 function configureModel(select, profiles, defaultProfile, previous) {
   const values = profiles.map(model => [model.name, [
-    model.label, `${tokenSize(model.window)} token`, model.modalities?.includes('image') && '图像输入',
+    model.label, model.builtin && '内置', `${tokenSize(model.window)} token`, model.modalities?.includes('image') && '图像输入',
     model.stream_only && 'SSE', model.free && noPriceLabel(model),
   ].filter(Boolean).join(' · ')]);
   const current = values.some(([name]) => name === previous) ? previous : defaultProfile;
   selectOptions(select, values, current);
+}
+
+function configureModelSources(select, sources, previous) {
+  const current = sources.some(source => source.id === previous && !source.issue) ? previous : 'default';
+  selectOptions(select, sources.map(source => [source.id,
+    source.issue ? `${source.label}（${source.issue}）` : source.label,
+  ]), current);
+  for (const option of select.options) {
+    option.disabled = Boolean(sources.find(source => source.id === option.value).issue);
+  }
 }
 
 async function showModelTest(request, selection, output, isCurrent) {
@@ -2996,9 +3028,14 @@ function mountLaunch() {
   const modelTest = byId('launch-model-test');
   const modelResult = byId('launch-model-result');
   const editor = byId('launch-model-editor');
+  const editorFields = Object.fromEntries([...editor.querySelectorAll('[name]')].map(input => [input.name, input]));
   const editorStatus = byId('launch-model-editor-status');
   const editorButtons = [...editor.querySelectorAll('button')];
+  const configureButtons = [...document.querySelectorAll('[data-configure-model]')];
+  const importModels = byId('launch-import-models');
   let discoveredModels = [];
+  let discoveredAddress;
+  let storedKeyProfile;
   const cancel = byId('launch-cancel');
   const connection = byId('launch-connection');
   const done = new Set(['completed', 'failed', 'cancelled', 'budget_exhausted', 'interrupted']);
@@ -3109,20 +3146,16 @@ function mountLaunch() {
     updateConfirm();
   }
 
-  function configure(updated) {
+  function configure(updated, selection) {
     const first = !options;
     options = updated;
-    batchForm(options);
-    const selectedConfig = options.model_configs.find(source => source.id === fields.model_config.value && !source.issue);
-    selectOptions(fields.model_config, options.model_configs.map(source => [
-      source.id, source.issue ? `${source.label}（${source.issue}）` : source.label,
-    ]), selectedConfig?.id ?? 'default');
-    for (const option of fields.model_config.options) {
-      option.disabled = Boolean(options.model_configs.find(source => source.id === option.value).issue);
-    }
-    setConfigProfiles(selectedConfig ? fields.model_profile.value : undefined);
+    batchForm(options, selection);
+    const previousConfig = fields.model_config.value;
+    configureModelSources(fields.model_config, options.model_configs, selection?.model_config ?? previousConfig);
+    setConfigProfiles(selection?.model_profile ?? (previousConfig === fields.model_config.value ? fields.model_profile.value : undefined));
     configureKernel(fields.kernel, byId('launch-kernel-hints'), options, fields.kernel.value);
     editor.hidden = !options.can_edit_models;
+    for (const control of configureButtons) control.hidden = !options.can_edit_models;
     byId('launch-first-run').hidden = options.model_configs.some(source => source.label !== 'models.example.json'
       && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
     fields.budget_usd.max = options.max_usd;
@@ -3136,7 +3169,8 @@ function mountLaunch() {
   }
 
   async function editConnection(action) {
-    editorButtons.forEach(button => { button.disabled = true; });
+    const buttons = [...editorButtons, ...configureButtons];
+    buttons.forEach(button => { button.disabled = true; });
     editorStatus.hidden = false;
     editorStatus.textContent = '正在处理模型配置。';
     try {
@@ -3145,52 +3179,120 @@ function mountLaunch() {
       editorStatus.textContent = /^[\u3400-\u9fff]/.test(exc.message) ? exc.message
         : '无法处理模型配置。请检查字段格式、接口地址和本机服务。';
     } finally {
-      editorButtons.forEach(button => { button.disabled = false; });
+      buttons.forEach(button => { button.disabled = false; });
     }
   }
 
-  function connectionAddress() {
-    return {base_url: fields.connection_url.value.trim(), api_key_env: fields.connection_key_env.value.trim()};
+  function updateConnectionAuth() {
+    const auth = editorFields.connection_auth.value;
+    byId('launch-connection-key').hidden = auth !== 'key';
+    byId('launch-connection-key-env').hidden = auth !== 'env';
+    if (auth !== 'key') editorFields.connection_key.value = '';
+  }
+  editorFields.connection_auth.addEventListener('change', () => {
+    updateConnectionAuth();
+    clearDiscoveredModels();
+  });
+
+  function clearDiscoveredModels() {
+    discoveredModels = [];
+    importModels.hidden = true;
+    byId('launch-discovered-models').replaceChildren();
+  }
+  editorFields.connection_url.addEventListener('input', clearDiscoveredModels);
+
+  function connectionAddress(discover = false) {
+    const address = {base_url: editorFields.connection_url.value.trim()};
+    const auth = editorFields.connection_auth.value;
+    if (auth === 'key') {
+      address.api_key = editorFields.connection_key.value.trim();
+      if (!address.api_key) throw new Error('请输入 API Key。');
+    } else if (auth === 'env') {
+      address.api_key_env = editorFields.connection_key_env.value.trim();
+      if (!address.api_key_env) throw new Error('请输入密钥环境变量名。');
+    } else if (auth === 'file') {
+      if (discover) throw new Error('读取模型列表时请选择无需密钥、输入 API Key 或从环境变量读取。');
+      if (storedKeyProfile !== editorFields.connection_name.value.trim()) {
+        throw new Error('新 Profile 请单独选择鉴权方式。');
+      }
+    } else {
+      address.api_key_env = '';
+    }
+    return address;
   }
 
-  byId('launch-read-model').addEventListener('click', () => editConnection(async () => {
-    const query = new URLSearchParams({model_config: fields.model_config.value, model_profile: fields.model_profile.value});
+  async function loadSelectedProfile() {
+    const active = (form.hidden ? byId('batch-form') : form).elements;
+    const query = new URLSearchParams({model_config: active.model_config.value, model_profile: active.model_profile.value});
     const profile = await request('/api/models/edit?' + query);
-    fields.connection_name.value = profile.name;
-    fields.connection_url.value = profile.base_url;
-    fields.connection_model.value = profile.model;
-    fields.connection_window.value = profile.context_window;
-    fields.connection_key_env.value = profile.api_key_env;
-    fields.connection_stream.checked = profile.stream_only;
-    fields.connection_shared.checked = false;
-    return '已载入所选 Profile。保存后写到 models.local.json。';
-  }));
+    clearDiscoveredModels();
+    editorFields.connection_name.value = profile.name;
+    editorFields.connection_url.value = profile.builtin ? '' : profile.base_url;
+    editorFields.connection_model.value = profile.builtin ? '' : profile.model;
+    editorFields.connection_window.value = profile.builtin ? '' : profile.context_window;
+    editorFields.connection_key.value = '';
+    editorFields.connection_key_env.value = profile.api_key_env;
+    editorFields.connection_stream.checked = profile.stream_only;
+    editorFields.connection_shared.checked = false;
+    storedKeyProfile = profile.has_key_file ? profile.name : undefined;
+    editorFields.connection_auth.querySelector('[value="file"]').disabled = !storedKeyProfile;
+    editorFields.connection_auth.value = storedKeyProfile ? 'file' : profile.api_key_env ? 'env' : 'none';
+    updateConnectionAuth();
+    return profile.builtin ? '填写本地代理地址和模型信息，保存为本地 Profile。'
+      : '已载入所选 Profile。保存后写到 models.local.json。';
+  }
+
+  for (const control of configureButtons) control.addEventListener('click', () => {
+    editor.open = true;
+    editor.querySelector('summary').focus();
+    editConnection(loadSelectedProfile);
+  });
+  byId('launch-read-model').addEventListener('click', () => editConnection(loadSelectedProfile));
   byId('launch-find-models').addEventListener('click', () => editConnection(async () => {
-    ({models: discoveredModels} = await request('/api/models/discover', connectionAddress()));
+    clearDiscoveredModels();
+    const address = connectionAddress(true);
+    const {models} = await request('/api/models/discover', address);
+    if (address.base_url !== editorFields.connection_url.value.trim()) return '接口地址已更改，请重新读取模型列表。';
+    discoveredModels = models;
+    discoveredAddress = address.base_url;
+    importModels.hidden = !models.length;
     byId('launch-discovered-models').replaceChildren(...discoveredModels.map(model => {
       const option = element('option');
       option.value = model.id;
       if (model.context_window) option.label = tokenSize(model.context_window) + ' token';
       return option;
     }));
-    return discoveredModels.length ? `找到 ${discoveredModels.length} 个模型，可在模型 ID 里选择。` : '接口未返回模型。';
+    if (!models.length) return '接口未返回模型。';
+    const missing = models.filter(model => !model.context_window).length;
+    return `找到 ${models.length} 个模型，可导入全部或单独保存。${missing ? `有 ${missing} 个模型未报告窗口，可在上方填入缺省窗口。` : ''}`;
   }));
-  fields.connection_model.addEventListener('change', () => {
-    const selected = discoveredModels.find(model => model.id === fields.connection_model.value);
-    if (selected?.context_window) fields.connection_window.value = selected.context_window;
+  editorFields.connection_model.addEventListener('change', () => {
+    const selected = discoveredModels.find(model => model.id === editorFields.connection_model.value);
+    if (selected?.context_window) editorFields.connection_window.value = selected.context_window;
   });
-  byId('launch-save-model').addEventListener('click', () => editConnection(async () => {
-    const window = Number(fields.connection_window.value);
-    if (!Number.isSafeInteger(window) || window < 1) throw new Error('请填写正整数的上下文窗口。');
+  async function saveConnection(data) {
     const selection = await request('/api/models/configure', {
-      ...connectionAddress(), name: fields.connection_name.value.trim(), model: fields.connection_model.value.trim(),
-      context_window: window, stream_only: fields.connection_stream.checked, update_shared: fields.connection_shared.checked,
+      ...connectionAddress(), stream_only: editorFields.connection_stream.checked, ...data,
     });
-    configure(await request('/api/options'));
-    fields.model_config.value = selection.model_config;
-    setConfigProfiles(selection.model_profile);
+    editorFields.connection_key.value = '';
+    configure(await request('/api/options'), selection);
     modelChanged();
-    fields.connection_shared.checked = false;
+    await loadSelectedProfile();
+    return selection;
+  }
+  importModels.addEventListener('click', () => editConnection(async () => {
+    if (editorFields.connection_url.value.trim() !== discoveredAddress) throw new Error('请重新读取模型列表。');
+    const window = Number(editorFields.connection_window.value);
+    const {imported} = await saveConnection({models: discoveredModels, context_window: window || null});
+    return `已导入 ${imported} 个模型。可在任务表单中切换模型并点「测一下」。`;
+  }));
+  byId('launch-save-model').addEventListener('click', () => editConnection(async () => {
+    const window = Number(editorFields.connection_window.value);
+    if (!Number.isSafeInteger(window) || window < 1) throw new Error('请填写正整数的上下文窗口。');
+    await saveConnection({
+      name: editorFields.connection_name.value.trim(), model: editorFields.connection_model.value.trim(),
+      context_window: window, update_shared: editorFields.connection_shared.checked,
+    });
     return '已保存到 models.local.json 并选中该 Profile。现在可以点「测一下」。';
   }));
 

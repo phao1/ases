@@ -8,6 +8,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import NoReturn
@@ -21,6 +22,7 @@ _HEADER = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _PRICES = ("price_cache_hit", "price_input", "price_output")
 _BUILTIN_NAME = "deepseek-flash"
 LOCAL_MODELS = "models.local.json"
+_LOCAL_KEYS = ".env.ases-model-keys"
 
 
 def parse_base_url(url: str) -> SplitResult:
@@ -295,50 +297,118 @@ def completion_base_url(value: str) -> str:
     return urlunsplit((url.scheme, url.netloc, url.path.rstrip("/") or "/v1", "", ""))
 
 
-def save_local_profile(path: Path, data: dict) -> tuple[dict[str, ModelProfile], str]:
-    fields = {"name", "base_url", "model", "context_window", "api_key_env", "stream_only", "update_shared"}
-    if data.keys() - fields or any(not isinstance(data.get(key), str) or not data[key].strip()
-                                  for key in ("name", "base_url", "model")):
-        raise ValueError("请填写 Profile 名称、接口地址和模型 ID。")
-    name = data["name"].strip()
-    address = completion_base_url(data["base_url"])
+def submitted_api_key(data: dict) -> str | None:
+    if "api_key" not in data:
+        return None
+    key = data["api_key"]
+    if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,4096}", key.strip()):
+        raise ValueError("请输入有效的 API Key，或选择无需密钥。")
+    return key.strip()
+
+
+def save_local_profiles(path: Path, data: dict) -> tuple[dict[str, ModelProfile], str, list[str]]:
+    fields = {"name", "base_url", "model", "context_window", "api_key", "api_key_env", "stream_only", "update_shared",
+              "models"}
+    if data.keys() - fields:
+        raise ValueError("模型配置包含未知字段。")
+    address = completion_base_url(data.get("base_url"))
+    secret = submitted_api_key(data)
+    path = path.absolute()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raw = {"profiles": {}}
     except (OSError, ValueError, RecursionError):
         raise ValueError("本地模型配置无法读取。请先修正 models.local.json。") from None
-    _parse_profiles(raw, path)
+    old_profiles, _ = _parse_profiles(raw, path)
     definitions = raw.get("profiles", {})
     if isinstance(definitions, list):
         definitions = {item["name"]: item for item in definitions}
-    previous = definitions.get(name, {})
-    updated = {**previous, "base_url": address, "model": data["model"].strip(),
-               "context_window": data.get("context_window"), "stream_only": data.get("stream_only", False)}
-    if "api_key_env" in data:
-        if not isinstance(data["api_key_env"], str):
-            raise ValueError("密钥环境变量名必须是文本。")
-        if key := data["api_key_env"].strip():
-            updated.pop("api_key_file", None)
-            updated["api_key_env"] = key
-        else:
+    key_env = data.get("api_key_env", "")
+    if not isinstance(key_env, str) or secret and key_env.strip():
+        raise ValueError("请选择一种密钥配置方式，并填写正确的值。")
+    if "models" in data:
+        updates = _imported_profiles(definitions, address, data["models"], data.get("context_window"))
+    else:
+        if any(not isinstance(data.get(key), str) or not data[key].strip() for key in ("name", "model")):
+            raise ValueError("请填写 Profile 名称和模型 ID。")
+        name = data["name"].strip()
+        updates = {name: {"model": data["model"].strip(), "context_window": data.get("context_window")}}
+        if data.get("update_shared") is True and (old := definitions.get(name, {}).get("base_url")):
+            definitions = {key: ({**value, "base_url": address} if value.get("base_url") == old else value)
+                           for key, value in definitions.items()}
+    for name, values in updates.items():
+        updated = {**definitions.get(name, {}), **values, "base_url": address,
+                   "stream_only": data.get("stream_only", False)}
+        if secret or "api_key_env" in data:
             updated.pop("api_key_env", None)
-    if data.get("update_shared") is True and (old := previous.get("base_url")):
-        definitions = {key: ({**value, "base_url": address} if value.get("base_url") == old else value)
-                       for key, value in definitions.items()}
-    definitions[name] = updated
-    document = {"profiles": definitions, "default": raw.get("default") or name}
+            updated.pop("api_key_file", None)
+        if key_env.strip():
+            updated["api_key_env"] = key_env.strip()
+        definitions[name] = updated
+    names = list(updates)
+    document = {"profiles": definitions, "default": raw.get("default") or names[0]}
     profiles, default = _parse_profiles(document, path)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-        staged = Path(file.name)
-        try:
-            json.dump(document, file, ensure_ascii=False, indent=2)
-            file.write("\n")
-            file.close()
-            staged.replace(path)
-        finally:
-            staged.unlink(missing_ok=True)
-    return profiles, default or name
+    key_directory = path.parent / _LOCAL_KEYS
+    key_file = None
+    try:
+        if secret:
+            key_directory.mkdir(mode=0o700, exist_ok=True)
+            if key_directory.is_symlink() or not key_directory.is_dir():
+                raise ValueError("无法安全保存本机密钥文件。")
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=key_directory, suffix=".key", delete=False) as file:
+                key_file = Path(file.name)
+                file.write(secret)
+            for name in names:
+                definitions[name]["api_key_file"] = str(key_file.relative_to(path.parent))
+                profiles[name] = replace(profiles[name], api_key_file=key_file)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+            staged = Path(file.name)
+            try:
+                json.dump(document, file, ensure_ascii=False, indent=2)
+                file.write("\n")
+                file.close()
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
+    except BaseException:
+        if key_file is not None:
+            key_file.unlink(missing_ok=True)
+        raise
+    if not key_directory.is_symlink():
+        active_keys = {profile.api_key_file for profile in profiles.values()}
+        old_keys = {profile.api_key_file for profile in old_profiles.values() if profile.api_key_file is not None}
+        for previous_key in old_keys - active_keys:
+            if previous_key.parent == key_directory:
+                try:
+                    previous_key.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return profiles, default or names[0], names
+
+
+def _imported_profiles(existing: dict, address: str, rows: object, fallback: object) -> dict:
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("请先读取代理的模型列表。")
+    matching = {row["model"]: name for name, row in existing.items() if row["base_url"] == address}
+    updates = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(model := row.get("id"), str) or not model:
+            raise ValueError("模型列表包含无效的模型 ID。")
+        name = matching.get(model, model)
+        if (not _NAME.fullmatch(name) or name == _BUILTIN_NAME
+                or name in existing and model not in matching or name in updates and updates[name]["model"] != model):
+            prefix = re.sub(r"[^A-Za-z0-9._-]", "-", model)[:51]
+            suffix = sha256(f"{address}\n{model}".encode()).hexdigest()[:12]
+            name = f"{prefix}-{suffix}"
+        window = row.get("context_window") or existing.get(name, {}).get("context_window") or fallback
+        if type(window) is not int or window < 1:
+            raise ValueError("有模型缺少上下文窗口。请填写缺省窗口后再导入。")
+        values = {"model": model, "context_window": window}
+        if row.get("modalities"):
+            values["modalities"] = row["modalities"]
+        updates[name] = values
+    return updates
 
 
 def select_profile(path: Path | None = None, name: str | None = None, *,

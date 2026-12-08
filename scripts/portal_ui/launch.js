@@ -20,11 +20,21 @@ function noPriceLabel(model) {
 
 function configureModel(select, profiles, defaultProfile, previous) {
   const values = profiles.map(model => [model.name, [
-    model.label, `${tokenSize(model.window)} token`, model.modalities?.includes('image') && '图像输入',
+    model.label, model.builtin && '内置', `${tokenSize(model.window)} token`, model.modalities?.includes('image') && '图像输入',
     model.stream_only && 'SSE', model.free && noPriceLabel(model),
   ].filter(Boolean).join(' · ')]);
   const current = values.some(([name]) => name === previous) ? previous : defaultProfile;
   selectOptions(select, values, current);
+}
+
+function configureModelSources(select, sources, previous) {
+  const current = sources.some(source => source.id === previous && !source.issue) ? previous : 'default';
+  selectOptions(select, sources.map(source => [source.id,
+    source.issue ? `${source.label}（${source.issue}）` : source.label,
+  ]), current);
+  for (const option of select.options) {
+    option.disabled = Boolean(sources.find(source => source.id === option.value).issue);
+  }
 }
 
 async function showModelTest(request, selection, output, isCurrent) {
@@ -69,9 +79,14 @@ function mountLaunch() {
   const modelTest = byId('launch-model-test');
   const modelResult = byId('launch-model-result');
   const editor = byId('launch-model-editor');
+  const editorFields = Object.fromEntries([...editor.querySelectorAll('[name]')].map(input => [input.name, input]));
   const editorStatus = byId('launch-model-editor-status');
   const editorButtons = [...editor.querySelectorAll('button')];
+  const configureButtons = [...document.querySelectorAll('[data-configure-model]')];
+  const importModels = byId('launch-import-models');
   let discoveredModels = [];
+  let discoveredAddress;
+  let storedKeyProfile;
   const cancel = byId('launch-cancel');
   const connection = byId('launch-connection');
   const done = new Set(['completed', 'failed', 'cancelled', 'budget_exhausted', 'interrupted']);
@@ -182,20 +197,16 @@ function mountLaunch() {
     updateConfirm();
   }
 
-  function configure(updated) {
+  function configure(updated, selection) {
     const first = !options;
     options = updated;
-    batchForm(options);
-    const selectedConfig = options.model_configs.find(source => source.id === fields.model_config.value && !source.issue);
-    selectOptions(fields.model_config, options.model_configs.map(source => [
-      source.id, source.issue ? `${source.label}（${source.issue}）` : source.label,
-    ]), selectedConfig?.id ?? 'default');
-    for (const option of fields.model_config.options) {
-      option.disabled = Boolean(options.model_configs.find(source => source.id === option.value).issue);
-    }
-    setConfigProfiles(selectedConfig ? fields.model_profile.value : undefined);
+    batchForm(options, selection);
+    const previousConfig = fields.model_config.value;
+    configureModelSources(fields.model_config, options.model_configs, selection?.model_config ?? previousConfig);
+    setConfigProfiles(selection?.model_profile ?? (previousConfig === fields.model_config.value ? fields.model_profile.value : undefined));
     configureKernel(fields.kernel, byId('launch-kernel-hints'), options, fields.kernel.value);
     editor.hidden = !options.can_edit_models;
+    for (const control of configureButtons) control.hidden = !options.can_edit_models;
     byId('launch-first-run').hidden = options.model_configs.some(source => source.label !== 'models.example.json'
       && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
     fields.budget_usd.max = options.max_usd;
@@ -209,7 +220,8 @@ function mountLaunch() {
   }
 
   async function editConnection(action) {
-    editorButtons.forEach(button => { button.disabled = true; });
+    const buttons = [...editorButtons, ...configureButtons];
+    buttons.forEach(button => { button.disabled = true; });
     editorStatus.hidden = false;
     editorStatus.textContent = '正在处理模型配置。';
     try {
@@ -218,52 +230,120 @@ function mountLaunch() {
       editorStatus.textContent = /^[\u3400-\u9fff]/.test(exc.message) ? exc.message
         : '无法处理模型配置。请检查字段格式、接口地址和本机服务。';
     } finally {
-      editorButtons.forEach(button => { button.disabled = false; });
+      buttons.forEach(button => { button.disabled = false; });
     }
   }
 
-  function connectionAddress() {
-    return {base_url: fields.connection_url.value.trim(), api_key_env: fields.connection_key_env.value.trim()};
+  function updateConnectionAuth() {
+    const auth = editorFields.connection_auth.value;
+    byId('launch-connection-key').hidden = auth !== 'key';
+    byId('launch-connection-key-env').hidden = auth !== 'env';
+    if (auth !== 'key') editorFields.connection_key.value = '';
+  }
+  editorFields.connection_auth.addEventListener('change', () => {
+    updateConnectionAuth();
+    clearDiscoveredModels();
+  });
+
+  function clearDiscoveredModels() {
+    discoveredModels = [];
+    importModels.hidden = true;
+    byId('launch-discovered-models').replaceChildren();
+  }
+  editorFields.connection_url.addEventListener('input', clearDiscoveredModels);
+
+  function connectionAddress(discover = false) {
+    const address = {base_url: editorFields.connection_url.value.trim()};
+    const auth = editorFields.connection_auth.value;
+    if (auth === 'key') {
+      address.api_key = editorFields.connection_key.value.trim();
+      if (!address.api_key) throw new Error('请输入 API Key。');
+    } else if (auth === 'env') {
+      address.api_key_env = editorFields.connection_key_env.value.trim();
+      if (!address.api_key_env) throw new Error('请输入密钥环境变量名。');
+    } else if (auth === 'file') {
+      if (discover) throw new Error('读取模型列表时请选择无需密钥、输入 API Key 或从环境变量读取。');
+      if (storedKeyProfile !== editorFields.connection_name.value.trim()) {
+        throw new Error('新 Profile 请单独选择鉴权方式。');
+      }
+    } else {
+      address.api_key_env = '';
+    }
+    return address;
   }
 
-  byId('launch-read-model').addEventListener('click', () => editConnection(async () => {
-    const query = new URLSearchParams({model_config: fields.model_config.value, model_profile: fields.model_profile.value});
+  async function loadSelectedProfile() {
+    const active = (form.hidden ? byId('batch-form') : form).elements;
+    const query = new URLSearchParams({model_config: active.model_config.value, model_profile: active.model_profile.value});
     const profile = await request('/api/models/edit?' + query);
-    fields.connection_name.value = profile.name;
-    fields.connection_url.value = profile.base_url;
-    fields.connection_model.value = profile.model;
-    fields.connection_window.value = profile.context_window;
-    fields.connection_key_env.value = profile.api_key_env;
-    fields.connection_stream.checked = profile.stream_only;
-    fields.connection_shared.checked = false;
-    return '已载入所选 Profile。保存后写到 models.local.json。';
-  }));
+    clearDiscoveredModels();
+    editorFields.connection_name.value = profile.name;
+    editorFields.connection_url.value = profile.builtin ? '' : profile.base_url;
+    editorFields.connection_model.value = profile.builtin ? '' : profile.model;
+    editorFields.connection_window.value = profile.builtin ? '' : profile.context_window;
+    editorFields.connection_key.value = '';
+    editorFields.connection_key_env.value = profile.api_key_env;
+    editorFields.connection_stream.checked = profile.stream_only;
+    editorFields.connection_shared.checked = false;
+    storedKeyProfile = profile.has_key_file ? profile.name : undefined;
+    editorFields.connection_auth.querySelector('[value="file"]').disabled = !storedKeyProfile;
+    editorFields.connection_auth.value = storedKeyProfile ? 'file' : profile.api_key_env ? 'env' : 'none';
+    updateConnectionAuth();
+    return profile.builtin ? '填写本地代理地址和模型信息，保存为本地 Profile。'
+      : '已载入所选 Profile。保存后写到 models.local.json。';
+  }
+
+  for (const control of configureButtons) control.addEventListener('click', () => {
+    editor.open = true;
+    editor.querySelector('summary').focus();
+    editConnection(loadSelectedProfile);
+  });
+  byId('launch-read-model').addEventListener('click', () => editConnection(loadSelectedProfile));
   byId('launch-find-models').addEventListener('click', () => editConnection(async () => {
-    ({models: discoveredModels} = await request('/api/models/discover', connectionAddress()));
+    clearDiscoveredModels();
+    const address = connectionAddress(true);
+    const {models} = await request('/api/models/discover', address);
+    if (address.base_url !== editorFields.connection_url.value.trim()) return '接口地址已更改，请重新读取模型列表。';
+    discoveredModels = models;
+    discoveredAddress = address.base_url;
+    importModels.hidden = !models.length;
     byId('launch-discovered-models').replaceChildren(...discoveredModels.map(model => {
       const option = element('option');
       option.value = model.id;
       if (model.context_window) option.label = tokenSize(model.context_window) + ' token';
       return option;
     }));
-    return discoveredModels.length ? `找到 ${discoveredModels.length} 个模型，可在模型 ID 里选择。` : '接口未返回模型。';
+    if (!models.length) return '接口未返回模型。';
+    const missing = models.filter(model => !model.context_window).length;
+    return `找到 ${models.length} 个模型，可导入全部或单独保存。${missing ? `有 ${missing} 个模型未报告窗口，可在上方填入缺省窗口。` : ''}`;
   }));
-  fields.connection_model.addEventListener('change', () => {
-    const selected = discoveredModels.find(model => model.id === fields.connection_model.value);
-    if (selected?.context_window) fields.connection_window.value = selected.context_window;
+  editorFields.connection_model.addEventListener('change', () => {
+    const selected = discoveredModels.find(model => model.id === editorFields.connection_model.value);
+    if (selected?.context_window) editorFields.connection_window.value = selected.context_window;
   });
-  byId('launch-save-model').addEventListener('click', () => editConnection(async () => {
-    const window = Number(fields.connection_window.value);
-    if (!Number.isSafeInteger(window) || window < 1) throw new Error('请填写正整数的上下文窗口。');
+  async function saveConnection(data) {
     const selection = await request('/api/models/configure', {
-      ...connectionAddress(), name: fields.connection_name.value.trim(), model: fields.connection_model.value.trim(),
-      context_window: window, stream_only: fields.connection_stream.checked, update_shared: fields.connection_shared.checked,
+      ...connectionAddress(), stream_only: editorFields.connection_stream.checked, ...data,
     });
-    configure(await request('/api/options'));
-    fields.model_config.value = selection.model_config;
-    setConfigProfiles(selection.model_profile);
+    editorFields.connection_key.value = '';
+    configure(await request('/api/options'), selection);
     modelChanged();
-    fields.connection_shared.checked = false;
+    await loadSelectedProfile();
+    return selection;
+  }
+  importModels.addEventListener('click', () => editConnection(async () => {
+    if (editorFields.connection_url.value.trim() !== discoveredAddress) throw new Error('请重新读取模型列表。');
+    const window = Number(editorFields.connection_window.value);
+    const {imported} = await saveConnection({models: discoveredModels, context_window: window || null});
+    return `已导入 ${imported} 个模型。可在任务表单中切换模型并点「测一下」。`;
+  }));
+  byId('launch-save-model').addEventListener('click', () => editConnection(async () => {
+    const window = Number(editorFields.connection_window.value);
+    if (!Number.isSafeInteger(window) || window < 1) throw new Error('请填写正整数的上下文窗口。');
+    await saveConnection({
+      name: editorFields.connection_name.value.trim(), model: editorFields.connection_model.value.trim(),
+      context_window: window, update_shared: editorFields.connection_shared.checked,
+    });
     return '已保存到 models.local.json 并选中该 Profile。现在可以点「测一下」。';
   }));
 

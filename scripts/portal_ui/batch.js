@@ -13,7 +13,8 @@ function mountBatchForm(request, choose) {
   let kernelLocal = true;
 
   const currentSuite = () => options?.suites.find(suite => suite.id === fields.suite?.value);
-  const currentModel = () => options?.model_profiles.find(model => model.name === fields.model_profile.value);
+  const modelSource = () => options?.model_configs.find(source => source.id === fields.model_config.value);
+  const currentModel = () => modelSource()?.model_profiles.find(model => model.name === fields.model_profile.value);
   const selection = () => fields.amount.value === 'all' ? {mode: 'all'} : {mode: 'first', limit: +fields.amount.value};
   const chosenGroups = () => groups.filter(input => input.checked && (input.value === 'C' || !input.disabled))
     .map(input => input.value);
@@ -101,9 +102,10 @@ function mountBatchForm(request, choose) {
     update();
   }
 
-  function configure(newOptions) {
+  function configure(newOptions, selection) {
     const previousSuite = currentSuite()?.id;
-    const previousModel = fields.model_profile.value;
+    const previousModel = selection?.model_profile ?? fields.model_profile.value;
+    const previousConfig = selection?.model_config ?? fields.model_config.value;
     const previousKernel = fields.kernel.value;
     const previousTechniques = techniqueValues();
     const first = !options;
@@ -134,7 +136,10 @@ function mountBatchForm(request, choose) {
       if (fallback) fallback.checked = true;
     }
 
-    configureModel(fields.model_profile, options.model_profiles, options.defaults.model_profile, previousModel);
+    configureModelSources(fields.model_config, options.model_configs, previousConfig);
+    const source = modelSource();
+    configureModel(fields.model_profile, source.model_profiles, source.default_profile, previousModel);
+    if (selection) modelResult.hidden = true;
     configureKernel(fields.kernel, byId('batch-kernel-hints'), options, previousKernel);
     techniques.replaceChildren(...options.techniques.map(technique => {
       const field = element('div', undefined, 'batch-technique');
@@ -175,7 +180,11 @@ function mountBatchForm(request, choose) {
   form.addEventListener('input', event => {
     const name = event.target.name;
     if (name === 'suite') selectSuite(true);
-    if (name === 'model_profile') {
+    if (name === 'model_config') {
+      const source = modelSource();
+      configureModel(fields.model_profile, source.model_profiles, source.default_profile);
+    }
+    if (name === 'model_profile' || name === 'model_config') {
       setWindows(currentSuite()?.default_windows, true);
       modelResult.hidden = true;
       fields.confirm_cost.checked = false;
@@ -185,11 +194,12 @@ function mountBatchForm(request, choose) {
     update();
   });
   checkModel.addEventListener('click', async () => {
-    const name = fields.model_profile.value;
+    const selection = {name: fields.model_profile.value, model_config: fields.model_config.value};
     testing = true;
     update();
     try {
-      await showModelTest(request, {name}, modelResult, () => fields.model_profile.value === name);
+      await showModelTest(request, selection, modelResult, () =>
+        fields.model_profile.value === selection.name && fields.model_config.value === selection.model_config);
     } finally {
       testing = false;
       update();
@@ -204,7 +214,8 @@ function mountBatchForm(request, choose) {
     try {
       const [small_window, big_window] = windowValues();
       const spec = {suite: currentSuite().id, selection: selection(), groups: chosenGroups(),
-                    model_profile: fields.model_profile.value, kernel: fields.kernel.value,
+                    model_config: fields.model_config.value, model_profile: fields.model_profile.value,
+                    kernel: fields.kernel.value,
                     isolation: kernelLocal ? fields.isolation.value : 'none', small_window, big_window,
                     concurrency: fields.concurrency.valueAsNumber, reps: fields.reps.valueAsNumber,
                     techniques: techniqueValues()};
