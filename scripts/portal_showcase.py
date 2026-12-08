@@ -395,6 +395,8 @@ _STORY_TAGS = {
     "eviction": ["protocol", "consistency"], "edited_claim": ["consistency", "address"],
     "conflicting_experts": ["protocol", "consistency", "merge"], "unseen_file": ["protocol", "address"],
     "outside_request": ["protocol", "address", "reasoning"],
+    "recursive_split": ["shard", "address", "merge"],
+    "automatic_review": ["protocol", "consistency", "merge"],
 }
 
 

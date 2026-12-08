@@ -41,6 +41,26 @@ COMPARISONS = (("C", "B"), ("C", "B0"), ("C", "A"), ("B", "A"), ("C", "C1"),
                ("C1", "B"), ("C1", "A"), ("C", "R"))
 
 
+REVIEW_STATS = {"conflicts": ("found", "resolved", "undecided"),
+                "verification": ("checked", "kept", "dropped", "unverified")}
+
+
+def review_totals(rows: Iterable[dict]) -> dict[str, dict[str, int]]:
+    totals = {}
+    for row in rows:
+        for name, fields in REVIEW_STATS.items():
+            if name in row:
+                total = totals.setdefault(name, dict.fromkeys(fields, 0))
+                for field in fields:
+                    total[field] += row[name][field]
+    return totals
+
+
+def review_cells(stats: dict) -> list[str]:
+    return [" / ".join(str(stats[name][field]) for field in fields) if name in stats else "—"
+            for name, fields in REVIEW_STATS.items()]
+
+
 def _sign_test(first_only: int, second_only: int) -> float:
     """Exact two-sided sign (McNemar) test p-value on the discordant pairs."""
     n = first_only + second_only
@@ -265,6 +285,13 @@ def build_report(tasks: list[Task], results: list[RunResult], *, eps: float = 0.
         lines += ["", "## Truncated replies", "",
                   "These calls reached the output limit before returning an answer. Raise `max_output` or disable thinking.",
                   "", *(f"- `{run_id}`" for run_id in cut_off)]
+    reviews = [(group, kind, totals) for (group, kind), rows in sorted(grouped.items())
+               if (totals := review_totals(row.meta for row in rows))]
+    if reviews:
+        lines.extend(["", "## Answer review", "",
+                      "| Group | Type | Conflicts (found / resolved / undecided) | Verification (checked / kept / dropped / unverified) |",
+                      "| --- | --- | --- | --- |"])
+        lines.extend("| " + " | ".join((group, kind, *review_cells(totals))) + " |" for group, kind, totals in reviews)
     return "\n".join(lines) + "\n"
 
 

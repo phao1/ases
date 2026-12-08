@@ -74,7 +74,7 @@ def _dependency(value: str, reader: SourceReader) -> Dependency:
     return Dependency(source.file.name, source.spans, digest)
 
 
-def _item_key(item: str, graph: CodeGraph | None) -> str:
+def item_key(item: str, graph: CodeGraph | None) -> str:
     name = normalize_item(item)
     if graph is None or not name or name in graph.symbols or not all(part.isidentifier() for part in name.split(".")):
         return name
@@ -109,6 +109,8 @@ class Blackboard:
         self._dependencies: dict[str, dict[str, Dependency]] = {}
         self._items: dict[str, str] = {}
         self._signals: set[tuple[str, str, str]] = set()
+        self._unseen_reasons: dict[tuple[str, str], str] = {}
+        self.conflicts: tuple[tuple[str, str], ...] = ()
 
     def _record(self, entry: Entry, step: int, actor: str) -> None:
         if self.recorder is not None:
@@ -137,7 +139,7 @@ class Blackboard:
         self.entries[entry_id] = entry
         self._statuses[entry_id] = entry.status
         self._dependencies[entry_id] = dependencies
-        self._items[entry_id] = _item_key(entry.item or entry.claim, reader.graph)
+        self._items[entry_id] = item_key(entry.item or entry.claim, reader.graph)
         self._record(entry, step, author)
         return entry
 
@@ -150,6 +152,8 @@ class Blackboard:
     def receive(self, messages: Iterable[ContextMessage], reader: SourceReader, *, step: int) -> tuple[Entry, ...]:
         added = []
         for message in messages:
+            self._unseen_reasons.update(((message.src, value), reason)
+                                        for value, reason in message.coverage.reasons.items())
             for label, addresses in (("seen", message.coverage.seen), ("unseen", message.coverage.unseen),
                                      ("requests", message.requests)):
                 self._signals.update((label, message.src, value) for value in addresses)
@@ -160,19 +164,21 @@ class Blackboard:
 
     def _reconcile(self, step: int, reasons: Mapping[str, str] | None = None) -> None:
         items: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
-        conflicts: set[str] = set()
+        pairs: set[tuple[str, str]] = set()
         for entry in self.entries.values():
             if self._statuses[entry.id] in {"proposed", "verified"} and self._statuses.get(entry.refutes) in {
                 "proposed", "verified"
             }:
-                conflicts.update((entry.id, entry.refutes))
+                pairs.add((min(entry.id, entry.refutes), max(entry.id, entry.refutes)))
             if entry.item and entry.polarity and self._statuses[entry.id] in {"proposed", "verified"}:
                 items[self._items[entry.id]][entry.polarity].append(entry.id)
         for sides in items.values():
             for left in sides["positive"]:
                 for right in sides["negative"]:
                     if _overlap(self._dependencies[left].values(), self._dependencies[right].values()):
-                        conflicts.update((left, right))
+                        pairs.add((min(left, right), max(left, right)))
+        self.conflicts = tuple(sorted(pairs))
+        conflicts = {entry_id for pair in pairs for entry_id in pair}
         for entry_id, base_status in self._statuses.items():
             entry = self.entries[entry_id]
             status = "conflict" if entry_id in conflicts else base_status
@@ -182,6 +188,13 @@ class Blackboard:
                 self.entries[entry_id] = entry
                 self._record(entry, step, "orchestrator")
 
+    def can_review(self, entry_id: str, read: Mapping[str, tuple[Span, ...]]) -> bool:
+        dependencies = self._dependencies[entry_id].values()
+        return bool(dependencies) and all(covers(read.get(dep.path, ()), dep.spans) for dep in dependencies)
+
+    def cites(self, entry_id: str, sources: Iterable[Dependency]) -> bool:
+        return _overlap(self._dependencies[entry_id].values(), sources)
+
     def review(self, entry_id: str, status: Literal["verified", "refuted"], reason: str,
                read: Mapping[str, tuple[Span, ...]], *, step: int) -> Entry:
         entry = self.entries.get(entry_id)
@@ -189,9 +202,7 @@ class Blackboard:
             raise ValueError(f"Unknown board entry {entry_id!r}")
         if entry.status in {"stale", "refuted"}:
             raise ValueError(f"{entry_id} is {entry.status}. Read the current source and add a replacement note.")
-        dependencies = self._dependencies[entry_id].values()
-        if not dependencies or not all(covers(read.get(dependency.path, ()), dependency.spans)
-                                       for dependency in dependencies):
+        if not self.can_review(entry_id, read):
             raise ValueError(f"Read the primary source covering every address of {entry_id} before reviewing it.")
         self._statuses[entry_id] = status
         self._reconcile(step, {entry_id: self.redact(reason)[:300]})
@@ -221,12 +232,13 @@ class Blackboard:
     def unverified(self, items: Iterable[str], graph: CodeGraph) -> list[str]:
         verified = {self._items[entry.id] for entry in self.entries.values()
                     if entry.status == "verified" and entry.polarity != "negative"}
-        return [item for item in dict.fromkeys(items) if _item_key(item, graph) not in verified]
+        return [item for item in dict.fromkeys(items) if item_key(item, graph) not in verified]
 
     def _signal_rows(self, labels: Iterable[str]) -> Iterable[str]:
         for label in labels:
             for _, author, value in sorted(signal for signal in self._signals if signal[0] == label):
-                yield f"{label.capitalize()} ({author}): {value}"
+                reason = self._unseen_reasons.get((author, value)) if label == "unseen" else None
+                yield f"{label.capitalize()} ({author}): {value}" + (f" ({reason})" if reason else "")
 
     def render(self, budget_tokens: int) -> BoardView:
         """Keep priority and pagination hints stable across turns."""
@@ -309,8 +321,12 @@ class Blackboard:
             data["addresses"] = [self.redact(value) for value in entry.addresses]
             data["address_hashes"] = {self.redact(value): digest for value, digest in entry.address_hashes.items()}
             entries.append(data)
-        coverage = [{"kind": kind, "author": author, "address": self.redact(value)}
-                    for kind, author, value in sorted(self._signals)]
+        coverage = []
+        for kind, author, value in sorted(self._signals):
+            signal = {"kind": kind, "author": author, "address": self.redact(value)}
+            if kind == "unseen" and (reason := self._unseen_reasons.get((author, value))):
+                signal["reason"] = self.redact(reason)
+            coverage.append(signal)
         with TemporaryDirectory(dir=path.parent) as temp:
             staged = Path(temp) / path.name
             staged.write_text(json.dumps({"protocol": "v2", "run_id": run_id, "entries": entries,

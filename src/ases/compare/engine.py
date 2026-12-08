@@ -191,7 +191,8 @@ class ComparisonJob:
                             "kernel_version": self.kernel.version if self.kernel else None}
         if isolation is not None:
             self.kernel_meta["isolation"] = isolation.mode
-        fields = {**asdict(spec), **self.kernel_meta, "sandbox_tests": sandbox_tests}
+        fields = {**asdict(spec), **self.kernel_meta, "sandbox_tests": sandbox_tests,
+                  "techniques": spec.techniques.to_dict()}
         if spec.protocol == "v1":
             del fields["protocol"]
         self.state = {
@@ -251,7 +252,7 @@ class ComparisonJob:
         info = self.state["groups"][group]
         return RunResult(self.id, group, info["run_id"], None, meta={
             "window": info["window"], "protocol": self.spec.protocol, **self.kernel_meta,
-            "techniques": asdict(run_techniques(self.spec.techniques, group, _task(self.spec, self.id))),
+            "techniques": run_techniques(self.spec.techniques, group, _task(self.spec, self.id)).to_dict(),
             "files_changed": [], "diff_stat": "", "diff": "", "diff_truncated": False,
             "call_series": [], "max_delivered_tokens": 0, "unmetered_calls": 0,
         })

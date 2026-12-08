@@ -51,12 +51,17 @@ def _combine(first: list[Claim], second: list[Claim]) -> list[Claim]:
     return claims
 
 
-def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMClient, run_id: str,
-        window: int, output: int, request_limit: int, for_sweep: bool, recorder: HandoffRecorder | None,
-        step: int) -> ContextMessage:
+def expert_system(idx: Index, for_sweep: bool) -> str:
     system = SYSTEM + ("\nThis is a sweep. Report each concrete finding separately." if for_sweep else "")
     if idx.graph.java_packages:
         system = system.replace("pkg/file.py", "pkg/Type.java").replace("pkg.file.func", "pkg.Type.method")
+    return system
+
+
+def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMClient, run_id: str,
+        window: int, output: int, request_limit: int, for_sweep: bool, recorder: HandoffRecorder | None,
+        step: int) -> ContextMessage:
+    system = expert_system(idx, for_sweep)
     room = window - output - 300 - tokens.estimate(system)
     question_text = f"\n\n# Question\n{question}"
     remaining = room - tokens.estimate(question_text)

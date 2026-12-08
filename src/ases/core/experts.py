@@ -14,16 +14,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, overload
 
 from ases import tokens
+from ases.config import Budget
 from ases.core import expert_messages
+from ases.core.call_budget import CallBudget, account
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.handoff_context import evidence_addresses, expert_answer_claims, text_claims
-from ases.core.messages import ContextMessage, ProtocolVersion
-from ases.gateway.client import ContextOverflow, LLMClient
+from ases.core.messages import ContextMessage, Coverage, ProtocolVersion
+from ases.core.recursive_expert import SplitExpert
+from ases.core.source_blocks import Sources
+from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient
 from ases.java_source import read_java
+from ases.knowledge.address import Address as SourceAddress
 from ases.knowledge.sources import read_index_source, source_path
+from ases.knowledge.spans import SourceReader
 
 if TYPE_CHECKING:  # pragma: no cover
     from ases.core.orchestrator import Index
+    from ases.index.partition import Region
 
 EXPERT_OUTPUT = 1200
 
@@ -77,36 +84,110 @@ def _numbered_source(root: Path, rel: str, omit: tuple[Path, ...]) -> str | None
     return f"### {rel}\n" + "\n".join(f"{i:4d}| " + line.removesuffix("\n") for i, line in enumerate(lines, 1))
 
 
+def _legacy_system(idx: Index, for_sweep: bool) -> str:
+    system = SWEEP_SYSTEM if for_sweep else SYSTEM
+    if idx.knowledge is not None:
+        system = system.replace("larger Python repository", "larger repository of code, documents and configuration")
+        system = system.replace("file:line", "path:Lstart-end")
+        system += "\nNeighbour context contains signatures and headings. Use addresses to request the source."
+    if idx.graph.java_packages:
+        system = (system.replace("larger Python repository", "larger repository with Java source")
+                  .replace("module.function", "pkg.Type.method").replace("pkg.module.func", "pkg.Type.method")
+                  .replace("pkg.module.name", "pkg.Type.member").replace("docstring", "Javadoc comment"))
+    return system
+
+
+def plan_split(idx: Index, workdir: Path, region: Region, question: str, *, run_id: str, window: int,
+               protocol: ProtocolVersion, for_sweep: bool, recorder: HandoffRecorder | None,
+               step: int) -> SplitExpert | None:
+    view = idx.knowledge
+    reader = SourceReader(workdir, idx.graph, omit=view.omit if view else (), large_python=view is None,
+                          strict_lines=True)
+    sources = Sources.read(reader, (str(SourceAddress("file", path)) for path in region.files))
+    if protocol == "v2":
+        system = expert_messages.expert_system(idx, for_sweep)
+        room = window - EXPERT_OUTPUT - 300 - tokens.estimate(system) - tokens.estimate(f"\n\n# Question\n{question}")
+        used = sources.cost
+    else:
+        room = window - EXPERT_OUTPUT - 300 - tokens.estimate(_legacy_system(idx, for_sweep)) - tokens.estimate(question)
+        blocks = (block.text.replace(f"### {block.address}\n", f"### {block.source.file.name}\n", 1)
+                  for block in sources.blocks)
+        used = sum(tokens.estimate(text if for_sweep or view else text.removesuffix("\n\n")) for text in blocks)
+    if not sources.blocks or used <= room:
+        return None
+    system = expert_messages.expert_system(idx, for_sweep) + (
+        "\nThis is one sub-block of a region. Report only findings from this sub-block. "
+        "Use an empty claims list when there are no findings.")
+    return SplitExpert(reader, sources, region.id, question, system, window, min(EXPERT_OUTPUT, max(1, window // 5)),
+                       for_sweep, recorder, step, run_id)
+
+
+def split_answer(message: ContextMessage, protocol: ProtocolVersion, *, for_sweep: bool,
+                 verify: bool = True) -> RegionAnswer | str:
+    if protocol == "v2":
+        return RegionAnswer({}, message=message)
+    claims = [claim for claim in message.claims if claim.polarity != "negative"]
+    answer = "\n".join(dict.fromkeys(claim.text for claim in claims)) or "no findings"
+    evidence = list(dict.fromkeys(value for claim in claims for value in claim.addresses))
+    gaps = ", ".join(f"{value} ({message.coverage.reasons[value]})" for value in message.coverage.unseen)
+    if for_sweep:
+        return RegionAnswer({"answer": answer, "evidence": evidence,
+                             "candidates": [{"candidate": claim.item, "evidence": claim.addresses}
+                                            for claim in claims if claim.item]}, gaps, message)
+    notes = [f"Expert {message.src.removeprefix('expert:')} answer: {answer}",
+             f"Evidence: {', '.join(evidence) or '(none — treat as unverified)'}",
+             f"Outside dependencies: {', '.join(message.requests) or '(none)'}"]
+    if gaps:
+        notes.append(f"Source the expert could not see: {gaps}")
+    if verify:
+        notes.append("(Verify critical facts with read_symbol or read.)")
+    return "\n".join(notes)
+
+
+def unread_region(region: Region, reason: str, *, for_sweep: bool) -> ContextMessage:
+    gaps = {str(SourceAddress("file", path)): reason for path in region.files}
+    return ContextMessage(f"expert:{region.id}", "sweep" if for_sweep else "orchestrator", "finding",
+                          coverage=Coverage([], list(gaps), gaps))
+
 
 @overload
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: Literal[False] = False,
                recorder: HandoffRecorder | None = None, step: int = 0,
-               protocol: Literal["v1"] = "v1", verify: bool = True) -> str: ...
+               protocol: Literal["v1"] = "v1", verify: bool = True, recursive: bool = False) -> str: ...
 
 
 @overload
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: Literal[True],
                recorder: HandoffRecorder | None = None, step: int = 0,
-               protocol: Literal["v1"] = "v1") -> RegionAnswer: ...
+               protocol: Literal["v1"] = "v1", recursive: bool = False) -> RegionAnswer: ...
 
 
 @overload
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: bool = False, recorder: HandoffRecorder | None = None,
-               step: int = 0, protocol: Literal["v2"], request_limit: int = 3) -> RegionAnswer: ...
+               step: int = 0, protocol: Literal["v2"], request_limit: int = 3,
+               recursive: bool = False) -> RegionAnswer: ...
 
 
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: bool = False,
                recorder: HandoffRecorder | None = None, step: int = 0,
-               protocol: ProtocolVersion = "v1", request_limit: int = 3, verify: bool = True) -> str | RegionAnswer:
+               protocol: ProtocolVersion = "v1", request_limit: int = 3, verify: bool = True,
+               recursive: bool = False) -> str | RegionAnswer:
     region = next((r for r in idx.regions if r.id == region_id), None)
     if region is None:
         known = ", ".join(r.id for r in idx.regions)
         failure = f"Unknown region {region_id!r}. Known regions: {known}"
         return RegionAnswer({}, failure) if for_sweep or protocol == "v2" else failure
+    if recursive and (plan := plan_split(idx, workdir, region, question, run_id=run_id, window=window,
+                                        protocol=protocol, for_sweep=for_sweep, recorder=recorder, step=step)):
+        from ases.core.sweep import expert_concurrency
+
+        calls = account(llm, Budget().c_task_caps(len(idx.regions))[0])
+        message = plan.ask(calls, expert_concurrency(), reserve=int(isinstance(llm, CallBudget)))
+        return split_answer(message, protocol, for_sweep=for_sweep, verify=verify)
     if protocol == "v2":
         try:
             message = expert_messages.ask(idx, workdir, region, question, llm=llm, run_id=run_id,
@@ -114,18 +195,15 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
                                           for_sweep=for_sweep, recorder=recorder, step=step)
         except ContextOverflow as exc:
             return RegionAnswer({}, str(exc) or "region too large for the window")
+        except BudgetExhausted:
+            if not isinstance(llm, CallBudget) or not llm.split:
+                raise
+            return RegionAnswer({}, message=unread_region(region, "call cap or gateway budget reached", for_sweep=for_sweep))
         return RegionAnswer({}, message=message)
-    system = SWEEP_SYSTEM if for_sweep else SYSTEM
+    system = _legacy_system(idx, for_sweep)
     view = idx.knowledge
     if view is not None:
-        system = system.replace("larger Python repository", "larger repository of code, documents and configuration")
-        system = system.replace("file:line", "path:Lstart-end")
-        system += "\nNeighbour context contains signatures and headings. Use addresses to request the source."
         workdir = workdir.resolve()
-    if idx.graph.java_packages:
-        system = (system.replace("larger Python repository", "larger repository with Java source")
-                  .replace("module.function", "pkg.Type.method").replace("pkg.module.func", "pkg.Type.method")
-                  .replace("pkg.module.name", "pkg.Type.member").replace("docstring", "Javadoc comment"))
     budget = window - EXPERT_OUTPUT - tokens.estimate(system) - tokens.estimate(question) - 300
     if budget < 0:
         failure = "question too large for the window"
@@ -175,6 +253,11 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     except ContextOverflow:
         failure = "region too large for the window"
         return RegionAnswer({}, failure) if for_sweep else f"Expert for {region_id} failed: {failure}."
+    except BudgetExhausted:
+        if not isinstance(llm, CallBudget) or not llm.split:
+            raise
+        message = unread_region(region, "call cap or gateway budget reached", for_sweep=for_sweep)
+        return split_answer(message, protocol, for_sweep=for_sweep, verify=verify)
     if recorder is not None:
         recorder.record("load", step=step, ts=started, src="repository", dst=context,
                         call_run_id=call_run_id, addresses=shown, unseen=map(Address, skipped))

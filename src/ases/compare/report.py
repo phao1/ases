@@ -4,6 +4,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 
+from ases.bench.report import REVIEW_STATS, review_cells
 from ases.bench.schema import RunResult
 from ases.call_chart import MAX_CALLS, call_series, chart_svg, sample_calls
 from ases.ledger import summarize
@@ -61,6 +62,7 @@ def group_view(group: str, state: str, window: int, entries: list[dict], *,
                     call_series=entries)
         if "outside_access" in meta:
             view["outside_access"] = meta["outside_access"]
+        view.update({key: meta[key] for key in REVIEW_STATS if key in meta})
     return view
 
 
@@ -198,6 +200,9 @@ def markdown(report: dict) -> str:
         lines.extend(f"{step['step']}. {step['action']} {' '.join(step['detail'].splitlines())}".rstrip() for step in trace)
     for run in report["groups"]:
         lines.extend(["", f"## {run['group']}", "", "### 最终答复", "", _block(run["answer"] or "—")])
+        if REVIEW_STATS.keys() & run.keys():
+            lines.extend(["", "| 冲突（发现 / 已裁决 / 未决） | 核验（检查 / 保留 / 移除 / 未核验） |",
+                          "| --- | --- |", "| " + " | ".join(review_cells(run)) + " |"])
         if run["error"]:
             lines.extend(["", _block(run["error"])])
         if test := run["test"]:

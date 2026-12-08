@@ -9,6 +9,7 @@ from ases.bench.schema import Task
 from ases.core import orchestrator
 from ases.core.handoff import HandoffEvent, HandoffRecorder, read_events
 from ases.core.messages import Claim, ContextMessage, Polarity, ProtocolVersion
+from ases.core.techniques import Techniques
 from ases.gateway.client import FakeClient
 from ases.index.partition import Region
 
@@ -28,13 +29,16 @@ def _act(action: str, **args: object) -> dict:
     return {"action": action, "args": args, "scratchpad": "Continue the plan."}
 
 
-def _client(steps: list[Decision], experts: Callable[[str, bool], str]) -> FakeClient:
+def _client(steps: list[Decision], experts: Callable[[str, bool], str],
+            review: Callable[[str, str], str] | None = None) -> FakeClient:
     actions = iter(steps)
 
     def reply(messages: list[dict]) -> str:
         system, user = (message["content"] for message in messages)
-        if system.startswith(("You are a region expert", "You are a read-only region expert")):
-            return experts(user, "read-only region expert" in system)
+        if system.startswith(("You are a region expert", "You are a read-only region expert", "Merge structured")):
+            return experts(user, not system.startswith("You are a region expert"))
+        if review is not None and not system.startswith("You are the orchestrator"):
+            return review(system, user)
         decision = next(actions)
         return json.dumps(decision(user) if callable(decision) else decision)
 
@@ -63,10 +67,10 @@ def _finish(root: Path, run_id: str, result: orchestrator.SolveOutcome, client: 
 
 
 def _qa(root: Path, protocol: ProtocolVersion, client: FakeClient, *region_files: tuple[str, ...],
-        audit: bool = False) -> StoryRun:
-    task = Task("replay", "T6" if audit else "T2", 0, 0, "Read the repository and answer the question.")
+        audit: bool = False, techniques: Techniques = Techniques(), prompt: str = "Read the repository and answer the question.") -> StoryRun:
+    task = Task("replay", "T6" if audit else "T2", 0, 0, prompt)
     result = orchestrator.solve_qa(task, root, _index(root, *region_files), llm=client, run_id="replay",
-                                   window=WINDOW, protocol=protocol)
+                                   window=WINDOW, protocol=protocol, techniques=techniques)
     return _finish(root, "replay", result, client)
 
 
@@ -174,10 +178,47 @@ def outside_request(root: Path, protocol: ProtocolVersion) -> StoryRun:
     return _qa(root, protocol, client, ("local.py",), ("dependency.py",))
 
 
+def recursive_split(root: Path, protocol: ProtocolVersion) -> StoryRun:
+    path = root / "amount.py"
+    path.write_text("# unrelated\n" * 2200 + "def amount():\n    return 89\n", encoding="utf-8")
+
+    def expert(user: str, v2: bool) -> str:
+        if "return 89" in user:
+            return _finding(v2, "The amount found at the end is 89", "amount.py:L2202-2202")
+        if v2:
+            return ContextMessage("expert", "board", "finding").to_json()
+        return json.dumps({"answer": "no findings", "evidence": [], "outside_dependencies": []})
+
+    client = _client([_ask(), lambda user: _act("answer", value=89 if "amount found at the end is 89" in user else 0)], expert)
+    return _qa(root, protocol, client, (path.name,), techniques=Techniques(recursive="on" if protocol == "v2" else "off"))
+
+
+def automatic_review(root: Path, protocol: ProtocolVersion) -> StoryRun:
+    (root / "rules.py").write_text("def amount():\n    return 11\n\ndef default():\n    return 7\n", encoding="utf-8")
+
+    def review(system: str, user: str) -> str:
+        if system.startswith("Independently adjudicate"):
+            verdict = "X" if 'Claim X: {"claim": "Amount differs from 7"' in user else "Y"
+            return json.dumps({"verdict": verdict, "quote": "return 11"})
+        assert "Verify this single" in system and "return 7" in user
+        return json.dumps({"verdict": "refuted", "quote": "return 7"})
+
+    def note(text: str, polarity: Polarity) -> dict:
+        return _act("board", op="note", text=text, item="rules.amount", polarity=polarity,
+                    addresses=["sym:rules.amount"])
+
+    client = _client([note("Amount differs from 7", "positive"), note("Amount complies", "negative"),
+                      _act("answer", value=["rules.amount", "rules.default"])], lambda *_: "", review=review)
+    return _qa(root, protocol, client, ("rules.py",), audit=True,
+               techniques=Techniques(resolve="on", verify="on"), prompt="List every function that returns an amount other than 7.")
+
+
 STORIES = {
     "eviction": eviction,
     "edited_claim": edited_claim,
     "conflicting_experts": conflicting_experts,
     "unseen_file": unseen_file,
     "outside_request": outside_request,
+    "recursive_split": recursive_split,
+    "automatic_review": automatic_review,
 }

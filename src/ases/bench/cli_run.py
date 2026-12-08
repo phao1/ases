@@ -10,7 +10,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import get_args
 
@@ -171,7 +171,7 @@ def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], 
                     git_commit=revision, groups=",".join(groups), exp=str(exp), budget=budget,
                     model=profile.model, model_profile=profile.name, context_window=profile.context_window,
                     index_profile="code" if techniques.index == "auto" else techniques.index,
-                    techniques=asdict(techniques))
+                    techniques=techniques.to_dict())
     settings = {name: redact.json(value) for name, value in settings.items()}
     previous = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
     if previous:
