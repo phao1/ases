@@ -2,7 +2,7 @@
   "_comment": "Hand-maintained by the architect (Claude). Numbers measured elsewhere are rebuilt from runs/ by scripts/build_portal.py.",
   "goal": "目标：只用小窗口的多个 Agent 分工合作，做到大窗口单 Agent 能做的事。已在两轮实验（100K 对 200K、200K 对 1M）中得到样本内的正面结果；正式验收和 10M、100M 规模还在后面。",
   "budget_usd": 10.0,
-  "tests_passing": 656,
+  "tests_passing": 673,
   "ratios": [
     {
       "id": "R1",
@@ -77,7 +77,7 @@
     {
       "item": "正式验收（3 个新仓库 × 2 次重复）",
       "state": "todo",
-      "note": "新版验收方案在准备（Codex 31）；在公司模型上跑"
+      "note": "新版方案已就绪（docs/13），在公司模型上跑"
     },
     {
       "item": "扩展到 10M：分层 sweep、紧凑区域目录、10M 嵌入题集（Codex 07/07b）",
@@ -276,6 +276,11 @@
       "state": "merged"
     },
     {
+      "id": "24",
+      "title": "门户：下发评测任务",
+      "state": "merged"
+    },
+    {
       "id": "25",
       "title": "做法开关和逐项对比、多份资料题集",
       "state": "merged"
@@ -291,11 +296,6 @@
       "state": "merged"
     },
     {
-      "id": "24",
-      "title": "门户：下发评测任务",
-      "state": "merged"
-    },
-    {
       "id": "29",
       "title": "大块继续拆、结论冲突复核",
       "state": "merged"
@@ -308,7 +308,7 @@
     {
       "id": "31",
       "title": "新版正式验收",
-      "state": "running"
+      "state": "merged"
     }
   ],
   "scale_smoke": [
