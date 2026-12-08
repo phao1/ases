@@ -17,8 +17,13 @@ from pathlib import Path
 from typing import BinaryIO
 
 from ases import config, tokens
+from ases.agents.audit import outside_access
+from ases.agents.isolation import Isolation, work_root
+from ases.agents.kernels import Kernel, KernelSelection
+from ases.agents.local import AgentReplyTruncated
+from ases.agents.opencode import LocalOpenCodeRunner
 from ases.agents.pi import LocalPiRunner, PiRunner, cleanup, scaled
-from ases.agents.rlm import RLMRunner
+from ases.agents.rlm import DockerRepl, LocalRepl, RLMRunner
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import PROTOCOLS, ProtocolVersion
 from ases.core.tools import TestRun
@@ -56,7 +61,7 @@ class RunContext:
     exp_dir: Path
     ledger: Ledger
     llm: LLMClient
-    pi: PiRunner | LocalPiRunner | None
+    pi: Kernel | None
     small_window: int = config.SMALL_WINDOW
     big_window: int = config.BIG_WINDOW
     port: int = config.PROXY_PORT
@@ -69,6 +74,9 @@ class RunContext:
     protocol: ProtocolVersion = "v1"
     profile: ModelProfile | None = None
     redact: SecretRedactor | None = None
+    kernel: KernelSelection | None = None
+    isolation: Isolation | None = None
+    test_isolation: Isolation | None = None
 
     def __post_init__(self) -> None:
         if self.protocol not in PROTOCOLS:
@@ -77,6 +85,20 @@ class RunContext:
     @property
     def priced(self) -> bool:
         return self.profile.has_price if self.profile is not None else config.MODEL in config.PRICING
+
+    @property
+    def local_isolation(self) -> Isolation | None:
+        if self.isolation is not None:
+            return self.isolation
+        if isinstance(self.pi, (LocalPiRunner, LocalOpenCodeRunner)):
+            return self.pi.isolation
+        return None
+
+    def kernel_meta(self) -> dict:
+        meta = {} if self.kernel is None else {"kernel": self.kernel.name, "kernel_version": self.kernel.version}
+        if (isolation := self.local_isolation) is not None:
+            meta["isolation"] = isolation.mode
+        return meta
 
 
 def _run_id(group: str, task: Task, rep: int) -> str:
@@ -158,24 +180,36 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
     if ctx.profile is not None:
         ctx.profile.check_window(group, window)
     result.meta["window"] = window
+    result.meta.update(ctx.kernel_meta())
     protocol = _run_protocol(ctx, group, task)
     result.meta["protocol"] = protocol
     synthdocs = task.type in SYNTHDOCS_TYPES
     prompt = task_prompt(task)
     if group in {"A", "B"}:
         if ctx.pi is None:
-            raise ValueError("Pi runner required for group " + group)
+            raise ValueError("Install Pi or OpenCode with scripts/setup_source.sh to run group " + group)
         tools = "read,grep,find,ls" if task.tools_mode == "readonly" else None
-        outcome = ctx.pi.run(workdir, prompt, scaled(window, tools=tools), run_id=run_id)
+        audit = ctx.local_isolation is not None
+        if audit:
+            result.meta["outside_access"] = []
+        try:
+            outcome = ctx.pi.run(workdir, prompt, scaled(window, tools=tools), run_id=run_id)
+        except AgentReplyTruncated as exc:
+            if audit:
+                result.meta["outside_access"] = outside_access(exc.log_path, workdir, ctx.exp_dir)
+            raise
+        if audit and outcome.log_path.is_file():
+            result.meta["outside_access"] = outside_access(outcome.log_path, workdir, ctx.exp_dir)
         result.answer_text = outcome.final_text
         if not result.answer_text.strip():
             entries = ctx.ledger.attempt_entries(run_id)
             if entries and entries[-1].get("reply_truncated"):
                 raise ReplyTruncated()
-        if ctx.record_handoffs:
+        kernel_name = ctx.kernel.name if ctx.kernel is not None else "Pi"
+        if ctx.record_handoffs and kernel_name != "opencode":
             result.meta["pi_log_dir"] = outcome.log_path.parent.name
         if outcome.timed_out or outcome.exit_code:
-            result.error = "Pi timed out" if outcome.timed_out else f"Pi exited {outcome.exit_code}"
+            result.error = f"{kernel_name} timed out" if outcome.timed_out else f"{kernel_name} exited {outcome.exit_code}"
     elif group == "B0":
         whole_repo = task.type == "U2" or synthdocs
         max_tokens = user_b0_output(window) if whole_repo else B0_MAX_OUTPUT
@@ -213,6 +247,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
         result.meta.update(max_llm_calls=calls, max_cost_usd=usd)
         context, skipped = _rlm_sources(task, workdir)
         runner = ctx.rlm or RLMRunner()
+        if (isolation := ctx.local_isolation) is not None and isinstance(runner.repl, DockerRepl):
+            runner = replace(runner, repl=LocalRepl(isolation))
         outcome = runner.run(context, prompt, llm=ctx.llm, run_id=run_id, window=window,
                              answer_line=task.type != "U2", cancelled=ctx.cancelled, on_event=on_event)
         result.answer_text, result.error = outcome.answer_text, outcome.error
@@ -240,6 +276,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
             options["recorder"] = recorder
         if protocol == "v2":
             options.update(protocol=protocol, state_dir=ctx.exp_dir)
+        if ctx.test_isolation is not None:
+            options["test_isolation"] = ctx.test_isolation
         if synthdocs or ctx.index_profile == "knowledge":
             from ases.core.index_cache import load_or_build
 
@@ -257,8 +295,9 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     run_id = _run_id(group, task, rep)
     if group in QA_ONLY_GROUPS and task.type not in QA_TYPES:
         return None
-    workdir = ctx.exp_dir / "work" / run_id
-    remove_workdir = shutil.rmtree if group == "R" else cleanup
+    local = ctx.local_isolation is not None
+    workdir = (work_root(ctx.exp_dir) if local else ctx.exp_dir / "work") / run_id
+    remove_workdir = cleanup if not local and isinstance(ctx.pi, PiRunner) and group in {"A", "B", "C"} else shutil.rmtree
     started = time.monotonic()
     # Ledger entries of earlier attempts (same run_id, e.g. an infra re-run) are not this run's.
     attempt = time.time()
@@ -285,7 +324,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
             if group == "R" and task.type == "U2":
                 row.success = None
             else:
-                row.success, detail = grade(task, row.answer_text, workdir)
+                row.success, detail = grade(task, row.answer_text, workdir, isolation=ctx.test_isolation)
                 row.meta["grade_detail"] = redact(detail)[-500:]
     except Exception as exc:
         row.error = redact(repr(exc))[:500]

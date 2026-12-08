@@ -22,6 +22,8 @@ from difflib import unified_diff
 from pathlib import Path
 
 from ases import tokens
+from ases.agents.isolation import Isolation
+from ases.agents.kernels import Kernel
 from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, Task
 from ases.config import SWEEP_MIN_REGIONS, Budget
@@ -601,7 +603,7 @@ def _apply_replace(workdir: Path, file: str, old: str, new: str, *, standalone: 
     return "replace applied. Diff:\n" + tokens.truncate_to(diff, 800)
 
 
-def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, window: int,
+def _delegate(workdir: Path, file: str, instruction: str, pi: Kernel | None, run_id: str, window: int,
               graph: codegraph.CodeGraph, n: int = 1, *, standalone: bool = False,
               on_event: Callable[[dict], None] | None = None,
               recorder: HandoffRecorder | None = None, step: int = 0) -> tuple[str, bool]:
@@ -647,27 +649,28 @@ def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, windo
     return observation, before != after
 
 
-def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run_id: str,
+def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Kernel | None, run_id: str,
                window: int, max_steps: int = 30, multi_agent: bool = True, standalone: bool = False,
                on_event: Callable[[dict], None] | None = None,
                run_check: Callable[[Path], tools.TestRun] | None = None,
                recorder: HandoffRecorder | None = None, protocol: ProtocolVersion = "v1",
-               state_dir: Path | None = None) -> SolveOutcome:
+               state_dir: Path | None = None, test_isolation: Isolation | None = None) -> SolveOutcome:
     view = idx.knowledge
     with protocol_run(protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
                       large_python=view is None) as context:
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
-                              run_check=run_check, recorder=recorder, context=context)
+                              run_check=run_check, recorder=recorder, context=context, test_isolation=test_isolation)
     if context is not None:
         outcome.meta["protocol"] = protocol
     return outcome
 
 
-def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run_id: str,
+def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Kernel | None, run_id: str,
                 window: int, max_steps: int, multi_agent: bool, standalone: bool,
                 on_event: Callable[[dict], None] | None, run_check: Callable[[Path], tools.TestRun] | None,
-                recorder: HandoffRecorder | None, context: ProtocolRun | None) -> SolveOutcome:
+                recorder: HandoffRecorder | None, context: ProtocolRun | None,
+                test_isolation: Isolation | None) -> SolveOutcome:
     user_task = task.type == "U1"
 
     def refresh_index() -> None:
@@ -689,12 +692,12 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, ru
                 return True, "No test command configured."
             result = run_check(workdir)
         elif task.type == "R4":
-            ok, detail = check_repair(task, workdir)
+            ok, detail = check_repair(task, workdir, isolation=test_isolation)
             result = tools.TestRun(ok, detail, detail)
         elif standalone and not (workdir / "tests").is_dir():
             return True, "No visible tests directory."
         else:
-            result = tools.run_tests(workdir)
+            result = tools.run_tests(workdir, isolation=test_isolation)
         return result.ok, "All tests pass." if result.ok else tools_summary(result, idx.budgets)
 
     if not standalone:
@@ -810,14 +813,15 @@ def _user_graph(workdir: Path) -> codegraph.CodeGraph:
 # --------------------------------------------------------------------------------------------
 # Entry point used by the runners
 # --------------------------------------------------------------------------------------------
-def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window: int,
+def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_id: str, window: int,
           cards_dir: Path | None = None, multi_agent: bool = True,
           on_region_count: Callable[[int], None] | None = None,
           on_event: Callable[[dict], None] | None = None, index: Index | None = None,
           standalone: bool = False, run_check: Callable[[Path], tools.TestRun] | None = None,
           recorder: HandoffRecorder | None = None,
           profile: IndexProfile = "code", halo_tokens: int = 0, summaries: bool = False,
-          protocol: ProtocolVersion = "v1", state_dir: Path | None = None) -> SolveOutcome:
+          protocol: ProtocolVersion = "v1", state_dir: Path | None = None,
+          test_isolation: Isolation | None = None) -> SolveOutcome:
     if profile not in {"code", "knowledge"}:
         raise ValueError("Unknown index profile")
     if protocol not in PROTOCOLS:
@@ -845,7 +849,7 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window:
     else:
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
                          multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check,
-                         recorder=recorder, **options)
+                         recorder=recorder, test_isolation=test_isolation, **options)
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent,
                     regions=len(idx.regions), map_tokens=tokens.estimate(idx.repo_map))
     if idx.knowledge is not None:

@@ -17,7 +17,8 @@ from threading import Event
 from typing import BinaryIO
 from uuid import uuid4
 
-from ases.agents.pi import _kill_group
+from ases.agents.isolation import Isolation, Mount, python_mounts
+from ases.agents.local import kill_group
 from ases.agents.rlm_driver import MAX_BATCH_SIZE, MAX_FRAME_BYTES, encode
 
 _DRIVER = Path(__file__).with_name("rlm_driver.py").resolve()
@@ -69,8 +70,24 @@ class DockerRepl:
 class LocalRepl:
     """Process isolation for trusted local runs and tests."""
 
+    isolation: Isolation | None = None
+
     def command(self, context: Path, name: str) -> list[str]:
         return [sys.executable, *_PYTHON_FLAGS, str(_DRIVER), str(context)]
+
+    def launch(self, context: Path, name: str) -> tuple[list[str], dict[str, str]]:
+        if self.isolation is None:
+            return self.command(context, name), {}
+        home, work = (context.parent / child for child in ("home", "work"))
+        home.mkdir(mode=0o700)
+        env = self.isolation.environment(home)
+        if not self.isolation.bwrap:
+            return self.command(context, name), env
+        work.mkdir()
+        driver, data = Path("/opt/ases-rlm/driver.py"), Path("/opt/ases-rlm/context.json")
+        mounts = (*python_mounts(), Mount(_DRIVER, driver), Mount(context, data))
+        command = [str(Path(sys.executable).resolve()), *_PYTHON_FLAGS, str(driver), str(data)]
+        return self.isolation.command(command, work, home, mounts=mounts), env
 
 
 Backend = DockerRepl | LocalRepl
@@ -158,7 +175,10 @@ def open_repl(backend: Backend, context: dict[str, str], info: dict, *, batch: b
             for chunk in json.JSONEncoder().iterencode({"context": context, "context_info": info}):
                 time_left(deadline, cancelled)
                 file.write(chunk)
-        command = backend.command(path, name)
+        if isinstance(backend, LocalRepl):
+            command, env = backend.launch(path, name)
+        else:
+            command = backend.command(path, name)
         if batch:
             command.append("--batch")
         time_left(deadline, cancelled)
@@ -184,7 +204,7 @@ def open_repl(backend: Backend, context: dict[str, str], info: dict, *, batch: b
                     raise ReplError(f"infra: Could not start the {description}") from None
                 yield session
             finally:
-                _kill_group(process)
+                kill_group(process)
                 process.wait()
                 if docker:
                     # Killing the Docker CLI alone does not necessarily stop the container.

@@ -14,6 +14,7 @@ from threading import Event
 from typing import Literal, TypedDict
 
 from ases import tokens
+from ases.agents.isolation import Isolation
 from ases.agents.rlm_driver import MAX_ANSWER_CHARS, MAX_FRAME_BYTES
 from ases.agents.rlm_repl import (POLL_S, Backend, DockerRepl, LocalRepl, ReplError, ReplSession,
                                   ReplTimeout, open_repl, time_left)
@@ -288,5 +289,5 @@ class RLMRunner:
         return None, label + tokens.truncate_to(output, self.cfg.observation_tokens, marker=_TRUNCATED)
 
 
-def configured_runner(*, local: bool, batch: bool) -> RLMRunner:
-    return RLMRunner(RLMConfig(batch=batch), LocalRepl() if local else DockerRepl())
+def configured_runner(*, local: bool, batch: bool, isolation: Isolation | None = None) -> RLMRunner:
+    return RLMRunner(RLMConfig(batch=batch), LocalRepl(isolation) if local else DockerRepl())

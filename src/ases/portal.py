@@ -156,6 +156,8 @@ def _estimate_fields(query: str) -> dict:
             fields[key] = int(value)
         elif key == "budget_usd":
             fields[key] = float(value)
+        elif key == "sandbox_tests" and value in {"true", "false"}:
+            fields[key] = value == "true"
         else:
             fields[key] = value
     return fields

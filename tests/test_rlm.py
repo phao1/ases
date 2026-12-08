@@ -323,6 +323,8 @@ def test_batch_is_bounded_and_results_keep_input_order():
 
 
 def test_run_cli_and_paired_report(task_fixture, tmp_path, monkeypatch):
+    from ases.agents.kernels import KERNELS
+
     t2, t6, edit = (task_fixture(kind) for kind in ("T2", "T6", "T1"))
     tasks = tmp_path / "tasks.jsonl"
     write_jsonl(tasks, [t2, t6, edit])
@@ -332,7 +334,7 @@ def test_run_cli_and_paired_report(task_fixture, tmp_path, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("R-only runs do not inspect a Pi image")
 
-    monkeypatch.setattr(cli_run, "_image_id", unexpected)
+    monkeypatch.setitem(KERNELS, "pi-docker", unexpected)
     exp = tmp_path / "exp"
     assert cli.main(["run", "--tasks", str(tasks), "--groups", "R", "--exp", str(exp),
                      "--proxy-port", "12345", "--concurrency", "1", "--rlm-local"]) == 0

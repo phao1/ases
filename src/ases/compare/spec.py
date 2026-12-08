@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
+from ases.agents.isolation import ISOLATIONS
+from ases.agents.kernels import KERNEL_CHOICES
 from ases.bench.schema import QA_ONLY_GROUPS
 from ases.core.messages import PROTOCOLS, ProtocolVersion
 from ases.knowledge import PROFILES, IndexProfile
@@ -28,6 +30,9 @@ class CompareSpec:
     concurrency: int = 2
     index_profile: IndexProfile = "code"
     protocol: ProtocolVersion = "v1"
+    kernel: str | None = None
+    isolation: str | None = None
+    sandbox_tests: bool = False
 
     def __post_init__(self) -> None:
         for name in ("repo", "prompt", "ref", "test_command", "answer_format"):
@@ -44,6 +49,12 @@ class CompareSpec:
             raise ValueError("index_profile must be code or knowledge")
         if self.protocol not in PROTOCOLS:
             raise ValueError("protocol must be v1 or v2")
+        if self.kernel is not None and self.kernel not in KERNEL_CHOICES:
+            raise ValueError("kernel must be auto, pi, pi-docker or opencode")
+        if self.isolation is not None and self.isolation not in ISOLATIONS:
+            raise ValueError("isolation must be auto, bwrap or none")
+        if type(self.sandbox_tests) is not bool:
+            raise ValueError("sandbox_tests must be a boolean")
         if isinstance(self.groups, str):
             groups = [group.strip() for group in self.groups.split(",") if group.strip()]
         elif isinstance(self.groups, (tuple, list)):

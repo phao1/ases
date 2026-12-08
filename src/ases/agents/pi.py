@@ -14,6 +14,8 @@ from threading import Event
 from typing import Any
 
 from ases import config
+from ases.agents.isolation import HOME, Isolation, Mount
+from ases.agents.local import AgentResult, executable_in_sandbox, json_events, run_local
 from ases.gateway.chat import strip_thinking
 from ases.gateway.client import ReplyTruncated, gateway_base_url
 from ases.models import ModelProfile
@@ -35,15 +37,6 @@ class PiConfig:
     timeout_s: int = 600
 
 
-@dataclass
-class AgentResult:
-    final_text: str
-    exit_code: int
-    secs: float
-    log_path: Path
-    timed_out: bool
-
-
 def scaled(window: int, **overrides: Any) -> PiConfig:
     values = {
         # Small windows: one tool call per turn (parallel reads overflow, see experiments/00);
@@ -59,18 +52,20 @@ def scaled(window: int, **overrides: Any) -> PiConfig:
     return PiConfig(window=window, **values)
 
 
-def models_json(cfg: PiConfig, base_url: str, model: str) -> str:
+def models_json(cfg: PiConfig, base_url: str, model: str, profile: ModelProfile | None = None) -> str:
+    definition = {"id": model, "contextWindow": cfg.window, "maxTokens": cfg.max_output}
+    deepseek = model.lower().rsplit("/", 1)[-1].startswith("deepseek")
+    if not deepseek:
+        definition["reasoning"] = False
+    if profile is not None and (not profile.builtin or not deepseek):
+        definition["compat"] = {"maxTokensField": profile.token_param}
     return json.dumps({
         "providers": {
             "sca": {
                 "baseUrl": base_url,
                 "api": "openai-completions",
                 "apiKey": "$SCA_MODEL_KEY",
-                "models": [{
-                    "id": model,
-                    "contextWindow": cfg.window,
-                    "maxTokens": cfg.max_output,
-                }],
+                "models": [definition],
             },
         },
     }, indent=2)
@@ -109,13 +104,13 @@ def _pi_env(cfg: PiConfig, home: Path) -> dict[str, str]:
     }
 
 
-def _prepare_home(runs_dir: Path, cfg: PiConfig, base_url: str, model: str) -> Path:
+def _prepare_home(runs_dir: Path, cfg: PiConfig, base_url: str, model: str, profile: ModelProfile | None) -> Path:
     runs_dir.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="pi-", dir=runs_dir.resolve()))
     home = run_dir / "home"
     pi_dir = home / "pi"
     pi_dir.mkdir(parents=True)
-    (pi_dir / "models.json").write_text(models_json(cfg, base_url, model), encoding="utf-8")
+    (pi_dir / "models.json").write_text(models_json(cfg, base_url, model, profile), encoding="utf-8")
     (pi_dir / "settings.json").write_text(settings_json(cfg), encoding="utf-8")
     shutil.copyfile(Path(__file__).with_name("window-guard.ts"), home / "window-guard.ts")
     return home
@@ -156,35 +151,28 @@ def _container_state(container: str, env: dict[str, str] | None = None) -> dict:
 def _final_text(log_path: Path) -> str:
     final_text = ""
     finish_reason = None
-    with log_path.open(encoding="utf-8", errors="replace") as log:
-        for line in log:
-            try:
-                event = json.loads(line)
-            except (ValueError, RecursionError):
+    for event in json_events(log_path):
+        if event.get("type") in ("message_end", "turn_end"):
+            messages = [event.get("message")]
+        elif event.get("type") == "agent_end" and isinstance(event.get("messages"), list):
+            messages = event["messages"]
+        else:
+            continue
+        for message in messages:
+            if not isinstance(message, dict) or message.get("role") != "assistant":
                 continue
-            if not isinstance(event, dict):
-                continue
-            if event.get("type") in ("message_end", "turn_end"):
-                messages = [event.get("message")]
-            elif event.get("type") == "agent_end" and isinstance(event.get("messages"), list):
-                messages = event["messages"]
+            finish_reason = message.get("stopReason", message.get("finish_reason"))
+            content = message.get("content")
+            if isinstance(content, str):
+                final_text = content
+            elif isinstance(content, list):
+                final_text = "".join(
+                    part["text"] for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                )
             else:
-                continue
-            for message in messages:
-                if not isinstance(message, dict) or message.get("role") != "assistant":
-                    continue
-                finish_reason = message.get("stopReason", message.get("finish_reason"))
-                content = message.get("content")
-                if isinstance(content, str):
-                    final_text = content
-                elif isinstance(content, list):
-                    final_text = "".join(
-                        part["text"] for part in content
-                        if isinstance(part, dict) and part.get("type") == "text"
-                        and isinstance(part.get("text"), str)
-                    )
-                else:
-                    final_text = ""
+                final_text = ""
     text = strip_thinking(final_text)
     if not text.strip() and finish_reason == "length":
         raise ReplyTruncated()
@@ -210,7 +198,7 @@ class PiRunner:
         self.image = config.PI_IMAGE if image is None else image
         self.cancelled = cancelled
         self.profile = profile
-        self.redact = redact or _pi_redactor(profile)
+        self.redact = redact or agent_redactor(profile)
 
     def availability_error(self) -> str:
         if shutil.which("docker") is None:
@@ -231,7 +219,7 @@ class PiRunner:
         cfg = _profile_config(cfg, self.profile, run_id)
         base_url = gateway_base_url(run_id, cfg.window, self.port).replace(
             "//127.0.0.1:", f"//{config.CONTAINER_GATEWAY_HOST}:", 1)
-        home = _prepare_home(self.runs_dir, cfg, base_url, model)
+        home = _prepare_home(self.runs_dir, cfg, base_url, model, self.profile)
         log_path = home.parent / "agent.log"
         name = f"ases-{run_id}" if self.cancelled is not None else None
         if self.cancelled is not None and self.cancelled.is_set():
@@ -283,25 +271,19 @@ class PiRunner:
         )
 
 
-def _kill_group(process: subprocess.Popen) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-
-def _pi_redactor(profile: ModelProfile | None, key: str | None = None) -> SecretRedactor:
+def agent_redactor(profile: ModelProfile | None, key: str | None = None) -> SecretRedactor:
     if profile is None:
         return SecretRedactor(key)
     return SecretRedactor(key or profile.read_key(), base_url=profile.base_url, header_values=profile.headers().values())
 
 
 class LocalPiRunner:
-    """Run Pi inside the caller's sandbox with an isolated Pi home and environment."""
+    """Run Pi with a fresh home and the selected filesystem isolation."""
 
     def __init__(self, pi_bin: str, node_bin: str | None = None, *, runs_dir: Path, port: int,
                  model: str | None = None, api_key: str | None = None, cancelled: Event | None = None,
-                 profile: ModelProfile | None = None, redact: SecretRedactor | None = None) -> None:
+                 profile: ModelProfile | None = None, redact: SecretRedactor | None = None,
+                 isolation: Isolation = Isolation()) -> None:
         self.pi_bin = pi_bin
         self.node_bin = node_bin
         self.runs_dir = runs_dir
@@ -309,60 +291,39 @@ class LocalPiRunner:
         self.model = profile.model if profile is not None else (config.MODEL if model is None else model)
         self.cancelled = cancelled
         self.profile = profile
-        self.redact = redact or _pi_redactor(profile, api_key)
-
-    def _path(self, home: Path) -> str:
-        path = os.environ.get("PATH", os.defpath)
-        if self.node_bin in (None, "node"):
-            return path
-        node = shutil.which(self.node_bin, path=path)
-        if node is None:
-            raise FileNotFoundError("Node executable was not found")
-        bin_dir = home / "bin"
-        bin_dir.mkdir()
-        (bin_dir / "node").symlink_to(Path(node).absolute())
-        return f"{bin_dir}{os.pathsep}{path}"
+        self.redact = redact or agent_redactor(profile, api_key)
+        self.isolation = isolation
 
     def run(self, workdir: Path, prompt: str, cfg: PiConfig, *, run_id: str) -> AgentResult:
         cfg = _profile_config(cfg, self.profile, run_id)
         base_url = gateway_base_url(run_id, cfg.window, self.port)
-        home = _prepare_home(self.runs_dir, cfg, base_url, self.model)
-        log_path = home.parent / "agent.log"
-        path = self._path(home)
-        pi = shutil.which(self.pi_bin, path=path)
+        pi = shutil.which(self.pi_bin)
         if pi is None:
             raise FileNotFoundError("Pi executable was not found")
-        command = [str(Path(pi).absolute()), *_pi_args(cfg, home, self.model)]
-        start = time.monotonic()
-        timed_out = False
-        with subprocess.Popen(command, cwd=workdir, env={"PATH": path, **_pi_env(cfg, home)},
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              start_new_session=True) as process:
-            deadline = start + cfg.timeout_s
-            pending = self.redact.bytes(prompt.encode())
-            try:
-                while True:
-                    remaining = deadline - time.monotonic()
-                    stopped = self.cancelled is not None and self.cancelled.is_set()
-                    if remaining <= 0 or stopped:
-                        timed_out = not stopped
-                        _kill_group(process)
-                        stdout, stderr = process.communicate()
-                        break
-                    timeout = min(0.2, remaining) if self.cancelled is not None else remaining
-                    try:
-                        stdout, stderr = process.communicate(pending, timeout=timeout)
-                        break
-                    except subprocess.TimeoutExpired:
-                        pending = None
-            except BaseException:
-                _kill_group(process)
-                raise
-        log_path.write_bytes(self.redact.bytes(stdout))
-        if stderr:
-            log_path.with_name("agent.stderr.log").write_bytes(self.redact.bytes(stderr))
-        return AgentResult(_final_text(log_path), process.returncode, time.monotonic() - start,
-                           log_path, timed_out)
+        home = _prepare_home(self.runs_dir, cfg, base_url, self.model, self.profile)
+        executable = Path(pi).absolute()
+        visible_home, bin_dirs, mounts = home, [], []
+        if self.isolation.bwrap:
+            executable, mount = executable_in_sandbox(executable)
+            mounts.append(mount)
+            visible_home = HOME
+        if self.node_bin is not None or self.isolation.bwrap:
+            node = shutil.which(self.node_bin or "node")
+            if node is None:
+                raise FileNotFoundError("Node executable was not found")
+            bin_dir = visible_home / "bin"
+            if self.isolation.bwrap:
+                bin_dir = Path("/opt/ases-node/bin")
+                mounts.append(Mount(Path(node).resolve(), bin_dir / "node"))
+            else:
+                bin_dir.mkdir()
+                (bin_dir / "node").symlink_to(Path(node).absolute())
+            bin_dirs.append(bin_dir)
+        env = {**self.isolation.environment(home, bin_dirs=bin_dirs), **_pi_env(cfg, visible_home)}
+        command = [str(executable), *_pi_args(cfg, visible_home, self.model)]
+        return run_local(command, workdir, home, env, prompt=prompt.encode(), timeout_s=cfg.timeout_s,
+                         cancelled=self.cancelled, redact=self.redact, isolation=self.isolation,
+                         mounts=tuple(mounts), private=(self.runs_dir.parent,), final_text=_final_text)
 
 
 def cleanup(path: Path) -> None:

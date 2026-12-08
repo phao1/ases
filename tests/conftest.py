@@ -1,18 +1,41 @@
 import http.client
 import io
 import os
+import shutil
 import socket
 import sys
 import threading
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from socketserver import BaseServer
+from tempfile import TemporaryDirectory
 from textwrap import dedent
 from types import SimpleNamespace
 
 import pytest
 
 from ases.gateway import proxy
+
+
+@pytest.fixture(autouse=True)
+def hide_installed_docker(monkeypatch):
+    """Kernel discovery may see fixture executables but must leave the host Docker alone."""
+    which = shutil.which
+    installed = which("docker")
+    if installed is not None:
+        def fixture_which(name, *args, **kwargs):
+            path = which(name, *args, **kwargs)
+            return None if name == "docker" and path == installed else path
+
+        monkeypatch.setattr(shutil, "which", fixture_which)
+
+
+@pytest.fixture
+def local_workspace(monkeypatch):
+    with TemporaryDirectory(prefix="ases-test-work-") as directory:
+        monkeypatch.setenv("ASES_WORK_DIR", directory)
+        yield Path(directory)
 
 
 @pytest.fixture
