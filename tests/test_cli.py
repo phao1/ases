@@ -22,6 +22,15 @@ def test_run_and_report_cli(tmp_path, monkeypatch, kind):
     llm = FakeClient(replies=[f"ANSWER={answer}"])
     monkeypatch.setattr(cli_run, "ProxyClient", lambda **kw: llm)
     monkeypatch.setattr(cli_run, "_image_id", lambda image: "fake-image")
+    revision = "9876543210" * 4
+
+    def git(command, **_):
+        if command == ["git", "rev-parse", "HEAD"]:
+            return SimpleNamespace(stdout=revision + "\n")
+        assert command == ["git", "status", "--porcelain", "--untracked-files=no", "--", "src"]
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(cli_run, "subprocess", SimpleNamespace(run=git))
     exp = tmp_path / "exp"
     args = ["run", "--tasks", str(tasks_path), "--groups", "B0", "--exp", str(exp),
             "--proxy-port", "12345", "--only-types", kind, "--only-ids", qa.id, "--limit", "1",
@@ -33,7 +42,7 @@ def test_run_and_report_cli(tmp_path, monkeypatch, kind):
     assert len(llm.calls) == 1
     settings = json.loads((exp / "exp.json").read_text())
     assert Path(settings["tasks"]) == tasks_path
-    assert len(settings["git_commit"]) == 40
+    assert settings["git_commit"] == revision
     assert cli.main(["report", "--exp", str(exp)]) == 0
     assert f"| B0 | {kind} | 1 | 100.0%" in (exp / "report.md").read_text()
 

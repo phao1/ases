@@ -104,13 +104,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         subparser = subparsers.add_parser(name, help=help_text)
         add_args(subparser)
         subparser.set_defaults(handler=handler)
-    from ases import cli_compare, cli_solve
+    from ases import cli_archive, cli_compare, cli_solve
     from ases.bench import cli_bench, cli_run, fidelity
     cli_bench.register(subparsers)
     cli_run.register(subparsers)
     fidelity.register(subparsers)
     cli_solve.register(subparsers)
     cli_compare.register(subparsers)
+    cli_archive.register(subparsers)
     args = parser.parse_args(argv)
     try:
         return args.handler(args) or 0

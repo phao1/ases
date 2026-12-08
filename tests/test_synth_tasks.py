@@ -4,6 +4,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable
+from hashlib import sha256
 from pathlib import Path
 from random import Random
 
@@ -16,6 +17,10 @@ from ases.bench.synth.tasks import make_tasks, prepare_workdir
 
 _SEED = 1001
 _TOKENS = 8000
+_ORIGINAL_DEV_DIGESTS = {
+    "s0": "fff2677234333305fce5c1aaa49ec08e8433a19979e9671880fa01b2d46652c8",
+    "s0-180k": "5535af72ac51f784d6f0454fa3fb280d8ea62430caa8128bfecc5d5c8ade826c",
+}
 _EDIT_INSTRUCTION = "Edit the code in place. Keep all tests in `tests/` passing."
 
 
@@ -97,13 +102,12 @@ def test_s0_task_mix_and_serialization(suite: tuple[Path, list[Task]], tmp_path:
 def test_dev_sets_preserve_first_24_tasks(dev_suite: tuple[Path, Path, list[Task]], tmp_path: Path) -> None:
     _, relpath, tasks = dev_suite
     root = Path(__file__).resolve().parents[1]
-    committed = subprocess.check_output(["git", "show", f"HEAD:{relpath.as_posix()}"], cwd=root)
     output = tmp_path / "dev.jsonl"
     write_jsonl(output, tasks)
     generated = output.read_bytes()
     lines = generated.splitlines(keepends=True)
     assert len(lines) == 36
-    assert lines[:24] == committed.splitlines(keepends=True)[:24]
+    assert sha256(b"".join(lines[:24])).hexdigest() == _ORIGINAL_DEV_DIGESTS[relpath.parent.name]
     assert generated == (root / relpath).read_bytes()
 
 
