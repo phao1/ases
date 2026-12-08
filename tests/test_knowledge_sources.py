@@ -81,7 +81,9 @@ def test_sources_and_cross_kind_edges(mixed: Path) -> None:
     assert list(units["settings.yaml"]) == ["key:settings.yaml#shipping", "key:settings.yaml#active"]
     assert list(units["config.ini"]) == ["key:config.ini#refund", "key:config.ini#other"]
     assert all(graph.edges[name]["pkg/billing.py"] == 1 for name in ("settings.json", "settings.yaml", "config.ini"))
-    for name in ("output.log", "fallback.yaml", "raw.go", "broken.py"):
+    assert units["output.log"]["log:output.log#summary"].kind == "log summary"
+    assert graph.edges["output.log"] == {"pkg/money.py": 1}
+    for name in ("fallback.yaml", "raw.go", "broken.py"):
         assert units[name][name].kind == "file"
     ranks = graph.pagerank()
     assert sum(ranks.values()) == pytest.approx(1)
@@ -135,9 +137,11 @@ def test_index_and_resolver_apply_source_policy(tmp_path: Path) -> None:
     (root / "link.md").symlink_to(external)
     (root / "image.txt").write_bytes(b"\x00binary")
     (root / "large.log").write_text("x" * (MAX_SOURCE_BYTES + 1))
+    (root / "large.txt").write_text("x" * (MAX_SOURCE_BYTES + 1))
     (root / "unlisted.ext").write_text("other")
-    assert not build(root).files
-    for path in ("image.txt", "link.md", "large.log", "unlisted.ext"):
+    assert set(build(root).files) == {"large.log"}
+    assert "1 lines" in resolve(root, "log:large.log#template/1")
+    for path in ("image.txt", "link.md", "large.txt", "unlisted.ext"):
         assert "No readable source" in resolve(root, path)
     assert "Invalid address" in resolve(root, "../elsewhere.md")
 

@@ -20,7 +20,7 @@ from ases.core.messages import Claim, ContextMessage, Coverage
 from ases.core.sweep import Candidate, expert_concurrency, lead_batches, merge_candidates, reduce_candidates
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.knowledge.address import Address
-from ases.knowledge.spans import SourceReader, covers
+from ases.knowledge.spans import SourceReader
 
 if TYPE_CHECKING:
     from ases.core.orchestrator import Index
@@ -139,13 +139,7 @@ class _Session:
 
         def seen(value: str) -> bool:
             address = Address.parse(value)
-            prior = loaded.get(self.reader.path(address))
-            if prior is None:
-                return False
-            try:
-                return covers(prior, self.reader.read(address).spans)
-            except ValueError:
-                return False
+            return self.reader.covered(address, loaded.get(self.reader.coverage_key(address), ()))
 
         claims = []
         for claim in message.claims:
@@ -245,7 +239,7 @@ def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, 
     concurrency = min(expert_concurrency(), max_calls)
     view = idx.knowledge
     reader = SourceReader(workdir, idx.graph, omit=(*omit, *(view.omit if view else ())), large_python=view is None,
-                          strict_lines=True)
+                          strict_lines=True, extended=view is not None)
     session = _Session(reader, board, llm, run_id, window, max_calls, recorder, step)
     entries: tuple[Entry, ...] = ()
     completed = 0

@@ -143,11 +143,12 @@ def test_registry_matches_the_checked_in_development_sets(batch_setup, tmp_path,
     registry = SuiteRegistry()
     suites = {entry["id"]: entry for entry in registry.options()}
     assert {key: entry["task_count"] for key, entry in suites.items() if not key.startswith("local/")} == {
-        "s0": 36, "s0-180k": 36, "s0-900k": 36, "s1": 24, "synthdocs": 10, "synthdocs-cross": 40,
+        "s0": 36, "s0-180k": 36, "s0-900k": 36, "s0-900k-edit": 24, "s1": 24, "synthdocs": 10,
+        "synthdocs-cross": 40,
     }
     assert "约 15 万 token" in suites["s0-180k"]["description"]
     assert "约 74 万 token" in suites["s0-900k"]["description"]
-    assert suites["synthdocs-cross"]["available"]
+    assert suites["synthdocs-cross"]["available"] and suites["s0-900k-edit"]["available"]
     assert {task.type for task in registry.tasks(registry.get("synthdocs-cross"))} == {"T7", "T8"}
     assert not suites["s1"]["available"] and "ASES_REAL_SRC" in suites["s1"]["reason"]
     assert registry.get(str(suite)).id == "local/sample.jsonl"
@@ -419,6 +420,7 @@ def test_options_budget_and_model_diagnostics(serve_portal, batch_setup, repo):
             "protocol": ("交流方式", {"auto": "自动", "v1": "各写各的", "v2": "共享白板"}),
             "consult": ("互相提问", toggle), "sweep": ("逐块通读", toggle),
             "verify": ("交卷前核对", toggle), "global_view": ("先看全貌", toggle),
+            "split": ("分块方式", {"auto": "自动", "static": "固定分块", "question": "按问题分"}),
         }
         assert all(item["explain"] for item in options["techniques"])
         assert request("POST", "/api/models/test", {"name": _MODEL})[0] == 403

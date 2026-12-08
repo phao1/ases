@@ -74,7 +74,7 @@ def _valid_repo(repo: dict | None) -> bool:
     if not isinstance(repo, dict):
         return False
     kind = repo.get("kind")
-    if kind == "synthdocs":
+    if kind in {"synthdocs", "synth-edit"}:
         return True
     digest = repo.get("tree_sha256")
     if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):

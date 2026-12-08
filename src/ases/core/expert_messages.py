@@ -9,12 +9,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ases import tokens
-from ases.core.context_sources import log_address, log_spans
-from ases.core.handoff import HandoffRecorder
+from ases.core.context_sources import log_address, source_addresses
+from ases.core.handoff import Address as LogAddress, HandoffRecorder
 from ases.core.messages import Claim, ContextMessage, Coverage
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
+from ases.knowledge.logs import LogRange, is_log
+from ases.knowledge.resolve import page_source
 from ases.knowledge.spans import SourceReader, SourceSpan, covers, merge_spans
 
 if TYPE_CHECKING:
@@ -33,6 +35,12 @@ Addresses use path, path:L10-14, sym:pkg.file.func, path#heading/sub-heading or 
 For list questions, name each item in its own claim. Positive includes the item in the requested
 list, negative excludes it. Omit item and polarity for other claims. Use an empty claims list
 when you have no findings. Put exact addresses you still need in requests."""
+
+STRUCTURED_ADDRESSES = (
+    "\nInterfaces use api:path#GET /route, api:path#schema/Name, or api:path#Service.Method. "
+    "Database definitions use table:path#schema.table or table:path#schema.table.column. "
+    "Logs use log:path#summary, log:path#template/1, or log:path#L120-L180."
+)
 
 
 def _combine(first: list[Claim], second: list[Claim]) -> list[Claim]:
@@ -55,6 +63,9 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
         window: int, output: int, request_limit: int, for_sweep: bool, recorder: HandoffRecorder | None,
         step: int) -> ContextMessage:
     system = SYSTEM + ("\nThis is a sweep. Report each concrete finding separately." if for_sweep else "")
+    view = idx.knowledge
+    if view is not None and view.graph.kinds:
+        system += STRUCTURED_ADDRESSES
     if idx.graph.java_packages:
         system = system.replace("pkg/file.py", "pkg/Type.java").replace("pkg.file.func", "pkg.Type.method")
     room = window - output - 300 - tokens.estimate(system)
@@ -62,12 +73,13 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
     remaining = room - tokens.estimate(question_text)
     if remaining < 0:
         raise ContextOverflow("question too large for the window")
-    view = idx.knowledge
     reader = SourceReader(workdir, idx.graph, omit=view.omit if view is not None else (),
-                          large_python=view is None, strict_lines=True)
-    region_addresses = [str(Address("file", path)) for path in region.files]
-    loaded: dict[str, SourceSpan] = {}
+                          large_python=view is None, strict_lines=True, extended=view is not None)
+    region_addresses = [str(Address("log", path, ("summary",)) if view is not None and is_log(path)
+                            else Address("file", path)) for path in region.files]
+    loaded: dict[str, tuple[LogAddress, ...]] = {}
     coverage: dict[str, tuple[Span, ...]] = defaultdict(tuple)
+    delivered: dict[str, None] = {}
     parts: list[str] = []
     src, dst = f"expert:{region.id}", "sweep" if for_sweep else "orchestrator"
     expert_run = f"{run_id}.expert"
@@ -75,30 +87,40 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
     def load(value: str) -> bool:
         nonlocal remaining
         try:
-            source = reader.read(Address.parse(value))
+            address = Address.parse(value)
+            source = reader.read(address)
+            shown = [value]
+            if isinstance(source, LogRange):
+                page = page_source(source, f"### {value}\n", 1, remaining - 1)
+                if not page.rows:
+                    return False
+                block = page.text + "\n\n"
+                spans = merge_spans(span for _, span in page.rows)
+                locations = tuple(LogAddress(source.name, line, line) for line, _ in page.log_lines)
+                if page.more or not reader.covered(address, spans):
+                    shown = [str(Address("log", source.name, start=line, end=line)) for line, _ in page.log_lines]
+            else:
+                spans = source.spans
+                block = f"### {value}\n{source.file.numbered(spans)}\n\n"
+                locations = source_addresses(source.file, spans) if recorder is not None else ()
         except ValueError:
             return False
-        path, spans = source.file.name, source.spans
-        if covers(coverage[path], spans):
+        key = reader.coverage_key(address)
+        if covers(coverage[key], spans):
             return False
-        block = f"### {value}\n{source.file.numbered(spans)}\n\n"
         cost = tokens.estimate(block)
         if cost > remaining:
             return False
         remaining -= cost
         parts.append(block)
-        loaded[value] = source
-        coverage[path] = merge_spans((*coverage[path], *spans))
+        loaded[value] = locations
+        coverage[key] = merge_spans((*coverage[key], *spans))
+        delivered.update(dict.fromkeys(shown))
         return True
 
     def seen(value: str) -> bool:
         address = Address.parse(value)
-        if not (prior := coverage.get(reader.path(address))):
-            return False
-        try:
-            return covers(prior, reader.read(address).spans)
-        except ValueError:
-            return False
+        return reader.covered(address, coverage.get(reader.coverage_key(address), ()))
 
     def invoke(new: list[str], suffix: str = "") -> ContextMessage:
         unseen = [value for value in region_addresses if not seen(value)]
@@ -111,11 +133,10 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
         if recorder is not None:
             addresses = []
             for value in new:
-                source = loaded[value]
-                addresses.extend(log_spans(source.file.name, source.file.offsets, source.spans))
+                addresses.extend(loaded[value])
             recorder.record("load", step=step, ts=started, src="repository", dst=src,
                             call_run_id=expert_run, addresses=addresses, unseen=map(log_address, unseen))
-        message = ContextMessage.from_model(reply.text, src=src, dst=dst, coverage=Coverage(list(loaded), unseen))
+        message = ContextMessage.from_model(reply.text, src=src, dst=dst, coverage=Coverage(list(delivered), unseen))
         return replace(message, claims=[claim if claim.addresses and all(map(seen, claim.addresses))
                                         else replace(claim, basis="inferred") for claim in message.claims])
 

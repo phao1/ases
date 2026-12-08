@@ -422,8 +422,8 @@ def _completed(stream: BinaryIO, selection: Techniques = Techniques(), tasks: Ma
                     default_index = "knowledge" if task.type in SYNTHDOCS_TYPES else "code"
                     # A legacy infra failure may have ended before the index profile was recorded.
                     index = meta.get("index_profile", current.index if infra else default_index)
-                    previous = asdict(run_techniques(Techniques(index=index, protocol=version), group, task, regions))
-                if previous != asdict(current):
+                    previous = run_techniques(Techniques(index=index, protocol=version), group, task, regions)
+                if Techniques.parse(previous).for_resume() != current.for_resume():
                     raise ValueError("Cannot resume results with different techniques")
             elif version != ("v1" if selection.protocol == "auto" else selection.protocol):
                 raise ValueError("Cannot resume results with a different protocol")

@@ -21,6 +21,13 @@
     "estimated_calls": {"C": 20, "C1": 12, "A": 12, "B": 12, "B0": 1, "R": 14}, "requirements": ["none"]
   },
   {
+    "id": "s0-900k-edit", "title": "改代码·大",
+    "description": "在约 74 万 token 的商店代码库里修错误、改接口，改接口时要找齐所有用到它的地方。",
+    "path": "s0-900k-edit/dev.jsonl", "task_count": 24, "languages": ["Python"],
+    "default_groups": ["C", "B"], "default_windows": [200000, 1000000],
+    "estimated_calls": {"C": 20, "C1": 12, "A": 12, "B": 12, "B0": 1, "R": 14}, "requirements": ["none"]
+  },
+  {
     "id": "s1", "title": "真实项目 docutils",
     "description": "根据测试失败的线索，在真实的文档处理项目里定位或修复问题。",
     "path": "s1/dev.jsonl", "task_count": 24, "languages": ["Python"],

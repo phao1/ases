@@ -2,7 +2,7 @@
   "_comment": "Hand-maintained by the architect (Claude). Numbers measured elsewhere are rebuilt from runs/ by scripts/build_portal.py.",
   "goal": "目标：只用小窗口的多个 Agent 分工合作，做到大窗口单 Agent 能做的事。已在两轮实验（100K 对 200K、200K 对 1M）中得到样本内的正面结果；正式验收和 10M、100M 规模还在后面。",
   "budget_usd": 10.0,
-  "tests_passing": 281,
+  "tests_passing": 566,
   "ratios": [
     {
       "id": "R1",
@@ -75,10 +75,9 @@
       "note": "held-out C 12/12 vs B0 9/12（非劣）；R1 C vs B +19.4pp，p=0.02"
     },
     {
-      "item": "正式验收 ecc-v1（3 seed × 2 次重复，已冻结）",
-      "state": "blocked",
-      "cost_usd": 14,
-      "note": "需要充值约 ¥100 并批准超出 $10 预算"
+      "item": "正式验收（3 个新仓库 × 2 次重复）",
+      "state": "todo",
+      "note": "新版验收方案在准备（Codex 31）；在公司模型上跑"
     },
     {
       "item": "扩展到 10M：分层 sweep、紧凑区域目录、10M 嵌入题集（Codex 07/07b）",
@@ -87,9 +86,8 @@
     },
     {
       "item": "10M 抗干扰曲线（只跑 ASES）",
-      "state": "blocked",
-      "cost_usd": 3,
-      "note": "需要再充约 ¥15"
+      "state": "todo",
+      "note": "换成公司内部的免费模型后重跑；旧模型的数字不能直接比"
     },
     {
       "item": "可视化门户（Codex 08）",
@@ -99,17 +97,17 @@
     {
       "item": "真实仓库题集（S1）",
       "state": "done",
-      "note": "docutils 0.21.2：R6 定位 + R4 修复，seed 101 共 24 题（bench/data/s1/dev.jsonl）；实验待充值"
+      "note": "docutils 0.21.2：R6 定位 + R4 修复，seed 101 共 24 题（bench/data/s1/dev.jsonl）"
     },
     {
       "item": "S1 实验：A/B/B0/C/C1 在 docutils 题集上（200K → 1M）",
-      "state": "blocked",
-      "cost_usd": 4,
-      "note": "冒烟已通过（C 2/2，B0 0/1）；完整实验需要充值"
+      "state": "todo",
+      "note": "换成公司内部的免费模型后重跑；旧模型的数字不能直接比"
     },
     {
       "item": "1M 规模的修改题",
-      "state": "todo"
+      "state": "todo",
+      "note": "Codex 30 正在做"
     },
     {
       "item": "与 SCA 集成",
@@ -119,6 +117,39 @@
     {
       "item": "100M / 10000M 外推（§9 两条曲线）",
       "state": "todo"
+    },
+    {
+      "item": "换模型、不用 Docker、直接用源码跑（Codex 22、23）",
+      "state": "done",
+      "note": "操作说明见 docs/10"
+    },
+    {
+      "item": "每项做法单独开关、逐项对比（Codex 25）",
+      "state": "done"
+    },
+    {
+      "item": "能看懂 Java 代码（Codex 26）",
+      "state": "done"
+    },
+    {
+      "item": "结果导出和导入、每次提交自动跑测试（Codex 28）",
+      "state": "done",
+      "note": "操作说明见 docs/11"
+    },
+    {
+      "item": "在门户里下发评测任务（Codex 24）",
+      "state": "todo",
+      "note": "正在合并"
+    },
+    {
+      "item": "大块继续拆、结论冲突时复核（Codex 29）",
+      "state": "todo",
+      "note": "正在做"
+    },
+    {
+      "item": "Java 128 题",
+      "state": "blocked",
+      "note": "等公司评测平台的接口"
     }
   ],
   "codex_tasks": [
@@ -181,6 +212,81 @@
       "id": "11",
       "title": "SCA 侧 ases 后端（P2，本地分支）",
       "state": "merged"
+    },
+    {
+      "id": "12",
+      "title": "门户：架构和关键技术图解",
+      "state": "merged"
+    },
+    {
+      "id": "13",
+      "title": "门户：现场对比一道题",
+      "state": "merged"
+    },
+    {
+      "id": "14",
+      "title": "门户：中文报告",
+      "state": "merged"
+    },
+    {
+      "id": "15",
+      "title": "门户：改成大白话、逐步回放",
+      "state": "merged"
+    },
+    {
+      "id": "16",
+      "title": "信息传递损失的度量",
+      "state": "merged"
+    },
+    {
+      "id": "17",
+      "title": "文献方法对照组",
+      "state": "merged"
+    },
+    {
+      "id": "18",
+      "title": "共享白板和交流协议",
+      "state": "merged"
+    },
+    {
+      "id": "19",
+      "title": "代码以外的资料",
+      "state": "merged"
+    },
+    {
+      "id": "20",
+      "title": "规格对照题集、多轮会商",
+      "state": "merged"
+    },
+    {
+      "id": "21",
+      "title": "门户：技术实例",
+      "state": "merged"
+    },
+    {
+      "id": "22",
+      "title": "模型配置",
+      "state": "merged"
+    },
+    {
+      "id": "23",
+      "title": "不用 Docker 的运行方式",
+      "state": "merged"
+    },
+    {
+      "id": "25",
+      "title": "做法开关和逐项对比、多份资料题集",
+      "state": "merged"
+    },
+    {
+      "id": "26",
+      "title": "Java 代码索引",
+      "state": "merged"
+    },
+    {
+      "id": "28",
+      "title": "自动测试、结果导出导入",
+      "state": "merged"
     }
   ],
   "scale_smoke": [
@@ -201,18 +307,5 @@
       "region_directory_tokens": 2432
     }
   ],
-  "cost_estimates": [
-    {
-      "item": "10M 抗干扰曲线",
-      "usd": 3
-    },
-    {
-      "item": "正式验收 ecc-v1",
-      "usd": 14
-    },
-    {
-      "item": "S1 真实仓库实验",
-      "usd": 4
-    }
-  ]
+  "cost_estimates": []
 }

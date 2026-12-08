@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -147,3 +147,10 @@ def build_view(graph: KnowledgeGraph, *, region_cap: int, window: int, run_id: s
         assert llm is not None
         _summarize(view, llm, run_id, window, previous)
     return view
+
+
+def with_regions(view: KnowledgeView, directory: list[Region]) -> KnowledgeView:
+    tree = build_tree(view.graph, directory, previous=view.tree)
+    tree.summaries.update((key, value) for key, value in view.tree.summaries.items()
+                          if tree.nodes.get(key) is view.tree.nodes[key])
+    return replace(view, tree=tree, regions=directory, halos=_halos(view.graph, directory, view.halo_tokens))

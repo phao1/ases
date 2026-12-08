@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from ._patches import apply_patches
+from .grade import grade
 from .schema import read_tasks, write_jsonl
+from .synth.edit_tasks import EDIT_BASE, EDIT_SEED, EDIT_TOKENS, make_edit_tasks
 from .synth.embed import embed_tasks
 from .synth.generator import generate
-from .synth.tasks import make_tasks
+from .synth.tasks import make_tasks, prepare_workdir
 from .synthdocs.generator import PRESETS, SUITES
 
 
@@ -60,8 +65,52 @@ def _gen_synthdocs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _gen_edit(args: argparse.Namespace) -> int:
+    tasks = make_edit_tasks(args.seed, args.tokens, args.work, base_tokens=args.base_tokens)
+    write_jsonl(args.out, tasks)
+    print(f"Wrote {len(tasks)} embedded edit tasks to {args.out}")
+    return 0
+
+
+def _check(args: argparse.Namespace) -> int:
+    tasks = [task for task in read_tasks(args.tasks) if task.type in {"T1", "T3", "T4"}]
+    if not tasks:
+        raise ValueError("No T1, T3 or T4 tasks to check")
+    passed = 0
+    with TemporaryDirectory(prefix="ases-check-") as directory:
+        work = Path(directory)
+        repo = work / "repo"
+        for task in tasks:
+            reference = task.meta.get("reference_patch")
+            if not task.hidden_tests or not reference:
+                print(f"{task.id} FAIL missing hidden tests or reference patch")
+                continue
+            try:
+                # The pristine embedded repo is cached once. Keep only one task
+                # checkout at a time and use the same grader as the benchmark.
+                prepare_workdir(task, repo)
+                unpatched, before = grade(task, "", repo)
+                apply_patches(repo, reference, label=task.id)
+                patched, after = grade(task, "", repo)
+            except (OSError, ValueError) as exc:
+                print(f"{task.id} FAIL {exc}")
+                continue
+            finally:
+                if repo.exists():
+                    shutil.rmtree(repo)
+            if unpatched:
+                print(f"{task.id} FAIL original checkout passed ({before})")
+            elif not patched:
+                print(f"{task.id} FAIL reference checkout failed ({after})")
+            else:
+                passed += 1
+                print(f"{task.id} OK")
+    print(f"{passed}/{len(tasks)} edit tasks verified")
+    return int(passed != len(tasks))
+
+
 def register(subparsers: argparse._SubParsersAction) -> None:
-    bench = subparsers.add_parser("bench", help="generate benchmark task suites")
+    bench = subparsers.add_parser("bench", help="generate and check benchmark task suites")
     commands = bench.add_subparsers(dest="bench_command", required=True)
     docs = commands.add_parser("gen-synthdocs", help="generate read-only SynthDocs tasks")
     docs.add_argument("--suite", choices=SUITES, default="dev")
@@ -69,6 +118,18 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     docs.add_argument("--tokens", default="150k", help="token target per repo or preset: " + ", ".join(PRESETS))
     docs.add_argument("--out", type=Path, help="output JSONL path or directory")
     docs.set_defaults(handler=_gen_synthdocs)
+
+    edit = commands.add_parser("gen-edit", help="generate embedded T1, T3 and T4 tasks")
+    edit.add_argument("--seed", type=int, default=EDIT_SEED)
+    edit.add_argument("--tokens", type=int, default=EDIT_TOKENS)
+    edit.add_argument("--base-tokens", type=int, default=EDIT_BASE)
+    edit.add_argument("--out", type=Path, default=Path("bench/data/s0-900k-edit/dev.jsonl"))
+    edit.add_argument("--work", type=Path, default=Path("runs/work"))
+    edit.set_defaults(handler=_gen_edit)
+
+    check = commands.add_parser("check", help="check original and reference edit task checkouts")
+    check.add_argument("--tasks", type=Path, required=True)
+    check.set_defaults(handler=_check)
 
     repo = subparsers.add_parser("gen-repo", help="generate a SynthShop repo")
     repo.add_argument("--seed", required=True, type=int)

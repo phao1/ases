@@ -9,8 +9,9 @@ from urllib.parse import unquote
 
 IndexProfile = Literal["code", "knowledge"]
 PROFILES = ("code", "knowledge")
-AddressKind = Literal["file", "lines", "heading", "symbol", "key"]
+AddressKind = Literal["file", "lines", "heading", "symbol", "key", "api", "table", "log"]
 _LINE_RANGE = re.compile(r"L([1-9][0-9]*)-([1-9][0-9]*)")
+_LOG_RANGE = re.compile(r"L([1-9][0-9]*)-L([1-9][0-9]*)")
 _ESCAPE = {
     "": re.compile(r"[%#:\\\x00-\x1f\x7f]"),
     ".": re.compile(r"[%#:\\.\x00-\x1f\x7f]"),
@@ -39,14 +40,25 @@ class Address:
         if (self.symbol or "\\" in self.path or "\x00" in self.path
                 or any(part in {"", ".", ".."} for part in self.path.split("/"))):
             raise ValueError("Expected a repository-relative POSIX path")
-        if self.kind == "lines":
+        if self.kind == "lines" or self.kind == "log" and not self.parts:
             if type(self.start) is not int or type(self.end) is not int or not 1 <= self.start <= self.end or self.parts:
                 raise ValueError("Expected a positive, ascending line range")
         elif self.start or self.end:
             raise ValueError("Unexpected line numbers")
-        if self.kind in {"heading", "key"}:
-            if not self.parts or any("\x00" in p or (not p and self.kind == "heading") for p in self.parts):
-                raise ValueError("Invalid heading or key path")
+        if any("\x00" in part or (not part and self.kind != "key") for part in self.parts):
+            raise ValueError("Invalid address fragment")
+        if self.kind in {"heading", "key", "table"}:
+            if not self.parts:
+                raise ValueError("Expected an address fragment")
+        elif self.kind == "api":
+            if not (len(self.parts) == 1 and not self.parts[0].startswith(("schema/", "message/"))
+                    or len(self.parts) == 2 and self.parts[0] in {"schema", "message"}):
+                raise ValueError("Invalid interface fragment")
+        elif self.kind == "log":
+            if self.parts and self.parts != ("summary",) and not (
+                len(self.parts) == 2 and self.parts[0] == "template" and re.fullmatch(r"[1-9][0-9]*", self.parts[1])
+            ):
+                raise ValueError("Expected a log line range, summary or template number")
         elif self.parts or self.kind not in {"file", "lines"}:
             raise ValueError("Invalid address kind")
 
@@ -56,12 +68,21 @@ class Address:
             raise ValueError("Address must be a string")
         if value.startswith("sym:"):
             address = cls("symbol", symbol=unquote(value[4:], errors="strict"))
-        elif value.startswith("key:"):
-            path, sep, keys = value[4:].partition("#")
+        elif value.startswith(("key:", "api:", "table:", "log:")):
+            prefix, _, rest = value.partition(":")
+            path, sep, fragment = rest.partition("#")
             if not sep:
-                raise ValueError("Expected key:path#key")
-            parts = tuple("" if p == "%00" else unquote(p, errors="strict") for p in keys.split("."))
-            address = cls("key", unquote(path, errors="strict"), parts)
+                raise ValueError(f"Expected {prefix}:path#fragment")
+            path = unquote(path, errors="strict")
+            if prefix == "log" and (match := _LOG_RANGE.fullmatch(fragment)):
+                address = cls("log", path, start=int(match[1]), end=int(match[2]))
+            else:
+                delimiter = "." if prefix in {"key", "table"} else "/"
+                raw = ([fragment] if prefix == "api" and not fragment.startswith(("schema/", "message/"))
+                       else fragment.split(delimiter))
+                parts = tuple("" if prefix == "key" and part == "%00" else unquote(part, errors="strict")
+                              for part in raw)
+                address = cls(prefix, path, parts)
         elif "#" in value:
             path, _, fragment = value.partition("#")
             address = cls("heading", unquote(path, errors="strict"),
@@ -89,6 +110,15 @@ class Address:
                 return path + "#" + "/".join(_escape(part, "/") for part in self.parts)
             case "key":
                 return "key:" + path + "#" + ".".join(_escape(part, ".") or "%00" for part in self.parts)
+            case "table":
+                return "table:" + path + "#" + ".".join(_escape(part, ".") for part in self.parts)
+            case "api":
+                fragment = (_escape(self.parts[0]) if len(self.parts) == 1
+                            else "/".join(_escape(part, "/") for part in self.parts))
+                return "api:" + path + "#" + fragment
+            case "log":
+                fragment = "/".join(self.parts) if self.parts else f"L{self.start}-L{self.end}"
+                return f"log:{path}#{fragment}"
             case _:
                 return path
 
