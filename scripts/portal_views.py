@@ -531,6 +531,7 @@ def launch(glossary: dict) -> str:
     </div>
 {batch_launch(glossary).strip()}
     <form id="launch-form" class="card launch-form" hidden>
+      <h3>发起对比任务</h3>
       <div class="launch-fields">
         <label>代码仓库<input name="repo" required placeholder="本地路径或 Git 仓库地址" autocomplete="off"></label>
         <label>代码版本（可选）<input name="ref" placeholder="分支、标签或提交" autocomplete="off"></label>
@@ -540,10 +541,19 @@ def launch(glossary: dict) -> str:
         </select></label>
         <label id="launch-answer-format" hidden>答复格式（可选）<input name="answer_format"></label>
         <label class="launch-wide">需求或问题描述<textarea name="prompt" rows="5" required></textarea></label>
-        <label>模型<select name="model_profile" required></select></label>
-        <label>内核<select name="kernel" required></select></label>
-        <ul class="launch-wide launch-hints" id="launch-kernel-hints" hidden></ul>
       </div>
+      <fieldset class="launch-groups">
+        <legend>运行配置</legend>
+        <div class="launch-fields">
+          <label>Harness（执行内核）<select name="kernel" required></select></label>
+          <label>模型配置文件<select name="model_config" required aria-describedby="launch-model-config-hint"></select></label>
+          <label>模型 Profile<select name="model_profile" required></select></label>
+          <div class="launch-model-action"><button type="button" id="launch-model-test" disabled>测一下</button></div>
+          <p class="launch-wide note" id="launch-model-config-hint" hidden></p>
+          <ul class="launch-wide launch-hints" id="launch-kernel-hints" hidden></ul>
+          <div class="launch-wide" id="launch-model-result" role="status" hidden></div>
+        </div>
+      </fieldset>
       <fieldset class="launch-groups"><legend>要比较的做法</legend>
         <div class="launch-group-grid">{"".join(groups)}</div>
       </fieldset>

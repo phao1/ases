@@ -1074,6 +1074,7 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
   <p id="batch-error" class="launch-error" role="alert" hidden></p>
 </form>
     <form id="launch-form" class="card launch-form" hidden>
+      <h3>发起对比任务</h3>
       <div class="launch-fields">
         <label>代码仓库<input name="repo" required placeholder="本地路径或 Git 仓库地址" autocomplete="off"></label>
         <label>代码版本（可选）<input name="ref" placeholder="分支、标签或提交" autocomplete="off"></label>
@@ -1083,10 +1084,19 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
         </select></label>
         <label id="launch-answer-format" hidden>答复格式（可选）<input name="answer_format"></label>
         <label class="launch-wide">需求或问题描述<textarea name="prompt" rows="5" required></textarea></label>
-        <label>模型<select name="model_profile" required></select></label>
-        <label>内核<select name="kernel" required></select></label>
-        <ul class="launch-wide launch-hints" id="launch-kernel-hints" hidden></ul>
       </div>
+      <fieldset class="launch-groups">
+        <legend>运行配置</legend>
+        <div class="launch-fields">
+          <label>Harness（执行内核）<select name="kernel" required></select></label>
+          <label>模型配置文件<select name="model_config" required aria-describedby="launch-model-config-hint"></select></label>
+          <label>模型 Profile<select name="model_profile" required></select></label>
+          <div class="launch-model-action"><button type="button" id="launch-model-test" disabled>测一下</button></div>
+          <p class="launch-wide note" id="launch-model-config-hint" hidden></p>
+          <ul class="launch-wide launch-hints" id="launch-kernel-hints" hidden></ul>
+          <div class="launch-wide" id="launch-model-result" role="status" hidden></div>
+        </div>
+      </fieldset>
       <fieldset class="launch-groups"><legend>要比较的做法</legend>
         <div class="launch-group-grid"><div class="launch-group"><div><label><input type="checkbox" name="groups" value="C" checked disabled><span class="named-label"><span>ASES</span> <small class="code-tag">C</small></span></label><button type="button" class="name-info" aria-label="了解ASES" data-value="多个小窗口 Agent 分工协作" data-label="我们要验证的方法。一个“编排器”负责决策，需要时请“区域专家”分头阅读仓库的不同部分，再用精确的查找工具核对原文。每一次模型调用都不超过小窗口。">ⓘ</button></div><span data-launch-window="small">每次最多 200K token</span><p>由多个小窗口助手分头找证据，再汇总作答。</p></div><div class="launch-group"><div><label><input type="checkbox" name="groups" value="B" checked><span class="named-label"><span>单 Agent · 大窗口</span> <small class="code-tag">B</small></span></label><button type="button" class="name-info" aria-label="了解单 Agent · 大窗口" data-value="同一个编程 Agent，窗口放大" data-label="开源编程 Agent Pi，给它大窗口，让它自己用读文件、搜索等工具找答案、改代码。代表“直接换一个上下文更大的模型”的做法。">ⓘ</button></div><span data-launch-window="big">每次最多 1M token</span><p>只用一个助手，给它更大的窗口。</p></div><div class="launch-group"><div><label><input type="checkbox" name="groups" value="B0" disabled aria-describedby="launch-b0-hint"><span class="named-label"><span>整仓一次读入</span> <small class="code-tag">B0</small></span></label><button type="button" class="name-info" aria-label="了解整仓一次读入" data-value="把整个仓库一次塞进大窗口问一次" data-label="把仓库全部代码拼进一个提示，只调用模型一次。代表“窗口够大就全部读进去”的做法。它不能修改代码，所以只参加问答题。">ⓘ</button></div><span data-launch-window="big">每次最多 1M token</span><p>把整套代码一次交给模型来回答问题。</p><small id="launch-b0-hint">只能用于代码问答</small></div><div class="launch-group"><div><label><input type="checkbox" name="groups" value="A" ><span class="named-label"><span>单 Agent · 小窗口</span> <small class="code-tag">A</small></span></label><button type="button" class="name-info" aria-label="了解单 Agent · 小窗口" data-value="同一个编程 Agent，只给小窗口" data-label="与“单 Agent · 大窗口”相同，只是窗口和 ASES 一样小。用来说明：只缩小窗口、不用 ASES 的方法，效果会怎样。">ⓘ</button></div><span data-launch-window="small">每次最多 200K token</span><p>只用一个助手，在小窗口内独立解题。</p></div><div class="launch-group"><div><label><input type="checkbox" name="groups" value="C1" ><span class="named-label"><span>ASES 去掉区域专家</span> <small class="code-tag">C1</small></span></label><button type="button" class="name-info" aria-label="了解ASES 去掉区域专家" data-value="ASES 的其它部分不变，只是不能请区域专家" data-label="工具、流程、步数、预算都和 ASES 一样，唯一区别是编排器不能请区域专家分头阅读。和 ASES 对比，就能看出“分区阅读”这一个部件贡献了多少。">ⓘ</button></div><span data-launch-window="small">每次最多 200K token</span><p>保留 ASES 的查找工具，由一个助手完成。</p></div></div>
       </fieldset>
@@ -2646,7 +2656,7 @@ function mountBatchForm(request, choose) {
       if (fallback) fallback.checked = true;
     }
 
-    configureModel(fields.model_profile, options, previousModel);
+    configureModel(fields.model_profile, options.model_profiles, options.defaults.model_profile, previousModel);
     configureKernel(fields.kernel, byId('batch-kernel-hints'), options, previousKernel);
     techniques.replaceChildren(...options.techniques.map(technique => {
       const field = element('div', undefined, 'batch-technique');
@@ -2700,17 +2710,8 @@ function mountBatchForm(request, choose) {
     const name = fields.model_profile.value;
     testing = true;
     update();
-    modelResult.hidden = false;
-    modelResult.textContent = '正在检查短回复、工具调用和用量。';
     try {
-      const result = await request('/api/models/test', {name});
-      if (fields.model_profile.value !== name) return;
-      const list = element('ul', undefined, 'launch-hints');
-      list.append(...result.lines.map(line => element('li', line)));
-      modelResult.replaceChildren(list);
-      refreshTerms();
-    } catch (exc) {
-      if (fields.model_profile.value === name) modelResult.textContent = launchErrorText(exc);
+      await showModelTest(request, {name}, modelResult, () => fields.model_profile.value === name);
     } finally {
       testing = false;
       update();
@@ -2921,18 +2922,35 @@ function launchErrorText(error) {
   return '请求未能完成。请检查本地服务和所选设置。';
 }
 
-function configureModel(select, options, previous) {
-  const values = options.model_profiles.map(model => [
+function configureModel(select, profiles, defaultProfile, previous) {
+  const values = profiles.map(model => [
     model.name, `${model.label} · ${tokenSize(model.window)} token${model.free ? ' · 免费' : ''}`,
   ]);
-  const current = values.some(([name]) => name === previous) ? previous : options.defaults.model_profile;
+  const current = values.some(([name]) => name === previous) ? previous : defaultProfile;
   selectOptions(select, values, current);
 }
 
+async function showModelTest(request, selection, output, isCurrent) {
+  output.hidden = false;
+  output.textContent = '正在检查短回复、工具调用和用量。';
+  try {
+    const result = await request('/api/models/test', selection);
+    if (!isCurrent()) return;
+    const list = element('ul', undefined, 'launch-hints');
+    list.append(...result.lines.map(line => element('li', line)));
+    output.replaceChildren(list);
+    refreshTerms();
+  } catch (exc) {
+    if (isCurrent()) output.textContent = launchErrorText(exc);
+  }
+}
+
 function configureKernel(select, hints, options, previous) {
-  const values = options.kernels.map(kernel => [
-    kernel.name, `${kernel.label}${kernel.version ? ' · ' + kernel.version : ''}${kernel.available ? '' : '（不可用）'}`,
-  ]);
+  const values = options.kernels.map(kernel => {
+    const resolved = kernel.name === 'auto' && options.kernels.find(item => item.name === kernel.resolved)?.label;
+    return [kernel.name, [kernel.label, resolved, kernel.version, kernel.available ? null : '不可用']
+      .filter(Boolean).join(' · ')];
+  });
   const current = options.kernels.some(kernel => kernel.name === previous && kernel.available)
     ? previous : options.defaults.kernel;
   selectOptions(select, values, current);
@@ -2951,13 +2969,15 @@ function mountLaunch() {
   const confirm = byId('launch-confirm');
   const start = byId('launch-start-button');
   const estimateButton = byId('launch-estimate-button');
+  const modelTest = byId('launch-model-test');
+  const modelResult = byId('launch-model-result');
   const cancel = byId('launch-cancel');
   const connection = byId('launch-connection');
   const done = new Set(['completed', 'failed', 'cancelled', 'budget_exhausted', 'interrupted']);
   let selected;
   let options;
   let poll, polling = false, reconnected = false;
-  let starting = false, acting = false;
+  let starting = false, acting = false, testing = false, estimating = false;
   let historyKey, compareKey;
 
   async function request(path, data) {
@@ -2977,7 +2997,8 @@ function mountLaunch() {
 
   const batchForm = mountBatchForm(request, choose);
   const batchView = mountBatchView(act);
-  const model = () => options?.model_profiles.find(item => item.name === fields.model_profile.value);
+  const modelConfig = () => options?.model_configs.find(item => item.id === fields.model_config.value);
+  const model = () => modelConfig()?.model_profiles.find(item => item.name === fields.model_profile.value);
   const kernelAvailable = () => options?.kernels.some(item => item.name === fields.kernel.value && item.available);
 
   function spec() {
@@ -2986,7 +3007,8 @@ function mountLaunch() {
       prompt: fields.prompt.value, answer_format: fields.mode.value === 'qa' ? fields.answer_format.value : '',
       groups: [...fields.groups].filter(input => input.checked).map(input => input.value),
       small_window: fields.small_window.valueAsNumber, big_window: fields.big_window.valueAsNumber,
-      test_command: fields.test_command.value, model_profile: fields.model_profile.value, kernel: fields.kernel.value,
+      test_command: fields.test_command.value, model_config: fields.model_config.value,
+      model_profile: fields.model_profile.value, kernel: fields.kernel.value,
       ...(model()?.free ? {} : {budget_usd: fields.budget_usd.valueAsNumber}),
     };
   }
@@ -3024,7 +3046,8 @@ function mountLaunch() {
       hint.textContent = `预计约 ${calls} 次模型调用，免费。耗时随模型速度和任务而变。`;
     }
     estimateButton.textContent = free ? '估算调用次数' : '估算费用';
-    estimateButton.disabled = !current;
+    estimateButton.disabled = !current || estimating;
+    modelTest.disabled = !current || testing;
     start.disabled = starting || !current || !kernelAvailable() || (!free && (!confirm.checked || !fields.budget_usd.validity.valid));
   }
 
@@ -3040,13 +3063,39 @@ function mountLaunch() {
     updateWindows();
   }
 
+  function setConfigProfiles(previous) {
+    const source = modelConfig();
+    configureModel(fields.model_profile, source.model_profiles, source.default_profile, previous);
+    const hint = byId('launch-model-config-hint');
+    hint.textContent = source.label === 'models.example.json' ? '示例配置中的接口地址需要替换后才能联调。' : '';
+    hint.hidden = !hint.textContent;
+  }
+
+  function modelChanged() {
+    confirm.checked = false;
+    modelResult.hidden = true;
+    modelResult.replaceChildren();
+    byId('launch-estimate').replaceChildren();
+    showLaunchError('launch-error');
+    setModelWindows();
+    updateConfirm();
+  }
+
   function configure(updated) {
     const first = !options;
     options = updated;
     batchForm(options);
-    configureModel(fields.model_profile, options, fields.model_profile.value);
+    const selectedConfig = options.model_configs.find(source => source.id === fields.model_config.value && !source.issue);
+    selectOptions(fields.model_config, options.model_configs.map(source => [
+      source.id, source.issue ? `${source.label}（${source.issue}）` : source.label,
+    ]), selectedConfig?.id ?? 'default');
+    for (const option of fields.model_config.options) {
+      option.disabled = Boolean(options.model_configs.find(source => source.id === option.value).issue);
+    }
+    setConfigProfiles(selectedConfig ? fields.model_profile.value : undefined);
     configureKernel(fields.kernel, byId('launch-kernel-hints'), options, fields.kernel.value);
-    byId('launch-first-run').hidden = options.model_profiles.some(item => item.name !== 'deepseek-flash');
+    byId('launch-first-run').hidden = options.model_configs.some(source => source.label !== 'models.example.json'
+      && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
     fields.budget_usd.max = options.max_usd;
     if (first || fields.budget_usd.valueAsNumber > options.max_usd) {
       fields.budget_usd.value = options.defaults.budget_usd;
@@ -3060,12 +3109,15 @@ function mountLaunch() {
   async function showEstimate() {
     if (!fields.repo.reportValidity() || !fields.small_window.reportValidity() || !fields.big_window.reportValidity()) return;
     showLaunchError('launch-error');
-    estimateButton.disabled = true;
+    estimating = true;
+    updateConfirm();
     const output = byId('launch-estimate');
     output.textContent = '正在估算';
+    const {test_command, ...data} = spec();
+    const isCurrent = () => data.model_config === fields.model_config.value && data.model_profile === fields.model_profile.value;
     try {
-      const {test_command, ...data} = spec();
       const report = await request('/api/estimate?' + new URLSearchParams(data));
+      if (!isCurrent()) return;
       const list = element('ul', undefined, 'launch-estimate-groups');
       for (const group of report.groups) {
         const fit = group.fits === false ? ' · 大窗口装不下整个仓库' : '';
@@ -3078,10 +3130,13 @@ function mountLaunch() {
       output.replaceChildren(element('p', `仓库约 ${number.format(report.repo_tokens)} token。${detail}`), list);
       refreshTerms();
     } catch (exc) {
-      output.replaceChildren();
-      showLaunchError('launch-error', launchErrorText(exc));
+      if (isCurrent()) {
+        output.replaceChildren();
+        showLaunchError('launch-error', launchErrorText(exc));
+      }
     } finally {
-      estimateButton.disabled = false;
+      estimating = false;
+      updateConfirm();
     }
   }
 
@@ -3139,7 +3194,9 @@ function mountLaunch() {
     const cost = job.ledger.cost_usd;
     const meter = byId('launch-cost-meter');
     byId('launch-job-title').textContent = job.spec.source || '自己的任务';
-    byId('launch-job-status').textContent = runStatus[job.status][1];
+    const harness = options?.kernels.find(item => item.name === job.spec.kernel)?.label ?? job.spec.kernel;
+    byId('launch-job-status').textContent = [runStatus[job.status][1], harness, job.spec.model_profile]
+      .filter(Boolean).join(' · ');
     const calls = `${number.format(job.ledger.calls)} 次调用`;
     byId('launch-cost').textContent = free ? `${calls} · 免费` : `已花费 ${money(cost)} / $${cap} · ${calls}`;
     meter.hidden = free;
@@ -3241,16 +3298,27 @@ function mountLaunch() {
   }
   fields.mode.addEventListener('change', updateMode);
   for (const size of ['small_window', 'big_window']) fields[size].addEventListener('input', updateWindows);
-  fields.model_profile.addEventListener('change', () => {
-    confirm.checked = false;
-    setModelWindows();
-    updateConfirm();
-    byId('launch-estimate').replaceChildren();
+  fields.model_config.addEventListener('change', () => {
+    setConfigProfiles();
+    modelChanged();
   });
+  fields.model_profile.addEventListener('change', modelChanged);
   fields.kernel.addEventListener('change', updateConfirm);
   for (const input of fields.groups) input.addEventListener('change', updateConfirm);
   fields.budget_usd.addEventListener('input', () => { confirm.checked = false; updateConfirm(); });
   confirm.addEventListener('change', updateConfirm);
+  modelTest.addEventListener('click', async () => {
+    const selection = {name: fields.model_profile.value, model_config: fields.model_config.value};
+    testing = true;
+    updateConfirm();
+    try {
+      await showModelTest(request, selection, modelResult, () =>
+        selection.name === fields.model_profile.value && selection.model_config === fields.model_config.value);
+    } finally {
+      testing = false;
+      updateConfirm();
+    }
+  });
   estimateButton.addEventListener('click', showEstimate);
   form.addEventListener('submit', async event => {
     event.preventDefault();

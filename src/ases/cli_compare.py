@@ -43,7 +43,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     compare.add_argument("--env-file", type=Path, default=Path(".env"))
     add_model_args(compare)
     add_kernel_args(compare)
-    compare.set_defaults(handler=_compare)
+    compare.set_defaults(handler=_compare, model_config=None)
     portal = subparsers.add_parser("portal", help="serve the local task portal")
     commands = portal.add_subparsers(dest="portal_command", required=True)
     serve = commands.add_parser("serve", help="serve the portal and comparison API")

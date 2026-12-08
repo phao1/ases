@@ -134,7 +134,7 @@ function mountBatchForm(request, choose) {
       if (fallback) fallback.checked = true;
     }
 
-    configureModel(fields.model_profile, options, previousModel);
+    configureModel(fields.model_profile, options.model_profiles, options.defaults.model_profile, previousModel);
     configureKernel(fields.kernel, byId('batch-kernel-hints'), options, previousKernel);
     techniques.replaceChildren(...options.techniques.map(technique => {
       const field = element('div', undefined, 'batch-technique');
@@ -188,17 +188,8 @@ function mountBatchForm(request, choose) {
     const name = fields.model_profile.value;
     testing = true;
     update();
-    modelResult.hidden = false;
-    modelResult.textContent = '正在检查短回复、工具调用和用量。';
     try {
-      const result = await request('/api/models/test', {name});
-      if (fields.model_profile.value !== name) return;
-      const list = element('ul', undefined, 'launch-hints');
-      list.append(...result.lines.map(line => element('li', line)));
-      modelResult.replaceChildren(list);
-      refreshTerms();
-    } catch (exc) {
-      if (fields.model_profile.value === name) modelResult.textContent = launchErrorText(exc);
+      await showModelTest(request, {name}, modelResult, () => fields.model_profile.value === name);
     } finally {
       testing = false;
       update();

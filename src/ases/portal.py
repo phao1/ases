@@ -86,7 +86,7 @@ class JobQueue:
 
     def submit(self, data: dict) -> str:
         confirmed = data.pop("confirm_cost", None) is True
-        profile = self.options.profile(data.get("model_profile"))
+        profile = self.options.profile(data.get("model_profile"), data.get("model_config"))
         if profile.has_price and not confirmed:
             raise ValueError("请确认费用上限后再开始。")
         if not profile.has_price:
@@ -94,7 +94,7 @@ class JobQueue:
         spec = CompareSpec.parse(data)
         if profile.has_price and spec.budget_usd > self.max_usd:
             raise ValueError(f"Budget exceeds the portal maximum of ${self.max_usd:g}")
-        runtime = self.options.runtime_for(spec.model_profile)
+        runtime = self.options.runtime_for(spec.model_profile, spec.model_config)
         job_id = uuid4().hex
         return self._enqueue(ComparisonJob(spec, self.path / job_id, runtime=runtime, job_id=job_id,
                                            omit=(self.path, self.batches)))
@@ -392,7 +392,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._send(200, page.encode(), "text/html")
             elif path == "/api/estimate":
                 spec = CompareSpec.parse(_estimate_fields(query), estimate=True)
-                profile = options.profile(spec.model_profile)
+                profile = options.profile(spec.model_profile, spec.model_config)
                 result = estimate(spec, profile, omit=options.private_paths)
                 self._json(200, {**result, "max_usd": max_usd})
             elif path == "/api/options":
@@ -449,9 +449,9 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._json(202, {"id": job_id})
             elif path == "/api/models/test":
                 body = self._body()
-                if body.keys() != {"name"} or not isinstance(body["name"], str):
+                if body.keys() - {"name", "model_config"} or not isinstance(body.get("name"), str):
                     raise ValueError("请选择已配置的模型。")
-                self._json(200, options.test(body["name"]))
+                self._json(200, options.test(body["name"], body.get("model_config")))
             elif (match := _BATCH_ROUTE.fullmatch(path)) and match[2] in {"cancel", "resume", "retry"}:
                 if self._body(optional=True):
                     raise _RequestError(400, "该操作无需额外设置。")
