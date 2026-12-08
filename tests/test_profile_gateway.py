@@ -11,7 +11,7 @@ import pytest
 from ases import config, tokens
 from ases.gateway import proxy
 from ases.gateway.chat import estimate_prompt
-from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMError, ProxyClient, ReplyTruncated
+from ases.gateway.client import BudgetExhausted, ContextOverflow, FakeClient, LLMError, ProxyClient, ReplyTruncated
 from ases.ledger import Ledger
 from ases.models import ModelProfile, builtin_profile
 from ases.privacy import SecretRedactor
@@ -74,6 +74,23 @@ def test_builtin_wire_rewrite_and_accounting_are_unchanged(tmp_path, monkeypatch
     if stream:
         expected["stream_options"] = {"include_usage": True}
     assert calls[0][2] == json.dumps(expected).encode()
+
+
+def test_formal_gateway_estimates_missing_usage_for_builtin_profile(tmp_path):
+    profile = replace(builtin_profile(model="fixture-model", base_url=_BASE), api_key_env=None)
+    ledger = Ledger(tmp_path / "ledger")
+    fake = FakeClient(["answer from test fixture"])
+    run_id, window = "B0-qa-r0", 400
+
+    def upstream(method, path, body, headers):
+        messages = json.loads(body)["messages"]
+        return _reply(fake.chat(messages, run_id=run_id, window=window).text)
+
+    with _gateway(ledger, profile, upstream, job_windows={run_id: window}, estimate_unmetered=True) as client:
+        assert client.chat(_MESSAGES, run_id=run_id, window=window).text == "answer from test fixture"
+    [entry] = ledger.entries()
+    assert entry["unmetered"] and entry["usage_estimated"]
+    assert entry["prompt_tokens"] == estimate_prompt({"messages": _MESSAGES}) and entry["completion_tokens"] > 0
 
 
 def test_custom_rewrite_headers_output_limit_and_openai_cache(tmp_path, monkeypatch):

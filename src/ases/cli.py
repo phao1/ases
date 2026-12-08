@@ -116,9 +116,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         add_args(subparser)
         subparser.set_defaults(handler=handler)
     from ases import cli_archive, cli_compare, cli_doctor, cli_models, cli_solve
-    from ases.bench import ablation, cli_bench, cli_run, fidelity, suites
+    from ases.bench import ablation, cli_bench, cli_formal, cli_run, fidelity, suites
     cli_bench.register(subparsers)
     cli_run.register(subparsers)
+    cli_formal.register(subparsers)
     suites.register(subparsers)
     ablation.register(subparsers)
     fidelity.register(subparsers)

@@ -37,26 +37,42 @@ from ases.repository import excluded, scan_sources, source_documents
 
 from .grade import grade
 from .real import python_files
-from .schema import QA_ONLY_GROUPS, QA_TYPES, SYNTHDOCS_TYPES, RunResult, Task, complete_records
+from .schema import QA_ONLY_GROUPS, QA_TYPES, SYNTHDOCS_TYPES, RunResult, Task, TaskType, complete_records
 from .synth.tasks import prepare_workdir
 
 GROUPS = ("A", "B", "B0", "C", "C1", "R")
 CORE_GROUPS = {"C", "C1"}
 _READ_SUFFIX = "Reply with your reasoning briefly, then a final line ANSWER={answer_format}."
 _EDIT_SUFFIX = "When finished, reply with a one-paragraph summary of the change."
+_SEED_BUDGET_ERROR = "infra: seed budget exhausted"
 _LOG = logging.getLogger(__name__)
 # Upstream statuses that say nothing about the agent (billing, auth, provider outage).
 INFRA_STATUSES = {401, 402, 403, 500, 502, 503, 504}
 
 
-def infra_error(entries: list[dict]) -> str:
-    """`infra: upstream <status>` if any call of the run hit a provider-side failure, else ""."""
-    bad = sorted({status for e in entries if (status := e.get("status")) in INFRA_STATUSES
-                  or status == 429 and e.get("rate_limited")})
+def infra_error(entries: list[dict], *, rate_limits: bool = False) -> str:
+    """Summarize provider failures. Formal runs also recognize unmarked upstream 429s."""
+    bad = sorted({status for entry in entries
+                  if not entry.get("budget_exhausted")
+                  and ((status := entry.get("status")) in INFRA_STATUSES
+                       or status == 429 and (rate_limits or entry.get("rate_limited")))})
     return f"infra: upstream {','.join(map(str, bad))}" if bad else ""
 # B0 reasons in its single reply; a short cap truncates it before the ANSWER line (seen in the
 # R2 pilot at 2000), which would handicap the baseline rather than measure it.
 B0_MAX_OUTPUT = 8192
+
+
+@dataclass(frozen=True)
+class RunPlan:
+    """The eligible conditions, selected techniques, and pins for a formal experiment."""
+
+    techniques: Mapping[tuple[str, TaskType], Techniques]
+    protocol_sha256: str
+    model_id_sha256: str
+    core_caps: tuple[int, float]
+
+    def identity(self) -> dict[str, str]:
+        return {"formal_protocol_sha256": self.protocol_sha256, "model_id_sha256": self.model_id_sha256}
 
 
 @dataclass
@@ -82,6 +98,7 @@ class RunContext:
     isolation: Isolation | None = None
     test_isolation: Isolation | None = None
     omit_paths: tuple[Path, ...] = ()
+    plan: RunPlan | None = None
 
     def __post_init__(self) -> None:
         self.techniques = self.techniques.with_aliases(index_profile=self.index_profile, protocol=self.protocol)
@@ -142,6 +159,31 @@ def _b0_paths(task: Task, workdir: Path) -> list[Path]:
     return sorted(path for path in (workdir / "shop").rglob("*") if path.is_file())
 
 
+@dataclass(frozen=True)
+class WholeRepoPrompt:
+    content: str | None
+    max_output: int
+    estimated_prompt_tokens: int | None = None
+    skipped_files: tuple[str, ...] = ()
+
+
+def whole_repo_prompt(task: Task, workdir: Path, window: int, profile: ModelProfile | None, *,
+                      all_sources: bool = False, omit: tuple[Path, ...] = ()) -> WholeRepoPrompt:
+    whole_repo = all_sources or task.type == "U2" or task.type in SYNTHDOCS_TYPES
+    output = user_b0_output(window) if whole_repo else B0_MAX_OUTPUT
+    if profile is not None and not profile.builtin:
+        output = profile.output_limit(user_b0_output(window), window)
+    prompt = task_prompt(task)
+    if whole_repo:
+        scan = scan_sources(workdir, prompt, limit=window - output, omit=omit)
+        return WholeRepoPrompt(scan.content, output, scan.prompt_tokens, tuple(scan.skipped_files))
+    blocks = [f"### {path.relative_to(workdir).as_posix()}\n{path.read_text(encoding='utf-8')}"
+              for path in _b0_paths(task, workdir)
+              if not any(path.is_relative_to(omitted) for omitted in omit)]
+    content = "\n\n".join([*blocks, prompt])
+    return WholeRepoPrompt(content if tokens.estimate(content) + output <= window else None, output)
+
+
 def _rlm_sources(task: Task, workdir: Path) -> tuple[dict[str, str], list[str]]:
     context, skipped = {}, []
     if task.type == "U2" or task.type in SYNTHDOCS_TYPES:
@@ -187,6 +229,10 @@ def validate_techniques(selection: Techniques, groups: Collection[str], tasks: C
 
 
 def _run_metadata(ctx: RunContext, group: str, task: Task) -> dict:
+    if ctx.plan is not None:
+        techniques = ctx.plan.techniques[group, task.type]
+        return {"protocol": techniques.protocol, "techniques": techniques.to_dict(),
+                **ctx.kernel_meta(), **ctx.plan.identity()}
     techniques = run_techniques(ctx.techniques, group, task)
     version = techniques.protocol if group in CORE_GROUPS else ctx.techniques.protocol
     return {"protocol": "v1" if version == "auto" else version, "techniques": techniques.to_dict(), **ctx.kernel_meta()}
@@ -203,6 +249,7 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
     result.meta["window"] = window
     result.meta.update(_run_metadata(ctx, group, task))
     selection = result.meta["techniques"]
+    techniques = ctx.plan.techniques[group, task.type] if ctx.plan is not None else ctx.techniques
     synthdocs = task.type in SYNTHDOCS_TYPES
     prompt = task_prompt(task)
     if group in {"A", "B"}:
@@ -231,30 +278,20 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
         if outcome.timed_out or outcome.exit_code:
             result.error = f"{kernel_name} timed out" if outcome.timed_out else f"{kernel_name} exited {outcome.exit_code}"
     elif group == "B0":
-        whole_repo = task.type == "U2" or synthdocs
-        max_tokens = user_b0_output(window) if whole_repo else B0_MAX_OUTPUT
-        if ctx.profile is not None and not ctx.profile.builtin:
-            max_tokens = ctx.profile.output_limit(user_b0_output(window), window)
-        if whole_repo:
-            scan = scan_sources(workdir, prompt, limit=window - max_tokens)
-            result.meta.update(skipped_files=scan.skipped_files, estimated_prompt_tokens=scan.prompt_tokens)
-            content = scan.content
-            if content is None:
-                result.error = ("repo exceeds window" if synthdocs else
-                                f"B0 whole-repository prompt exceeds the {window:,}-token big window "
-                                f"({scan.prompt_tokens:,} estimated input + {max_tokens:,} reserved output)")
-                return
-        else:
-            blocks = [
-                f"### {p.relative_to(workdir).as_posix()}\n{p.read_text(encoding='utf-8')}"
-                for p in _b0_paths(task, workdir)
-            ]
-            content = "\n\n".join([*blocks, prompt])
-            if tokens.estimate(content) + max_tokens > window:
-                result.error = "repo exceeds window"
-                return
-        reply = ctx.llm.chat([{"role": "user", "content": content}],
-                             run_id=run_id, window=window, max_tokens=max_tokens)
+        whole = whole_repo_prompt(task, workdir, window, ctx.profile, all_sources=ctx.plan is not None,
+                                  omit=ctx.omit_paths)
+        if whole.estimated_prompt_tokens is not None:
+            result.meta.update(skipped_files=list(whole.skipped_files), estimated_prompt_tokens=whole.estimated_prompt_tokens)
+        if ctx.plan is not None and whole.skipped_files:
+            result.error = "B0 whole-repository prompt would skip files"
+            return
+        if whole.content is None:
+            result.error = (f"B0 whole-repository prompt exceeds the {window:,}-token big window "
+                            f"({whole.estimated_prompt_tokens:,} estimated input + {whole.max_output:,} reserved output)"
+                            if task.type == "U2" else "repo exceeds window")
+            return
+        reply = ctx.llm.chat([{"role": "user", "content": whole.content}],
+                             run_id=run_id, window=window, max_tokens=whole.max_output)
         result.answer_text = reply.text
         choices = reply.raw.get("choices") if isinstance(reply.raw, dict) else None
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
@@ -282,13 +319,16 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
 
         def set_run_caps(regions: int) -> None:
             result.meta["regions"] = regions
-            result.meta["techniques"] = run_techniques(ctx.techniques, group, task, regions).to_dict()
-            caps = None
-            if (synthdocs or selection["sweep"] == "on" or regions > config.SWEEP_MIN_REGIONS
-                    or group == "C" and selection.get("recursive") == "on"):
-                calls, usd = config.Budget().c_task_caps(regions)
-                caps = calls, usd
-                result.meta.update(max_llm_calls=calls, max_cost_usd=usd)
+            if ctx.plan is not None:
+                caps = ctx.plan.core_caps
+            else:
+                result.meta["techniques"] = run_techniques(techniques, group, task, regions).to_dict()
+                caps = None
+                if (synthdocs or selection["sweep"] == "on" or regions > config.SWEEP_MIN_REGIONS
+                        or group == "C" and selection.get("recursive") == "on"):
+                    caps = config.Budget().c_task_caps(regions)
+            if caps is not None:
+                result.meta.update(max_llm_calls=caps[0], max_cost_usd=caps[1])
             ctx.ledger.set_run_caps(run_id, caps)
 
         edit_meta = {"baseline_failures": task.meta["baseline_failures"]} if task.type == "R4" else {}
@@ -297,8 +337,10 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
                    if task.type in {"U1", "U2"} else {})
         if recorder is not None:
             options["recorder"] = recorder
-        if ctx.techniques != Techniques():
-            options["techniques"] = ctx.techniques
+        if techniques != Techniques():
+            options["techniques"] = techniques
+        if ctx.plan is not None:
+            options["max_calls"] = ctx.plan.core_caps[0]
         if selection["protocol"] == "v2":
             options.update(protocol="v2", state_dir=ctx.exp_dir)
         if ctx.test_isolation is not None:
@@ -312,13 +354,16 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
                         multi_agent=group == "C", on_region_count=set_run_caps, **options)
         result.answer_text = outcome.answer_text
         result.meta.update(outcome.meta)
+        if ctx.plan is not None:
+            # The solver omits settings it does not use, such as split on edit tasks.
+            result.meta["techniques"] = selection
         result.error = str(outcome.meta.get("error", ""))
 
 
 def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResult | None:
     """Run and grade one condition, skipping QA-only groups for edit tasks."""
     run_id = _run_id(group, task, rep)
-    if group in QA_ONLY_GROUPS and task.type not in QA_TYPES:
+    if not _eligible(group, task, ctx.plan):
         return None
     local = ctx.local_isolation is not None
     workdir = (work_root(ctx.exp_dir) if local else ctx.exp_dir / "work") / run_id
@@ -379,7 +424,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     row.meta["accepted_max_prompt_tokens"] = max(
         (entry.get("prompt_tokens", 0) for entry in entries
          if not entry.get("rejected") and 200 <= entry.get("status", 200) < 300), default=0)
-    infra = infra_error(entries)
+    infra = infra_error(entries, rate_limits=ctx.plan is not None)
     if infra and not row.success:
         # Not an agent failure: excluded from the statistics and re-run on resume.
         row.error = infra
@@ -393,42 +438,62 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     if ctx.git_commit:
         row.meta["git_commit"] = ctx.git_commit
     if group in {"C", "C1", "R"}:
-        limits = config.Budget()
-        if (ctx.priced and row.cost_usd > row.meta.get("max_cost_usd", limits.per_c_run_usd)
-                or row.n_calls > row.meta.get("max_llm_calls", limits.per_c_run_calls)
+        calls, usd = ctx.plan.core_caps if ctx.plan is not None else config.Budget().c_task_caps(0)
+        if (ctx.priced and row.cost_usd > row.meta.get("max_cost_usd", usd)
+                or row.n_calls > row.meta.get("max_llm_calls", calls)
                 or any(entry.get("budget_exhausted") for entry in entries)):
             row.success = False
             row.error = "budget exhausted"
+    if ctx.plan is not None and any(entry.get("budget_scope") == "job" for entry in entries):
+        if ctx.cancelled is not None:
+            ctx.cancelled.set()
+        row.success = False
+        row.error = _SEED_BUDGET_ERROR
     row.secs = time.monotonic() - started
     return RunResult(**ctx.redact.json(asdict(row))) if ctx.redact is not None else row
 
 
+def _eligible(group: str, task: Task, plan: RunPlan | None) -> bool:
+    if plan is not None:
+        return (group, task.type) in plan.techniques
+    return group not in QA_ONLY_GROUPS or task.type in QA_TYPES
+
+
 def _completed(stream: BinaryIO, selection: Techniques = Techniques(), tasks: Mapping[str, Task] | None = None,
-               groups: Collection[str] = (), *, retry_infra: bool = True) -> set[str]:
+               groups: Collection[str] = (), *, retry_infra: bool = True, plan: RunPlan | None = None) -> set[str]:
     """Check saved run settings and recover an interrupted final append."""
     stream.seek(0)
-    ids = set()
+    ids: set[str] = set()
+    identity = plan.identity() if plan is not None else {}
     for record in complete_records(stream, repair_tail=True):
         infra = str(record.get("error", "")).startswith("infra:")
         group = record.get("group")
         task = tasks.get(record["task_id"]) if tasks is not None and group in groups else None
+        meta = record.get("meta", {})
+        if plan is not None and (task is None or not _eligible(group, task, plan)
+                                 or any(meta.get(key) != value for key, value in identity.items())):
+            raise ValueError("Cannot resume results outside the frozen formal protocol")
         if task is not None:
-            meta = record.get("meta", {})
             version = meta.get("protocol", "v1")
-            if group in CORE_GROUPS:
+            if plan is not None or group in CORE_GROUPS:
                 regions = meta.get("regions", 0)
-                current = run_techniques(selection, group, task, regions)
+                current = (plan.techniques[group, task.type] if plan is not None
+                           else run_techniques(selection, group, task, regions))
                 previous = meta.get("techniques")
-                if previous is None:
+                if previous is None and plan is None:
                     default_index = "knowledge" if task.type in SYNTHDOCS_TYPES else "code"
                     # A legacy infra failure may have ended before the index profile was recorded.
                     index = meta.get("index_profile", current.index if infra else default_index)
                     previous = run_techniques(Techniques(index=index, protocol=version), group, task, regions)
-                if Techniques.parse(previous).for_resume() != current.for_resume():
+                if previous is None or Techniques.parse(previous).for_resume() != current.for_resume():
                     raise ValueError("Cannot resume results with different techniques")
+                if plan is not None and version != current.protocol:
+                    raise ValueError("Cannot resume results with a different protocol")
             elif version != ("v1" if selection.protocol == "auto" else selection.protocol):
                 raise ValueError("Cannot resume results with a different protocol")
-        if not retry_infra or not infra:
+        if retry_infra and infra:
+            ids.discard(record["run_id"])
+        else:
             ids.add(record["run_id"])
     return ids
 
@@ -447,7 +512,8 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
     if "R" in groups and ctx.cancelled is None:
         ctx = replace(ctx, cancelled=threading.Event())
     jobs = product(range(reps), tasks, groups)
-    validate_techniques(ctx.techniques, groups, tasks)
+    if ctx.plan is None:
+        validate_techniques(ctx.techniques, groups, tasks)
     results_path.parent.mkdir(parents=True, exist_ok=True)
     rows: list[RunResult] = []
     lock = threading.Lock()
@@ -462,7 +528,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
         # One coordinator per results file, including concurrent invocations of the CLI.
         fcntl.flock(stream, fcntl.LOCK_EX)
         claimed = _completed(stream, ctx.techniques, {task.id: task for task in tasks}, groups,
-                             retry_infra=retry_infra)
+                             retry_infra=retry_infra, plan=ctx.plan)
 
         def execute(run_id: str, group: str, task: Task, rep: int) -> None:
             if stopped():
@@ -473,7 +539,8 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
             if on_start is not None:
                 on_start(run_id, group, task, rep)
             row = run_one(group, task, ctx, rep=rep)
-            if row is not None and not cancelled() and not (group == "R" and row.error == "RLM cancelled"):
+            if (row is not None and (not cancelled() or row.error == _SEED_BUDGET_ERROR)
+                    and not (group == "R" and row.error == "RLM cancelled")):
                 encoded = (json.dumps(asdict(row), ensure_ascii=False) + "\n").encode("utf-8")
                 with lock:
                     stream.write(encoded)
@@ -490,7 +557,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
                         break
                     run_id = _run_id(group, task, rep)
                     if (run_id in claimed or run_ids is not None and run_id not in run_ids
-                            or group in QA_ONLY_GROUPS and task.type not in QA_TYPES):
+                            or not _eligible(group, task, ctx.plan)):
                         continue
                     if ctx.priced and ctx.ledger.total_cost() >= budget_usd:
                         _LOG.warning("Experiment budget exhausted; stopping scheduling")

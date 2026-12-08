@@ -19,7 +19,7 @@ from urllib.parse import unquote
 from ases import config
 from ases.gateway.chat import (
     BUDGET_EXHAUSTED_MESSAGE, budget_error, context_error, encode_request, estimate_completion,
-    json_object, profile_request, reply_truncated, response_usage, token_count, usable_usage,
+    estimate_prompt, json_object, profile_request, reply_truncated, response_usage, token_count, usable_usage,
 )
 from ases.ledger import Ledger
 from ases.models import ModelProfile, parse_base_url
@@ -232,7 +232,7 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                 no_think: bool = True, upstream: Upstream | None = None,
                 upstream_base_url: str | None = None, job_windows: Mapping[str, int] | None = None,
                 cancelled: Event | None = None, on_call: Callable[[dict], None] | None = None,
-                profile: ModelProfile | None = None,
+                profile: ModelProfile | None = None, estimate_unmetered: bool = False,
                 ) -> ThreadingHTTPServer:
     if upstream_base_url is not None:
         if upstream is not None:
@@ -438,6 +438,8 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                     request["model"] = config.MODEL if profile is None else profile.model
                     request.pop("n", None)  # All comparison groups request one completion.
                     raw = encode_request(request)
+                if estimate_unmetered:
+                    prompt_estimate = estimate_prompt(request)
 
             model = profile.model if profile is not None else request.get("model")
             max_tokens = request.get("max_tokens")
@@ -503,8 +505,8 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
             status, _, payload = response
             usage = response_usage(payload)
             success = post and 200 <= status < 300
-            unmetered = success and (not usage or (job or custom) and not usable_usage(usage))
-            estimated = custom and unmetered
+            unmetered = success and (not usage or (job or custom or estimate_unmetered) and not usable_usage(usage))
+            estimated = (custom or estimate_unmetered) and unmetered
             prompt_tokens = token_count(usage, "prompt_tokens", request.estimated_prompt if estimated else 0)
             completion_tokens = token_count(usage, "completion_tokens", -1)
             if completion_tokens < 0:
@@ -561,7 +563,8 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                     entry["unmetered"] = True
                 if estimated:
                     entry["usage_estimated"] = True
-                    if profile.has_price:
+                    priced = profile.has_price if profile is not None else priced_model in config.PRICING
+                    if priced:
                         entry["cost_estimated"] = True
                 if custom:
                     entry["retries"] = retries

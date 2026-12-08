@@ -10,16 +10,19 @@ import sys
 import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from itertools import product
 from pathlib import Path
 from typing import get_args
 
 from ases import config
 from ases.agents.isolation import Isolation, resolve_isolation, work_root
-from ases.agents.kernels import KernelUnavailable, add_kernel_args, kernel_choice, resolve_kernel
+from ases.agents.kernels import KernelSelection, KernelUnavailable, add_kernel_args, kernel_choice, resolve_kernel
 from ases.agents.rlm import DockerRepl, configured_runner
 from ases.bench.report import group_window, write_markdown, write_report
-from ases.bench.runners import CORE_GROUPS, GROUPS, RunContext, run_many, run_techniques, validate_techniques
+from ases.bench.runners import (
+    CORE_GROUPS, GROUPS, RunContext, RunPlan, _run_id, run_many, run_techniques, validate_techniques,
+)
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task, TaskType, read_tasks
 from ases.core.messages import PROTOCOLS
 from ases.core.techniques import Techniques
@@ -30,6 +33,13 @@ from ases.ledger import Ledger
 from ases.model_options import add_model_args, profile_from_args, read_key
 from ases.models import ModelProfile
 from ases.privacy import SecretRedactor
+
+
+@dataclass(frozen=True)
+class FrozenExperiment:
+    plan: RunPlan
+    kernel: KernelSelection
+    isolation: Isolation
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -117,16 +127,17 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def run_experiment(args: argparse.Namespace, groups: list[str], tasks: list[Task], techniques: Techniques, *,
-                   exp: Path, budget: float, profile: ModelProfile) -> int:
+                   exp: Path, budget: float, profile: ModelProfile, frozen: FrozenExperiment | None = None) -> int:
     port = getattr(args, "proxy_port", None)
     key = read_key(profile, args.env_file if port is None else None)
     redact = SecretRedactor(key, base_url=profile.base_url, header_values=profile.headers().values())
     try:
-        validate_techniques(techniques, groups, tasks)
+        if frozen is None:
+            validate_techniques(techniques, groups, tasks)
         exp = exp.resolve()
         with experiment_lock(exp):
             return _run_locked(args, groups, tasks, techniques, exp=exp, budget=budget,
-                               profile=profile, key=key, redact=redact, port=port)
+                               profile=profile, key=key, redact=redact, port=port, frozen=frozen)
     except (OSError, ValueError) as exc:
         raise ValueError(redact.text(str(exc))) from None
 
@@ -155,7 +166,7 @@ def _same_techniques(previous: dict, techniques: Techniques, groups: list[str], 
 
 def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], techniques: Techniques, *,
                 exp: Path, budget: float, profile: ModelProfile, key: str | None,
-                redact: SecretRedactor, port: int | None) -> int:
+                redact: SecretRedactor, port: int | None, frozen: FrozenExperiment | None = None) -> int:
     ledger = Ledger(exp / "ledger.jsonl")
     meta_path = exp / "exp.json"
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=config.REPO_ROOT,
@@ -168,16 +179,23 @@ def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], 
         settings["protocol"] = "v2"
     settings.update(tasks=str(args.tasks.resolve()), tasks_sha256=hashlib.sha256(args.tasks.read_bytes()).hexdigest(),
                     git_commit=revision, groups=",".join(groups), exp=str(exp), budget=budget,
-                    model=profile.model, model_profile=profile.name, context_window=profile.context_window,
-                    index_profile="code" if techniques.index == "auto" else techniques.index,
-                    techniques=techniques.to_dict())
+                    context_window=profile.context_window)
+    if frozen is None:
+        settings.update(model=profile.model, model_profile=profile.name,
+                        index_profile="code" if techniques.index == "auto" else techniques.index,
+                        techniques=techniques.to_dict())
+    else:
+        settings.update(frozen.plan.identity())
     settings = {name: redact.json(value) for name, value in settings.items()}
     previous = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
     if previous:
-        if not _same_techniques(previous, techniques, groups, tasks):
+        if previous.get("formal_protocol_sha256") != settings.get("formal_protocol_sha256"):
+            raise ValueError("Cannot resume this experiment with a different frozen formal protocol")
+        if frozen is None and not _same_techniques(previous, techniques, groups, tasks):
             raise ValueError("Cannot resume this experiment with different techniques")
         previous.setdefault("model_profile", "deepseek-flash")
-        keys = ["tasks_sha256", "small_window", "big_window", "model", "model_profile", "context_window"]
+        keys = ["tasks_sha256", "small_window", "big_window", "context_window"]
+        keys += ["model", "model_profile"] if frozen is None else ["model_id_sha256"]
         if not args.allow_code_change:
             keys.append("git_commit")
         for name in keys:
@@ -192,13 +210,14 @@ def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], 
     if previous_kernel and requested not in (None, "auto", previous_kernel):
         raise ValueError("Cannot resume this experiment with a different kernel")
     choice = requested or previous_kernel or ("pi" if groups == ["R"] else None)
-    try:
-        kernel = resolve_kernel(choice)
-    except KernelUnavailable:
-        if (requested or previous_kernel or {"A", "B"}.intersection(groups)
-                or "C" in groups and any(task.type not in QA_TYPES for task in tasks)):
-            raise
-        kernel = None
+    kernel = frozen.kernel if frozen is not None else None
+    if frozen is None:
+        try:
+            kernel = resolve_kernel(choice)
+        except KernelUnavailable:
+            if (requested or previous_kernel or {"A", "B"}.intersection(groups)
+                    or "C" in groups and any(task.type not in QA_TYPES for task in tasks)):
+                raise
     kernel_name = kernel.name if kernel else None
     if (previous_kernel or "kernel" in previous) and kernel_name != previous_kernel:
         raise ValueError("Cannot resume this experiment with a different kernel")
@@ -212,7 +231,8 @@ def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], 
 
     local = kernel is not None and kernel.local
     use_local_repl = local or getattr(args, "rlm_local", False)
-    isolation = resolve_isolation(args.isolation) if use_local_repl or args.sandbox_tests else None
+    isolation = frozen.isolation if frozen is not None else (
+        resolve_isolation(args.isolation) if use_local_repl or args.sandbox_tests else None)
     settings.pop("isolation", None)
     if isolation is not None:
         settings["isolation"] = isolation.mode
@@ -230,7 +250,16 @@ def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], 
     with ExitStack() as stack:
         cancelled = threading.Event() if local or not profile.builtin or "R" in groups else None
         if port is None:
-            server = stack.enter_context(make_server(0, key, ledger, budget, profile=profile, cancelled=cancelled))
+            gateway_options = {}
+            if frozen is not None:
+                gateway_options.update(
+                    estimate_unmetered=True,
+                    job_windows={_run_id(group, task, rep): group_window(group, args.small_window, args.big_window)
+                                 for group, task, rep in product(groups, tasks, range(args.reps))
+                                 if (group, task.type) in frozen.plan.techniques},
+                )
+            server = stack.enter_context(make_server(0, key, ledger, budget, profile=profile, cancelled=cancelled,
+                                                     **gateway_options))
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             stack.callback(thread.join)
@@ -244,7 +273,8 @@ def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], 
                          git_commit=revision + ("+dirty" if _dirty() else ""), rlm=rlm, record_handoffs=True,
                          techniques=techniques, cancelled=cancelled, profile=profile, redact=redact,
                          kernel=kernel, isolation=isolation if local else None,
-                         test_isolation=isolation if args.sandbox_tests else None)
+                         test_isolation=isolation if args.sandbox_tests else None,
+                         plan=frozen.plan if frozen is not None else None)
         run_many(groups, tasks, ctx, reps=args.reps, concurrency=args.concurrency,
                  budget_usd=budget, results_path=exp / "results.jsonl", keep_workdirs=args.keep_workdirs)
     print(redact.text(str(write_report(exp))))
