@@ -41,6 +41,10 @@ class Techniques:
             raise ValueError("global_view=on requires index=knowledge")
 
     @classmethod
+    def options(cls) -> dict[str, tuple[str, ...]]:
+        return _OPTIONS.copy()
+
+    @classmethod
     def parse(cls, value: object) -> Techniques:
         if isinstance(value, cls):
             return value

@@ -19,7 +19,7 @@ from ases.agents.isolation import Isolation, resolve_isolation, work_root
 from ases.agents.kernels import KernelUnavailable, add_kernel_args, kernel_choice, resolve_kernel
 from ases.agents.rlm import DockerRepl, configured_runner
 from ases.bench.report import group_window, write_markdown, write_report
-from ases.bench.runners import CORE_GROUPS, GROUPS, RunContext, run_many, run_techniques
+from ases.bench.runners import CORE_GROUPS, GROUPS, RunContext, run_many, run_techniques, validate_techniques
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task, TaskType, read_tasks
 from ases.core.messages import PROTOCOLS
 from ases.core.techniques import Techniques
@@ -122,9 +122,7 @@ def run_experiment(args: argparse.Namespace, groups: list[str], tasks: list[Task
     key = read_key(profile, args.env_file if port is None else None)
     redact = SecretRedactor(key, base_url=profile.base_url, header_values=profile.headers().values())
     try:
-        for group in groups:
-            for task in tasks:
-                run_techniques(techniques, group, task)
+        validate_techniques(techniques, groups, tasks)
         exp = exp.resolve()
         with experiment_lock(exp):
             return _run_locked(args, groups, tasks, techniques, exp=exp, budget=budget,
