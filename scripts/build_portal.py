@@ -434,6 +434,20 @@ def collect(root: Path, now: datetime, glossary: dict) -> Snapshot:
     local_status = read_json(SOURCE_ROOT / PORTAL / "status.json")
     experiment_paths = [path for loc in status.get("experiments", [])
                         if (path := task_compare.artifact(root / loc, root)) is not None]
+    runs = root / "runs"
+    imported = runs / "imported"
+    restored: dict[Path, list[Path]] = defaultdict(list)
+    if not imported.is_symlink():
+        for candidate in sorted(imported.rglob("exp.json")):
+            if candidate.is_symlink() or any(part.startswith(".ases-import-") for part in candidate.parts):
+                continue
+            path = task_compare.artifact(candidate, root)
+            if path is not None and path.is_file():
+                experiment_paths.append(path.parent)
+                relative = candidate.parent.relative_to(imported).parts[1:]
+                if relative:
+                    restored[runs.joinpath(*relative)].append(path.parent)
+    experiment_paths = list(dict.fromkeys(experiment_paths))
     sources = status.get("ratios", []) + status.get("task_comparisons", local_status.get("task_comparisons", []))
     specs = []
     for spec in sources:
@@ -441,6 +455,9 @@ def collect(root: Path, now: datetime, glossary: dict) -> Snapshot:
         exp = task_compare.artifact(root / spec["exp"], root)
         if not named or exp is None or spec["id"] == "launched":
             continue
+        alternatives = restored.get(exp, [])
+        if not (exp / "results.jsonl").is_file() and len(alternatives) == 1:
+            exp = alternatives[0]
         config_path = task_compare.artifact(exp / "exp.json", root)
         config = read_json(config_path) if config_path is not None else {}
         window = {size: config.get(f"{size}_window") or spec.get(size) or named[size]
