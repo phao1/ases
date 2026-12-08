@@ -177,7 +177,7 @@ class ModelProfile:
             return os.environ.get(self.api_key_env) or None
         if self.api_key_file is not None:
             try:
-                return self.api_key_file.read_text(encoding="utf-8").strip() or None
+                return self.api_key_file.read_text(encoding="utf-8-sig").strip() or None
             except FileNotFoundError:
                 return None
             except (OSError, UnicodeError):
@@ -260,7 +260,7 @@ def _local_profiles(path: Path | None) -> tuple[dict[str, ModelProfile], str | N
     if models_file is None:
         return {}, None
     try:
-        raw = json.loads(models_file.read_text(encoding="utf-8"))
+        raw = json.loads(models_file.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, RecursionError):
         raise ValueError("Unable to read the model profiles JSON file") from None
     return _parse_profiles(raw, models_file)

@@ -146,3 +146,13 @@ def test_models_init_prompts_for_keyless_profile(tmp_path, monkeypatch, capsys):
     assert not select_profile(path).needs_key
     assert cli.main(["models", "list", "--models-file", str(path)]) == 0
     assert "keyless\tkeyless\tqa-only\t1000000\tfree\tkey=no" in capsys.readouterr().out
+
+
+def test_files_saved_with_a_byte_order_mark_by_windows_editors(tmp_path):
+    key = tmp_path / "key.txt"
+    key.write_text("placeholder\n", encoding="utf-8-sig")
+    path = tmp_path / "models.json"
+    path.write_text(json.dumps({"profiles": {"work": {
+        "base_url": "http://127.0.0.1:1/v1", "model": "test", "context_window": 20_000, "free": True,
+        "api_key_file": str(key)}}}), encoding="utf-8-sig")
+    assert load_profiles(path)["work"].read_key() == "placeholder"
