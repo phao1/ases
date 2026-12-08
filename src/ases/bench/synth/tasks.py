@@ -113,8 +113,12 @@ def prepare_workdir(task: Task, dest: Path, *, omit: tuple[Path, ...] = ()) -> P
     elif task.type in SYNTHDOCS_TYPES:
         from ..synthdocs import generate as generate_synthdocs
 
-        cached = dest.parent / "repos" / f"synthdocs-{task.repo_seed}-{task.repo_tokens}"
-        repo = _cache_repo(cached, lambda path: generate_synthdocs(task.repo_seed, task.repo_tokens, path))
+        suite = (task.repo or {}).get("suite", "dev")
+        if suite not in {"dev", "cross"}:
+            raise ValueError(f"Unknown SynthDocs suite {suite!r}")
+        prefix = "synthdocs" if suite == "dev" else f"synthdocs-{suite}"
+        cached = dest.parent / "repos" / f"{prefix}-{task.repo_seed}-{task.repo_tokens}"
+        repo = _cache_repo(cached, lambda path: generate_synthdocs(task.repo_seed, task.repo_tokens, path, suite=suite))
     elif task.embedding is None:
         repo = _clean_repo(dest.parent, task.repo_seed, task.repo_tokens)
     else:

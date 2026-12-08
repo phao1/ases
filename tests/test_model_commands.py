@@ -8,7 +8,10 @@ from urllib.parse import urlencode
 import pytest
 
 from ases import cli, portal
+from ases.agents.isolation import Isolation
+from ases.agents.kernels import KERNELS, KernelSelection
 from ases.agents.pi import LocalPiRunner, PiRunner, scaled
+from ases.bench import cli_run
 from ases.bench.schema import Task, read_results, write_jsonl
 from ases.compare import CompareRuntime
 from ases.gateway.chat import estimate_prompt
@@ -166,6 +169,49 @@ def test_run_free_profile_windows_index_manifest_resume_and_redaction(tmp_path, 
     for name in ("exp.json", "results.jsonl", "ledger.jsonl", "report.md", f"handoffs/{row.run_id}.jsonl"):
         contents += (exp / name).read_text()
     assert all(secret not in contents for secret in (_KEY, _HEADER))
+
+
+@pytest.mark.parametrize("budget", [0, 6])
+def test_ablate_free_profile_keeps_budget_and_checks_resume(tmp_path, monkeypatch, http_upstream, local_workspace,
+                                                           capsys, budget):
+    tasks, exp = tmp_path / "tasks.jsonl", tmp_path / "exp"
+    write_jsonl(tasks, [Task("sample", "T2", 91, 8000, "Read the answer.", answer=7)])
+    monkeypatch.setitem(KERNELS, "pi", lambda: KernelSelection("pi", "1.5.2"))
+    monkeypatch.setattr(cli_run, "resolve_isolation",
+                        lambda mode: Isolation(bwrap="/test/bwrap") if mode == "bwrap" else Isolation())
+
+    def respond(request):
+        assert request["model"] == _MODEL
+        return _reply('{"action":"answer","value":7}')
+
+    with http_upstream(respond) as (url, calls):
+        models = _config(tmp_path / "models.json", url)
+        args = ["ablate", "--tasks", str(tasks), "--exp", str(exp), "--switches", "verify",
+                "--models-file", str(models), "--model-profile", "work", "--budget", str(budget),
+                "--small-window", "9000", "--big-window", "24000", "--kernel", "pi", "--isolation", "none"]
+        assert cli.main(args) == 0
+        for arm in ("full", "no-verify"):
+            directory = exp / arm
+            manifest = json.loads((directory / "exp.json").read_text())
+            assert manifest["model"] == _MODEL and manifest["model_profile"] == "work"
+            assert manifest["context_window"] == 30_000 and manifest["budget"] == budget
+            assert (manifest["small_window"], manifest["big_window"]) == (9000, 24000)
+            assert (manifest["kernel"], manifest["kernel_version"], manifest["isolation"]) == ("pi", "1.5.2", "none")
+            [row] = read_results(directory / "results.jsonl")
+            assert row.success and row.cost_usd == 0 and row.n_calls == 1 and row.meta["window"] == 9000
+            assert row.meta["techniques"]["verify"] == ("on" if arm == "full" else "off")
+        report = json.loads((exp / "ablation.json").read_text())
+        assert report["budget_per_arm_usd"] is None
+        assert cli.main(args) == 0
+        for option, value, error in [
+            ("--model-profile", "other", "model_profile"), ("--model", "other-model", "model"),
+            ("--kernel", "opencode", "kernel"), ("--isolation", "bwrap", "isolation"),
+            ("--small-window", "10000", "small_window"), ("--big-window", "22000", "big_window"),
+        ]:
+            with pytest.raises(SystemExit, match="2"):
+                cli.main([*args, option, value])
+            assert error in capsys.readouterr().err
+        assert len(calls) == 2
 
 
 def test_compare_job_snapshot_and_portal_responses_exclude_profile_secrets(

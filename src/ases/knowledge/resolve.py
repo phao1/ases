@@ -14,7 +14,7 @@ from ases.index import codegraph
 from .address import Address
 from .headings import Span
 from .sources import read_index_source, source_paths
-from .spans import SourceReader, SourceSpan
+from .spans import SourceFile, SourceReader, SourceSpan
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,11 +90,11 @@ def page_source(source: SourceSpan, header: str, page: int, limit: int) -> Sourc
     return rendered()
 
 
-def resolve(workdir: Path, address: Address | str, *, max_tokens: int = 1500, page: int = 1,
-            graph: codegraph.CodeGraph | None = None, omit: tuple[Path, ...] = ()) -> str:
-    """Return original source from the selected text file."""
-    def error(message: str) -> str:
-        return tokens.truncate_to(message, max_tokens, marker="")
+def resolve_page(workdir: Path, address: Address | str, *, max_tokens: int = 1500, page: int = 1,
+                 graph: codegraph.CodeGraph | None = None,
+                 omit: tuple[Path, ...] = ()) -> tuple[SourcePage, SourceFile | None]:
+    def error(message: str) -> tuple[SourcePage, None]:
+        return SourcePage(tokens.truncate_to(message, max_tokens, marker="")), None
 
     if type(page) is not int or page < 1:
         return error("Page must be a positive integer.")
@@ -117,4 +117,11 @@ def resolve(workdir: Path, address: Address | str, *, max_tokens: int = 1500, pa
     except ValueError as exc:
         return error(str(exc))
     location = f" ({source.file.name})" if address.kind == "symbol" else ""
-    return page_source(source, f"# {address}{location}\n", page, max_tokens).text
+    return page_source(source, f"# {address}{location}\n", page, max_tokens), source.file
+
+
+def resolve(workdir: Path, address: Address | str, *, max_tokens: int = 1500, page: int = 1,
+            graph: codegraph.CodeGraph | None = None, omit: tuple[Path, ...] = ()) -> str:
+    """Return original source from the selected text file."""
+    result, _ = resolve_page(workdir, address, max_tokens=max_tokens, page=page, graph=graph, omit=omit)
+    return result.text

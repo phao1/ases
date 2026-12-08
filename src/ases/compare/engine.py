@@ -22,7 +22,7 @@ from ases.agents.kernels import Kernel, KernelUnavailable, kernel_choice, resolv
 from ases.agents.opencode import LocalOpenCodeRunner
 from ases.agents.pi import LocalPiRunner, PiRunner
 from ases.agents.rlm import LocalRepl, RLMRunner, configured_runner
-from ases.bench.runners import RunContext, infra_error, run_agent, task_prompt, user_b0_output
+from ases.bench.runners import RunContext, infra_error, run_agent, run_techniques, task_prompt, user_b0_output
 from ases.bench.schema import RunResult, Task
 from ases.bench.synth.tasks import prepare_workdir
 from ases.core.handoff import HandoffRecorder
@@ -251,6 +251,7 @@ class ComparisonJob:
         info = self.state["groups"][group]
         return RunResult(self.id, group, info["run_id"], None, meta={
             "window": info["window"], "protocol": self.spec.protocol, **self.kernel_meta,
+            "techniques": asdict(run_techniques(self.spec.techniques, group, _task(self.spec, self.id))),
             "files_changed": [], "diff_stat": "", "diff": "", "diff_truncated": False,
             "call_series": [], "max_delivered_tokens": 0, "unmetered_calls": 0,
         })
@@ -325,8 +326,9 @@ class ComparisonJob:
             llm = ProxyClient(port=port, model=profile.model, timeout_s=profile.client_timeout_s)
             ctx = RunContext(self.path, self.ledger, llm, pi,
                              small_window=self.spec.small_window, big_window=self.spec.big_window, port=port,
-                             rlm=self.rlm, cancelled=self.cancelled, index_profile=self.spec.index_profile,
-                             protocol=self.spec.protocol, profile=profile, kernel=self.kernel, isolation=self.isolation)
+                             rlm=self.rlm, cancelled=self.cancelled, techniques=self.spec.techniques,
+                             profile=profile, kernel=self.kernel, isolation=self.isolation,
+                             test_isolation=self.test_isolation)
             run_agent(ctx, task, workdir, row, on_event=lambda event: self._activity(group, event),
                       run_check=self._check if self.spec.test_command else None, recorder=recorder)
         except _Cancelled:

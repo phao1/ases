@@ -123,8 +123,14 @@ def _quote(seed: int, tokens: int, index: int, domain: Domain, profile: Profile,
                 repo={"kind": "synthdocs"})
 
 
-def make_tasks(seed: int, target_tokens: int) -> list[Task]:
+def make_tasks(seed: int, target_tokens: int, *, suite: str = "dev") -> list[Task]:
     """Generate task records without materializing a repository or running its code."""
+    if suite == "cross":
+        from .cross_tasks import make_cross_tasks
+
+        return make_cross_tasks(seed, target_tokens)
+    if suite != "dev":
+        raise ValueError(f"Unknown SynthDocs suite {suite!r}")
     policies = domains(seed, target_tokens)
     first, second, third = policies[:3]
     mutations = [
