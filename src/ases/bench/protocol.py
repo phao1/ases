@@ -77,7 +77,10 @@ def _comparisons(data: dict, name: str, groups: tuple[str, ...]) -> tuple[Compar
 
 
 def load_protocol(path: Path) -> Protocol:
-    raw = path.read_bytes()
+    return parse_protocol(path, path.read_bytes())
+
+
+def parse_protocol(path: Path, raw: bytes) -> Protocol:
     try:
         data = json.loads(raw)
     except ValueError as exc:

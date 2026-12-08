@@ -87,6 +87,7 @@ class _PairedEstimate:
     delta: float
     interval: tuple[float, float]
     discordant: tuple[int, int]
+    concordant: tuple[int, int]
 
 
 def _compare(protocol: Protocol, comparison: Comparison, units: list[_Unit]) -> _PairedEstimate | None:
@@ -109,6 +110,7 @@ def _compare(protocol: Protocol, comparison: Comparison, units: list[_Unit]) -> 
     return _PairedEstimate(
         len(left), (fmean(left), fmean(right)), fmean(a - b for a, b in zip(left, right)), interval,
         (sum(a >= 0.5 > b for a, b in zip(left, right)), sum(b >= 0.5 > a for a, b in zip(left, right))),
+        (sum(a >= 0.5 and b >= 0.5 for a, b in zip(left, right)), sum(a < 0.5 and b < 0.5 for a, b in zip(left, right))),
     )
 
 

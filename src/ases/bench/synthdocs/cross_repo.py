@@ -144,7 +144,7 @@ def membership_table(market: Market, release: Release, *, rate: int | None = Non
             f"{TIERS[other]} = {market.rate(release, other)}\n\n")
 
 
-def _overlays(territories: tuple[Market, ...], rng: Random) -> str:
+def _overlays(territories: tuple[Market, ...], rng: Random, anchor_tokens: int) -> str:
     parts = ["# Release overlays. Activation is determined by the written pricing decision and release docket.\n\n"]
     for m in territories:
         for release in m.releases():
@@ -160,7 +160,7 @@ def _overlays(territories: tuple[Market, ...], rng: Random) -> str:
     parts.append("# Archived simulator snapshots under `replay` are excluded from checkout.\n")
     length = sum(map(len, parts))
     number = 1
-    while length < _ANCHOR_TOKENS * tokens.CHARS_PER_TOKEN:
+    while length < anchor_tokens * tokens.CHARS_PER_TOKEN:
         m = rng.choice(territories)
         record = (f"\n[replay.window_{number:03d}]\nmarket = {m.code!r}\n"
                   f"profile = {rng.choice(m.routes).name!r}\n"
@@ -183,7 +183,7 @@ def combine_source(market: Market, *, invert: bool = False) -> str:
             "    return member + offer if stack else max(member, offer)\n")
 
 
-def _implementation(territories: tuple[Market, ...], rng: Random) -> str:
+def _implementation(territories: tuple[Market, ...], rng: Random, anchor_tokens: int) -> str:
     handlers = "\n\n".join(combine_source(m) for m in territories)
     table = "\n".join(f"    {m.code!r}: {handler(m)}," for m in territories)
     implementation = f'''"""Runtime checkout for approved portal profiles and deployment releases."""
@@ -233,7 +233,7 @@ def quote(unit_cents: int, units: int, *, market: str, tier: str, category: str,
 
 '''
     # Reuse the SynthShop record helpers for the rest of the implementation file.
-    extra = _module_source("settlement_record", _ANCHOR_TOKENS + 100 - tokens.estimate(implementation), 0, rng, set())
+    extra = _module_source("settlement_record", anchor_tokens + 100 - tokens.estimate(implementation), 0, rng, set())
     _, _, helpers = extra.partition("\n\n\n")
     return implementation + helpers
 
@@ -263,14 +263,16 @@ def sources(seed: int, target: int) -> Iterator[tuple[str, str]]:
 
     rng = Random(seed ^ 0x25D0C)
     territories = markets(seed)
+    # Compact runs keep the active evidence and scale down the archived records.
+    anchor_tokens = min(_ANCHOR_TOKENS, target // 6)
     files = {"shop/__init__.py": '"""Live checkout and settlement."""\n', "shop/_settings.py": _SETTINGS_SOURCE}
     for address, doc in _documents(territories).items():
         name = Address.parse(address).path
-        files[name] = _archive(doc, territories, _ANCHOR_TOKENS, rng) if address in {
+        files[name] = _archive(doc, territories, anchor_tokens, rng) if address in {
             POLICY, AMENDMENTS, ERRATA
         } else doc
-    files[OVERLAYS] = _overlays(territories, rng)
-    files[IMPLEMENTATION] = _implementation(territories, rng)
+    files[OVERLAYS] = _overlays(territories, rng, anchor_tokens)
+    files[IMPLEMENTATION] = _implementation(territories, rng, anchor_tokens)
     yield from files.items()
 
     used = sum(map(tokens.estimate, files.values()))
