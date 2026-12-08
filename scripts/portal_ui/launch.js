@@ -14,10 +14,15 @@ function launchErrorText(error) {
   return '请求未能完成。请检查本地服务和所选设置。';
 }
 
+function noPriceLabel(model) {
+  return model.pricing_unknown ? '未配置单价' : '免费';
+}
+
 function configureModel(select, profiles, defaultProfile, previous) {
-  const values = profiles.map(model => [
-    model.name, `${model.label} · ${tokenSize(model.window)} token${model.free ? ' · 免费' : ''}`,
-  ]);
+  const values = profiles.map(model => [model.name, [
+    model.label, `${tokenSize(model.window)} token`, model.modalities?.includes('image') && '图像输入',
+    model.stream_only && 'SSE', model.free && noPriceLabel(model),
+  ].filter(Boolean).join(' · ')]);
   const current = values.some(([name]) => name === previous) ? previous : defaultProfile;
   selectOptions(select, values, current);
 }
@@ -135,7 +140,7 @@ function mountLaunch() {
     if (free) {
       const calls = [...fields.groups].filter(input => input.checked)
         .reduce((sum, input) => sum + options.compare_calls[input.value], 0);
-      hint.textContent = `预计约 ${calls} 次模型调用，免费。耗时随模型速度和任务而变。`;
+      hint.textContent = `预计约 ${calls} 次模型调用，${noPriceLabel(current)}。耗时随模型速度和任务而变。`;
     }
     estimateButton.textContent = free ? '估算调用次数' : '估算费用';
     estimateButton.disabled = !current || estimating;
@@ -217,7 +222,7 @@ function mountLaunch() {
         list.append(element('li', `${groupName(group.group)} · 约 ${group.estimated_calls} 次调用${cost}${fit}`));
       }
       const calls = report.groups.reduce((count, group) => count + group.estimated_calls, 0);
-      const detail = report.free ? `预计约 ${calls} 次模型调用，免费。耗时随模型速度和任务而变。`
+      const detail = report.free ? `预计约 ${calls} 次模型调用，${noPriceLabel(report)}。耗时随模型速度和任务而变。`
         : `预计花费 ${money(report.estimated_usd)}。`;
       output.replaceChildren(element('p', `仓库约 ${number.format(report.repo_tokens)} token。${detail}`), list);
       refreshTerms();
@@ -290,7 +295,7 @@ function mountLaunch() {
     byId('launch-job-status').textContent = [runStatus[job.status][1], harness, job.spec.model_profile]
       .filter(Boolean).join(' · ');
     const calls = `${number.format(job.ledger.calls)} 次调用`;
-    byId('launch-cost').textContent = free ? `${calls} · 免费` : `已花费 ${money(cost)} / $${cap} · ${calls}`;
+    byId('launch-cost').textContent = free ? `${calls} · ${noPriceLabel(job.spec)}` : `已花费 ${money(cost)} / $${cap} · ${calls}`;
     meter.hidden = free;
     if (!free) {
       meter.max = cap || 1;

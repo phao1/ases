@@ -42,6 +42,8 @@ def estimate_prompt(request: Mapping) -> int:
 def profile_request(request: dict, profile: ModelProfile, window: int, *, job: bool) -> tuple[dict, int]:
     """Return the upstream request and the estimate used to reserve room for output."""
     shaped = {**profile.extra_body, **request, "model": profile.model}
+    if profile.stream_only:
+        shaped["stream"] = True
     if shaped.get("stream") is True:
         options = shaped.get("stream_options")
         shaped["stream_options"] = {**(options if isinstance(options, dict) else {}), "include_usage": True}
@@ -86,6 +88,62 @@ def response_usage(body: bytes) -> dict:
             if usable_usage(usage):
                 metered = usage
     return metered or last
+
+
+def _append_delta(target: dict, delta: dict, fields: tuple[str, ...]) -> None:
+    for name in fields:
+        if isinstance(value := delta.get(name), str):
+            target[name] = target.get(name, "") + value
+
+
+def completion_from_sse(body: bytes, usage: dict) -> dict:
+    """Reassemble a buffered OpenAI-compatible stream for a non-streaming caller."""
+    metadata = {}
+    choices: dict[int, dict] = {}
+    calls: dict[int, dict[int, dict]] = {}
+    for event in sse_objects(body):
+        if event.get("error"):
+            return {}
+        for name in ("id", "created", "model", "system_fingerprint", "service_tier"):
+            if name in event:
+                metadata[name] = event[name]
+        if not isinstance(items := event.get("choices"), list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or type(index := item.get("index", 0)) is not int:
+                continue
+            choice = choices.setdefault(index, {"index": index, "message": {"role": "assistant"},
+                                                "finish_reason": None})
+            if isinstance(reason := item.get("finish_reason"), str):
+                choice["finish_reason"] = reason
+            if not isinstance(delta := item.get("delta"), dict):
+                continue
+            message = choice["message"]
+            if isinstance(role := delta.get("role"), str):
+                message["role"] = role
+            _append_delta(message, delta, ("content", "reasoning_content", "refusal"))
+            if isinstance(legacy := delta.get("function_call"), dict):
+                _append_delta(message.setdefault("function_call", {}), legacy, ("name", "arguments"))
+            if not isinstance(tool_calls := delta.get("tool_calls"), list):
+                continue
+            for position, fragment in enumerate(tool_calls):
+                if not isinstance(fragment, dict) or type(tool := fragment.get("index", position)) is not int:
+                    continue
+                call = calls.setdefault(index, {}).setdefault(tool, {})
+                for key in ("id", "type"):
+                    if isinstance(value := fragment.get(key), str):
+                        call[key] = value
+                if isinstance(function := fragment.get("function"), dict):
+                    _append_delta(call.setdefault("function", {}), function, ("name", "arguments"))
+    for index, choice in choices.items():
+        message = choice["message"]
+        message.setdefault("content", None)
+        if index in calls:
+            message["tool_calls"] = [call for _, call in sorted(calls[index].items())]
+    if not choices:
+        return {}
+    return {**metadata, "object": "chat.completion", "choices": [choice for _, choice in sorted(choices.items())],
+            **({"usage": usage} if usage else {})}
 
 
 def token_count(usage: dict, field: str, default: int = 0) -> int:

@@ -279,7 +279,7 @@ class BatchJob:
                 "id": path.name, "kind": "batch", "title": suite.title, "status": "queued", "error": "",
                 "created_at": time(), "started_at": None, "finished_at": None, "spec": asdict(spec),
                 "kernel": kernel.name, "kernel_version": kernel.version, "isolation": isolation.mode,
-                "free": not profile.has_price, "task_count": len(tasks),
+                "free": not profile.has_price, "pricing_unknown": profile.pricing_unknown, "task_count": len(tasks),
                 "estimated_calls": spec.reps * sum(suite.estimated_calls[group] for task in tasks
                                                    for group in spec.groups if eligible(task, group)),
             }

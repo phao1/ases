@@ -118,7 +118,7 @@ def estimate(spec: CompareSpec, profile: ModelProfile | None = None, *,
                        "estimated_input_tokens": input_tokens,
                        "fits": input_tokens + output <= window if group == "B0" else None})
     return {"repo_tokens": scan.repo_tokens, "model": profile.model, "model_profile": profile.name,
-            "free": not profile.has_price,
+            "free": not profile.has_price, "pricing_unknown": profile.pricing_unknown,
             "context_window": profile.context_window, "peak": peak, "groups": groups,
             "estimated_usd": sum(group["estimated_usd"] for group in groups), "budget_usd": spec.budget_usd}
 
@@ -196,7 +196,7 @@ class ComparisonJob:
             self.kernel_meta["isolation"] = isolation.mode
         fields = {**asdict(spec), **self.kernel_meta, "sandbox_tests": sandbox_tests,
                   "techniques": spec.techniques.to_dict(), "model_profile": profile.name,
-                  "free": not profile.has_price}
+                  "free": not profile.has_price, "pricing_unknown": profile.pricing_unknown}
         if spec.protocol == "v1":
             del fields["protocol"]
         self.state = {

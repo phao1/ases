@@ -58,6 +58,8 @@ class ModelProfile:
     max_retries: int = 4
     max_concurrency: int = 0
     min_output: int = 0
+    stream_only: bool = False
+    modalities: tuple[str, ...] = ()
     _source: Path | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -87,9 +89,14 @@ class ModelProfile:
             if type(value) not in (int, float) or not 0 <= value < math.inf or key == "timeout_s" and not value:
                 self._invalid(key, "expected a finite positive number" if key == "timeout_s"
                               else "expected a finite nonnegative number")
-        for key in ("verify_tls", "free"):
+        for key in ("verify_tls", "free", "stream_only"):
             if type(getattr(self, key)) is not bool:
                 self._invalid(key, "expected a boolean")
+        if not isinstance(self.modalities, (tuple, list)) or any(
+            not isinstance(value, str) or not _NAME.fullmatch(value) for value in self.modalities
+        ):
+            self._invalid("modalities", "expected a list of modality names")
+        object.__setattr__(self, "modalities", tuple(dict.fromkeys(self.modalities)))
         if self.token_param not in ("max_tokens", "max_completion_tokens"):
             self._invalid("token_param", "expected max_tokens or max_completion_tokens")
         if self.api_key_env is not None and (
@@ -113,6 +120,8 @@ class ModelProfile:
             not isinstance(key, str) or not key for key in self.drop_params
         ):
             self._invalid("drop_params", "expected a list of request field names")
+        if self.stream_only and "stream" in self.drop_params:
+            self._invalid("drop_params", "cannot drop stream from a stream-only profile")
         object.__setattr__(self, "drop_params", tuple(self.drop_params))
         try:
             if not isinstance(self.extra_body, Mapping) or any(not isinstance(k, str) for k in self.extra_body):
@@ -139,6 +148,10 @@ class ModelProfile:
     @property
     def has_price(self) -> bool:
         return not self.free and bool(self.price_cache_hit or self.price_input or self.price_output)
+
+    @property
+    def pricing_unknown(self) -> bool:
+        return not self.free and not self.has_price
 
     @property
     def peak_pricing(self) -> bool:

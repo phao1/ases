@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 from ases import config
 from ases.gateway.chat import (
-    BUDGET_EXHAUSTED_MESSAGE, budget_error, context_error, encode_request, estimate_completion,
+    BUDGET_EXHAUSTED_MESSAGE, budget_error, completion_from_sse, context_error, encode_request, estimate_completion,
     estimate_prompt, json_object, profile_request, reply_truncated, response_usage, token_count, usable_usage,
 )
 from ases.ledger import Ledger
@@ -226,6 +226,7 @@ class _Request:
     estimated_prompt: int
     preflight_tokens: int
     invalid: bool
+    streaming: bool
 
 
 def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *,
@@ -419,6 +420,7 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                     invalid_body = True
 
             request = json_object(raw) if raw else {}
+            streaming = request.get("stream") is True
             prompt_estimate = 0
             if job and not isinstance(request.get("messages"), list):
                 invalid_body = True
@@ -449,7 +451,8 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
             if window and prompt_estimate >= window:
                 pre_tokens = max(pre_tokens, prompt_estimate + 1)
             return _Request(raw, request, model if isinstance(model, str) else None,
-                            max_tokens if type(max_tokens) is int else None, prompt_estimate, pre_tokens, invalid_body)
+                            max_tokens if type(max_tokens) is int else None, prompt_estimate, pre_tokens, invalid_body,
+                            streaming)
 
         def _forward(self, run_id: str, window: int, path: str, *, family: str = "",
                      caps: tuple[int, float] | None = None, parallel_lock: LockType | None = None) -> None:
@@ -518,6 +521,15 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
             if rejected and not pre_rejected:
                 response = _overflow(window, max(window + 1, request.estimated_prompt + 1, used)
                                      if upstream_overflow else used)
+            if success and not rejected and profile is not None and profile.stream_only and not request.streaming:
+                if not json_object(payload):
+                    completion = completion_from_sse(payload, usage)
+                    if completion:
+                        headers = [(name, value) for name, value in response[1] if name.lower() != "content-type"]
+                        response = status, [*headers, ("Content-Type", "application/json")], encode_request(completion)
+                    else:
+                        response = _error(502, "Upstream stream did not contain a chat completion",
+                                          "upstream_error", "invalid_stream")
 
             if post or budget_exhausted or retries:
                 messages, tools = request.fields.get("messages"), request.fields.get("tools")

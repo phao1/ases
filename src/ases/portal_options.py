@@ -30,7 +30,10 @@ class ModelConfig:
     def public(self) -> dict:
         return {"label": self.label, "default_profile": self.default_profile, "issue": self.issue,
                 "model_profiles": [{"name": profile.name, "label": profile.label or profile.name,
-                                    "window": profile.context_window, "free": not profile.has_price}
+                                    "window": profile.context_window, "free": not profile.has_price,
+                                    **({"modalities": profile.modalities} if profile.modalities else {}),
+                                    **({"stream_only": True} if profile.stream_only else {}),
+                                    **({"pricing_unknown": True} if profile.pricing_unknown else {})}
                                    for profile in self.profiles.values()]}
 
 

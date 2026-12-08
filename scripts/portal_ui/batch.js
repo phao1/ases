@@ -85,7 +85,7 @@ function mountBatchForm(request, choose) {
       ? `${parts.join(' × ')} = ${number.format(attempts)} 次`
       : `${parts.join('、')}，实际运行 ${number.format(attempts)} 次`;
     byId('batch-summary').textContent = tasks && reps > 0
-      ? `将运行 ${total}，预计约 ${number.format(calls)} 次模型调用${free ? '，免费' : ''}`
+      ? `将运行 ${total}，预计约 ${number.format(calls)} 次模型调用${free ? '，' + noPriceLabel(model) : ''}`
       : '请选择一套可运行的评测集。';
     start.disabled = starting || !tasks || !model || !kernel?.available || !validWindows ||
       !form.checkValidity() || (!free && !fields.confirm_cost.checked);
@@ -285,7 +285,7 @@ function mountBatchView(act) {
     const {calls, tokens, cost_usd: cost} = job.usage;
     const totals = groups.reduce((acc, group) => [acc[0] + job.groups[group].done, acc[1] + job.groups[group].total], [0, 0]);
     const counters = [`已完成 ${totals[0]}/${totals[1]} 次`, `${number.format(calls)} 次调用`,
-                      `${number.format(tokens)} token`, job.free ? '免费' : `已用 ${money(cost)} / $${job.spec.budget_usd}`];
+                      `${number.format(tokens)} token`, job.free ? noPriceLabel(job) : `已用 ${money(cost)} / $${job.spec.budget_usd}`];
     if (job.eta_s != null) counters.push(`预计还需 ${formatDuration(job.eta_s)}`);
     byId('batch-counters').textContent = counters.join(' · ');
     byId('batch-lanes').replaceChildren(...groups.map(group => {
