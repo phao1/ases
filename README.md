@@ -10,6 +10,7 @@
 | [docs/03-评审决议.md](docs/03-评审决议.md) | 对抗评审 17 条意见的逐条决议 |
 | [docs/04-Mac运行说明.md](docs/04-Mac运行说明.md) | 在 Mac 上运行（原生 + Docker），含 200K → 1M |
 | [docs/05-实验结果与结论.md](docs/05-实验结果与结论.md) | **R1（100K → 200K）/ R2（200K → 1M）结果与结论** |
+| [docs/09-核心竞争力与验证.md](docs/09-核心竞争力与验证.md) | **核心竞争力、实现程度、差距与验证方法** |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | 进度日志 |
 | `ASES_架构设计方案_V0.2.docx` / `ASES_V0.2_实现设计文档.docx` | V0.2 架构与实现设计（目标架构） |
 
