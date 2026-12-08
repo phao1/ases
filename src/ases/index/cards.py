@@ -1,12 +1,14 @@
 """Generate short file descriptions, cached by source content."""
 
 import hashlib
+from io import StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ases import tokens
 from ases.gateway.client import LLMClient
 from ases.index.codegraph import CodeGraph
+from ases.java_source import decode_java, normalize_newlines
 
 
 def _chunks(parts: list[str], limit: int) -> list[str]:
@@ -31,19 +33,21 @@ def build_cards(graph: CodeGraph, llm: LLMClient, *, run_id: str, window: int,
                 cache_dir: Path, max_words: int = 60) -> dict[str, str]:
     if max_words < 1:
         raise ValueError("max_words must be positive")
-    system = ("You summarize source files for a code map. Describe the responsibility, key public "
-              f"functions, constants and branches in at most {max_words} words.")
     output = min(300, max_words * 4, window // 5)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cards = {}
     for module in sorted((s for s in graph.symbols.values() if s.kind == "module"), key=lambda s: s.file):
         path = module.file
+        java = path.endswith(".java")
+        public = "classes and methods" if java else "functions"
+        system = ("You summarize source files for a code map. Describe the responsibility, key public "
+                  f"{public}, constants and branches in at most {max_words} words.")
         content = (graph.root / path).read_bytes()
-        cached = cache_dir / (hashlib.sha256(content).hexdigest() + ".txt")
+        cached = cache_dir / (hashlib.sha256(b"java\0" + content if java else content).hexdigest() + ".txt")
         if cached.exists():
             cards[path] = " ".join(cached.read_text(encoding="utf-8").split()[:max_words])
             continue
-        source = content.decode("utf-8", errors="replace")
+        source = normalize_newlines(decode_java(content)[0]) if java else content.decode("utf-8", errors="replace")
         prefix = f"File: {path}\n"
         merge = f"Combine the following notes for {path} into one file card:\n"
         limit = window - output - tokens.estimate(system) - max(map(tokens.estimate, (prefix, merge))) - 8
@@ -57,9 +61,10 @@ def build_cards(graph: CodeGraph, llm: LLMClient, *, run_id: str, window: int,
                                 run_id=run_id, window=window, max_tokens=output)
             return " ".join(response.text.split()[:max_words])
 
-        lines = source.splitlines(keepends=True)
+        lines = StringIO(source).readlines() if java else source.splitlines(keepends=True)
+        kinds = {"class", "method"} if java else {"class", "function"}
         starts = sorted({0, len(lines)} | {s.lineno - 1 for s in graph.module_symbols(module.id)
-                                           if s.kind in {"class", "function"}})
+                                           if s.kind in kinds})
         parts = ["".join(lines[i:j]) for i, j in zip(starts, starts[1:])]
         # Reserve the usual 1500 tokens for instructions/output on normal windows.
         chunk_limit = min(limit, window - 1500) if window > 1500 else limit

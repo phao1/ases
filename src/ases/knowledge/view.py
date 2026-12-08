@@ -116,7 +116,7 @@ def _regions(graph: KnowledgeGraph, cap: int, previous: KnowledgeView | None) ->
     # Changes to source text can change first-fit ordering even if the existing
     # placement still fits. Keep that placement while its dependencies and cap hold.
     if (previous is not None and previous.region_cap == cap and graph.files.keys() == previous.graph.files.keys()
-            and graph.edges == previous.graph.edges):
+            and graph.edges == previous.graph.edges and graph.java_packages == previous.graph.java_packages):
         retained = []
         for region in previous.regions:
             size = sum(graph.files[path] for path in region.files)

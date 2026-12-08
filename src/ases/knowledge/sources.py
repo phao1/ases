@@ -14,6 +14,7 @@ from typing import Protocol
 
 from ases import tokens
 from ases.index.codegraph import CodeGraph, Symbol
+from ases.java_source import JavaPaths, decode_java, is_java_config, normalize_newlines as normalize_line_endings
 from ases.repository import MAX_SOURCE_BYTES, excluded, is_source, repo_files
 
 from .address import Address
@@ -79,14 +80,20 @@ def _git_ignored(root: Path, candidates: list[Path]) -> set[str]:
     return {item.decode(errors="surrogateescape") for item in result.stdout.split(b"\0") if item}
 
 
-def source_paths(root: Path, *, omit: tuple[Path, ...] = ()) -> Iterator[Path]:
+def source_paths(root: Path, *, omit: tuple[Path, ...] = (), include_tests: bool = False) -> Iterator[Path]:
     relatives = list(repo_files(root, omit=(root / ".ases", *omit)))
     ignored = _git_ignored(root, relatives)
+    java = JavaPaths(root)
+    java_repo = any(path.suffix == ".java" and java.allowed(path, include_tests=True)
+                    and path.as_posix() not in ignored and not (root / path).is_symlink() for path in relatives)
     for relative in relatives:
-        if relative.as_posix() in ignored:
+        if relative.as_posix() in ignored or (java_repo and is_java_config(relative)):
+            continue
+        java_file = relative.suffix == ".java"
+        if java_file and not java.allowed(relative, include_tests=include_tests):
             continue
         path = source_path(root, relative.as_posix(), omit=omit)
-        if path is not None and path.stat().st_size <= MAX_SOURCE_BYTES:
+        if path is not None and (java_file or path.stat().st_size <= MAX_SOURCE_BYTES):
             yield path
 
 
@@ -97,19 +104,26 @@ def read_source(path: Path, *, max_bytes: int | None = MAX_SOURCE_BYTES,
             data = file.read() if max_bytes is None else file.read(max_bytes + 1)
         if (max_bytes is not None and len(data) > max_bytes) or b"\0" in data:
             return None
-        encoding = "utf-8-sig"
-        if path.suffix == ".py":
-            try:
-                encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
-            except SyntaxError:
-                pass
-        text = data.decode(encoding)
-        return text.replace("\r\n", "\n").replace("\r", "\n") if normalize_newlines else text
+        if path.suffix == ".java":
+            text, _ = decode_java(data)
+        else:
+            encoding = "utf-8-sig"
+            if path.suffix == ".py":
+                try:
+                    encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+                except SyntaxError:
+                    pass
+            text = data.decode(encoding)
+        return normalize_line_endings(text) if normalize_newlines else text
     except (OSError, UnicodeError):
         return None
 
 
-class PythonSource:
+def read_index_source(path: Path) -> str | None:
+    return read_source(path, max_bytes=None if path.suffix == ".java" else MAX_SOURCE_BYTES)
+
+
+class CodeSource:
     def __init__(self, graph: CodeGraph) -> None:
         self.graph = graph
         self.by_file: dict[str, list[Symbol]] = defaultdict(list)
@@ -118,7 +132,7 @@ class PythonSource:
 
     def units(self, path: str, text: str) -> list[Unit]:
         units = []
-        lines = text.splitlines(keepends=True)
+        lines = io.StringIO(text).readlines() if path.endswith(".java") else text.splitlines(keepends=True)
         for symbol in self.by_file.get(path, ()):
             refs = self.graph.calls.get(symbol.id, set()) | self.graph.imports.get(symbol.id, set())
             refs.update(self.graph.const_reads.get(symbol.id, ()))

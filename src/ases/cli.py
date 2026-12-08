@@ -10,6 +10,7 @@ import json
 import os
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import asdict
 from pathlib import Path
 
 from ases import config
@@ -92,9 +93,36 @@ def _formal_report(args: argparse.Namespace) -> None:
     print(report, end="")
 
 
+def _index_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("root", type=Path, nargs="?", default=Path("."), help="Repository root")
+    parser.add_argument("--repo", "--workdir", type=Path, help="Repository root")
+    parser.add_argument("--include-tests", action="store_true")
+
+
+def _regions_args(parser: argparse.ArgumentParser) -> None:
+    _index_args(parser)
+    parser.add_argument("--cap-tokens", type=int, default=5500, help="Token capacity per region")
+
+
+def _index(args: argparse.Namespace) -> None:
+    from ases.index import codegraph, partition
+
+    root = args.repo or args.root
+    if not root.is_dir():
+        raise ValueError(f"Repository directory does not exist: {root}")
+    graph = codegraph.build(root, include_tests=args.include_tests)
+    if args.command == "regions":
+        regions = partition.regions(graph, cap_tokens=args.cap_tokens)
+        print(json.dumps([asdict(region) for region in regions], ensure_ascii=False))
+    else:
+        print(graph.to_json())
+
+
 register("proxy", "Run the metering gateway", _proxy_args, _proxy)
 register("ledger", "Report gateway usage and cost", _ledger_args, _ledger)
 register("formal-report", "Evaluate a formal ECC protocol", _formal_report_args, _formal_report)
+register("index", "Print the repository code graph as JSON", _index_args, _index)
+register("regions", "Print the repository regions as JSON", _regions_args, _index)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -16,8 +16,8 @@ from ases.knowledge.sources import source_paths as knowledge_paths
 from ases.knowledge.tree import KnowledgeTree, digest as knowledge_digest
 from ases.knowledge.view import KnowledgeView
 
-_VERSION = 1
-_KNOWLEDGE_VERSION = 1
+_VERSION = 2
+_KNOWLEDGE_VERSION = 2
 _EXCLUDED = {".ases", ".git", "__pycache__"}
 
 
@@ -35,6 +35,9 @@ def _tracked_files(root: Path) -> set[Path] | None:
 def _tree(root: Path, state_dir: Path) -> tuple[str, list[Path]]:
     sources = list(codegraph.source_paths(root))
     tracked = _tracked_files(root)
+    if tracked is not None:
+        tracked = {path for path in tracked if path.suffix != ".java"}
+        tracked.update(path for path in sources if path.suffix == ".java")
     digest = hashlib.sha256()
     hashed: set[Path] = set()
     nested_state = state_dir != root and state_dir.is_relative_to(root)

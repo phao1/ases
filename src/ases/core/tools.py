@@ -7,11 +7,14 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ases import tokens
 from ases.index.codegraph import CodeGraph, Symbol
+from ases.java_source import JavaPaths, is_java_config, read_java
+from ases.repository import repo_files
 
 
 def symbol_header(sym: Symbol) -> str:
@@ -19,7 +22,13 @@ def symbol_header(sym: Symbol) -> str:
 
 
 def read_symbol(graph: CodeGraph, sym_id: str, max_tokens: int = 1500, *, source: str | None = None) -> str:
-    sym = graph.symbols.get(sym_id)
+    if overloads := graph.overloads(sym_id.strip()):
+        rows = [f"Overloads for {sym_id.strip()!r}. Read a signature by its full ID:"]
+        for ident, alias in overloads:
+            sym = graph.symbols[ident]
+            rows.append(f"{alias} @ {sym.file}:{sym.lineno} — {sym.signature}")
+        return tokens.truncate_to("\n".join(rows), max_tokens)
+    sym = graph.definition(sym_id)
     if sym is None:
         suggestions = ", ".join(graph.resolve(sym_id)[:10])
         return tokens.truncate_to(f"Unknown symbol {sym_id!r}. Suggestions: {suggestions}", max_tokens)
@@ -34,19 +43,34 @@ def read_symbol(graph: CodeGraph, sym_id: str, max_tokens: int = 1500, *, source
     return tokens.truncate_to("\n".join(parts), max_tokens)
 
 
-def grep(root: Path, pattern: str, max_hits: int = 30, glob: str = "*.py") -> str:
+def grep(root: Path, pattern: str, max_hits: int = 30, glob: str | None = None) -> str:
     try:
         regex = re.compile(pattern)
     except re.error as exc:
         return f"Invalid regular expression: {exc}"
     hits = []
     total = 0
-    for path in sorted(root.rglob(glob)):
+    java = JavaPaths(root)
+    java_configs = False
+    paths = list(root.rglob(glob or "*.py"))
+    if glob is None:
+        java_files = [path for path in root.rglob("*.java") if not path.is_symlink() and path.is_file()
+                      and java.allowed(path.relative_to(root), include_tests=True)]
+        if java_files:
+            java_configs = True
+            paths.extend(java_files)
+            paths.extend(root / path for path in repo_files(root) if is_java_config(path)
+                         and java.allowed(path, include_tests=True))
+    for path in sorted(paths):
         rel = path.relative_to(root)
         if any(part.startswith(".") for part in rel.parts) or path.is_symlink() or not path.is_file():
             continue
-        for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
-            if regex.search(line):
+        if path.suffix == ".java" and not java.allowed(rel, include_tests=True):
+            continue
+        lines = (StringIO(read_java(path)) if path.suffix == ".java" or (java_configs and is_java_config(path))
+                 else path.read_text(errors="replace").splitlines())
+        for number, line in enumerate(lines, 1):
+            if regex.search(line.removesuffix("\n")):
                 total += 1
                 if len(hits) < max_hits:
                     hits.append(f"{rel}:{number}: {line.strip()[:160]}")

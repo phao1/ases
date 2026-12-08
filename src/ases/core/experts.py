@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, overload
 
@@ -18,7 +19,8 @@ from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.handoff_context import evidence_addresses, expert_answer_claims, text_claims
 from ases.core.messages import ContextMessage, ProtocolVersion
 from ases.gateway.client import ContextOverflow, LLMClient
-from ases.knowledge.sources import read_source, source_path
+from ases.java_source import read_java
+from ases.knowledge.sources import read_index_source, source_path
 
 if TYPE_CHECKING:  # pragma: no cover
     from ases.core.orchestrator import Index
@@ -47,8 +49,8 @@ class RegionAnswer:
 
 
 def _numbered(path: Path, rel: str) -> str:
-    lines = path.read_text(errors="replace").splitlines()
-    return f"### {rel}\n" + "\n".join(f"{i + 1:4d}| {line}" for i, line in enumerate(lines))
+    lines = StringIO(read_java(path)) if path.suffix == ".java" else path.read_text(errors="replace").splitlines()
+    return f"### {rel}\n" + "\n".join(f"{i:4d}| " + line.removesuffix("\n") for i, line in enumerate(lines, 1))
 
 
 def _claims(data: dict) -> tuple[Claim, ...]:
@@ -69,9 +71,10 @@ def _claims(data: dict) -> tuple[Claim, ...]:
 
 def _numbered_source(root: Path, rel: str, omit: tuple[Path, ...]) -> str | None:
     path = source_path(root, rel, omit=omit)
-    if path is None or (source := read_source(path)) is None:
+    if path is None or (source := read_index_source(path)) is None:
         return None
-    return f"### {rel}\n" + "\n".join(f"{i:4d}| {line}" for i, line in enumerate(source.splitlines(), 1))
+    lines = StringIO(source) if path.suffix == ".java" else source.splitlines()
+    return f"### {rel}\n" + "\n".join(f"{i:4d}| " + line.removesuffix("\n") for i, line in enumerate(lines, 1))
 
 
 
@@ -119,6 +122,10 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         system = system.replace("file:line", "path:Lstart-end")
         system += "\nNeighbour context contains signatures and headings. Use addresses to request the source."
         workdir = workdir.resolve()
+    if idx.graph.java_packages:
+        system = (system.replace("larger Python repository", "larger repository with Java source")
+                  .replace("module.function", "pkg.Type.method").replace("pkg.module.func", "pkg.Type.method")
+                  .replace("pkg.module.name", "pkg.Type.member").replace("docstring", "Javadoc comment"))
     budget = window - EXPERT_OUTPUT - tokens.estimate(system) - tokens.estimate(question) - 300
     if budget < 0:
         failure = "question too large for the window"

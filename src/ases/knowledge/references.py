@@ -1,4 +1,4 @@
-"""Resolve textual mentions against indexed paths, headings and Python symbols."""
+"""Resolve textual mentions against indexed paths, headings and code symbols."""
 
 import posixpath
 import re
