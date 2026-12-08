@@ -17,10 +17,10 @@ try {
         $pythonArgs = @()
         if ($env:ASES_PYTHON_BIN) {
             $python = $env:ASES_PYTHON_BIN
-        } elseif ($launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue) {
+        } elseif ($launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1) {
             $python = $launcher.Source
             $pythonArgs = @('-3.12')
-        } elseif ($installed = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue) {
+        } elseif ($installed = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1) {
             $python = $installed.Source
         } else {
             throw '需要 Python 3.12 x64。安装后重试，或用 ASES_PYTHON_BIN 指定 python.exe。'
@@ -34,7 +34,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw '请用 Python 3.12 或更新版本重建 .venv。' }
 
     $nodeName = if ($env:ASES_NODE_BIN) { $env:ASES_NODE_BIN } else { 'node.exe' }
-    $node = Get-Command $nodeName -CommandType Application -ErrorAction SilentlyContinue
+    $node = Get-Command $nodeName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $nodeDownload = 'https://nodejs.org/dist/v22.19.0/node-v22.19.0-win-x64.zip'
     if (-not $node -or [IO.Path]::GetExtension($node.Source) -ne '.exe') {
         throw "需要带 npm 的 Node.js 22.19 或更新版本。x64 下载地址 $nodeDownload"
