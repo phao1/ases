@@ -11,7 +11,10 @@ from ases.core.messages import PROTOCOLS, ProtocolVersion
 from ases.knowledge.address import PROFILES, IndexProfile
 
 Toggle = Literal["auto", "on", "off"]
+SplitMode = Literal["auto", "static", "question"]
+SPLIT_MODES = ("auto", "static", "question")
 _OPTIONS = {"index": ("auto", *PROFILES), "protocol": ("auto", *PROTOCOLS),
+            "split": SPLIT_MODES,
             **dict.fromkeys(("consult", "sweep", "verify", "global_view", "recursive", "resolve"),
                             ("auto", "on", "off"))}
 
@@ -26,6 +29,7 @@ class Techniques:
     global_view: Toggle = "auto"
     recursive: Toggle = "auto"
     resolve: Toggle = "auto"
+    split: SplitMode = "auto"
 
     def __post_init__(self) -> None:
         for name, options in _OPTIONS.items():
@@ -61,9 +65,10 @@ class Techniques:
         return cls.parse(values)
 
     def with_aliases(self, *, index_profile: IndexProfile | None = None,
-                     protocol: ProtocolVersion | None = None) -> Techniques:
+                     protocol: ProtocolVersion | None = None, split: SplitMode | None = None) -> Techniques:
         aliases = {}
-        for name, value, allowed in (("index", index_profile, PROFILES), ("protocol", protocol, PROTOCOLS)):
+        for name, value, allowed in (("index", index_profile, PROFILES), ("protocol", protocol, PROTOCOLS),
+                                     ("split", split, SPLIT_MODES)):
             if value is None:
                 continue
             if value not in allowed:
@@ -81,13 +86,13 @@ class Techniques:
             raise ValueError("consult=on requires helper agents (group C)")
         if self.sweep == "on" and not (qa and multi_agent):
             raise ValueError("sweep=on requires a QA task with helper agents (group C)")
-        return Techniques(
-            index, protocol,
-            _toggle(self.consult, multi_agent and protocol == "v2"),
-            _toggle(self.sweep, multi_agent and qa and regions > SWEEP_MIN_REGIONS),
-            _toggle(self.verify, multi_agent or protocol == "v2" or index == "knowledge"),
-            _toggle(self.global_view, index == "knowledge"),
-            self.recursive, self.resolve,
+        return replace(
+            self, index=index, protocol=protocol,
+            consult=_toggle(self.consult, multi_agent and protocol == "v2"),
+            sweep=_toggle(self.sweep, multi_agent and qa and regions > SWEEP_MIN_REGIONS),
+            verify=_toggle(self.verify, multi_agent or protocol == "v2" or index == "knowledge"),
+            global_view=_toggle(self.global_view, index == "knowledge"),
+            split=self.split if qa else "auto",
         )
 
     def automatic_review(self, regions: int) -> bool:
@@ -95,10 +100,14 @@ class Techniques:
 
     def to_dict(self) -> dict[str, str]:
         values = asdict(self)
-        for name in ("recursive", "resolve"):
+        # Older result rows omit the new switches when they use their defaults.
+        for name in ("recursive", "resolve", "split"):
             if values[name] == "auto":
                 del values[name]
         return values
+
+    def for_resume(self) -> Techniques:
+        return replace(self, split="auto") if self.split == "static" else self
 
 
 def _toggle(value: Toggle, enabled: bool) -> Toggle:

@@ -113,13 +113,7 @@ class AnswerReview:
         text = f"{value}\n{derivation}"
         folded = unicodedata.normalize("NFKC", f"{text}\n{evidence}").casefold()
         keys = set(map(self._key, items or []))
-        cited = []
-        for address in _address_refs(text, evidence):
-            try:
-                original = self.source.reader.read(Address.parse(address))
-            except ValueError:
-                continue
-            cited.append(Dependency(original.file.name, original.spans))
+        cited = [Dependency.from_address(address, self.source.reader) for address in _address_refs(text, evidence)]
         relevant = set()
         for entry_id in dict.fromkeys(entry_id for pair in self.board.conflicts for entry_id in pair):
             entry = self.board.entries[entry_id]
@@ -187,16 +181,20 @@ class AnswerReview:
                             call_run_id=f"{self.source.run_id}.{role}",
                             claims=(self.board.entries[entry_id].handoff(verdict) for entry_id in ids))
 
-    def _item_sources(self, item: str, entries: list[Entry]) -> tuple[Sources, Entry | None]:
+    def _item_sources(self, item: str, entries: list[Entry]) -> tuple[tuple[Block, ...], Entry | None]:
         ordered = sorted(entries, key=_priority, reverse=True)
         room = self.source.room(_VERIFY, self._verification_prompt(item, ordered))
         for entry in ordered:
             sources = Sources.read(self.source.reader, entry.addresses)
-            if sources.blocks and not sources.missing and sources.cost <= room:
-                return sources, entry
+            if blocks := sources.fit(room, complete=True):
+                return blocks, entry
         graph = self.source.reader.graph
-        if item.startswith("key:"):
-            address = item
+        try:
+            addressed = Address.parse(item)
+        except ValueError:
+            addressed = None
+        if addressed is not None and addressed.kind in {"key", "api", "table", "log", "heading", "lines"}:
+            address = str(addressed)
         elif graph is not None:
             name = item.removeprefix("sym:")
             matches = [ident for ident in graph.resolve(name) if self._key(ident) == self._key(item)]
@@ -205,7 +203,8 @@ class AnswerReview:
             address = str(Address("symbol", symbol=symbol)) if symbol else ""
         else:
             address = ""
-        return Sources.read(self.source.reader, (address,) if address else ()), None
+        sources = Sources.read(self.source.reader, (address,) if address else ())
+        return sources.fit(room, complete=True), None
 
     def _verification_prompt(self, item: str, entries: list[Entry]) -> str:
         rules = list(dict.fromkeys(rule for entry in entries for rule in entry.rule_ids))
@@ -240,19 +239,19 @@ class AnswerReview:
             if not self.source.calls.remaining():
                 break
             name = first_name[key]
-            sources, entry = self._item_sources(name, active)
-            if not sources.blocks or sources.missing:
+            blocks, entry = self._item_sources(name, active)
+            if not blocks:
                 continue
             prompt = self._verification_prompt(name, active)
-            data, called = self.source.ask(_VERIFY, prompt, sources.blocks, "verify", reserve=0)
+            data, called = self.source.ask(_VERIFY, prompt, blocks, "verify", reserve=0)
             checked += called
             status = data.get("verdict")
-            proof = excerpt(data.get("quote"), sources.blocks)
+            proof = excerpt(data.get("quote"), blocks)
             if status not in ("verified", "refuted") or proof is None:
                 continue
-            read = loaded_spans(sources.blocks)
+            read = loaded_spans(blocks)
             if entry is None:
-                entry = self.board.add(Claim("auto", f"{name} belongs in the answer", [b.address for b in sources.blocks],
+                entry = self.board.add(Claim("auto", f"{name} belongs in the answer", [block.address for block in blocks],
                                              "medium", "read", name, "positive"), self.source.reader,
                                        author="orchestrator", step=self.source.step)
             reason = f"Item verification at {proof.address}: {data['quote'].strip()}"
@@ -279,9 +278,9 @@ class AnswerReview:
         details = f"{value}\n{derivation}\n\nAdjudication records\n{records}"
         prompt = base + tokens.truncate_to(details, room // 4) + suffix
         room = self.source.room(_RECHECK, prompt, output=output)
-        full = fitting(original.blocks, room)
+        full = original.fit(room)
         if not full:
-            full = next(chunks(original, self.source.reader, room), ())
+            full = fitting(disputes.proofs, room) or next(chunks(original, self.source.reader, room), ())
         data, _ = self.source.ask(_RECHECK, prompt, full, "recheck", reserve=0, output=output) if full else ({}, False)
         if isinstance(expr := data.get("expression"), str) and (result := calc(expr)).startswith(expr.strip() + " = "):
             data["value"] = int(result.rpartition(" = ")[2])

@@ -6,7 +6,7 @@ import pytest
 
 from ases import cli, cli_solve
 from ases.bench import cli_run
-from ases.bench.runners import RunContext, run_agent, run_many
+from ases.bench.runners import RunContext, _completed, run_agent, run_many
 from ases.bench.schema import RunResult, Task, read_results, write_jsonl
 from ases.bench.synthdocs import make_tasks
 from ases.compare import CompareSpec, ComparisonJob, CompareRuntime, engine
@@ -51,6 +51,47 @@ def test_solve_accepts_the_new_technique_flags(tmp_path, monkeypatch):
                      "--protocol", "v2", "--tech", "index=knowledge,recursive=on,resolve=on",
                      "--api-key-env", "ASES_TEST_UNUSED", "--upstream-base-url", "http://127.0.0.1:1/v1"]) == 0
     assert selected == [Techniques(index="knowledge", protocol="v2", recursive="on", resolve="on")]
+
+
+def test_solve_split_alias_combines_with_recursive_and_resolve(tmp_path, monkeypatch):
+    selected = []
+    monkeypatch.setattr(cli_solve, "_turn", lambda args, *_: selected.append(args.techniques) or 0)
+    common = ["solve", "--workdir", str(tmp_path), "--mode", "qa", "--prompt", "Read.", "--split", "question",
+              "--protocol", "v2", "--api-key-env", "ASES_TEST_UNUSED", "--upstream-base-url", "http://127.0.0.1:1/v1"]
+    assert cli.main([*common, "--tech", "index=knowledge,recursive=on,resolve=on"]) == 0
+    assert selected == [Techniques(index="knowledge", protocol="v2", recursive="on", resolve="on", split="question")]
+    assert Techniques.parse(selected[0].to_dict()) == selected[0]
+    with pytest.raises(SystemExit, match="2"):
+        cli.main([*common, "--tech", "split=static"])
+
+
+def test_all_auto_result_rows_keep_legacy_bytes_and_resume(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "pricing.py").write_text("def amount():\n    return 5\n")
+    task = Task("amount", "T2", 0, 0, "What is the amount?")
+    ctx = RunContext(tmp_path, Ledger(tmp_path / "ledger.jsonl"), FakeClient([_action("answer", value=5)]), None)
+    row = RunResult(task.id, "C", "C-amount-r0", True)
+    run_agent(ctx, task, root, row)
+    results = tmp_path / "results.jsonl"
+    write_jsonl(results, [row])
+    encoded = results.read_bytes()
+
+    legacy = json.loads(encoded)
+    legacy["meta"]["techniques"] = {"index": "code", "protocol": "v1", "consult": "off", "sweep": "off",
+                                    "verify": "on", "global_view": "off"}
+    write_jsonl(results, [legacy])
+    assert results.read_bytes() == encoded
+    for split in ("auto", "static"):
+        selection = Techniques(split=split)
+        for saved in ({}, {"techniques": {}}, {"techniques": {"split": "auto"}}):
+            assert cli_run._same_techniques(saved, selection, [row.group], [task])
+        with results.open("rb+") as stream:
+            assert _completed(stream, selection, {task.id: task}, [row.group]) == {row.run_id}
+    for selection in (Techniques(split="question"), Techniques(recursive="on"), Techniques(resolve="off")):
+        with results.open("rb+") as stream, pytest.raises(ValueError, match="different techniques"):
+            _completed(stream, selection, {task.id: task}, [row.group])
+    assert results.read_bytes() == encoded and len(ctx.llm.calls) == 1
 
 
 def test_small_sweep_runs_without_consult_tree_or_verification(tmp_path):

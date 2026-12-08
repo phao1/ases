@@ -21,7 +21,7 @@ from ases.core.source_blocks import (
 )
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMError
 from ases.knowledge.address import Address
-from ases.knowledge.spans import SourceReader, covers
+from ases.knowledge.spans import SourceReader
 
 _EMPTY = re.compile(r"(?:|none|nothing here|no (?:relevant )?(?:findings|matches|issues|violations)(?: found)?"
                     r"(?: here| in (?:this|the) (?:region|sub-block))?)[.!]?", re.IGNORECASE)
@@ -93,13 +93,7 @@ class SplitExpert:
 
         def seen(value: str) -> bool:
             address = Address.parse(value)
-            prior = read.get(self.reader.path(address))
-            if prior is None:
-                return False
-            try:
-                return covers(prior, self.reader.read(address).spans)
-            except ValueError:
-                return False
+            return self.reader.covered(address, read.get(self.reader.coverage_key(address), ()))
 
         return seen
 
@@ -130,15 +124,9 @@ class SplitExpert:
         payload, sent = _merge_input(messages, room)
         if not sent:
             return combined
-        used = tokens.estimate(payload)
-        evidence = []
         addresses = {value for claim in sent for value in claim.addresses}
         readable = dict.fromkeys(value for claim in sent if claim.basis == "read" for value in claim.addresses)
-        for value in readable:
-            source = Sources.read(self.reader, (value,))
-            if source.blocks and used + source.cost <= room:
-                used += source.cost
-                evidence.extend(source.blocks)
+        evidence = Sources.read(self.reader, readable).fit(room - tokens.estimate(payload))
         user = payload + "".join(block.text for block in evidence) + self.question_text
         started = time.time()
         try:
@@ -148,7 +136,7 @@ class SplitExpert:
         except (BudgetExhausted, ContextOverflow, LLMError, OSError):
             return combined
         if evidence:
-            self._load(tuple(evidence), f"{self.src}/merge", started)
+            self._load(evidence, f"{self.src}/merge", started)
         merged = ContextMessage.from_model(reply.text, src=self.src, dst=self.dst, coverage=coverage)
         items = {(claim.item, claim.polarity) for claim in sent}
         refutes = {claim.refutes for claim in sent}

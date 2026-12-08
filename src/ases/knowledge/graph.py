@@ -4,20 +4,24 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Collection, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ases import tokens
 from ases.index import codegraph
 
 from .address import Address
+from .definitions import Declaration
 from .headings import sections
+from .interfaces import interface_declarations
+from .logs import LogSummary, is_log, summarize_log
 from .references import References
 from .settings import CONFIG_SUFFIXES, config_keys
 from .sources import (
     CodeSource, ConfigSource, DocumentSource, TextSource, Unit, content_hash, has_headings, read_index_source,
     source_paths,
 )
+from .sql import sql_declarations
 
 
 @dataclass
@@ -28,6 +32,7 @@ class KnowledgeGraph:
     hashes: dict[str, str]
     edges: dict[str, dict[str, int]]
     targets: dict[str, str]
+    kinds: dict[str, str] = field(default_factory=dict)
 
     @property
     def java_packages(self) -> dict[str, str]:
@@ -59,14 +64,35 @@ class KnowledgeGraph:
         return ranks
 
     def to_data(self) -> dict:
-        return {"files": self.files, "hashes": self.hashes, "edges": self.edges, "targets": self.targets,
+        data = {"files": self.files, "hashes": self.hashes, "edges": self.edges, "targets": self.targets,
                 "units": {path: [[u.address, u.kind, u.title, u.tokens, u.refs, u.source_hash] for u in units]
                           for path, units in self.units.items()}}
+        if self.kinds:
+            data["kinds"] = self.kinds
+        return data
 
     @classmethod
     def from_data(cls, code: codegraph.CodeGraph, data: dict) -> KnowledgeGraph:
         units = {path: [Unit(*unit) for unit in entries] for path, entries in data["units"].items()}
-        return cls(code, data["files"], units, data["hashes"], data["edges"], data["targets"])
+        return cls(code, data["files"], units, data["hashes"], data["edges"], data["targets"], data.get("kinds", {}))
+
+
+def _declaration_units(path: str, text: str, prefix: str, declarations: list[Declaration],
+                       refs: References) -> list[Unit]:
+    labels = {"operation": "HTTP operation", "schema": "API schema", "RPC": "Protobuf RPC",
+              "message": "Protobuf message", "table": "Database table", "column": "Database column",
+              "view": "Database view", "index": "Database index"}
+    result = []
+    for entry in declarations:
+        source = "".join(text[start:end] for start, end in entry.spans)
+        # A newline separates statements for textual reference discovery even if
+        # their original file locations were disjoint.
+        references = list(dict.fromkeys(ref for start, end in entry.spans for ref in refs.find(path, text[start:end])))
+        address = str(Address(prefix, path, entry.parts))
+        name = entry.parts[-1] if prefix == "api" else ".".join(entry.parts)
+        label = f"{labels[entry.kind]} {name}"
+        result.append(Unit(address, entry.kind, label, tokens.estimate(source), references, content_hash(source)))
+    return result
 
 
 def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path, ...] = (),
@@ -87,18 +113,40 @@ def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path
     code_adapter = CodeSource(code)
     files: dict[str, int] = {}
     hashes: dict[str, str] = {}
+    kinds: dict[str, str] = {}
     headings = {}
     configs = {}
+    structured: dict[str, tuple[str, list[Declaration]]] = {}
+    logs: dict[str, LogSummary] = {}
     for relative, path in sources.items():
+        name = relative.as_posix()
+        if is_log(relative):
+            try:
+                summary = summarize_log(path)
+            except ValueError:
+                continue
+            logs[name] = summary
+            files[name] = tokens.estimate(summary.text)
+            hashes[name] = summary.raw_hash
+            kinds[name] = "log"
+            continue
         if (text := read_index_source(path)) is None:
             continue
-        name = relative.as_posix()
         files[name] = code.files[name] if name in code.files else tokens.estimate(text)
         hashes[name] = content_hash(text)
         if has_headings(name):
             headings[name] = sections(text, rst=relative.suffix.lower() == ".rst")
-        elif relative.suffix.lower() in CONFIG_SUFFIXES:
-            configs[name] = config_keys(relative.suffix.lower(), text)
+        elif name not in code.files:
+            suffix = relative.suffix.lower()
+            if (api := interface_declarations(name, text)) is not None:
+                structured[name] = ("api", api)
+                if api:
+                    kinds[name] = "interface definitions"
+            elif suffix == ".sql" and (tables := sql_declarations(text)):
+                structured[name] = ("table", tables)
+                kinds[name] = "database definitions"
+            elif suffix in CONFIG_SUFFIXES:
+                configs[name] = config_keys(suffix, text)
 
     refs = References(files, code.symbols)
     refs.addresses.update((refs.symbols[name], symbol.file) for name, symbol in code.symbols.items())
@@ -115,20 +163,41 @@ def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path
             refs.anchors[path, "/".join(header.path)] = address
     for path, config in configs.items():
         refs.addresses.update((str(Address("key", path, keys)), path) for keys in config.locations)
+    for path, (prefix, declarations) in structured.items():
+        if declarations:
+            refs.register_file(path)
+        for entry in declarations:
+            refs.register(Address(prefix, path, entry.parts), entry.kind)
+    for path, summary in logs.items():
+        refs.register_file(path)
+        refs.register(Address("log", path, ("summary",)), "log summary")
+        for i in range(1, summary.templates + 1):
+            refs.register(Address("log", path, ("template", str(i))), "log template")
 
     units = {}
     for relative, path in sources.items():
         name = relative.as_posix()
+        if (summary := logs.get(name)) is not None:
+            address = str(Address("log", name, ("summary",)))
+            units[name] = [Unit(address, "log summary", f"Log summary for {relative.name}", files[name],
+                                refs.find(name, summary.text), content_hash(summary.text))]
+            continue
         if name not in files or (text := read_index_source(path)) is None:
             continue
         if name in code_adapter.by_file:
-            entries = code_adapter.units(name, text)
+            entries = code_adapter.units(name, text, refs.find_code(name, text))
+        elif name in structured:
+            prefix, declarations = structured[name]
+            entries = (_declaration_units(name, text, prefix, declarations, refs)
+                       if declarations else TextSource(refs).units(name, text))
         elif name in headings:
             entries = DocumentSource(refs, headings[name]).units(name, text)
         elif name in configs:
             entries = ConfigSource(refs, configs[name]).units(name, text)
         else:
             entries = TextSource(refs).units(name, text)
+            if refs.structured_paths:
+                entries[0] = replace(entries[0], refs=list(dict.fromkeys((*entries[0].refs, *refs.find_code(name, text)))))
         units[name] = entries
 
     refs.addresses.update((unit.address, path) for path, entries in units.items() for unit in entries)
@@ -140,4 +209,4 @@ def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path
                            if (target := refs.addresses.get(ref)) is not None and target != path)
         if weights:
             edges[path] = dict(weights)
-    return KnowledgeGraph(code, files, units, hashes, edges, refs.addresses)
+    return KnowledgeGraph(code, files, units, hashes, edges, refs.addresses, kinds)

@@ -1,4 +1,5 @@
 import json
+from string import ascii_letters
 from threading import Barrier
 
 import pytest
@@ -7,6 +8,7 @@ from ases import tokens
 from ases.bench.schema import Task
 from ases.core import orchestrator
 from ases.core.call_budget import CallBudget
+from ases.core.expert_messages import STRUCTURED_ADDRESSES
 from ases.core.experts import ask_region, plan_split
 from ases.core.messages import Claim, ContextMessage
 from ases.core.source_blocks import Block, MAX_DEPTH, MAX_FAN_OUT, branches
@@ -258,3 +260,46 @@ def test_recursive_auto_only_changes_unseen_source_on_eligible_runs(tmp_path, pr
             assert result.answer == 7913
         else:
             assert (client.calls, result) == baseline
+
+
+@pytest.mark.parametrize("max_calls", [1, 12])
+def test_recursive_log_splits_only_the_summary_and_attests_template_coverage(tmp_path, max_calls):
+    path = tmp_path / "settlement.log"
+    path.write_text("".join(f"INFO id=raw-record-{letter} event_{letter} {'detail ' * 23}\n"
+                            for letter in ascii_letters[:32]) * 30)
+    idx = _index(tmp_path, [path.name], profile="knowledge", window=3200)
+    summary = "log:settlement.log#summary"
+    template = "log:settlement.log#template/1"
+    raw = "log:settlement.log#L1-L1"
+    plan = plan_split(idx, tmp_path, idx.regions[0], QUESTION, run_id="log", window=3200,
+                      protocol="v2", for_sweep=False, recorder=None, step=0)
+
+    def respond(messages):
+        system, user = (msg["content"] for msg in messages)
+        assert "raw-record" not in user
+        if system.startswith("Merge structured"):
+            assert f"### {template}" in user and f"### {raw}" not in user
+        else:
+            assert "one sub-block" in system and STRUCTURED_ADDRESSES in system
+            if "template/1:" in user:
+                claims = [Claim("template", "The pattern is present", [template], "high", "read"),
+                          Claim("raw", "The original line is present", [raw], "high", "read")]
+                return ContextMessage("expert", "board", "finding", claims, requests=[template, raw]).to_json()
+        return _finding(None)
+
+    client = FakeClient(responder=respond)
+    message = plan.ask(CallBudget(client, max_calls), 1, reserve=0)
+    assert {claim.id for claim in message.claims}
+    assert {claim.addresses[0]: claim.basis for claim in message.claims} == {template: "read", raw: "inferred"}
+    assert message.requests == [raw]
+    if max_calls == 1:
+        assert len(client.calls) == 1
+        assert template in message.coverage.seen
+        assert summary not in message.coverage.seen and raw not in message.coverage.seen
+        expected = {summary.replace("#summary", f"#template/{i}") for i in range(1, 33)}
+        assert set(message.coverage.seen).isdisjoint(message.coverage.unseen)
+        assert set(message.coverage.seen + message.coverage.unseen) == expected
+        assert set(message.coverage.reasons.values()) == {"call cap reached"}
+    else:
+        assert message.coverage.seen == [summary] and not message.coverage.unseen
+    _window(client)

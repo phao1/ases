@@ -286,3 +286,148 @@ def test_explicit_resolve_is_inert_on_protocol_v1(tmp_path):
     selected, board, _ = _run(tmp_path, second, techniques=Techniques(protocol="v1", resolve="on", verify="on"))
     assert first.calls == second.calls and baseline.answer_text == selected.answer_text
     assert not board and "conflicts" not in selected.meta and "verification" not in selected.meta
+
+
+@pytest.mark.parametrize(("filler", "valid_quote"), [(1, True), (900, True), (1, False)])
+def test_log_range_conflict_uses_overlapping_aliases_and_checks_only_delivered_quotes(tmp_path, filler, valid_quote):
+    quote = "WARN settlement returned eleven"
+    hidden = "INFO first line outside both claims"
+    (tmp_path / "service.log").write_bytes(f"{hidden}\r\n".encode() + b"INFO heartbeat\r\n" * filler +
+                                           f"{quote}\r\nINFO after range\r\n".encode())
+    last = filler + 2
+    left = f"log:service.log#L2-L{last}"
+    right = f"service.log:L{last}-{last}"
+    evidence = "log:service.log#L2-L2"
+    steps = iter([_note("The audit found an issue", "positive", left),
+                  _note("The audit passed", "negative", right), _act("answer", value=7, evidence=[evidence])])
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="review", window=6000, profile="knowledge")
+
+    def respond(messages):
+        system, user = (msg["content"] for msg in messages)
+        assert hidden not in user and "after range" not in user
+        if system.startswith("Locate primary evidence"):
+            return json.dumps({"quotes": [quote] if quote in user else []})
+        if system.startswith("Independently adjudicate"):
+            assert quote in user
+            if filler > 1:
+                assert "INFO heartbeat" not in user
+            label = "X" if 'Claim X: {"claim": "The audit found' in user else "Y"
+            return json.dumps({"verdict": label, "quote": quote if valid_quote else hidden})
+        if system.startswith("You are the orchestrator. Before finalizing"):
+            assert quote in user
+            return '{"value":11}'
+        return next(steps)
+
+    client = FakeClient(responder=respond)
+    task = Task("numeric", "T2", 0, 0, "What amount was returned?")
+    out, board, events = _run(tmp_path, client, task=task, idx=idx)
+    assert out.answer == 11
+    assert out.meta["conflicts"] == {"found": 1, "resolved": int(valid_quote), "undecided": int(not valid_quote)}
+    assert [entry["status"] for entry in board] == (["verified", "refuted"] if valid_quote else ["conflict"] * 2)
+    if valid_quote:
+        assert all(f"log:service.log#L{last}-L{last}: {quote}" in entry["reason"] for entry in board)
+    assert any(event.call_run_id == "review.conflict-source" for event in events) == (filler > 1)
+    assert sum(call["run_id"] == "review.adjudicate" for call in client.calls) == (1 if valid_quote else 2)
+
+
+@pytest.mark.parametrize("source", ["raw", "summary"])
+def test_conflict_citations_distinguish_log_summary_offsets_from_raw_offsets(tmp_path, source):
+    (tmp_path / "service.log").write_text("WARN id=job-01 settlement stalled " + "extra " * 70 +
+                                         "\nINFO dispatch succeeded\n")
+    summary = "log:service.log#summary"
+    quote = "<level> id=<id> settlement stalled"
+    evidence = "log:service.log#L1-L1" if source == "raw" else "log:service.log#template/2"
+    steps = iter([_note("The audit found an issue", "positive", summary),
+                  _note("The audit passed", "negative", "log:service.log#template/1"),
+                  _act("answer", value=7, evidence=[evidence])])
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="review", window=6000, profile="knowledge")
+
+    def respond(messages):
+        system, user = (msg["content"] for msg in messages)
+        if system.startswith("Independently adjudicate"):
+            assert source == "summary" and quote in user
+            assert "job-01" not in user and "WARN" in user
+            return json.dumps({"verdict": "both-wrong", "quote": quote})
+        if system.startswith("You are the orchestrator. Before finalizing"):
+            assert "### log:service.log#template/1" in user
+            return '{"value":11}'
+        return next(steps)
+
+    client = FakeClient(responder=respond)
+    out, board, _ = _run(tmp_path, client, task=Task("numeric", "T2", 0, 0, "What amount was returned?"), idx=idx)
+    if source == "summary":
+        assert out.answer == 11 and out.meta["conflicts"] == {"found": 1, "resolved": 1, "undecided": 0}
+        assert all(entry["status"] == "refuted" and "#template/1:" in entry["reason"] for entry in board)
+    else:
+        assert out.answer == 7 and out.meta["conflicts"] == {"found": 0, "resolved": 0, "undecided": 0}
+        assert all(entry["status"] == "conflict" for entry in board)
+
+
+_STRUCTURED_FILES = {
+    "orders.yaml": "openapi: 3.0.0\npaths:\n  /orders:\n    get:\n      operationId: listOrders\n",
+    "orders.sql": "CREATE TABLE billing.orders (\n    id INTEGER PRIMARY KEY\n);\n"
+                  "ALTER TABLE billing.orders ADD COLUMN total INTEGER;\n",
+    "orders.log": "WARN id=raw-101 settlement stalled\nINFO dispatch succeeded\n",
+}
+_STRUCTURED_EVIDENCE = {
+    "api:orders.yaml#GET /orders": "operationId: listOrders",
+    "table:orders.sql#billing.orders": "ALTER TABLE billing.orders ADD COLUMN total INTEGER;",
+    "log:orders.log#summary": "<level> id=<id> settlement stalled",
+    "log:orders.log#template/2": "<level> dispatch succeeded",
+    "log:orders.log#L1-L1": "WARN id=raw-101 settlement stalled",
+}
+
+
+@pytest.mark.parametrize(("address", "lines"), [
+    ("api:orders.yaml#GET /orders", "orders.yaml:L5-5"),
+    ("table:orders.sql#billing.orders", "orders.sql:L4-4"),
+])
+def test_adjudication_reads_structured_declarations_and_their_physical_aliases(tmp_path, address, lines):
+    for name, text in _STRUCTURED_FILES.items():
+        (tmp_path / name).write_text(text)
+    quote = _STRUCTURED_EVIDENCE[address]
+    task = Task("audit", "T7", 0, 0, "List the declarations that violate the rule.")
+    steps = iter([_note("Violates the rule", "positive", address, address),
+                  _note("Complies with the rule", "negative", lines, address),
+                  _act("answer", value=[address])])
+
+    def respond(messages):
+        system, user = (msg["content"] for msg in messages)
+        if system.startswith("Independently adjudicate"):
+            assert quote in user and address in user
+            label = "X" if 'Claim X: {"claim": "Violates' in user else "Y"
+            return json.dumps({"verdict": label, "quote": quote})
+        return next(steps)
+
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="review", window=6000, profile="knowledge")
+    out, board, _ = _run(tmp_path, FakeClient(responder=respond), task=task, idx=idx)
+    assert out.answer == [address] and out.meta["unverified_items"] == []
+    assert out.meta["conflicts"] == {"found": 1, "resolved": 1, "undecided": 0}
+    assert [entry["status"] for entry in board] == ["verified", "refuted"]
+
+
+def test_item_verification_uses_canonical_structured_addresses_without_prior_claims(tmp_path):
+    for name, text in _STRUCTURED_FILES.items():
+        (tmp_path / name).write_text(text)
+    task = Task("audit", "T7", 0, 0, "List the items that violate the rule.")
+    items = list(_STRUCTURED_EVIDENCE)
+
+    def respond(messages):
+        system, user = (msg["content"] for msg in messages)
+        if system.startswith("Verify this single"):
+            item = user.partition("\nItem\n")[2].splitlines()[0]
+            quote = _STRUCTURED_EVIDENCE[item]
+            assert task.prompt in user and quote in user
+            if item.endswith("#summary"):
+                assert "raw-101" not in user
+            return json.dumps({"verdict": "verified", "quote": quote})
+        return _act("answer", value=items)
+
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="review", window=6000, profile="knowledge")
+    out, board, _ = _run(tmp_path, FakeClient(responder=respond), task=task, idx=idx,
+                         techniques=Techniques(protocol="v2", verify="on", resolve="off"))
+    assert out.answer == items and out.meta["unverified_items"] == []
+    assert out.meta["verification"] == {"checked": len(items), "kept": len(items), "dropped": 0, "unverified": 0}
+    assert [(entry["item"], entry["addresses"], entry["status"]) for entry in board] == [
+        (item, [item], "verified") for item in items
+    ]

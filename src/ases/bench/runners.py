@@ -411,8 +411,8 @@ def _completed(stream: BinaryIO, selection: Techniques = Techniques(), tasks: Ma
                     previous = meta.get("techniques")
                     if previous is None:
                         index = meta.get("index_profile", "knowledge" if task.type in SYNTHDOCS_TYPES else "code")
-                        previous = run_techniques(Techniques(index=index, protocol=version), group, task, regions).to_dict()
-                    if Techniques.parse(previous) != current:
+                        previous = run_techniques(Techniques(index=index, protocol=version), group, task, regions)
+                    if Techniques.parse(previous).for_resume() != current.for_resume():
                         raise ValueError("Cannot resume results with different techniques")
                 elif version != ("v1" if selection.protocol == "auto" else selection.protocol):
                     raise ValueError("Cannot resume results with a different protocol")

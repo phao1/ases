@@ -20,6 +20,7 @@ from ases.core.messages import Basis, Claim, Confidence, ContextMessage, Polarit
 from ases.index.codegraph import CodeGraph
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
+from ases.knowledge.logs import LogRange
 from ases.knowledge.spans import SourceReader, covers
 
 Status = Literal["proposed", "verified", "refuted", "stale", "conflict"]
@@ -54,24 +55,30 @@ class Entry:
 @dataclass(frozen=True, slots=True)
 class Dependency:
     path: str
+    coverage_key: str
     spans: tuple[Span, ...] = ()
     digest: str | None = None
+
+    @classmethod
+    def from_address(cls, value: str, reader: SourceReader) -> Dependency:
+        address = Address.parse(value)
+        path = reader.path(address)
+        key = reader.coverage_key(address)
+        try:
+            source = reader.read(address)
+            if isinstance(source, LogRange):
+                spans, digest = source.snapshot()
+                return cls(path, key, spans, digest)
+        except ValueError:
+            return cls(path, key)
+        digest = hashlib.sha256(source.file.exact(source.spans).encode("utf-8")).hexdigest()
+        return cls(path, key, source.spans, digest)
 
 
 @dataclass(frozen=True, slots=True)
 class BoardView:
     text: str
     entries: tuple[Entry, ...] = ()
-
-
-def _dependency(value: str, reader: SourceReader) -> Dependency:
-    address = Address.parse(value)
-    try:
-        source = reader.read(address)
-    except ValueError:
-        return Dependency(reader.path(address))
-    digest = hashlib.sha256(source.file.exact(source.spans).encode("utf-8")).hexdigest()
-    return Dependency(source.file.name, source.spans, digest)
 
 
 def item_key(item: str, graph: CodeGraph | None) -> str:
@@ -84,7 +91,8 @@ def item_key(item: str, graph: CodeGraph | None) -> str:
 
 
 def _overlap(a: Iterable[Dependency], b: Iterable[Dependency]) -> bool:
-    return any(left.path == right.path and start < other_end and other_start < end
+    return any(left.path == right.path and left.coverage_key == right.coverage_key
+               and start < other_end and other_start < end
                for left in a for right in b
                for start, end in left.spans for other_start, other_end in right.spans)
 
@@ -127,7 +135,7 @@ class Blackboard:
         prior = self.entries.get(supersedes) if supersedes is not None else None
         if supersedes is not None and (prior is None or prior.status not in {"stale", "refuted"}):
             raise ValueError("A replacement note must reference a stale or refuted entry")
-        dependencies = {value: _dependency(value, reader) for value in dict.fromkeys(claim.addresses)}
+        dependencies = {value: Dependency.from_address(value, reader) for value in dict.fromkeys(claim.addresses)}
         entry_id = f"c{len(self.entries) + 1:06d}"
         entry = Entry(entry_id, self.redact(claim.text)[:300], tuple(dependencies),
                       {value: dep.digest for value, dep in dependencies.items()}, author, step,
@@ -190,10 +198,10 @@ class Blackboard:
 
     def can_review(self, entry_id: str, read: Mapping[str, tuple[Span, ...]]) -> bool:
         dependencies = self._dependencies[entry_id].values()
-        return bool(dependencies) and all(covers(read.get(dep.path, ()), dep.spans) for dep in dependencies)
+        return bool(dependencies) and all(covers(read.get(dep.coverage_key, ()), dep.spans) for dep in dependencies)
 
     def cites(self, entry_id: str, sources: Iterable[Dependency]) -> bool:
-        return _overlap(self._dependencies[entry_id].values(), sources)
+        return _overlap(self._dependencies[entry_id].values(), tuple(sources))
 
     def review(self, entry_id: str, status: Literal["verified", "refuted"], reason: str,
                read: Mapping[str, tuple[Span, ...]], *, step: int) -> Entry:
@@ -222,7 +230,7 @@ class Blackboard:
                     self._statuses[entry_id] = "stale"
                     break
                 if old.path in changed or new_path in changed or (not old.path and new_path):
-                    fresh = _dependency(value, reader)
+                    fresh = Dependency.from_address(value, reader)
                     if fresh.digest != old.digest:
                         self._statuses[entry_id] = "stale"
                         break

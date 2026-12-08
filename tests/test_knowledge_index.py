@@ -97,9 +97,9 @@ def test_incremental_tree_reuses_units_and_unaffected_branches(tmp_path: Path) -
 
 def test_incremental_keeps_feasible_regions_when_a_file_grows(tmp_path: Path) -> None:
     for i in range(8):
-        (tmp_path / f"{i}.log").write_text("x" * 28)
+        (tmp_path / f"{i}.txt").write_text("x" * 28)
     original = build_view(build(tmp_path), region_cap=39, window=10_000, run_id="test")
-    (tmp_path / "7.log").write_text("x" * 31)
+    (tmp_path / "7.txt").write_text("x" * 31)
     updated = build_view(build(tmp_path), region_cap=39, window=10_000, run_id="test", previous=original)
     assert [r.files for r in updated.regions] == [r.files for r in original.regions]
     assert [r.tokens for r in updated.regions] == [36, 37]

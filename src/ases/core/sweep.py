@@ -283,7 +283,7 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
                 yield from pool.map(lambda region: ask(region, 3 if followup else 0), regions[i:end])
                 i = end
             else:
-                message = unread_region(directory[region], "call cap or gateway budget reached", for_sweep=True)
+                message = unread_region(idx, directory[region], "call cap or gateway budget reached", for_sweep=True)
                 yield split_answer(message, protocol, for_sweep=True)
                 i += 1
 
@@ -297,7 +297,8 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
                 if answer.message is None:
                     failures.append(f"{region}: {answer.error}")
                     if calls is not None:
-                        messages.append(unread_region(directory[region], f"expert failed ({answer.error})", for_sweep=True))
+                        messages.append(unread_region(idx, directory[region], f"expert failed ({answer.error})",
+                                                      for_sweep=True))
                 else:
                     messages.append(answer.message)
                     gaps = answer.message.coverage.reasons

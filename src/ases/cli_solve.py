@@ -24,7 +24,7 @@ from ases.bench.schema import Task
 from ases.core import index_cache, orchestrator
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import PROTOCOLS
-from ases.core.techniques import Techniques
+from ases.core.techniques import SPLIT_MODES, Techniques
 from ases.gateway.client import BudgetExhausted, ContextOverflow, ProxyClient
 from ases.gateway.proxy import make_server
 from ases.knowledge import PROFILES
@@ -53,6 +53,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     solve.add_argument("--index-profile", choices=PROFILES)
     solve.add_argument("--protocol", choices=PROTOCOLS)
     solve.add_argument("--tech", action="append", default=[], metavar="NAME=VALUE[,NAME=VALUE]")
+    solve.add_argument("--split", choices=SPLIT_MODES, help="alias for --tech split=…")
     solve.add_argument("--window", type=int, default=200_000)
     add_model_args(solve)
     solve.add_argument("--model")
@@ -132,7 +133,7 @@ def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path,
             pi = LocalPiRunner(args.pi_bin, args.node_bin, port=port, runs_dir=state_dir / "pi",
                                profile=profile, redact=redact)
             options = {"protocol": "v2", "state_dir": state_dir} if args.protocol == "v2" else {}
-            if args.tech or args.protocol == "v2" and args.index_profile == "knowledge":
+            if args.tech or args.techniques.split != "auto" or args.protocol == "v2" and args.index_profile == "knowledge":
                 options.update(techniques=args.techniques, max_calls=args.max_calls)
             return orchestrator.solve(task, workdir, llm=llm, pi=pi, run_id=run_id, window=args.window,
                                       index=index, on_event=emit, standalone=True, recorder=recorder, **options)
@@ -232,12 +233,15 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
             meta = {key: outcome.meta[key] for key in ("protocol", "unverified_items", "conflicts", "verification")
                     if key in outcome.meta}
             completed.update(run_id=run_id, meta=meta)
+        if "split" in outcome.meta:
+            completed.setdefault("meta", {})["split"] = outcome.meta["split"]
         emit(completed)
     return status
 
 
 def _run(args: argparse.Namespace) -> int:
-    args.techniques = Techniques.from_flags(args.tech).with_aliases(index_profile=args.index_profile, protocol=args.protocol)
+    args.techniques = Techniques.from_flags(args.tech).with_aliases(index_profile=args.index_profile,
+                                                                   protocol=args.protocol, split=args.split)
     selected = args.techniques.for_run(multi_agent=True, qa=args.mode == "qa")
     args.index_profile, args.protocol = selected.index, selected.protocol
     profile = profile_from_args(args)

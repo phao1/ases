@@ -12,16 +12,17 @@ from pathlib import Path
 from ases import tokens
 from ases.core import tools
 from ases.core.blackboard import Blackboard, Entry
-from ases.core.context_sources import log_spans
-from ases.core.handoff import HandoffRecorder
+from ases.core.context_sources import log_spans, template_locations
+from ases.core.handoff import Address as LogAddress, HandoffRecorder
 from ases.core.handoff_context import PromptView
 from ases.core.messages import PROTOCOLS, Claim, ContextMessage, ProtocolVersion
 from ases.index.codegraph import CodeGraph
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
+from ases.knowledge.logs import LogRange, is_log
 from ases.knowledge.resolve import SourcePage, page_source
 from ases.knowledge.sources import source_path
-from ases.knowledge.spans import SourceFile, SourceReader, merge_spans
+from ases.knowledge.spans import SourceFile, SourceReader, SourceSpan, covers, merge_spans
 
 _VERIFY_TOOL = """\
 - board {"op": "verify", "id": "c000001", "reason": "how the source supports this verdict"}
@@ -54,10 +55,21 @@ class ToolResult:
     offsets: tuple[int, ...] = ()
     rows: tuple[tuple[int, Span], ...] = ()
     entries: tuple[Entry, ...] = ()
+    virtual: str = ""
+    locations: tuple[tuple[LogAddress, Span], ...] | None = None
 
     @classmethod
-    def source(cls, file: SourceFile, page: SourcePage) -> ToolResult:
-        return cls(page.text, file.name, tuple(file.offsets), page.rows)
+    def source(cls, file: SourceFile | LogRange, page: SourcePage) -> ToolResult:
+        if isinstance(file, LogRange):
+            locations = tuple((LogAddress(file.name, number, number), span) for number, span in page.log_lines)
+            return cls(page.text, file.name, rows=page.rows, locations=locations)
+        locations = template_locations(file) if file.virtual else None
+        return cls(page.text, file.name, tuple(file.offsets), page.rows, virtual=file.virtual, locations=locations)
+
+    def addresses(self, spans: tuple[Span, ...]) -> tuple[LogAddress, ...]:
+        if self.locations is not None:
+            return tuple(address for address, span in self.locations if covers(spans, (span,)))
+        return log_spans(self.path, self.offsets, spans)
 
     def delivered_spans(self, body: str, since: int = 0) -> tuple[int, tuple[Span, ...]]:
         shown = len(body) if body == self.text else len(body.removesuffix("\n[...truncated]"))
@@ -86,7 +98,8 @@ class ProtocolRun:
         self.consult_calls = 0
 
     def reader(self, graph: CodeGraph) -> SourceReader:
-        return SourceReader(self.root, graph, omit=self.omit, large_python=self.large_python, strict_lines=True)
+        return SourceReader(self.root, graph, omit=self.omit, large_python=self.large_python, strict_lines=True,
+                            extended=not self.large_python)
 
     def receive(self, messages: tuple[ContextMessage, ...], graph: CodeGraph, *, step: int) -> tuple[Entry, ...]:
         return self.board.receive(messages, self.reader(graph), step=step)
@@ -109,12 +122,14 @@ class ProtocolRun:
                 return ToolResult(f"Invalid address: {exc}")
         try:
             source = self.reader(graph).read(address)
+            if symbol is None:
+                file = source if isinstance(source, LogRange) else source.file
+                location = f" ({file.name})" if address.kind == "symbol" else ""
+                return ToolResult.source(file, page_source(source, f"# {address}{location}\n", page, budget))
         except ValueError as exc:
             return ToolResult(str(exc))
+        assert isinstance(source, SourceSpan)
         file = source.file
-        if symbol is None:
-            location = f" ({file.name})" if address.kind == "symbol" else ""
-            return ToolResult.source(file, page_source(source, f"# {address}{location}\n", page, budget))
         start, end = source.spans[0]
         text = tools.read_symbol(graph, name, max_tokens=budget, source=file.text[start:end])
         header = len(tools.symbol_header(symbol)) + 1
@@ -180,10 +195,11 @@ class ProtocolRun:
             if not spans:
                 continue
             obs.delivered = shown
-            self._read[result.path] = merge_spans((*self._read.get(result.path, ()), *spans))
+            key = result.virtual or result.path
+            self._read[key] = merge_spans((*self._read.get(key, ()), *spans))
             if self.recorder is not None:
                 self.recorder.record("load", step=step, ts=ts, src=f"tool:{obs.action}", dst="orchestrator",
-                                     addresses=log_spans(result.path, result.offsets, merge_spans(spans)))
+                                     addresses=result.addresses(merge_spans(spans)))
 
     def _stamp(self, name: str) -> tuple[int, ...]:
         try:
@@ -206,6 +222,8 @@ class ProtocolRun:
         for name in changed:
             self._generations[name] = self._generations.get(name, 0) + 1
             self._read.pop(name, None)
+            if is_log(name):
+                self._read.pop(str(Address("log", name, ("summary",))), None)
         self.board.invalidate(changed, self.reader(graph), step=step)
 
 

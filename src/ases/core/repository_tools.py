@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ases import tokens
 from ases.java_source import read_java
+from ases.knowledge.logs import is_log
 from ases.repository import excluded, repo_files, source_documents
 
 QA_FILE_TOOLS = """\
@@ -53,13 +54,15 @@ def read_file(root: Path, name: str, start: int, end: int, limit: int) -> str:
     return tokens.truncate_to(f"# {name}\n" + "\n".join(lines), limit)
 
 
-def grep(root: Path, pattern: str) -> str:
+def grep(root: Path, pattern: str, *, omit: tuple[Path, ...] = (), skip_logs: bool = False) -> str:
     try:
         regex = re.compile(pattern)
     except re.error as exc:
         return f"Invalid regular expression: {exc}"
     hits = []
-    for path, text in source_documents(root, for_grep=True):
+    if skip_logs:
+        omit = (*omit, *(root / path for path in repo_files(root, omit=omit) if is_log(path)))
+    for path, text in source_documents(root, for_grep=True, omit=omit):
         if text is None:
             continue
         lines = StringIO(text) if path.suffix == ".java" else text.splitlines()

@@ -17,16 +17,16 @@ from ases import tokens
 from ases.config import Budget
 from ases.core import expert_messages
 from ases.core.call_budget import CallBudget, account
+from ases.core.context_sources import region_source_address, source_addresses
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.handoff_context import evidence_addresses, expert_answer_claims, text_claims
 from ases.core.messages import ContextMessage, Coverage, ProtocolVersion
 from ases.core.recursive_expert import SplitExpert
-from ases.core.source_blocks import Sources
+from ases.core.source_blocks import Block, Sources
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient
 from ases.java_source import read_java
-from ases.knowledge.address import Address as SourceAddress
 from ases.knowledge.sources import read_index_source, source_path
-from ases.knowledge.spans import SourceReader
+from ases.knowledge.spans import SourceReader, SourceSpan
 
 if TYPE_CHECKING:  # pragma: no cover
     from ases.core.orchestrator import Index
@@ -90,6 +90,8 @@ def _legacy_system(idx: Index, for_sweep: bool) -> str:
         system = system.replace("larger Python repository", "larger repository of code, documents and configuration")
         system = system.replace("file:line", "path:Lstart-end")
         system += "\nNeighbour context contains signatures and headings. Use addresses to request the source."
+        if idx.knowledge.graph.kinds:
+            system += expert_messages.STRUCTURED_ADDRESSES
     if idx.graph.java_packages:
         system = (system.replace("larger Python repository", "larger repository with Java source")
                   .replace("module.function", "pkg.Type.method").replace("pkg.module.func", "pkg.Type.method")
@@ -102,18 +104,23 @@ def plan_split(idx: Index, workdir: Path, region: Region, question: str, *, run_
                step: int) -> SplitExpert | None:
     view = idx.knowledge
     reader = SourceReader(workdir, idx.graph, omit=view.omit if view else (), large_python=view is None,
-                          strict_lines=True)
-    sources = Sources.read(reader, (str(SourceAddress("file", path)) for path in region.files))
+                          strict_lines=True, extended=view is not None)
+    sources = Sources.read(reader, (str(region_source_address(path, extended=view is not None)) for path in region.files))
+    blocks = sources.blocks
     if protocol == "v2":
         system = expert_messages.expert_system(idx, for_sweep)
         room = window - EXPERT_OUTPUT - 300 - tokens.estimate(system) - tokens.estimate(f"\n\n# Question\n{question}")
-        used = sources.cost
+        used = sum(block.cost for block in blocks)
     else:
         room = window - EXPERT_OUTPUT - 300 - tokens.estimate(_legacy_system(idx, for_sweep)) - tokens.estimate(question)
-        blocks = (block.text.replace(f"### {block.address}\n", f"### {block.source.file.name}\n", 1)
-                  for block in sources.blocks)
-        used = sum(tokens.estimate(text if for_sweep or view else text.removesuffix("\n\n")) for text in blocks)
-    if not sources.blocks or used <= room:
+        used = 0
+        for block in blocks:
+            assert isinstance(block.source, SourceSpan)
+            text = block.text
+            if not block.source.file.virtual:
+                text = text.replace(f"### {block.address}\n", f"### {block.source.file.name}\n", 1)
+            used += tokens.estimate(text if for_sweep or view else text.removesuffix("\n\n"))
+    if not blocks or used <= room:
         return None
     system = expert_messages.expert_system(idx, for_sweep) + (
         "\nThis is one sub-block of a region. Report only findings from this sub-block. "
@@ -144,8 +151,8 @@ def split_answer(message: ContextMessage, protocol: ProtocolVersion, *, for_swee
     return "\n".join(notes)
 
 
-def unread_region(region: Region, reason: str, *, for_sweep: bool) -> ContextMessage:
-    gaps = {str(SourceAddress("file", path)): reason for path in region.files}
+def unread_region(idx: Index, region: Region, reason: str, *, for_sweep: bool) -> ContextMessage:
+    gaps = {str(region_source_address(path, extended=idx.knowledge is not None)): reason for path in region.files}
     return ContextMessage(f"expert:{region.id}", "sweep" if for_sweep else "orchestrator", "finding",
                           coverage=Coverage([], list(gaps), gaps))
 
@@ -198,7 +205,8 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         except BudgetExhausted:
             if not isinstance(llm, CallBudget) or not llm.split:
                 raise
-            return RegionAnswer({}, message=unread_region(region, "call cap or gateway budget reached", for_sweep=for_sweep))
+            message = unread_region(idx, region, "call cap or gateway budget reached", for_sweep=for_sweep)
+            return RegionAnswer({}, message=message)
         return RegionAnswer({}, message=message)
     system = _legacy_system(idx, for_sweep)
     view = idx.knowledge
@@ -211,8 +219,20 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     parts, used, skipped = [], 0, []
     shown = []
     halo = view.halos.get(region_id, "") if view is not None else ""
+    reader = SourceReader(workdir, idx.graph, omit=view.omit) if view is not None else None
     for rel in region.files:
-        text = _numbered(workdir / rel, rel) if view is None else _numbered_source(workdir, rel, view.omit)
+        summary = None
+        address = region_source_address(rel, extended=reader is not None)
+        if reader is not None and address.kind == "log":
+            try:
+                summary = reader.read(address)
+            except ValueError:
+                text = None
+            else:
+                assert isinstance(summary, SourceSpan)
+                text = f"### {address}\n" + summary.file.numbered(summary.spans)
+        else:
+            text = _numbered(workdir / rel, rel) if view is None else _numbered_source(workdir, rel, view.omit)
         if text is None:
             skipped.append(rel)
             continue
@@ -223,7 +243,10 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         parts.append(text)
         used += cost
         if recorder is not None:
-            shown.append(Address(rel, 1, text.count("\n")) if text.partition("\n")[2] else Address(rel))
+            if summary is not None:
+                shown.extend(source_addresses(summary.file, summary.spans))
+            else:
+                shown.append(Address(rel, 1, text.count("\n")) if text.partition("\n")[2] else Address(rel))
     if halo:
         heading, _, signatures = halo.partition("\n")
         room = budget - used - tokens.estimate(heading + "\n\n\n")
@@ -256,7 +279,7 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     except BudgetExhausted:
         if not isinstance(llm, CallBudget) or not llm.split:
             raise
-        message = unread_region(region, "call cap or gateway budget reached", for_sweep=for_sweep)
+        message = unread_region(idx, region, "call cap or gateway budget reached", for_sweep=for_sweep)
         return split_answer(message, protocol, for_sweep=for_sweep, verify=verify)
     if recorder is not None:
         recorder.record("load", step=step, ts=started, src="repository", dst=context,
