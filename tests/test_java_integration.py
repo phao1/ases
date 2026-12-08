@@ -131,7 +131,7 @@ def test_code_cache_indexes_untracked_java_and_rejects_older_version(tmp_path):
     source = _write(tmp_path, "Work.java", "class Work { int task() { return 2; } }\n")
     indexed = index_cache.load_or_build(tmp_path, state, **options)
     assert set(indexed.graph.files) == {"Work.java", "tool.py"}
-    digest, _ = index_cache._tree(tmp_path, state)
+    digest, _ = index_cache._tree(tmp_path, state, ())
     path = state / "index" / digest
     data = json.loads(path.read_text())
     data.update(version=1, repo_map="STALE")
