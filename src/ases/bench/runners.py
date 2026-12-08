@@ -25,7 +25,8 @@ from ases.agents.opencode import LocalOpenCodeRunner
 from ases.agents.pi import LocalPiRunner, PiRunner, cleanup, scaled
 from ases.agents.rlm import DockerRepl, LocalRepl, RLMRunner
 from ases.core.handoff import HandoffRecorder
-from ases.core.messages import PROTOCOLS, ProtocolVersion
+from ases.core.messages import ProtocolVersion
+from ases.core.techniques import Techniques
 from ases.core.tools import TestRun
 from ases.gateway.client import LLMClient, ReplyTruncated
 from ases.knowledge import IndexProfile
@@ -40,6 +41,7 @@ from .schema import QA_ONLY_GROUPS, QA_TYPES, SYNTHDOCS_TYPES, RunResult, Task, 
 from .synth.tasks import prepare_workdir
 
 GROUPS = ("A", "B", "B0", "C", "C1", "R")
+CORE_GROUPS = {"C", "C1"}
 _READ_SUFFIX = "Reply with your reasoning briefly, then a final line ANSWER={answer_format}."
 _EDIT_SUFFIX = "When finished, reply with a one-paragraph summary of the change."
 _LOG = logging.getLogger(__name__)
@@ -71,8 +73,9 @@ class RunContext:
     rlm: RLMRunner | None = None
     cancelled: threading.Event | None = None
     record_handoffs: bool = False
-    index_profile: IndexProfile = "code"
-    protocol: ProtocolVersion = "v1"
+    index_profile: IndexProfile | None = None
+    protocol: ProtocolVersion | None = None
+    techniques: Techniques = Techniques()
     profile: ModelProfile | None = None
     redact: SecretRedactor | None = None
     kernel: KernelSelection | None = None
@@ -81,8 +84,7 @@ class RunContext:
     omit_paths: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.protocol not in PROTOCOLS:
-            raise ValueError("protocol must be v1 or v2")
+        self.techniques = self.techniques.with_aliases(index_profile=self.index_profile, protocol=self.protocol)
 
     @property
     def priced(self) -> bool:
@@ -169,8 +171,25 @@ def _rlm_sources(task: Task, workdir: Path) -> tuple[dict[str, str], list[str]]:
     return context, skipped
 
 
-def _run_protocol(ctx: RunContext, group: str, task: Task) -> ProtocolVersion:
-    return "v2" if group in {"C", "C1"} and task.type in SYNTHDOCS_TYPES else ctx.protocol
+def run_techniques(selection: Techniques, group: str, task: Task, regions: int = 0) -> Techniques:
+    if group not in CORE_GROUPS:
+        return Techniques().resolve(multi_agent=False, qa=task.type in QA_TYPES)
+    synthdocs = task.type in SYNTHDOCS_TYPES
+    return selection.resolve(default_index="knowledge" if synthdocs else "code",
+                             default_protocol="v2" if synthdocs else "v1", multi_agent=group == "C",
+                             qa=task.type in QA_TYPES, regions=regions)
+
+
+def validate_techniques(selection: Techniques, groups: Collection[str], tasks: Collection[Task]) -> None:
+    for group in groups:
+        for task in tasks:
+            run_techniques(selection, group, task)
+
+
+def _run_metadata(ctx: RunContext, group: str, task: Task) -> dict:
+    techniques = run_techniques(ctx.techniques, group, task)
+    version = techniques.protocol if group in CORE_GROUPS else ctx.techniques.protocol
+    return {"protocol": "v1" if version == "auto" else version, "techniques": asdict(techniques), **ctx.kernel_meta()}
 
 
 def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
@@ -182,9 +201,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
     if ctx.profile is not None:
         ctx.profile.check_window(group, window)
     result.meta["window"] = window
-    result.meta.update(ctx.kernel_meta())
-    protocol = _run_protocol(ctx, group, task)
-    result.meta["protocol"] = protocol
+    result.meta.update(_run_metadata(ctx, group, task))
+    selection = result.meta["techniques"]
     synthdocs = task.type in SYNTHDOCS_TYPES
     prompt = task_prompt(task)
     if group in {"A", "B"}:
@@ -263,8 +281,10 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
             return
 
         def set_run_caps(regions: int) -> None:
+            result.meta["regions"] = regions
+            result.meta["techniques"] = asdict(run_techniques(ctx.techniques, group, task, regions))
             caps = None
-            if synthdocs or regions > config.SWEEP_MIN_REGIONS:
+            if synthdocs or selection["sweep"] == "on" or regions > config.SWEEP_MIN_REGIONS:
                 calls, usd = config.Budget().c_task_caps(regions)
                 caps = calls, usd
                 result.meta.update(max_llm_calls=calls, max_cost_usd=usd)
@@ -276,11 +296,13 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
                    if task.type in {"U1", "U2"} else {})
         if recorder is not None:
             options["recorder"] = recorder
-        if protocol == "v2":
-            options.update(protocol=protocol, state_dir=ctx.exp_dir)
+        if ctx.techniques != Techniques():
+            options["techniques"] = ctx.techniques
+        if selection["protocol"] == "v2":
+            options.update(protocol="v2", state_dir=ctx.exp_dir)
         if ctx.test_isolation is not None:
             options["test_isolation"] = ctx.test_isolation
-        if synthdocs or ctx.index_profile == "knowledge":
+        if selection["index"] == "knowledge":
             from ases.core.index_cache import load_or_build
 
             options["index"] = load_or_build(workdir, ctx.exp_dir, run_id=run_id, window=window,
@@ -299,12 +321,14 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
         return None
     local = ctx.local_isolation is not None
     workdir = (work_root(ctx.exp_dir) if local else ctx.exp_dir / "work") / run_id
-    remove_workdir = cleanup if not local and isinstance(ctx.pi, PiRunner) and group in {"A", "B", "C"} else shutil.rmtree
+    docker = not local and isinstance(ctx.pi, PiRunner) and (
+        group in {"A", "B"} or group == "C" and task.type not in QA_TYPES)
+    remove_workdir = cleanup if docker else shutil.rmtree
     started = time.monotonic()
     # Ledger entries of earlier attempts (same run_id, e.g. an infra re-run) are not this run's.
     attempt = time.time()
     ctx.ledger.set_attempt_start(run_id, attempt)
-    row = RunResult(task.id, group, run_id, False, meta={"protocol": _run_protocol(ctx, group, task)})
+    row = RunResult(task.id, group, run_id, False, meta=_run_metadata(ctx, group, task))
     redact = ctx.redact.text if ctx.redact is not None else str
     recorder = None
     if ctx.record_handoffs:
@@ -378,16 +402,32 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     return RunResult(**ctx.redact.json(asdict(row))) if ctx.redact is not None else row
 
 
-def _completed(stream: BinaryIO, protocols: Mapping[tuple[str, str], ProtocolVersion] | None = None, *,
-               retry_infra: bool = True) -> set[str]:
-    """Recover an interrupted final append, preserving all complete records."""
+def _completed(stream: BinaryIO, selection: Techniques = Techniques(), tasks: Mapping[str, Task] | None = None,
+               groups: Collection[str] = (), *, retry_infra: bool = True) -> set[str]:
+    """Check saved run settings and recover an interrupted final append."""
     stream.seek(0)
     ids = set()
     for record in complete_records(stream, repair_tail=True):
-        protocol = protocols.get((record["task_id"], record["group"])) if protocols is not None else None
-        if protocol is not None and record.get("meta", {}).get("protocol", "v1") != protocol:
-            raise ValueError("Cannot resume results with a different protocol")
-        if not retry_infra or not str(record.get("error", "")).startswith("infra:"):
+        infra = str(record.get("error", "")).startswith("infra:")
+        group = record.get("group")
+        task = tasks.get(record["task_id"]) if tasks is not None and group in groups else None
+        if task is not None:
+            meta = record.get("meta", {})
+            version = meta.get("protocol", "v1")
+            if group in CORE_GROUPS:
+                regions = meta.get("regions", 0)
+                current = run_techniques(selection, group, task, regions)
+                previous = meta.get("techniques")
+                if previous is None:
+                    default_index = "knowledge" if task.type in SYNTHDOCS_TYPES else "code"
+                    # A legacy infra failure may have ended before the index profile was recorded.
+                    index = meta.get("index_profile", current.index if infra else default_index)
+                    previous = asdict(run_techniques(Techniques(index=index, protocol=version), group, task, regions))
+                if previous != asdict(current):
+                    raise ValueError("Cannot resume results with different techniques")
+            elif version != ("v1" if selection.protocol == "auto" else selection.protocol):
+                raise ValueError("Cannot resume results with a different protocol")
+        if not retry_infra or not infra:
             ids.add(record["run_id"])
     return ids
 
@@ -406,6 +446,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
     if "R" in groups and ctx.cancelled is None:
         ctx = replace(ctx, cancelled=threading.Event())
     jobs = product(range(reps), tasks, groups)
+    validate_techniques(ctx.techniques, groups, tasks)
     results_path.parent.mkdir(parents=True, exist_ok=True)
     rows: list[RunResult] = []
     lock = threading.Lock()
@@ -416,11 +457,11 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
     def stopped() -> bool:
         return cancelled() or stop_scheduling is not None and stop_scheduling.is_set()
 
-    protocols = {(task.id, group): _run_protocol(ctx, group, task) for task in tasks for group in groups}
     with results_path.open("a+b") as stream:
         # One coordinator per results file, including concurrent invocations of the CLI.
         fcntl.flock(stream, fcntl.LOCK_EX)
-        claimed = _completed(stream, protocols, retry_infra=retry_infra)
+        claimed = _completed(stream, ctx.techniques, {task.id: task for task in tasks}, groups,
+                             retry_infra=retry_infra)
 
         def execute(run_id: str, group: str, task: Task, rep: int) -> None:
             if stopped():

@@ -24,20 +24,31 @@ from ases.agents.rlm import LocalRepl, configured_runner
 from ases.batch_progress import BatchLedger, BatchProgress, markdown, records
 from ases.bench.cli_run import _dirty
 from ases.bench.report import group_window, write_markdown
-from ases.bench.runners import GROUPS, RunContext, _run_id, run_many
-from ases.bench.schema import SYNTHDOCS_TYPES, RunResult, Task, TaskType, read_tasks, write_jsonl
+from ases.bench.runners import GROUPS, RunContext, _run_id, run_many, validate_techniques
+from ases.bench.schema import RunResult, Task, TaskType, read_tasks, write_jsonl
 from ases.bench.suites import Suite, eligible
 from ases.compare import CompareRuntime
 from ases.compare.engine import _json, _write
+from ases.core.techniques import Techniques
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
 from ases.models import ModelProfile
 
-TECHNIQUES = ("knowledge", "shared-board")
 ACTIVE = frozenset({"queued", "running", "cancelling"})
 RESUMABLE = frozenset({"interrupted", "cancelled", "failed"})
 SelectionMode = Literal["all", "first", "types", "ids"]
 _LOG = logging.getLogger(__name__)
+_TECHNIQUE_MESSAGES = {
+    "consult=on requires protocol=v2": "打开「互相提问」需要选择「共享白板」。",
+    "global_view=on requires index=knowledge": "打开「先看全貌」需要选择「代码和文档一起」。",
+    "consult=on requires helper agents (group C)": "打开「互相提问」时，请取消选择「ASES 去掉区域专家」。",
+    "sweep=on requires a QA task with helper agents (group C)":
+        "「逐块通读」只适用于有区域专家的问答题。请选择问答题，并取消选择「ASES 去掉区域专家」。",
+}
+
+
+def _technique_message(error: ValueError) -> str:
+    return _TECHNIQUE_MESSAGES.get(str(error), "请为每项做法选择清单中的设置。")
 
 
 def _words(value: object) -> tuple[str, ...]:
@@ -97,7 +108,7 @@ class BatchSpec:
     reps: int = 1
     concurrency: int = 2
     budget_usd: float | None = None
-    techniques: tuple[str, ...] = ()
+    techniques: Techniques = Techniques()
 
     @classmethod
     def parse(cls, fields: Mapping) -> BatchSpec:
@@ -109,14 +120,15 @@ class BatchSpec:
                 raise ValueError("请选择评测集和模型。")
         if "selection" in value:
             value["selection"] = TaskSelection.parse(value["selection"])
-        for key in ("groups", "techniques"):
-            if key in value:
-                value[key] = _words(value[key])
+        if "groups" in value:
+            value["groups"] = _words(value["groups"])
+        try:
+            value["techniques"] = Techniques.parse(value.get("techniques", {}))
+        except ValueError as exc:
+            raise ValueError(_technique_message(exc)) from None
         spec = cls(**value)
         if "C" not in spec.groups or set(spec.groups).difference(GROUPS):
             raise ValueError("对照组必须包含 ASES。请从清单中选择对照组。")
-        if set(spec.techniques).difference(TECHNIQUES):
-            raise ValueError("请选择清单中的做法开关。")
         if spec.kernel not in KERNEL_CHOICES or spec.isolation not in ISOLATIONS:
             raise ValueError("请选择可用的内核和隔离方式。")
         if any(type(n) is not int or n < 1 for n in (spec.small_window, spec.big_window, spec.reps, spec.concurrency)):
@@ -130,6 +142,10 @@ class BatchSpec:
             raise ValueError("没有选中的题目。")
         if any(not any(eligible(task, group) for task in tasks) for group in self.groups):
             raise ValueError("有对照组只做问答，所选题目里没有问答题。")
+        try:
+            validate_techniques(self.techniques, self.groups, tasks)
+        except ValueError as exc:
+            raise ValueError(_technique_message(exc)) from None
         if self.big_window > profile.context_window:
             raise ValueError("所选窗口超过这个模型的上限。请选小一点的窗口或换一个模型。")
         if profile.has_price:
@@ -154,7 +170,15 @@ def _read(path: Path) -> dict:
 
 
 def batch_state(path: Path) -> dict:
-    return _read(path / "job.json")
+    state = _read(path / "job.json")
+    spec = state["spec"]
+    if isinstance(flags := spec.get("techniques"), list):
+        # Jobs created with checkboxes had two explicit choices and per-task defaults.
+        spec["techniques"] = asdict(Techniques(
+            index="knowledge" if "knowledge" in flags else "auto",
+            protocol="v2" if "shared-board" in flags else "auto",
+        ))
+    return state
 
 
 def _lease(path: Path) -> BinaryIO:
@@ -269,8 +293,7 @@ class BatchJob:
                 "git_commit": revision, "model_profile": profile.name, "context_window": profile.context_window,
                 "model": profile.model, "kernel": kernel.name, "kernel_version": kernel.version,
                 "isolation": isolation.mode, "pi_image": kernel.image_id,
-                "protocol": "v2" if "shared-board" in spec.techniques else "v1",
-                "index_profile": "knowledge" if "knowledge" in spec.techniques else "code",
+                "techniques": asdict(spec.techniques),
             }))
             job = cls(path, runtime, kernel, isolation, lease, glossary, state, spec, tasks)
             job._save()
@@ -416,14 +439,13 @@ class BatchJob:
                                         batch=self.runtime.rlm_batch, isolation=self.isolation)
             elif self.kernel.local:
                 rlm = replace(rlm, repl=LocalRepl(self.isolation))
-        exp = _read(self.path / "exp.json")
         revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=config.REPO_ROOT,
                                   capture_output=True, text=True).stdout.strip()
         return RunContext(
             self.path, ledger, ProxyClient(port=port, model=profile.model, timeout_s=profile.client_timeout_s),
             pi, small_window=spec.small_window, big_window=spec.big_window, port=port,
             git_commit=revision + ("+dirty" if _dirty() else ""), rlm=rlm, cancelled=self.cancelled,
-            record_handoffs=True, protocol=exp["protocol"], index_profile=exp["index_profile"], profile=profile,
+            record_handoffs=True, techniques=spec.techniques, profile=profile,
             redact=self.redact, kernel=self.kernel, isolation=work_isolation,
             omit_paths=self.runtime.private_paths(),
             test_isolation=self.isolation if self.runtime.sandbox_tests else None,
@@ -440,7 +462,3 @@ def status_view(state: dict, progress: BatchProgress) -> dict:
     return {**view, **summary, "can_resume": status in RESUMABLE,
             "can_retry": status not in ACTIVE and any(group["infra_errors"] for group in summary["groups"].values()),
             "report": base + "/report", "report_md": base + "/report.md", "export": base + "/export"}
-
-
-def default_techniques(tasks: list[Task]) -> tuple[str, ...]:
-    return TECHNIQUES if tasks and all(task.type in SYNTHDOCS_TYPES for task in tasks) else ()

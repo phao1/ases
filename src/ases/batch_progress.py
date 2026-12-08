@@ -266,7 +266,7 @@ def markdown(title: str, report: dict, glossary: dict, *, partial: bool) -> str:
     if report["pairs"]:
         lines += ["", "## 同题比较", "",
                   "耗时和用量以相同题目的平均值比较，数值是 ASES 相对各做法的倍数。",
-                  "", "| 对照组 | 同题数 | 差（百分点） | 95% 区间 | p 值 | 耗时 | 令牌用量 | 判断 |",
+                  "", "| 对照组 | 同题数 | 差（百分点） | 95% 区间 | p 值 | 耗时 | token 用量 | 判断 |",
                   "| --- | ---: | ---: | --- | ---: | ---: | ---: | --- |"]
         for pair in report["pairs"]:
             lo, hi = pair["interval"]

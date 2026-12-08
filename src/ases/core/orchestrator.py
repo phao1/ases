@@ -18,7 +18,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Collection
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from difflib import unified_diff
 from pathlib import Path
 
@@ -26,23 +26,25 @@ from ases import tokens
 from ases.agents.isolation import Isolation
 from ases.agents.kernels import Kernel
 from ases.bench.real.suite import check_repair
-from ases.bench.schema import QA_TYPES, Task
-from ases.config import SWEEP_MIN_REGIONS, Budget
+from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task
+from ases.config import Budget
 from ases.core import repository_tools, tools
 from ases.core.consult import CONSULT_TOOL, consult
 from ases.core.experts import ask_region
 from ases.core.handoff import Address, Claim, HandoffRecorder
-from ases.core.handoff_context import OrchestratorHandoff, PromptView, text_claims, worker_claims
-from ases.core.messages import PROTOCOLS, ProtocolVersion
+from ases.core.handoff_context import OrchestratorHandoff, PromptView, evidence_addresses, text_claims, worker_claims
+from ases.core.messages import ProtocolVersion
 from ases.core.protocol import Action, parse_action
-from ases.core.protocol_run import BOARD_TOOLS, ProtocolRun, ToolResult, answer_items, protocol_run
+from ases.core.protocol_run import ProtocolRun, ToolResult, answer_items, board_tools, protocol_run
 from ases.core.region_directory import LIST_REGIONS_TOOL, list_regions, region_directory
 from ases.core.sweep import sweep
+from ases.core.techniques import Techniques
 from ases.gateway.client import ContextOverflow, LLMClient
 from ases.index import codegraph, partition, repomap
 from ases.java_source import decode_java, normalize_newlines
 from ases.knowledge import IndexProfile, resolve
 from ases.knowledge.graph import build as build_knowledge_graph
+from ases.knowledge.resolve import resolve_page
 from ases.knowledge.spans import SourceFile
 from ases.knowledge.view import KnowledgeView, build_view
 from ases.repository import MAX_SOURCE_BYTES
@@ -101,6 +103,20 @@ def index_for_window(graph: codegraph.CodeGraph, window: int, *, cards: dict[str
     regions = partition.regions(graph, cap_tokens=b.region_cap)
     return Index(graph=graph, repo_map=repomap.render(graph, cards, budget_tokens=b.map_max),
                  regions=regions, budgets=b)
+
+
+def _flat_map(idx: Index) -> str:
+    return region_directory(idx.regions, idx.budgets.map_max)[0]
+
+
+def _indexed_techniques(techniques: Techniques, idx: Index, protocol: ProtocolVersion | None, *,
+                        multi_agent: bool, qa: bool) -> Techniques:
+    selected = techniques.with_aliases(protocol=protocol).resolve(default_index=idx.profile,
+                                                                 multi_agent=multi_agent, qa=qa,
+                                                                 regions=len(idx.regions))
+    if selected.index != idx.profile:
+        raise ValueError(f"index={selected.index} contradicts the supplied {idx.profile} index")
+    return selected
 
 
 def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: int,
@@ -197,25 +213,30 @@ FINAL_STEP_NOTE = ("SYSTEM: this is your last step. Reply now with the answer ac
                    "scratchpad and observations already establish.")
 DELEGATE_TOOL = ('- delegate {"file": "relpath.py", "instruction": "..."}  -> a coding agent edits '
                  "that one file\n")
-KNOWLEDGE_TOOLS = """\
-- expand {"node": "node ID from the map", "page": 1} -> child outlines and their addresses (page optional)
-- read {"address": "path#heading", "page": 1} -> numbered original source (page optional)
-Browse from the map to an outline, then read the original source before drawing conclusions.
+EXPAND_TOOL = ('- expand {"node": "node ID from the map", "page": 1} '
+               '-> child outlines and their addresses (page optional)\n')
+KNOWLEDGE_READ_TOOL = '- read {"address": "path#heading", "page": 1} -> numbered original source (page optional)\n'
+ADDRESS_GUIDANCE = """\
 Cite evidence by address: path:L10-42, path#heading/sub-heading, sym:pkg.mod.func, key:path#a.b.c, or path.
 """
 
 
 def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
             paged_regions: bool = False, user_task: bool = False, knowledge: bool = False,
-            protocol: ProtocolVersion = "v1", java: bool = False) -> str:
+            protocol: ProtocolVersion = "v1", consulting: bool = True, verifying: bool = True,
+            hierarchy: bool = True, file_tools: bool = False, java: bool = False) -> str:
     """`multi_agent=False` is the C1 ablation: same tools and loop, no helper agents."""
     role = ("You are the orchestrator of ASES, answering questions about a Python repository."
             if kind == "qa" else
             "You are the orchestrator of ASES, changing a Python repository to complete a task.")
     region_tools = ASK_REGION_TOOL if multi_agent else ""
     if knowledge:
-        region_tools = region_tools.replace('"r3"', '"region ID from the tree"').replace(
+        example = '"region ID from the tree"' if hierarchy else '"region ID from the map"'
+        region_tools = region_tools.replace('"r3"', example).replace(
             "verify its claims with read_symbol", "verify its claims with read")
+    if not verifying:
+        region_tools = region_tools.replace(" (verify its claims with read_symbol)", "").replace(
+            " (verify its claims with read)", "")
     if sweeping and multi_agent:
         region_tools += SWEEP_TOOL
     if paged_regions:
@@ -224,23 +245,40 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
         "{ask_region}", region_tools).replace(
         "{delegate}", DELEGATE_TOOL if multi_agent else "")
     if kind == "qa" and multi_agent and not knowledge:
-        tools_text += (SWEEP_AUDIT_GUIDANCE if sweeping else AUDIT_GUIDANCE) + "\n"
+        guidance = SWEEP_AUDIT_GUIDANCE if sweeping else AUDIT_GUIDANCE
+        if not verifying:
+            end = " Then verify" if sweeping else " An expert candidate"
+            guidance = guidance.split(end, 1)[0] + " Combine the findings in your answer."
+        tools_text += guidance + "\n"
     rules = COMMON_RULES
     if knowledge:
         role = role.replace("a Python repository", "a repository containing code, documents and configuration")
         rules = rules.replace("file:line evidence", "source addresses")
         tools_text = tools_text.replace("reasoning with file:line", "reasoning with source addresses")
-        tools_text += "\n" + KNOWLEDGE_TOOLS
+        tools_text += "\n" + (EXPAND_TOOL if hierarchy else "") + KNOWLEDGE_READ_TOOL
+        if hierarchy and verifying:
+            tools_text += "Browse from the map to an outline, then read the original source before drawing conclusions.\n"
+        elif hierarchy:
+            tools_text += "Browse from the map to an outline to locate source addresses.\n"
+        elif verifying:
+            tools_text += "Read the original source before drawing conclusions.\n"
+        tools_text += ADDRESS_GUIDANCE
         if multi_agent:
             if kind == "edit":
                 tools_text += region_tools
-            tools_text += "Use the region identifier shown in the hierarchy when calling ask_region.\n"
+            location = "hierarchy" if hierarchy else "map"
+            tools_text += f"Use the region identifier shown in the {location} when calling ask_region.\n"
             if sweeping:
-                tools_text += "Use sweep to search for similar implementation findings across regions. Verify leads with read.\n"
-    if user_task:
+                tools_text += "Use sweep to search for similar implementation findings across regions."
+                tools_text += " Verify leads with read.\n" if verifying else "\n"
+        elif kind == "edit" and paged_regions:
+            tools_text += LIST_REGIONS_TOOL
+    if user_task or file_tools:
         role = role.replace("a Python repository", "a repository")
         tools_text += "\n" + repository_tools.QA_FILE_TOOLS
-        if kind == "edit":
+        if file_tools and protocol == "v1":
+            tools_text += KNOWLEDGE_READ_TOOL + ADDRESS_GUIDANCE
+        if kind == "edit" and user_task:
             tools_text += '- create_file {"file": "relative/path", "content": "..."} -> create a new text file\n'
     if protocol == "v2":
         rules = rules.replace("your own SCRATCHPAD\n(your only long-term memory — you must rewrite it every turn),",
@@ -255,15 +293,24 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
             tools_text += ('- read {"address": "path:L10-42", "page": 1} -> numbered original source. '
                            'Also accepts path, sym:pkg.mod.func, path#heading or key:path#a.b.\n')
             if kind == "edit" and multi_agent:
-                tools_text += ASK_REGION_TOOL
-        tools_text += BOARD_TOOLS
-        if multi_agent:
-            tools_text += CONSULT_TOOL
+                tools_text += region_tools.removesuffix(LIST_REGIONS_TOOL)
+        tools_text += board_tools(verifying)
+        if multi_agent and consulting:
+            help_text = CONSULT_TOOL
+            if knowledge and not hierarchy:
+                help_text = help_text.replace("a node or region ID", "a region ID")
+            if file_tools:
+                help_text = ('- consult {"question": "...", "rounds": [{"scope": "r0", "ask": "..."}]}\n'
+                             '  -> Pass addressed premises between rounds over code regions. '
+                             'Use the file tools for docs and settings.\n')
+            if not verifying:
+                help_text = help_text.replace("Check addressed findings and resolve conflicts", "Resolve conflicts")
+            tools_text += help_text
     if java:
         if knowledge:
             role = role.replace("containing code", "containing Java source and other code")
         else:
-            role = role.replace("a Python repository" if not user_task else "a repository",
+            role = role.replace("a repository" if user_task or file_tools else "a Python repository",
                                 "a repository with Java source")
         tools_text = (tools_text.replace("relpath.py", "relpath.java")
                       .replace("pkg.module.func", "pkg.Type.method").replace("pkg.mod.func", "pkg.Type.method")
@@ -365,9 +412,11 @@ def _action_event(on_event: Callable[[dict], None] | None, action: Action) -> No
 
 def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id: str, window: int,
                stop_on_overflow: bool, on_event: Callable[[dict], None] | None,
-               handoff: OrchestratorHandoff | None, context: ProtocolRun | None = None) -> tuple[Action, PromptView | None]:
+               handoff: OrchestratorHandoff | None, context: ProtocolRun | None = None,
+               flat_map: str | None = None) -> tuple[Action, PromptView | None]:
     view = PromptView() if handoff is not None or context is not None else None
-    msgs = _compose(system, idx.repo_map, st, window, idx.budgets, view=view, context=context)
+    msgs = _compose(system, idx.repo_map if flat_map is None else flat_map, st, window, idx.budgets, view=view,
+                    context=context)
     delivered = None
     if view is not None:
         started = time.time()
@@ -395,9 +444,10 @@ def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budget
         text = result.text
     else:
         text = result
-    if handoff is not None and not (context is not None and action.action in {"read_symbol", "ask_region", "sweep",
-                                                                              "consult"}):
-        handoff.observe(len(st.observations), action.action, heading)
+    if handoff is not None and not (context is not None and action.action in {
+        "read", "read_symbol", "ask_region", "sweep", "consult"
+    }):
+        handoff.observe(len(st.observations), action.action, heading, result if isinstance(result, ToolResult) else None)
     st.observations.append(tokens.truncate_to(heading + text, b.obs_max))
     st.trace.append({"step": st.steps, "action": action.action,
                      "args": {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()}})
@@ -406,21 +456,23 @@ def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budget
 def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_id: str,
                  window: int, multi_agent: bool = True, *, paged_regions: bool = False,
                  user_task: bool = False, recorder: HandoffRecorder | None = None,
-                 step: int = 0, context: ProtocolRun | None = None) -> str | ToolResult | None:
+                 step: int = 0, context: ProtocolRun | None = None, techniques: Techniques = Techniques(),
+                 file_tools: bool = False) -> str | ToolResult | None:
     a, g = action.args, idx.graph
+    view = idx.knowledge
+    budget = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
     if context is not None:
-        budget = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
         if action.action in {"read", "read_symbol"}:
             return context.read(action.action, a, g, budget)
         if action.action == "board":
             return context.tool(a, g, step=step, budget=budget)
-        if action.action == "consult" and multi_agent:
+        if action.action == "consult" and techniques.consult == "on":
             limit, _ = Budget().c_task_caps(len(idx.regions))
             try:
                 result = consult(idx, workdir, a.get("question"), a.get("rounds"), llm=llm, run_id=run_id,
                                  window=window, observation_budget=budget, board=context.board,
                                  max_calls=limit - context.consult_calls, recorder=recorder, step=step,
-                                 omit=context.omit)
+                                 omit=context.omit, allow_nodes=view is None or techniques.global_view == "on")
             except ValueError as exc:
                 return f"Consult: {exc}"
             context.consult_calls += result.calls
@@ -438,13 +490,16 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                 return context.board.query("coverage", 1, budget).text
             return ToolResult(rendered, entries=tuple(entry for entry in entries
                                                       if (entry.item or entry.claim).strip() in rendered))
-    if idx.knowledge is not None and action.action in {"read", "expand"}:
-        budget = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
-        if action.action == "expand":
-            return idx.knowledge.tree.expand(str(a.get("node", "")), page=a.get("page", 1), max_tokens=budget)
-        return resolve(workdir, a.get("address", ""), page=a.get("page", 1), max_tokens=budget,
-                       graph=g, omit=idx.knowledge.omit)
-    if user_task and action.action in {"list_files", "read_file"}:
+    if action.action == "expand" and view is not None and techniques.global_view == "on":
+        return view.tree.expand(str(a.get("node", "")), page=a.get("page", 1), max_tokens=budget)
+    if action.action == "read" and (view is not None or file_tools):
+        options = {"page": a.get("page", 1), "max_tokens": budget, "graph": g, "omit": view.omit if view else ()}
+        address = a.get("address", "")
+        if recorder is None:
+            return resolve(workdir, address, **options)
+        page, source = resolve_page(workdir, address, **options)
+        return ToolResult.source(source, page) if source is not None else page.text
+    if (user_task or file_tools) and action.action in {"list_files", "read_file"}:
         try:
             if action.action == "list_files":
                 return repository_tools.list_paths(workdir, str(a.get("prefix", "")), int(a.get("page", 1)))
@@ -457,7 +512,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         return tools.read_symbol(g, str(a.get("symbol", "")), max_tokens=idx.budgets.obs_max - 100)
     if action.action == "grep":
         pattern = str(a.get("pattern", ""))
-        return repository_tools.grep(workdir, pattern) if user_task else tools.grep(workdir, pattern, max_hits=25)
+        return repository_tools.grep(workdir, pattern) if user_task or file_tools else tools.grep(workdir, pattern, max_hits=25)
     if action.action == "calc":
         return tools.calc(str(a.get("expr", a.get("expression", ""))))
     if action.action in ("callers", "impact"):
@@ -477,8 +532,9 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         lines = [f"{s} @ {g.symbols[s].file}:{g.symbols[s].lineno}" for s in ids if s in g.symbols]
         return f"{action.action} of {sym}:\n" + ("\n".join(lines) or "(none)")
     if action.action == "ask_region" and multi_agent:
-        return ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")),
-                          llm=llm, run_id=run_id, window=window, recorder=recorder, step=step)
+        options = {"verify": False} if techniques.verify == "off" else {}
+        return ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")), llm=llm,
+                          run_id=run_id, window=window, recorder=recorder, step=step, **options)
     if action.action == "list_regions" and paged_regions:
         return list_regions(idx.regions, a.get("page"), idx.budgets.obs_max)
     return None
@@ -491,43 +547,58 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
              max_steps: int | None = None, multi_agent: bool = True,
              on_event: Callable[[dict], None] | None = None,
              stop_on_overflow: bool = False, recorder: HandoffRecorder | None = None,
-             protocol: ProtocolVersion = "v1", state_dir: Path | None = None) -> SolveOutcome:
+             protocol: ProtocolVersion | None = None, state_dir: Path | None = None,
+             techniques: Techniques = Techniques()) -> SolveOutcome:
     view = idx.knowledge
-    with protocol_run(protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
-                      large_python=view is None) as context:
+    selected = _indexed_techniques(techniques, idx, protocol, multi_agent=multi_agent, qa=True)
+    with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
+                      large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window, max_steps=max_steps,
                             multi_agent=multi_agent, on_event=on_event, stop_on_overflow=stop_on_overflow,
-                            recorder=recorder, context=context)
+                            recorder=recorder, context=context, techniques=selected,
+                            file_tools=techniques.index == "code" and task.type in SYNTHDOCS_TYPES)
     if context is not None:
-        outcome.meta["protocol"] = protocol
+        outcome.meta["protocol"] = selected.protocol
+    outcome.meta["techniques"] = asdict(selected)
     return outcome
 
 
 def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: str, window: int,
               max_steps: int | None, multi_agent: bool, on_event: Callable[[dict], None] | None,
-              stop_on_overflow: bool, recorder: HandoffRecorder | None, context: ProtocolRun | None) -> SolveOutcome:
-    sweeping = multi_agent and len(idx.regions) > SWEEP_MIN_REGIONS
+              stop_on_overflow: bool, recorder: HandoffRecorder | None, context: ProtocolRun | None,
+              techniques: Techniques, file_tools: bool) -> SolveOutcome:
+    sweeping = techniques.sweep == "on"
+    consulting = techniques.consult == "on"
+    verifying = techniques.verify == "on"
     step_limit = max_steps or 20 + (0 if sweeping else len(idx.regions))
     knowledge = idx.knowledge is not None
+    flat = knowledge and techniques.global_view == "off"
+    flat_map = _flat_map(idx) if flat else None
     region_list, paged = ("", False) if knowledge else region_directory(idx.regions, idx.budgets.map_max // 2)
     user_task = task.type == "U2"
-    system = _system("qa", multi_agent, sweeping=sweeping, paged_regions=paged, user_task=user_task,
-                     knowledge=knowledge, protocol="v2" if context is not None else "v1",
+    system = _system("qa", multi_agent, sweeping=sweeping, paged_regions=paged or flat, user_task=user_task,
+                     knowledge=knowledge, protocol=techniques.protocol, consulting=consulting,
+                     verifying=verifying, hierarchy=not flat, file_tools=file_tools,
                      java=_has_java(idx.graph, workdir))
     if user_task and context is None:
         system += "\nPlace your full final response in the answer action's string value, in the task's requested format."
     elif user_task:
         system += "\nPut your full final response in value using the task's requested format."
     if context is not None:
-        system += ("\nFor a list answer, use an array of item names when the requested format allows it. "
-                   "Verify each item on the board against its primary source.")
+        system += "\nFor a list answer, use an array of item names when the requested format allows it."
+        if verifying:
+            system += " Verify each item on the board against its primary source."
+    elif verifying and not (multi_agent or knowledge):
+        system += "\nCheck each candidate against its primary source before answering."
     if task.type == "R6" and multi_agent:
-        system += "\n" + LOCALISATION_GUIDANCE
-    if context is not None and multi_agent and task.type == "T7":
-        system += "\nUse consult without rounds for the policy audit. Read the cited sources to verify the findings."
-    if context is not None and multi_agent and task.type == "T8":
-        system += ("\nUse consult to carry the checkout profile from docs into config and then check the "
-                   "calculation in code. Read the cited sources and use calc for the final number.")
+        system += "\n" + (LOCALISATION_GUIDANCE if verifying else LOCALISATION_GUIDANCE.split(" Where", 1)[0])
+    if consulting and not file_tools and task.type == "T7":
+        system += "\nUse consult without rounds for the policy audit."
+        if verifying:
+            system += " Read the cited sources to verify the findings."
+    if consulting and not file_tools and task.type == "T8":
+        system += "\nUse consult to carry the checkout profile from docs into config and then check the calculation in code."
+        system += " Read the cited sources and use calc for the final number." if verifying else " Use calc for the final number."
     task_text = task.prompt
     if paged:
         task_text += f"\n\nRegions\n{region_list}"
@@ -543,7 +614,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                 "scratchpad and observations", "board, scratchpad and observations"))
         action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
                                   stop_on_overflow=stop_on_overflow, on_event=on_event, handoff=handoff,
-                                  context=context)
+                                  context=context, flat_map=flat_map)
         if action.action == "answer":
             value = action.args.get("value")
             deriv = str(action.args.get("derivation", ""))
@@ -555,6 +626,10 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
             if handoff is not None and view is not None:
                 if task.type in {"T6", "T7", "R6"}:
                     claims = tuple(Claim(name, verdict="final") for name in answer_items(task.type, value, text) or ())
+                elif task.type == "T8":
+                    evidence = evidence_addresses(action.args.get("evidence"))
+                    claims = (*text_claims(deriv), *(Claim(str(addr), (addr,), "prose") for addr in evidence),
+                              Claim(rendered, verdict="final"))
                 else:
                     claims = text_claims(rendered) if user_task else (*text_claims(deriv), Claim(rendered, verdict="final"))
                 handoff.finish(view, st.steps, claims)
@@ -575,8 +650,8 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                 step_limit = 20 + 2 * sweep_meta["sweep_batches"]
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
-                               paged_regions=paged, user_task=user_task, recorder=recorder, step=st.steps,
-                               context=context)
+                               paged_regions=paged or flat, user_task=user_task, recorder=recorder, step=st.steps,
+                               context=context, techniques=techniques, file_tools=file_tools)
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
                    "Reply with one JSON object using the listed tools.")
@@ -696,16 +771,20 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                window: int, max_steps: int = 30, multi_agent: bool = True, standalone: bool = False,
                on_event: Callable[[dict], None] | None = None,
                run_check: Callable[[Path], tools.TestRun] | None = None,
-               recorder: HandoffRecorder | None = None, protocol: ProtocolVersion = "v1",
-               state_dir: Path | None = None, test_isolation: Isolation | None = None) -> SolveOutcome:
+               recorder: HandoffRecorder | None = None, protocol: ProtocolVersion | None = None,
+               state_dir: Path | None = None, techniques: Techniques = Techniques(),
+               test_isolation: Isolation | None = None) -> SolveOutcome:
     view = idx.knowledge
-    with protocol_run(protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
-                      large_python=view is None) as context:
+    selected = _indexed_techniques(techniques, idx, protocol, multi_agent=multi_agent, qa=False)
+    with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
+                      large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
-                              run_check=run_check, recorder=recorder, context=context, test_isolation=test_isolation)
+                              run_check=run_check, recorder=recorder, context=context, techniques=selected,
+                              test_isolation=test_isolation)
     if context is not None:
-        outcome.meta["protocol"] = protocol
+        outcome.meta["protocol"] = selected.protocol
+    outcome.meta["techniques"] = asdict(selected)
     return outcome
 
 
@@ -713,10 +792,13 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 window: int, max_steps: int, multi_agent: bool, standalone: bool,
                 on_event: Callable[[dict], None] | None, run_check: Callable[[Path], tools.TestRun] | None,
                 recorder: HandoffRecorder | None, context: ProtocolRun | None,
-                test_isolation: Isolation | None) -> SolveOutcome:
+                techniques: Techniques, test_isolation: Isolation | None) -> SolveOutcome:
     user_task = task.type == "U1"
+    flat = idx.knowledge is not None and techniques.global_view == "off"
+    flat_map = _flat_map(idx) if flat else None
 
     def refresh_index() -> None:
+        nonlocal flat_map
         view = idx.knowledge
         if view is None:
             fresh_graph = _user_graph(workdir) if user_task else codegraph.build(
@@ -730,6 +812,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                             halo_tokens=view.halo_tokens, summaries=view.summarize, cards_dir=view.summary_cache,
                             previous=idx, omit=view.omit)
         idx.graph, idx.repo_map, idx.regions, idx.knowledge = fresh.graph, fresh.repo_map, fresh.regions, fresh.knowledge
+        if flat:
+            flat_map = _flat_map(idx)
 
     def run_tests(phase: str = "") -> tuple[bool, str]:
         if phase:
@@ -752,7 +836,9 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         _git(workdir, "add", "-A")
         _git(workdir, "-c", "user.email=ases@local", "-c", "user.name=ases", "commit", "-qm", "base")
     system = _system("edit", multi_agent, user_task=user_task, knowledge=idx.knowledge is not None,
-                     protocol="v2" if context is not None else "v1", java=_has_java(idx.graph, workdir))
+                     protocol=techniques.protocol, consulting=techniques.consult == "on",
+                     verifying=techniques.verify == "on", hierarchy=not flat, paged_regions=flat,
+                     java=_has_java(idx.graph, workdir))
     workers = 0
     last_ok, first = run_tests("initial")
     st = LoopState(task_text=task.prompt)
@@ -769,7 +855,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
 
     while st.steps < max_steps:
         action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
-                                  stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context)
+                                  stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
+                                  flat_map=flat_map)
         a = action.args
         if action.action == "done":
             ok, detail = run_tests("final")
@@ -836,7 +923,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 refresh_index()
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
-                               user_task=user_task, recorder=recorder, step=st.steps, context=context)
+                               user_task=user_task, recorder=recorder, step=st.steps, context=context,
+                               techniques=techniques, paged_regions=flat)
             if out is None:
                 out = (f"Invalid or unknown action {action.action!r}: {a.get('error', '')}. "
                        "Reply with one JSON object using the listed tools.")
@@ -871,16 +959,15 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
           on_event: Callable[[dict], None] | None = None, index: Index | None = None,
           standalone: bool = False, run_check: Callable[[Path], tools.TestRun] | None = None,
           recorder: HandoffRecorder | None = None,
-          profile: IndexProfile = "code", halo_tokens: int = 0, summaries: bool = False,
-          protocol: ProtocolVersion = "v1", state_dir: Path | None = None,
-          test_isolation: Isolation | None = None) -> SolveOutcome:
-    if profile not in {"code", "knowledge"}:
-        raise ValueError("Unknown index profile")
-    if protocol not in PROTOCOLS:
-        raise ValueError("protocol must be v1 or v2")
+          profile: IndexProfile | None = None, halo_tokens: int = 0, summaries: bool = False,
+          protocol: ProtocolVersion | None = None, state_dir: Path | None = None,
+          techniques: Techniques = Techniques(), test_isolation: Isolation | None = None) -> SolveOutcome:
+    selection = techniques.with_aliases(index_profile=profile, protocol=protocol)
     idx = index
-    if idx is None and profile == "knowledge":
-        idx = build_index(workdir, llm=llm, run_id=run_id, window=window, profile=profile,
+    selected = selection.resolve(default_index=idx.profile if idx else "code", multi_agent=multi_agent,
+                                 qa=task.type in QA_TYPES)
+    if idx is None and selected.index == "knowledge":
+        idx = build_index(workdir, llm=llm, run_id=run_id, window=window, profile="knowledge",
                           halo_tokens=halo_tokens, summaries=summaries, cards_dir=cards_dir)
     elif idx is None and task.type in {"U1", "U2"}:
         workdir = workdir.resolve()
@@ -893,17 +980,17 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
                           cards_dir=cards_dir, **index_options)
     if on_region_count is not None:
         on_region_count(len(idx.regions))
-    options = {"protocol": protocol, "state_dir": state_dir} if protocol == "v2" else {}
     if task.type in QA_TYPES:
         out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
                        multi_agent=multi_agent, on_event=on_event, stop_on_overflow=standalone,
-                       recorder=recorder, **options)
+                       recorder=recorder, techniques=selection, state_dir=state_dir)
     else:
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
                          multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check,
-                         recorder=recorder, test_isolation=test_isolation, **options)
+                         recorder=recorder, techniques=selection, state_dir=state_dir, test_isolation=test_isolation)
+    shown = _flat_map(idx) if idx.knowledge is not None and selected.global_view == "off" else idx.repo_map
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent,
-                    regions=len(idx.regions), map_tokens=tokens.estimate(idx.repo_map))
+                    regions=len(idx.regions), map_tokens=tokens.estimate(shown))
     if idx.knowledge is not None:
         out.meta["index_profile"] = idx.profile
     return out

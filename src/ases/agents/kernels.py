@@ -130,10 +130,12 @@ def _docker_pi() -> KernelSelection:
 
 KERNELS = {"pi": _local_pi, "pi-docker": _docker_pi, "opencode": _local_opencode}
 KERNEL_CHOICES = ("auto", *KERNELS)
+_LEGACY_NAMES = {"local": "pi", "docker": "pi-docker"}
 
 
 def kernel_choice(requested: str | None = None) -> str | None:
     choice = requested if requested is not None else os.environ.get("ASES_KERNEL") or None
+    choice = _LEGACY_NAMES.get(choice, choice)
     if choice is not None and choice not in KERNEL_CHOICES:
         raise ValueError("Choose kernel auto, pi, pi-docker or opencode")
     return choice
@@ -157,7 +159,7 @@ def resolve_kernel(requested: str | None = None) -> KernelSelection:
 
 
 def add_kernel_args(parser: argparse.ArgumentParser, *, test_option: bool = True) -> None:
-    parser.add_argument("--kernel", choices=KERNEL_CHOICES, help="coding kernel (ASES_KERNEL)")
+    parser.add_argument("--kernel", type=kernel_choice, choices=KERNEL_CHOICES, help="coding kernel (ASES_KERNEL)")
     parser.add_argument("--isolation", choices=ISOLATIONS, help="local process isolation (ASES_ISOLATION)")
     if test_option:
         parser.add_argument("--sandbox-tests", action="store_true", help="use bwrap for test commands when available")

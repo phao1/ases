@@ -48,7 +48,7 @@ def _sign_test(first_only: int, second_only: int) -> float:
     if n == 0:
         return 1.0
     k = min(first_only, second_only)
-    tail = fsum(comb(n, i) for i in range(k + 1)) / 2 ** n
+    tail = sum(comb(n, i) for i in range(k + 1)) / 2 ** n
     return min(1.0, 2 * tail)
 
 

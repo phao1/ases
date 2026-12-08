@@ -11,10 +11,10 @@ from threading import RLock
 from ases import config
 from ases.agents.isolation import isolation_choice
 from ases.agents.kernels import KERNEL_CHOICES, KernelSelection, KernelUnavailable, kernel_choice, resolve_kernel
-from ases.batch import TECHNIQUES
 from ases.bench.suites import ESTIMATED_CALLS, SuiteRegistry
 from ases.cli_models import check_lines, test_profile
 from ases.compare import CompareRuntime
+from ases.core.techniques import Techniques
 from ases.model_options import read_key
 from ases.models import ModelProfile, load_profiles
 from ases.privacy import SecretRedactor
@@ -97,12 +97,17 @@ class PortalOptions:
         except (AttributeError, OSError, ValueError):
             memory = 0
         suites = self.suites.options()
+        switches = self.glossary["switches"]
         return {
             "suites": suites, "kernels": kernels,
             "model_profiles": [{"name": profile.name, "label": profile.label or profile.name,
                                 "window": profile.context_window, "free": not profile.has_price}
                                for profile in self.profiles.values()],
-            "techniques": [{"id": name, **self.glossary["switches"][name]} for name in TECHNIQUES],
+            "techniques": [
+                {"id": name, "name": switches[name]["name"], "explain": switches[name]["explain"],
+                 "options": {value: switches[name]["options"][value] for value in values}}
+                for name, values in Techniques.options().items()
+            ],
             "compare_calls": ESTIMATED_CALLS,
             "defaults": {"suite": next((item["id"] for item in suites if item["available"]), None),
                          "model_profile": self.runtime.profile.name, "kernel": default_kernel,

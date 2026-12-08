@@ -146,6 +146,9 @@ def test_launch_batch_markup_and_copy(portal_status):
     assert re.search(r'<form id="launch-form" [^>]*hidden', document)
     assert 'id="batch-matrix" class="table-wrap batch-tables" role="region"' in document
     assert 'id="batch-model-result" class="launch-wide" role="status"' in document
+    assert re.search(r'<details class="launch-advanced">\s*<summary>更多设置</summary>.*?'
+                     r'id="batch-techniques".*?</details>', document, re.DOTALL)
+    assert '<p id="batch-job-techniques" hidden>' in document
     assert 'class="launch-preview"' in document
     assert 'setTimeout(refresh, 2000)' in document
     glossary = json.loads(payload(document))["glossary"]

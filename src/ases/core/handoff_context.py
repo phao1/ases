@@ -5,8 +5,14 @@ from __future__ import annotations
 import re
 import textwrap
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
+from ases.core.context_sources import log_address, log_spans
 from ases.core.handoff import Address, Claim, HandoffRecorder
+from ases.knowledge.spans import merge_spans
+
+if TYPE_CHECKING:
+    from ases.core.protocol_run import ToolResult
 
 FINAL_CONTEXT = "orchestrator:final"
 _CITATION = re.compile(
@@ -30,8 +36,19 @@ def citations(text: str) -> tuple[Address, ...]:
 def evidence_addresses(values: object) -> tuple[Address, ...]:
     if not isinstance(values, (list, tuple)):
         return ()
-    return tuple(dict.fromkeys(address for value in values if isinstance(value, str)
-                               for address in citations(value)))
+    addresses = []
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        cited = citations(value)
+        if cited:
+            addresses.extend(cited)
+        elif value.startswith(("key:", "sym:")) or "#" in value:
+            try:
+                addresses.append(log_address(value))
+            except ValueError:
+                pass
+    return tuple(dict.fromkeys(addresses))
 
 
 def text_claims(text: str, evidence: tuple[Address, ...] = ()) -> tuple[Claim, ...]:
@@ -116,6 +133,8 @@ class _Observation:
     action: str
     heading: str
     loaded: set[Address] = field(default_factory=set)
+    source: ToolResult | None = None
+    delivered: int = 0
 
     def claims(self, text: str) -> tuple[Claim, ...]:
         body = text.removeprefix(self.heading)
@@ -127,7 +146,7 @@ class _Observation:
             answer, _, rest = body.partition("\nEvidence: ")
             evidence, _, rest = rest.partition("\nOutside dependencies: ")
             dependencies = rest.split("\n", 1)[0]
-            return (*expert_answer_claims(answer.partition(": ")[2], citations(evidence)),
+            return (*expert_answer_claims(answer.partition(": ")[2], evidence_addresses(evidence.split(", "))),
                     *(Claim(name, verdict="dependency") for name in _LIST_DELIMITER.split(dependencies)
                       if _LIST_ITEM.fullmatch(name)))
         return ()
@@ -140,10 +159,10 @@ class OrchestratorHandoff:
     observations: dict[int, _Observation] = field(default_factory=dict)
     seen_directories: set[str] = field(default_factory=set)
 
-    def observe(self, position: int, action: str, heading: str) -> None:
-        if action in {"read_symbol", "read_file", "grep", "list_regions", "list_files",
+    def observe(self, position: int, action: str, heading: str, source: ToolResult | None = None) -> None:
+        if action in {"read", "read_symbol", "read_file", "grep", "list_regions", "list_files",
                       "ask_region", "sweep", "delegate"}:
-            self.observations[position] = _Observation(action, heading)
+            self.observations[position] = _Observation(action, heading, source=source)
 
     def prompt(self, view: PromptView, step: int, ts: float) -> None:
         directories = (["map"] if view.has_map else []) + (["regions"] if self.has_regions else [])
@@ -155,7 +174,13 @@ class OrchestratorHandoff:
         for i, text in enumerate(view.observations, view.offset):
             if (obs := self.observations.get(i)) is None or not text.startswith(obs.heading):
                 continue
-            addresses = source_addresses(obs.action, text[len(obs.heading):])
+            body = text[len(obs.heading):]
+            if obs.source is None:
+                addresses = source_addresses(obs.action, body)
+            else:
+                shown, spans = obs.source.delivered_spans(body, obs.delivered)
+                obs.delivered = max(shown, obs.delivered)
+                addresses = log_spans(obs.source.path, obs.source.offsets, merge_spans(spans))
             new = tuple(address for address in addresses
                         if not any(previous.contains(address) for previous in obs.loaded))
             if new:

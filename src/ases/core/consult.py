@@ -230,14 +230,15 @@ class _Session:
 
 def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, llm: LLMClient, run_id: str,
             window: int, observation_budget: int, board: Blackboard, max_calls: int,
-            recorder: HandoffRecorder | None = None, step: int = 0, omit: tuple[Path, ...] = ()) -> ConsultResult:
+            recorder: HandoffRecorder | None = None, step: int = 0, omit: tuple[Path, ...] = (),
+            allow_nodes: bool = True) -> ConsultResult:
     """Post each round in source order, then pass its claims to the next round within the window."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Consult requires a nonempty question.")
     if max_calls <= 0:
         return ConsultResult(tokens.truncate_to("Consult call limit reached.", observation_budget))
     plan = _plan(rounds)
-    selections = [scoped_regions(idx, phase.scope) for phase in plan]
+    selections = [scoped_regions(idx, phase.scope, allow_nodes=allow_nodes) for phase in plan]
     for phase, regions in zip(plan, selections, strict=True):
         if not regions:
             raise ValueError(f"No indexed source matches consult scope {phase.scope!r}.")

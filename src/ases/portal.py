@@ -21,9 +21,7 @@ from uuid import uuid4
 
 from ases import config
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
-from ases.batch import (
-    ACTIVE, BatchJob, BatchSpec, batch_state, default_techniques, interrupt_batch, saved_progress, status_view,
-)
+from ases.batch import ACTIVE, BatchJob, BatchSpec, batch_state, interrupt_batch, saved_progress, status_view
 from ases.batch_progress import markdown as batch_markdown, records
 from ases.compare import CompareRuntime, CompareSpec, ComparisonJob, estimate
 from ases.compare.report import add_charts, group_view
@@ -116,8 +114,8 @@ class JobQueue:
         tasks = spec.selection.select(self.options.suites.tasks(suite))
         profile = self.options.profile(spec.model_profile)
         spec.validate(profile, tasks, max_usd=self.max_usd, confirmed=confirmed)
-        spec = replace(spec, budget_usd=spec.budget_usd if profile.has_price else None,
-                       techniques=tuple(dict.fromkeys((*spec.techniques, *default_techniques(tasks)))))
+        if not profile.has_price:
+            spec = replace(spec, budget_usd=None)
         kernel = self.options.kernel(spec.kernel)
         isolation = resolve_isolation(spec.isolation, warn=False) if kernel.local else Isolation()
         runtime = self.options.runtime_for(spec.model_profile)

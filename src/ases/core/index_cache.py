@@ -33,7 +33,7 @@ def _tracked_files(root: Path) -> set[Path] | None:
     return {root / os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
 
 
-def _tree(root: Path, state_dir: Path, omit: tuple[Path, ...]) -> tuple[str, list[Path]]:
+def _tree(root: Path, state_dir: Path, omit: tuple[Path, ...] = ()) -> tuple[str, list[Path]]:
     sources = list(codegraph.source_paths(root))
     tracked = _tracked_files(root)
     if tracked is not None:

@@ -6,6 +6,7 @@ function mountBatchForm(request, choose) {
   const checkModel = byId('batch-model-test');
   const modelResult = byId('batch-model-result');
   const price = form.querySelector('[data-batch-price]');
+  const techniques = byId('batch-techniques');
   let options;
   let starting = false;
   let testing = false;
@@ -16,6 +17,8 @@ function mountBatchForm(request, choose) {
   const selection = () => fields.amount.value === 'all' ? {mode: 'all'} : {mode: 'first', limit: +fields.amount.value};
   const chosenGroups = () => groups.filter(input => input.checked && (input.value === 'C' || !input.disabled))
     .map(input => input.value);
+  const techniqueValues = () => Object.fromEntries([...techniques.querySelectorAll('select')]
+    .map(select => [select.name, select.value]));
   const windowValues = () => fields.window_preset.value === 'custom'
     ? [fields.small_window.valueAsNumber, fields.big_window.valueAsNumber]
     : fields.window_preset.value.split(',').map(Number);
@@ -55,9 +58,6 @@ function mountBatchForm(request, choose) {
       hint.textContent = !tasks ? '' : input.value === 'C' ? '每项任务都用它比较'
         : !count ? '只做问答，所选题目里没有问答题' : count < tasks ? `只跑其中 ${count} 道问答题` : '';
     }
-    for (const input of form.querySelectorAll('input[name="techniques"]')) {
-      input.disabled = suite?.id === 'synthdocs';
-    }
     const kernel = options?.kernels.find(value => value.name === fields.kernel.value);
     kernelLocal = kernel?.name !== 'pi-docker' && kernel?.resolved !== 'pi-docker';
     fields.isolation.disabled = !kernelLocal;
@@ -70,7 +70,7 @@ function mountBatchForm(request, choose) {
       label.hidden = !custom;
       label.querySelector('input').disabled = !custom;
     }
-    byId('batch-window-hint').textContent = model ? `这个模型每次最多读写 ${tokenSize(model.window)} 令牌。` : '';
+    byId('batch-window-hint').textContent = model ? `这个模型每次最多读写 ${tokenSize(model.window)} token。` : '';
     const [small, big] = windowValues();
     const validWindows = model && small > 0 && small <= big && big <= model.window;
     if (model && !validWindows) byId('batch-window-hint').textContent += ' 请让小窗口不超过大窗口。';
@@ -96,7 +96,6 @@ function mountBatchForm(request, choose) {
     const suite = currentSuite();
     if (suite && resetGroups) {
       for (const input of groups) input.checked = suite.default_groups.includes(input.value);
-      for (const input of form.querySelectorAll('input[name="techniques"]')) input.checked = suite.id === 'synthdocs';
       setWindows(suite.default_windows, true);
     }
     update();
@@ -106,6 +105,7 @@ function mountBatchForm(request, choose) {
     const previousSuite = currentSuite()?.id;
     const previousModel = fields.model_profile.value;
     const previousKernel = fields.kernel.value;
+    const previousTechniques = techniqueValues();
     const first = !options;
     options = newOptions;
     byId('batch-suites').replaceChildren(...options.suites.map((suite, i) => {
@@ -136,18 +136,20 @@ function mountBatchForm(request, choose) {
 
     configureModel(fields.model_profile, options, previousModel);
     configureKernel(fields.kernel, byId('batch-kernel-hints'), options, previousKernel);
-    const enabled = new Set([...form.querySelectorAll('input[name="techniques"]:checked')].map(input => input.value));
-    byId('batch-techniques').replaceChildren(...options.techniques.map(technique => {
-      const label = element('label', undefined, 'batch-technique');
-      const input = element('input');
-      input.name = 'techniques';
-      input.type = 'checkbox';
-      input.value = technique.id;
-      input.checked = enabled.has(technique.id);
-      const name = element('span', technique.name);
-      name.append(element('small', technique.explain));
-      label.append(input, name);
-      return label;
+    techniques.replaceChildren(...options.techniques.map(technique => {
+      const field = element('div', undefined, 'batch-technique');
+      const label = element('label', technique.name);
+      const select = element('select');
+      select.name = technique.id;
+      select.id = label.htmlFor = `batch-technique-${technique.id}`;
+      const help = element('small', technique.explain);
+      help.id = `${select.id}-help`;
+      select.setAttribute('aria-describedby', help.id);
+      const previous = previousTechniques[technique.id];
+      const choices = technique.options;
+      selectOptions(select, Object.entries(choices), Object.hasOwn(choices, previous) ? previous : undefined);
+      field.append(label, select, help);
+      return field;
     }));
     if (first) {
       fields.concurrency.value = options.defaults.concurrency;
@@ -214,7 +216,7 @@ function mountBatchForm(request, choose) {
                     model_profile: fields.model_profile.value, kernel: fields.kernel.value,
                     isolation: kernelLocal ? fields.isolation.value : 'none', small_window, big_window,
                     concurrency: fields.concurrency.valueAsNumber, reps: fields.reps.valueAsNumber,
-                    techniques: [...form.querySelectorAll('input[name="techniques"]:checked')].map(input => input.value)};
+                    techniques: techniqueValues()};
       if (!currentModel().free) Object.assign(spec, {budget_usd: fields.budget_usd.valueAsNumber, confirm_cost: true});
       const job = await request('/api/batches', spec);
       fields.confirm_cost.checked = false;
@@ -271,12 +273,20 @@ function mountBatchView(act) {
     showLaunchError('batch-job-error');
     byId('batch-job-title').textContent = '批量任务';
     byId('batch-job-status').textContent = '正在读取任务';
+    byId('batch-job-techniques').hidden = true;
   }
 
   function draw(job) {
     const groups = Object.keys(job.groups);
     byId('batch-job-title').textContent = glossary.suites[job.spec.suite]?.name ?? job.title;
     byId('batch-job-status').textContent = runStatus[job.status][1];
+    const choices = Object.entries(job.spec.techniques).filter(([, value]) => value !== 'auto');
+    const techniqueSummary = byId('batch-job-techniques');
+    techniqueSummary.textContent = choices.map(([id, value]) => {
+      const technique = glossary.switches[id];
+      return `${technique.name}（${technique.options[value]}）`;
+    }).join(' · ');
+    techniqueSummary.hidden = !choices.length;
     byId('batch-cancel').hidden = !['queued', 'running'].includes(job.status);
     byId('batch-resume').hidden = !job.can_resume;
     byId('batch-retry').hidden = !job.can_retry;
@@ -284,7 +294,7 @@ function mountBatchView(act) {
     const {calls, tokens, cost_usd: cost} = job.usage;
     const totals = groups.reduce((acc, group) => [acc[0] + job.groups[group].done, acc[1] + job.groups[group].total], [0, 0]);
     const counters = [`已完成 ${totals[0]}/${totals[1]} 次`, `${number.format(calls)} 次调用`,
-                      `${number.format(tokens)} 令牌`, job.free ? '免费' : `已用 ${money(cost)} / $${job.spec.budget_usd}`];
+                      `${number.format(tokens)} token`, job.free ? '免费' : `已用 ${money(cost)} / $${job.spec.budget_usd}`];
     if (job.eta_s != null) counters.push(`预计还需 ${formatDuration(job.eta_s)}`);
     byId('batch-counters').textContent = counters.join(' · ');
     byId('batch-lanes').replaceChildren(...groups.map(group => {
@@ -296,8 +306,8 @@ function mountBatchView(act) {
       progress.value = item.done;
       label.append(progress);
       card.append(label, element('p', `通过 ${item.passes} · 未通过 ${item.failures} · 运行故障 ${item.infra_errors}`),
-                  element('p', `${number.format(item.calls)} 次调用 · ${number.format(item.tokens)} 令牌`),
-                  element('p', `单次最大用量 ${number.format(item.max_tokens)} / ${number.format(item.window)} 令牌`));
+                  element('p', `${number.format(item.calls)} 次调用 · ${number.format(item.tokens)} token`),
+                  element('p', `单次最大用量 ${number.format(item.max_tokens)} / ${number.format(item.window)} token`));
       return card;
     }));
     const active = element('ul', undefined, 'launch-hints');
@@ -367,7 +377,7 @@ function mountBatchView(act) {
         multiple(pair.tokens_multiple), verdicts[pair.verdict]]);
       node.append(element('h5', 'ASES 与其他做法的同题比较'),
         element('p', '耗时和用量是 ASES 相对各做法的倍数。', 'note'),
-        wrap(batchTable(['对照组', '同题数', '差（百分点）', '95% 区间', 'p 值', '耗时', '令牌用量', '判断'], rows), '同题比较'));
+        wrap(batchTable(['对照组', '同题数', '差（百分点）', '95% 区间', 'p 值', '耗时', 'token 用量', '判断'], rows), '同题比较'));
     }
     node.append(element('h5', '按题型查看'),
       wrap(batchTable(['题型', ...groups.map(groupName)], Object.entries(report.by_type).map(([kind, scores]) =>

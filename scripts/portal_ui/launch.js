@@ -16,7 +16,7 @@ function launchErrorText(error) {
 
 function configureModel(select, options, previous) {
   const values = options.model_profiles.map(model => [
-    model.name, `${model.label} · ${tokenSize(model.window)} 令牌${model.free ? ' · 免费' : ''}`,
+    model.name, `${model.label} · ${tokenSize(model.window)} token${model.free ? ' · 免费' : ''}`,
   ]);
   const current = values.some(([name]) => name === previous) ? previous : options.defaults.model_profile;
   selectOptions(select, values, current);
@@ -168,7 +168,7 @@ function mountLaunch() {
       const calls = report.groups.reduce((count, group) => count + group.estimated_calls, 0);
       const detail = report.free ? `预计约 ${calls} 次模型调用，免费。耗时随模型速度和任务而变。`
         : `预计花费 ${money(report.estimated_usd)}。`;
-      output.replaceChildren(element('p', `仓库约 ${number.format(report.repo_tokens)} 令牌。${detail}`), list);
+      output.replaceChildren(element('p', `仓库约 ${number.format(report.repo_tokens)} token。${detail}`), list);
       refreshTerms();
     } catch (exc) {
       output.replaceChildren();

@@ -4,7 +4,7 @@ import threading
 import time
 import zipfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import pytest
@@ -12,14 +12,17 @@ import pytest
 from ases import batch, config
 from ases.agents.pi import AgentResult
 from ases.batch_progress import BatchProgress
+from ases.bench import cli_run, runners
 from ases.bench.report import paired_comparisons, split_infra
 from ases.bench.schema import RunResult, Task, read_results, read_tasks, write_jsonl
 from ases.bench.suites import SuiteRegistry
 from ases.cli import main
 from ases.compare import CompareRuntime
+from ases.core.techniques import Techniques
 from ases.gateway import proxy
 from ases.gateway.client import FakeClient, ProxyClient
 from ases.ledger import Ledger
+from ases.repository import tree_sha256
 
 from test_compare import TEST_TOKEN, action, repo
 from test_portal_live import serve_portal
@@ -140,8 +143,12 @@ def test_registry_matches_the_checked_in_development_sets(batch_setup, tmp_path,
     registry = SuiteRegistry()
     suites = {entry["id"]: entry for entry in registry.options()}
     assert {key: entry["task_count"] for key, entry in suites.items() if not key.startswith("local/")} == {
-        "s0": 36, "s0-180k": 36, "s0-900k": 36, "s1": 24, "synthdocs": 10,
+        "s0": 36, "s0-180k": 36, "s0-900k": 36, "s1": 24, "synthdocs": 10, "synthdocs-cross": 40,
     }
+    assert "约 15 万 token" in suites["s0-180k"]["description"]
+    assert "约 74 万 token" in suites["s0-900k"]["description"]
+    assert suites["synthdocs-cross"]["available"]
+    assert {task.type for task in registry.tasks(registry.get("synthdocs-cross"))} == {"T7", "T8"}
     assert not suites["s1"]["available"] and "ASES_REAL_SRC" in suites["s1"]["reason"]
     assert registry.get(str(suite)).id == "local/sample.jsonl"
     symlink = suite.parent / "linked.jsonl"
@@ -154,7 +161,63 @@ def test_registry_matches_the_checked_in_development_sets(batch_setup, tmp_path,
         with pytest.raises(ValueError, match="找不到"):
             registry.get(str(path))
     assert main(["suites"]) == 0
-    assert "规格对照\t10 题" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "规格对照\t10 题" in output
+    assert "synthdocs-cross\t多份资料对照\t40 题" in output
+
+
+@pytest.mark.parametrize("suite_id", ["synthdocs-cross", "local/sample.jsonl"])
+def test_batch_and_run_share_auto_techniques_and_cross_checkout(
+        serve_portal, batch_setup, tmp_path, monkeypatch, suite_id):
+    runtime, spec, _, _, fake, _ = batch_setup
+    registry = SuiteRegistry()
+    suite = registry.get(suite_id)
+    cross_task = registry.tasks(registry.get("synthdocs-cross"))[0]
+    tasks = [cross_task]
+    if suite_id != "synthdocs-cross":
+        tasks.insert(0, registry.tasks(suite)[0])
+        write_jsonl(suite.path, tasks)
+
+    def answer(messages):
+        task = next(task for task in tasks if task.prompt in messages[-1]["content"])
+        return action("answer", value=task.meta["violations"] if task.type == "T7" else task.answer)
+
+    cross_trees = []
+    prepare = runners.prepare_workdir
+
+    def capture_tree(task, dest, **kwargs):
+        root = prepare(task, dest, **kwargs)
+        if task == cross_task:
+            cross_trees.append(tree_sha256(root))
+        return root
+
+    fake.responder = answer
+    monkeypatch.setattr(runners, "prepare_workdir", capture_tree)
+    monkeypatch.setattr(cli_run, "resolve_kernel", lambda _: None)
+    monkeypatch.setattr(cli_run, "ProxyClient", lambda **_: fake)
+    with serve_portal(runtime()) as request:
+        job_id = _post(request, "/api/batches", {
+            **spec, "suite": suite_id, "groups": ["C"], "selection": {"mode": "first", "limit": len(tasks)},
+        })["id"]
+        job = _await(request, f"/api/batches/{job_id}", "completed")
+        assert job["spec"]["techniques"] == asdict(Techniques())
+    batch_exp = tmp_path / "portal-batches" / job_id
+    assert read_tasks(batch_exp / "tasks.jsonl") == tasks
+    cli_exp = tmp_path / "cli"
+    assert main(["run", "--tasks", str(suite.path), "--exp", str(cli_exp), "--groups", "C",
+                 "--small-window", str(spec["small_window"]), "--big-window", str(spec["big_window"]),
+                 "--model-profile", _MODEL, "--proxy-port", "12345", "--concurrency", "1",
+                 "--limit", str(len(tasks))]) == 0
+
+    first, second = cross_trees
+    assert first == second
+    for left, right in zip(read_results(batch_exp / "results.jsonl"),
+                           read_results(cli_exp / "results.jsonl"), strict=True):
+        assert left.success and right.success
+        assert left.task_id == right.task_id
+        assert left.meta["techniques"] == right.meta["techniques"]
+        expected = ("knowledge", "v2") if left.task_id == cross_task.id else ("code", "v1")
+        assert (left.meta["techniques"]["index"], left.meta["techniques"]["protocol"]) == expected
 
 
 def test_batch_lifecycle_report_and_export(serve_portal, batch_setup, tmp_path, capsys):
@@ -204,6 +267,7 @@ def test_batch_lifecycle_report_and_export(serve_portal, batch_setup, tmp_path, 
 
 def test_batch_cancel_then_resume_after_portal_restart(serve_portal, batch_setup, tmp_path, monkeypatch, repo):
     runtime, spec, _, trace, fake, _ = batch_setup
+    spec["techniques"] = {"protocol": "v2", "verify": "off"}
     started = threading.Event()
     stopped = threading.Event()
 
@@ -254,8 +318,15 @@ def test_batch_cancel_then_resume_after_portal_restart(serve_portal, batch_setup
         _post(request, path + "/resume", {})
         final = _await(request, path, "completed")
         assert not final["can_resume"] and final["usage"]["calls"] == 6
+        assert final["spec"]["techniques"] == asdict(Techniques(protocol="v2", verify="off"))
     assert trace.count("B-one.qa-r0") == 2
-    assert sum(row.run_id == "C-one.qa-r0" for row in read_results(exp / "results.jsonl")) == 1
+    rows = read_results(exp / "results.jsonl")
+    assert sum(row.run_id == "C-one.qa-r0" for row in rows) == 1
+    for row in rows:
+        if row.group == "C":
+            assert row.meta["techniques"]["protocol"] == "v2"
+            assert row.meta["techniques"]["verify"] == "off"
+    assert json.loads((exp / "exp.json").read_text())["techniques"] == final["spec"]["techniques"]
     state = json.loads((exp / "job.json").read_text())
     state["status"] = "running"  # The worker died between the last result and publishing the report.
     (exp / "job.json").write_text(json.dumps(state))
@@ -301,6 +372,38 @@ def test_retry_only_infra_and_status_cache(serve_portal, batch_setup, tmp_path, 
     assert rows[-1].run_id == rows[0].run_id
 
 
+def test_legacy_batch_retries_with_saved_switches(serve_portal, batch_setup, tmp_path):
+    runtime, spec, _, _, _, failures = batch_setup
+    failures.append(503)
+    techniques = asdict(Techniques(index="knowledge", protocol="v2"))
+    with serve_portal(runtime()) as request:
+        job_id = _post(request, "/api/batches", {
+            **spec, "groups": ["C"], "selection": {"mode": "first", "limit": 1}, "techniques": techniques,
+        })["id"]
+        path = f"/api/batches/{job_id}"
+        assert _await(request, path, "completed")["can_retry"]
+
+    exp = tmp_path / "portal-batches" / job_id
+    state = json.loads((exp / "job.json").read_text())
+    state["spec"]["techniques"] = ["knowledge", "shared-board"]
+    (exp / "job.json").write_text(json.dumps(state))
+    manifest = json.loads((exp / "exp.json").read_text())
+    del manifest["techniques"]
+    manifest.update(index_profile="knowledge", protocol="v2")
+    (exp / "exp.json").write_text(json.dumps(manifest))
+    [row] = read_results(exp / "results.jsonl")
+    row.meta = {"protocol": "v2"}  # An old failure before the solver recorded its index.
+    write_jsonl(exp / "results.jsonl", [row])
+
+    with serve_portal(runtime()) as request:
+        assert _get(request, path)["spec"]["techniques"] == techniques
+        _post(request, path + "/retry", {})
+        assert _await(request, path, "completed")["groups"]["C"]["passes"] == 1
+    _, retried = read_results(exp / "results.jsonl")
+    assert retried.meta["techniques"]["index"] == "knowledge"
+    assert retried.meta["techniques"]["protocol"] == "v2"
+
+
 def test_options_budget_and_model_diagnostics(serve_portal, batch_setup, repo):
     runtime, spec, _, _, fake, _ = batch_setup
     with serve_portal(runtime()) as request:
@@ -309,6 +412,15 @@ def test_options_budget_and_model_diagnostics(serve_portal, batch_setup, repo):
             "name": _MODEL, "label": "公司模型", "window": _WINDOW, "free": True,
         }
         assert options["defaults"]["selection"] == 3 and options["hints"]["cpus"] > 0
+        switches = {item["id"]: (item["name"], item["options"]) for item in options["techniques"]}
+        toggle = {"auto": "自动", "on": "开", "off": "关"}
+        assert switches == {
+            "index": ("资料目录", {"auto": "自动", "code": "只看代码", "knowledge": "代码和文档一起"}),
+            "protocol": ("交流方式", {"auto": "自动", "v1": "各写各的", "v2": "共享白板"}),
+            "consult": ("互相提问", toggle), "sweep": ("逐块通读", toggle),
+            "verify": ("交卷前核对", toggle), "global_view": ("先看全貌", toggle),
+        }
+        assert all(item["explain"] for item in options["techniques"])
         assert request("POST", "/api/models/test", {"name": _MODEL})[0] == 403
         for extra in ({"base_url": _ENDPOINT}, {"api_key": TEST_TOKEN}, {"extra_headers": {"a": _HEADER}}):
             _post(request, "/api/models/test", {"name": _MODEL, **extra}, 400)
@@ -321,6 +433,14 @@ def test_options_budget_and_model_diagnostics(serve_portal, batch_setup, repo):
                         {"techniques": ["other"]}, {"selection": {"mode": "ids", "ids": ["missing"]}},
                         {"selection": {"mode": "types", "types": ["T1"]}, "groups": ["C", "B0"]}):
             _post(request, "/api/batches", {**spec, **invalid}, 400)
+        for invalid, hint in (
+            ({"techniques": {"consult": "on"}}, "共享白板"),
+            ({"techniques": {"index": "code", "global_view": "on"}}, "代码和文档一起"),
+            ({"techniques": {"protocol": "v2", "consult": "on"}, "groups": ["C", "C1"]}, "区域专家"),
+            ({"techniques": {"sweep": "on"}, "selection": {"mode": "all"}}, "问答题"),
+        ):
+            assert hint in _post(request, "/api/batches", {**spec, **invalid}, 400)["error"]
+        assert _get(request, "/api/batches")["batches"] == []
         priced = {**spec, "model_profile": "priced"}
         _post(request, "/api/batches", {**priced, "budget_usd": 1}, 400)
         _post(request, "/api/batches", {**priced, "budget_usd": 4, "confirm_cost": True}, 400)

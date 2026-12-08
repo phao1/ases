@@ -494,8 +494,8 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 .batch-suite:has(:checked) { border-color: var(--electric); background: var(--accent-track); }
 .batch-suite:has(:disabled) { background: var(--page); color: var(--secondary-ink); cursor: default; }
 .batch-suite .batch-suite-reason { color: var(--warning); }
-.batch-technique { grid-template-columns: auto 1fr; align-items: start; }
-.batch-technique small { display: block; }
+.batch-technique { display: grid; align-content: start; gap: .3rem; }
+.batch-technique small { color: var(--secondary-ink); }
 .batch-section { margin-top: .75rem; }
 .batch-section div + h5 { margin: .75rem 0 .3rem; font-size: .92rem; }
 .batch-section p { margin: .35rem 0; }
