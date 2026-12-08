@@ -1,7 +1,6 @@
 """Run a standalone ASES turn and stream its JSONL events."""
 
 import argparse
-import fcntl
 import json
 import math
 import os
@@ -25,6 +24,7 @@ from ases.core import index_cache, orchestrator
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import PROTOCOLS
 from ases.core.techniques import SPLIT_MODES, Techniques
+from ases.file_lock import lock_file
 from ases.gateway.client import BudgetExhausted, ContextOverflow, ProxyClient
 from ases.gateway.proxy import make_server
 from ases.knowledge import PROFILES
@@ -189,7 +189,7 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
         session = state_dir / "sessions" / f"{session_id}.json"
         session.parent.mkdir(parents=True, exist_ok=True)
         with session.with_suffix(".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock_file(lock)
             turns = _load_session(session, resume=args.session_id is not None)
             qa = args.mode == "qa"
             task = Task(session_id, "T2" if qa else "T3", repo_seed=0, repo_tokens=0,

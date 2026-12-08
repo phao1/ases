@@ -8,13 +8,14 @@ from threading import Event
 
 from ases import config
 from ases.agents.isolation import Isolation
-from ases.agents.local import AgentResult, executable_in_sandbox, json_events, run_local
+from ases.agents.local import AgentResult, executable_in_sandbox, json_events, node_package_command, run_local
 from ases.agents.pi import PiConfig, _profile_config, agent_redactor
 from ases.gateway.chat import strip_thinking
 from ases.gateway.client import ReplyTruncated, gateway_base_url
 from ases.models import ModelProfile
 from ases.privacy import SecretRedactor
 
+OPENCODE_PACKAGE = "opencode-ai"
 OFFLINE_ENV = {
     "OPENCODE_DISABLE_AUTOUPDATE": "1",
     "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
@@ -73,8 +74,9 @@ class LocalOpenCodeRunner:
     def __init__(self, opencode_bin: str, *, runs_dir: Path, port: int,
                  model: str | None = None, api_key: str | None = None, cancelled: Event | None = None,
                  profile: ModelProfile | None = None, redact: SecretRedactor | None = None,
-                 isolation: Isolation = Isolation()) -> None:
+                 isolation: Isolation = Isolation(), node_bin: Path | None = None) -> None:
         self.opencode_bin = opencode_bin
+        self.node_bin = node_bin
         self.runs_dir = runs_dir
         self.port = port
         self.model = profile.model if profile is not None else (config.MODEL if model is None else model)
@@ -99,7 +101,8 @@ class LocalOpenCodeRunner:
         url = gateway_base_url(run_id, cfg.window, self.port)
         env = {**self.isolation.environment(home), **OFFLINE_ENV,
                "OPENCODE_CONFIG_CONTENT": config_json(cfg, url, self.model)}
-        command = [str(executable), "run", "--pure", "--format", "json", "--model", f"ases/{self.model}"]
+        command = node_package_command(executable, self.node_bin, OPENCODE_PACKAGE) if self.node_bin else [str(executable)]
+        command += ["run", "--pure", "--format", "json", "--model", f"ases/{self.model}"]
         if cfg.system_append:
             prompt = f"{cfg.system_append}\n\n{prompt}"
         result = run_local(command, workdir, home, env, prompt=prompt.encode(), timeout_s=cfg.timeout_s,

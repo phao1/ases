@@ -36,10 +36,13 @@ def _script(body: dict) -> tuple[str, dict | None]:
             return ("Updated VALUE to 8." if edit else "ANSWER=7"), None
         name = "ases_probe" if "ases_probe" in tools else "edit" if edit else "read"
         fields = tools[name].get("parameters", {}).get("properties", {})
-        args = {} if name == "ases_probe" else {"filePath" if "filePath" in fields else "path": _FILE}
+        path_key = next((key for key in ("filePath", "file_path", "path") if key in fields), "path")
+        args = {} if name == "ases_probe" else {path_key: _FILE}
         if name == "edit":
             if "filePath" in fields:
                 args.update(oldString=_BEFORE, newString=_AFTER)
+            elif "file_path" in fields:
+                args.update(old_string=_BEFORE, new_string=_AFTER)
             else:
                 args["edits"] = [{"oldText": _BEFORE, "newText": _AFTER}]
         tool = {"id": "call_smoke", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}

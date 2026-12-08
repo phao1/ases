@@ -26,7 +26,7 @@ from ases.batch_progress import markdown as batch_markdown, records
 from ases.compare import CompareRuntime, CompareSpec, ComparisonJob, estimate
 from ases.compare.report import add_charts, group_view
 from ases.ledger import Ledger
-from ases.portal_options import PortalOptions
+from ases.portal_options import PortalOptions, discover_models
 from ases.result_archive import export_results
 
 _JOB_ID = r"[0-9a-f]{32}"
@@ -86,7 +86,8 @@ class JobQueue:
 
     def submit(self, data: dict) -> str:
         confirmed = data.pop("confirm_cost", None) is True
-        profile = self.options.profile(data.get("model_profile"), data.get("model_config"))
+        runtime = self.options.runtime_for(data.get("model_profile"), data.get("model_config"))
+        profile = runtime.profile
         if profile.has_price and not confirmed:
             raise ValueError("请确认费用上限后再开始。")
         if not profile.has_price:
@@ -94,7 +95,6 @@ class JobQueue:
         spec = CompareSpec.parse(data)
         if profile.has_price and spec.budget_usd > self.max_usd:
             raise ValueError(f"Budget exceeds the portal maximum of ${self.max_usd:g}")
-        runtime = self.options.runtime_for(spec.model_profile, spec.model_config)
         job_id = uuid4().hex
         return self._enqueue(ComparisonJob(spec, self.path / job_id, runtime=runtime, job_id=job_id,
                                            omit=(self.path, self.batches)))
@@ -396,7 +396,15 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 result = estimate(spec, profile, omit=options.private_paths)
                 self._json(200, {**result, "max_usd": max_usd})
             elif path == "/api/options":
-                self._json(200, options.public(max_usd))
+                self._json(200, {**options.public(max_usd), "can_edit_models": local})
+            elif path == "/api/models/edit":
+                if not local:
+                    raise _RequestError(403, "请通过本机门户修改模型配置。")
+                fields = _estimate_fields(query)
+                if fields.keys() - {"model_profile", "model_config"}:
+                    raise ValueError("请选择已配置的模型。")
+                editable = options.editable_profile(fields.get("model_profile"), fields.get("model_config"))
+                self._send(200, json.dumps(editable, ensure_ascii=False).encode(), "application/json")
             elif path == "/api/jobs":
                 jobs = [*server.jobs.history(), *server.jobs.history(batch=True)]
                 self._json(200, {"jobs": sorted(jobs, key=lambda job: job["created_at"], reverse=True),
@@ -452,6 +460,14 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 if body.keys() - {"name", "model_config"} or not isinstance(body.get("name"), str):
                     raise ValueError("请选择已配置的模型。")
                 self._json(200, options.test(body["name"], body.get("model_config")))
+            elif path == "/api/models/configure":
+                if not local:
+                    raise _RequestError(403, "请通过本机门户修改模型配置。")
+                self._json(200, options.configure_local(self._body()))
+            elif path == "/api/models/discover":
+                if not local:
+                    raise _RequestError(403, "请通过本机门户读取模型列表。")
+                self._json(200, {"models": discover_models(self._body())})
             elif (match := _BATCH_ROUTE.fullmatch(path)) and match[2] in {"cancel", "resume", "retry"}:
                 if self._body(optional=True):
                     raise _RequestError(400, "该操作无需额外设置。")

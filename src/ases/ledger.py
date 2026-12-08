@@ -1,11 +1,12 @@
 """Append-only JSONL accounting for gateway calls."""
 
-import fcntl
 import json
 from hashlib import sha256
 from math import fsum
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from ases.file_lock import lock_file
 
 
 class Ledger:
@@ -56,7 +57,7 @@ class Ledger:
         line = json.dumps(entry, allow_nan=False) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as file:
-            fcntl.flock(file, fcntl.LOCK_EX)
+            lock_file(file)
             file.write(line)
             # Closing the file flushes the line before releasing the lock.
 
@@ -70,7 +71,7 @@ class Ledger:
         except FileNotFoundError:
             return []
         with file:
-            fcntl.flock(file, fcntl.LOCK_SH)
+            lock_file(file, shared=True)
             entries = [json.loads(line) for line in file if line.strip()]
         if since:
             entries = [entry for entry in entries if entry.get("ts", since) >= since]  # no ts: keep

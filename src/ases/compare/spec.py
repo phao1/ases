@@ -50,7 +50,7 @@ class CompareSpec:
         if self.mode not in ("edit", "qa"):
             raise ValueError("mode must be edit or qa")
         if self.kernel is not None and self.kernel not in KERNEL_CHOICES:
-            raise ValueError("kernel must be auto, pi, pi-docker or opencode")
+            raise ValueError("Choose a kernel from " + ", ".join(KERNEL_CHOICES))
         if self.isolation is not None and self.isolation not in ISOLATIONS:
             raise ValueError("isolation must be auto, bwrap or none")
         if type(self.sandbox_tests) is not bool:

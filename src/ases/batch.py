@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import logging
@@ -30,6 +29,7 @@ from ases.bench.suites import Suite, eligible
 from ases.compare import CompareRuntime
 from ases.compare.engine import _json, _write
 from ases.core.techniques import Techniques
+from ases.file_lock import lock_file
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
 from ases.models import ModelProfile
@@ -187,7 +187,7 @@ def _lease(path: Path) -> BinaryIO:
         raise ValueError("批量任务目录不可用。")
     file = lock_path.open("a+b")
     try:
-        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(file, blocking=False)
     except BaseException:
         file.close()
         raise

@@ -2,8 +2,10 @@
 
 import json
 import os
+import shutil
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -13,6 +15,8 @@ from threading import Event
 from ases.agents.isolation import Isolation, Mount
 from ases.gateway.client import ReplyTruncated
 from ases.privacy import SecretRedactor
+
+_KILLED = -getattr(signal, "SIGKILL", 9)
 
 
 @dataclass
@@ -51,11 +55,52 @@ def executable_in_sandbox(executable: Path) -> tuple[Path, Mount]:
     return target, Mount(real, target)
 
 
+def stage_node(node: Path, directory: Path) -> None:
+    if sys.platform == "win32":
+        shutil.copy2(node, directory / "node.exe")
+    else:
+        (directory / "node").symlink_to(node)
+
+
+def node_package_command(executable: Path, node: Path, package: str) -> list[str]:
+    if sys.platform != "win32" or executable.suffix.lower() not in {".cmd", ".bat", ".ps1"}:
+        return [str(executable)]
+    modules = executable.parent.parent if executable.parent.name == ".bin" else executable.parent / "node_modules"
+    root = (modules / package).resolve()
+    try:
+        binary = json.loads((root / "package.json").read_text(encoding="utf-8"))["bin"]
+        entry = binary[executable.stem] if isinstance(binary, dict) else binary
+        target = (root / entry).resolve()
+    except (OSError, ValueError, KeyError, TypeError):
+        raise OSError(f"Cannot resolve the npm entry point for {package}") from None
+    if not target.is_relative_to(root) or not target.is_file():
+        raise OSError(f"Cannot resolve the npm entry point for {package}")
+    return [str(node), str(target)]
+
+
 def kill_group(process: subprocess.Popen) -> None:
+    if sys.platform == "win32":
+        if process.poll() is None:
+            try:
+                tool = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "taskkill.exe"
+                result = subprocess.run([str(tool), "/PID", str(process.pid), "/T", "/F"],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                if result.returncode and process.poll() is None:
+                    process.kill()
+            except (OSError, subprocess.TimeoutExpired):
+                if process.poll() is None:
+                    process.kill()
+        return
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+
+
+def process_group_options() -> dict:
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
 
 
 def run_local(command: list[str], workdir: Path, home: Path, env: dict[str, str], *,
@@ -65,12 +110,12 @@ def run_local(command: list[str], workdir: Path, home: Path, env: dict[str, str]
     log_path = home.parent / "agent.log"
     log_path.touch()
     if cancelled is not None and cancelled.is_set():
-        return AgentResult("", -signal.SIGKILL, 0, log_path, False)
+        return AgentResult("", _KILLED, 0, log_path, False)
     start = time.monotonic()
     timed_out = False
     argv = isolation.command(command, workdir, home, mounts=mounts, private=private)
     with subprocess.Popen(argv, cwd=workdir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, start_new_session=True) as process:
+                          stderr=subprocess.PIPE, **process_group_options()) as process:
         deadline = start + timeout_s
         pending = redact.bytes(prompt)
         try:

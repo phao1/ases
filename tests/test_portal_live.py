@@ -8,9 +8,12 @@ from urllib.parse import urlencode
 import pytest
 
 from ases import config, portal
+from ases import portal_options
+from ases.agents.kernels import KernelSelection
 from ases.compare import CompareRuntime
 from ases.gateway import proxy
 from ases.gateway.client import FakeClient
+from ases.models import select_profile
 
 from test_compare import TEST_TOKEN, action, repo, upstream
 
@@ -88,6 +91,70 @@ def test_live_mode_static_placeholder_and_api_validation(serve_portal, repo):
         assert request("POST", "/api/jobs", b"{}", authorized=True)[0] == 415
         assert request("POST", "/api/jobs", {**data, "budget_usd": 1, "confirm_cost": False}, authorized=True)[0] == 400
         assert request("GET", "/api/jobs")[1]["jobs"] == []
+
+
+def test_portal_options_survive_missing_kernel_labels_and_unavailable_probes(serve_portal, monkeypatch):
+    class Options(portal_options.PortalOptions):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.glossary["kernels"].pop("opencode", None)
+
+    def probe(name):
+        if name == "opencode":
+            raise PermissionError("fixture cannot create a symlink")
+        return KernelSelection(name, "1.2.3")
+
+    monkeypatch.setattr(portal, "PortalOptions", Options)
+    monkeypatch.setattr(portal_options, "resolve_kernel", probe)
+    with serve_portal() as request:
+        status, options = request("GET", "/api/options")
+        assert status == 200
+        kernels = {kernel["name"]: kernel for kernel in options["kernels"]}
+        assert kernels["opencode"]["label"] == "opencode"
+        assert not kernels["opencode"]["available"] and kernels["dsh"]["available"]
+
+
+def test_portal_discovers_and_updates_local_gateway_profiles(serve_portal, tmp_path, repo, monkeypatch):
+    root = tmp_path / "portal-repo"
+    root.mkdir()
+    for directory in ("bench", "docs"):
+        (root / directory).symlink_to(config.REPO_ROOT / directory, target_is_directory=True)
+    monkeypatch.setattr(config, "REPO_ROOT", root)
+    local = root / "models.local.json"
+    old_address = "http://127.0.0.1:6000/v1"
+    profile = {"base_url": old_address, "model": "before", "context_window": 24_000, "free": True}
+    local.write_text(json.dumps({"default": "old", "profiles": {"old": profile, "peer": {**profile, "model": "peer"}}}))
+    discovered = []
+
+    def upstream(address, profile):
+        def get(method, path, body, headers):
+            assert (method, path, body, headers) == ("GET", "/v1/models", None, {})
+            discovered.append(address)
+            return 200, [], b'{"data":[{"id":"after","context_window":64000}]}'
+        return get
+
+    monkeypatch.setattr(portal_options, "_url_upstream", upstream)
+    with serve_portal(CompareRuntime.from_env(select_profile(local)), models_file=local) as request:
+        status, details = request("GET", "/api/models/edit?model_profile=old&model_config=default")
+        assert status == 200 and details["base_url"] == old_address and not details["api_key_env"]
+        address = {"base_url": "http://127.0.0.1:8787", "api_key_env": ""}
+        status, options = request("POST", "/api/models/discover", address, authorized=True)
+        assert status == 200 and options["models"] == [{"id": "after", "context_window": 64_000}]
+        assert discovered == ["http://127.0.0.1:8787/v1"]
+        fields = {**address, "name": "old", "model": "after", "context_window": 64_000, "stream_only": True,
+                  "update_shared": True}
+        assert request("POST", "/api/models/configure", fields)[0] == 403
+        status, response = request("POST", "/api/models/configure", fields, authorized=True)
+        assert status == 200 and response == {"model_config": "default", "model_profile": "old"}
+        saved = json.loads(local.read_text())["profiles"]
+        assert saved["old"]["stream_only"] and saved["old"]["model"] == "after" and saved["old"]["free"]
+        assert saved["old"]["base_url"] == saved["peer"]["base_url"] == discovered[0]
+        query = urlencode({"repo": str(repo), "small_window": 8_000, "groups": "C", "model_profile": "old"})
+        status, estimate = request("GET", "/api/estimate?" + query)
+        assert status == 200 and estimate["model"] == "after"
+        assert request("POST", "/api/models/configure",
+                       {**fields, "base_url": "http://user:secret@invalid.test"}, authorized=True)[0] == 400
+        assert json.loads(local.read_text())["profiles"] == saved
 
 
 def test_portal_uses_default_kernel_for_queued_jobs(serve_portal, upstream, repo, fake_pi, local_workspace, monkeypatch):

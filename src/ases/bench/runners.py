@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import re
@@ -28,6 +27,7 @@ from ases.core.handoff import HandoffRecorder
 from ases.core.messages import ProtocolVersion
 from ases.core.techniques import Techniques
 from ases.core.tools import TestRun
+from ases.file_lock import lock_file
 from ases.gateway.client import LLMClient, ReplyTruncated
 from ases.knowledge import IndexProfile
 from ases.ledger import Ledger, summarize
@@ -526,7 +526,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
 
     with results_path.open("a+b") as stream:
         # One coordinator per results file, including concurrent invocations of the CLI.
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        lock_file(stream)
         claimed = _completed(stream, ctx.techniques, {task.id: task for task in tasks}, groups,
                              retry_infra=retry_infra, plan=ctx.plan)
 

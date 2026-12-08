@@ -15,7 +15,7 @@ from typing import Any
 
 from ases import config
 from ases.agents.isolation import HOME, Isolation, Mount
-from ases.agents.local import AgentResult, executable_in_sandbox, json_events, run_local
+from ases.agents.local import AgentResult, executable_in_sandbox, json_events, node_package_command, run_local, stage_node
 from ases.gateway.chat import strip_thinking
 from ases.gateway.client import ReplyTruncated, gateway_base_url
 from ases.models import ModelProfile
@@ -302,6 +302,7 @@ class LocalPiRunner:
             raise FileNotFoundError("Pi executable was not found")
         home = _prepare_home(self.runs_dir, cfg, base_url, self.model, self.profile)
         executable = Path(pi).absolute()
+        loader = [str(executable)]
         visible_home, bin_dirs, mounts = home, [], []
         if self.isolation.bwrap:
             executable, mount = executable_in_sandbox(executable)
@@ -315,12 +316,14 @@ class LocalPiRunner:
             if self.isolation.bwrap:
                 bin_dir = Path("/opt/ases-node/bin")
                 mounts.append(Mount(Path(node).resolve(), bin_dir / "node"))
+                loader = [str(executable)]
             else:
                 bin_dir.mkdir()
-                (bin_dir / "node").symlink_to(Path(node).absolute())
+                stage_node(Path(node).absolute(), bin_dir)
+                loader = node_package_command(executable, Path(node).absolute(), "@earendil-works/pi-coding-agent")
             bin_dirs.append(bin_dir)
         env = {**self.isolation.environment(home, bin_dirs=bin_dirs), **_pi_env(cfg, visible_home)}
-        command = [str(executable), *_pi_args(cfg, visible_home, self.model)]
+        command = [*loader, *_pi_args(cfg, visible_home, self.model)]
         return run_local(command, workdir, home, env, prompt=prompt.encode(), timeout_s=cfg.timeout_s,
                          cancelled=self.cancelled, redact=self.redact, isolation=self.isolation,
                          mounts=tuple(mounts), private=(self.runs_dir.parent,), final_text=_final_text)

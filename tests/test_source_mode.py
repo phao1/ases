@@ -122,6 +122,40 @@ def test_node_uses_override_before_bundled_and_enforces_minimum(tmp_path, fake_p
         find_node()
 
 
+def test_windows_kernel_probe_copies_node_and_launches_npm_entry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ases.agents import kernels, local
+
+    modules = tmp_path / "node_modules"
+    shim = modules / ".bin" / "pi.cmd"
+    shim.parent.mkdir(parents=True)
+    shim.touch()
+    package = modules / "@earendil-works" / "pi-coding-agent"
+    package.mkdir(parents=True)
+    entry = package / "cli.js"
+    entry.touch()
+    (package / "package.json").write_text('{"bin":{"pi":"cli.js"}}')
+    node = tmp_path / "node.exe"
+    node.write_bytes(b"fixture executable")
+    monkeypatch.setattr(local, "sys", SimpleNamespace(platform="win32"))
+
+    def run(command, *, cwd, **_):
+        staged = cwd / "node.exe"
+        assert staged.read_bytes() == node.read_bytes() and not staged.is_symlink()
+        assert command == [str(node), str(entry), "--version"]
+        return SimpleNamespace(stdout="1.5.2\n", returncode=0)
+
+    monkeypatch.setattr(kernels.subprocess, "run", run)
+    assert kernels._version(shim, node=node, package="@earendil-works/pi-coding-agent") == "1.5.2"
+
+    def denied(*_):
+        raise PermissionError("fixture filesystem denied")
+
+    monkeypatch.setattr(kernels, "stage_node", denied)
+    assert kernels._version(shim, node=node, package="@earendil-works/pi-coding-agent") is None
+
+
 def test_compare_selects_opencode_and_records_version(tmp_path, fake_pi, monkeypatch, local_workspace):
     from ases import cli_compare
     from ases.compare import CompareRuntime, engine

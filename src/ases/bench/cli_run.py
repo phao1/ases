@@ -1,7 +1,6 @@
 """Experiment CLI and lifecycle of the in-process gateway."""
 
 import argparse
-import fcntl
 import hashlib
 import json
 import math
@@ -26,6 +25,7 @@ from ases.bench.runners import (
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task, TaskType, read_tasks
 from ases.core.messages import PROTOCOLS
 from ases.core.techniques import Techniques
+from ases.file_lock import lock_file
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
 from ases.knowledge import PROFILES
@@ -146,7 +146,7 @@ def run_experiment(args: argparse.Namespace, groups: list[str], tasks: list[Task
 def experiment_lock(exp: Path) -> Iterator[None]:
     exp.mkdir(parents=True, exist_ok=True)
     with (exp / ".exp.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_file(lock)
         yield
 
 

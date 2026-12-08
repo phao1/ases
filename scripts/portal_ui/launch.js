@@ -68,6 +68,10 @@ function mountLaunch() {
   const estimateButton = byId('launch-estimate-button');
   const modelTest = byId('launch-model-test');
   const modelResult = byId('launch-model-result');
+  const editor = byId('launch-model-editor');
+  const editorStatus = byId('launch-model-editor-status');
+  const editorButtons = [...editor.querySelectorAll('button')];
+  let discoveredModels = [];
   const cancel = byId('launch-cancel');
   const connection = byId('launch-connection');
   const done = new Set(['completed', 'failed', 'cancelled', 'budget_exhausted', 'interrupted']);
@@ -191,6 +195,7 @@ function mountLaunch() {
     }
     setConfigProfiles(selectedConfig ? fields.model_profile.value : undefined);
     configureKernel(fields.kernel, byId('launch-kernel-hints'), options, fields.kernel.value);
+    editor.hidden = !options.can_edit_models;
     byId('launch-first-run').hidden = options.model_configs.some(source => source.label !== 'models.example.json'
       && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
     fields.budget_usd.max = options.max_usd;
@@ -202,6 +207,65 @@ function mountLaunch() {
     updateConfirm();
     refreshTerms();
   }
+
+  async function editConnection(action) {
+    editorButtons.forEach(button => { button.disabled = true; });
+    editorStatus.hidden = false;
+    editorStatus.textContent = '正在处理模型配置。';
+    try {
+      editorStatus.textContent = await action();
+    } catch (exc) {
+      editorStatus.textContent = /^[\u3400-\u9fff]/.test(exc.message) ? exc.message
+        : '无法处理模型配置。请检查字段格式、接口地址和本机服务。';
+    } finally {
+      editorButtons.forEach(button => { button.disabled = false; });
+    }
+  }
+
+  function connectionAddress() {
+    return {base_url: fields.connection_url.value.trim(), api_key_env: fields.connection_key_env.value.trim()};
+  }
+
+  byId('launch-read-model').addEventListener('click', () => editConnection(async () => {
+    const query = new URLSearchParams({model_config: fields.model_config.value, model_profile: fields.model_profile.value});
+    const profile = await request('/api/models/edit?' + query);
+    fields.connection_name.value = profile.name;
+    fields.connection_url.value = profile.base_url;
+    fields.connection_model.value = profile.model;
+    fields.connection_window.value = profile.context_window;
+    fields.connection_key_env.value = profile.api_key_env;
+    fields.connection_stream.checked = profile.stream_only;
+    fields.connection_shared.checked = false;
+    return '已载入所选 Profile。保存后写到 models.local.json。';
+  }));
+  byId('launch-find-models').addEventListener('click', () => editConnection(async () => {
+    ({models: discoveredModels} = await request('/api/models/discover', connectionAddress()));
+    byId('launch-discovered-models').replaceChildren(...discoveredModels.map(model => {
+      const option = element('option');
+      option.value = model.id;
+      if (model.context_window) option.label = tokenSize(model.context_window) + ' token';
+      return option;
+    }));
+    return discoveredModels.length ? `找到 ${discoveredModels.length} 个模型，可在模型 ID 里选择。` : '接口未返回模型。';
+  }));
+  fields.connection_model.addEventListener('change', () => {
+    const selected = discoveredModels.find(model => model.id === fields.connection_model.value);
+    if (selected?.context_window) fields.connection_window.value = selected.context_window;
+  });
+  byId('launch-save-model').addEventListener('click', () => editConnection(async () => {
+    const window = Number(fields.connection_window.value);
+    if (!Number.isSafeInteger(window) || window < 1) throw new Error('请填写正整数的上下文窗口。');
+    const selection = await request('/api/models/configure', {
+      ...connectionAddress(), name: fields.connection_name.value.trim(), model: fields.connection_model.value.trim(),
+      context_window: window, stream_only: fields.connection_stream.checked, update_shared: fields.connection_shared.checked,
+    });
+    configure(await request('/api/options'));
+    fields.model_config.value = selection.model_config;
+    setConfigProfiles(selection.model_profile);
+    modelChanged();
+    fields.connection_shared.checked = false;
+    return '已保存到 models.local.json 并选中该 Profile。现在可以点「测一下」。';
+  }));
 
   async function showEstimate() {
     if (!fields.repo.reportValidity() || !fields.small_window.reportValidity() || !fields.big_window.reportValidity()) return;

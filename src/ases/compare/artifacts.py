@@ -4,7 +4,6 @@ import filecmp
 import os
 import re
 import selectors
-import signal
 import stat
 import subprocess
 import sys
@@ -12,9 +11,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 
 from ases.agents.isolation import Isolation, test_launch
+from ases.agents.local import kill_group, process_group_options
 from ases.repository import repo_files
 
 from .source import git_env
@@ -31,8 +31,56 @@ class Captured:
     truncated: bool = False
 
 
+def _capture_windows(command: str | list[str], cwd: Path, env: dict[str, str], *, timeout: int,
+                     limit: int, cancelled: Event, tail: bool) -> Captured:
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    truncated = timed_out = False
+    finished = Event()
+    with subprocess.Popen(command, cwd=cwd, env=env, shell=isinstance(command, str),
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          **process_group_options()) as process:
+        pipe = process.stdout
+        assert pipe is not None
+
+        def drain() -> None:
+            nonlocal truncated
+            try:
+                for chunk in iter(lambda: pipe.read1(65_536), b""):
+                    output.extend(chunk)
+                    if len(output) > limit:
+                        truncated = True
+                        if tail:
+                            del output[:-limit]
+                        else:
+                            del output[limit:]
+                            break
+            finally:
+                finished.set()
+
+        reader = Thread(target=drain, daemon=True)
+        reader.start()
+        try:
+            while not cancelled.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                if finished.wait(min(0.1, remaining)):
+                    if (truncated and not tail) or process.poll() is not None:
+                        break
+                    cancelled.wait(min(0.1, remaining))
+        finally:
+            kill_group(process)
+            reader.join(timeout=1)
+    exit_code = None if timed_out or cancelled.is_set() else process.returncode
+    return Captured(exit_code, output.decode("utf-8", errors="replace"), timed_out, truncated)
+
+
 def _capture(command: str | list[str], cwd: Path, env: dict[str, str], *, timeout: int,
              limit: int, cancelled: Event, tail: bool = False) -> Captured:
+    if sys.platform == "win32":
+        return _capture_windows(command, cwd, env, timeout=timeout, limit=limit, cancelled=cancelled, tail=tail)
     deadline = time.monotonic() + timeout
     output = bytearray()
     timed_out = truncated = False
@@ -68,10 +116,7 @@ def _capture(command: str | list[str], cwd: Path, env: dict[str, str], *, timeou
                             break
         finally:
             if process.returncode is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                kill_group(process)
                 process.wait()
     exit_code = None if timed_out or cancelled.is_set() else process.returncode
     return Captured(exit_code, output.decode("utf-8", errors="replace"), timed_out, truncated)
@@ -80,7 +125,8 @@ def _capture(command: str | list[str], cwd: Path, env: dict[str, str], *, timeou
 def run_test(command: str, workdir: Path, cancelled: Event, *, isolation: Isolation | None = None) -> Captured:
     with TemporaryDirectory(prefix=".test-home-", dir=workdir.parent) as home:
         path = str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", os.defpath)
-        env = {"HOME": home, "PATH": path, "PYTHONDONTWRITEBYTECODE": "1"}
+        base = Isolation().environment(Path(home)) if sys.platform == "win32" else {"HOME": home}
+        env = {**base, "PATH": path, "PYTHONDONTWRITEBYTECODE": "1"}
         try:
             with test_launch(command, workdir, env, isolation) as (argv, child_env):
                 return _capture(argv, workdir, child_env, timeout=TEST_TIMEOUT, limit=8000,

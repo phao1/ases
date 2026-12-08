@@ -89,6 +89,12 @@ class Isolation:
             env[name] = str(visible / field)
         if not self.bwrap:
             (home / "tmp").mkdir(mode=0o700, exist_ok=True)
+        if sys.platform == "win32":
+            env.pop("SHELL")
+            env.update(USERPROFILE=str(visible), TEMP=str(home / "tmp"), TMP=str(home / "tmp"))
+            for name in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMFILES", "PROGRAMFILES(X86)"):
+                if value := os.environ.get(name):
+                    env[name] = value
         for name in ("JAVA_HOME", "MAVEN_HOME", "M2_HOME"):
             if value := os.environ.get(name):
                 if not self.bwrap:

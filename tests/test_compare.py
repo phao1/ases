@@ -2,6 +2,7 @@ import http.server
 import json
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,13 +11,14 @@ from pathlib import Path
 import pytest
 
 from ases import config
+from ases.agents.isolation import Isolation
 from ases.agents.pi import LocalPiRunner
 from ases.bench.real import tree_sha256
 from ases.bench.schema import RunResult, Task, read_results
 from ases.bench.synth.tasks import prepare_workdir
 from ases.cli import main
 from ases.compare import CompareRuntime, CompareSpec, ComparisonJob, run_compare
-from ases.compare.artifacts import DIFF_LIMIT, changes
+from ases.compare.artifacts import DIFF_LIMIT, _capture_windows, changes
 from ases.compare.report import comparison_report, markdown
 from ases.compare.source import RepoSource, git_env
 from ases.gateway.client import BudgetExhausted, FakeClient, ProxyClient
@@ -66,6 +68,14 @@ def repo(tmp_path):
 
 def rows(job_dir):
     return {row.group: row for row in read_results(job_dir / "results.jsonl")}
+
+
+def test_windows_pipe_capture_keeps_bounded_tail(tmp_path):
+    command = [sys.executable, "-c", "print('x' * 200_000 + 'final line')"]
+    result = _capture_windows(command, tmp_path, Isolation().environment(tmp_path), timeout=10, limit=128,
+                              cancelled=threading.Event(), tail=True)
+    assert result.exit_code == 0 and result.truncated and result.output.endswith("final line\n")
+    assert len(result.output) == 128
 
 
 def test_copy_and_verify_local_snapshot(repo, tmp_path, monkeypatch):

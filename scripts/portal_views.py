@@ -525,9 +525,7 @@ def launch(glossary: dict) -> str:
     <p id="launch-connection" class="note" role="status">正在连接本地服务</p>
     <div class="card launch-first-run" id="launch-first-run" hidden>
       <h3>添加公司模型</h3>
-      <ol><li>复制示例文件 <code>cp models.example.json models.local.json</code></li>
-        <li>填接口地址、模型编号、窗口上限和密钥所在的环境变量名 4 项。无需密钥时用示例中的免密配置。</li>
-        <li>运行 <code>ases models test 模型配置名</code>，再重新启动本地门户。</li></ol>
+      <p>在「跑一个自己的任务」中展开「配置模型连接」，填入接口地址、模型 ID 和窗口，再保存并自检。</p>
     </div>
 {batch_launch(glossary).strip()}
     <form id="launch-form" class="card launch-form" hidden>
@@ -554,6 +552,27 @@ def launch(glossary: dict) -> str:
           <div class="launch-wide" id="launch-model-result" role="status" hidden></div>
         </div>
       </fieldset>
+      <details class="launch-advanced" id="launch-model-editor" hidden>
+        <summary>配置模型连接</summary>
+        <div class="launch-fields">
+          <label>Profile 名称<input name="connection_name" placeholder="例如 inferhub" autocomplete="off"></label>
+          <label>接口地址<input name="connection_url" placeholder="http://127.0.0.1:8787" autocomplete="off"></label>
+          <label>模型 ID<input name="connection_model" list="launch-discovered-models" autocomplete="off"></label>
+          <datalist id="launch-discovered-models"></datalist>
+          <label>上下文窗口（token）<input name="connection_window" inputmode="numeric"></label>
+          <label>密钥环境变量名（可选）<input name="connection_key_env" placeholder="免密接口留空" autocomplete="off"></label>
+          <div class="launch-choice-row">
+            <label><input type="checkbox" name="connection_stream">要求 SSE 流式</label>
+            <label><input type="checkbox" name="connection_shared">同时更新使用原地址的本地 Profile</label>
+          </div>
+          <div class="launch-wide launch-actions">
+            <button type="button" id="launch-read-model">载入所选 Profile</button>
+            <button type="button" id="launch-find-models">读取模型列表</button>
+            <button type="button" id="launch-save-model">保存到本地配置</button>
+          </div>
+          <p id="launch-model-editor-status" class="launch-wide note" role="status" hidden></p>
+        </div>
+      </details>
       <fieldset class="launch-groups"><legend>要比较的做法</legend>
         <div class="launch-group-grid">{"".join(groups)}</div>
       </fieldset>

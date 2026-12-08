@@ -9,8 +9,9 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import NoReturn
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 from ases import config
 
@@ -282,6 +283,62 @@ def _local_profiles(path: Path | None) -> tuple[dict[str, ModelProfile], str | N
 def load_profiles(path: Path | None = None) -> dict[str, ModelProfile]:
     profiles, _ = _local_profiles(path)
     return {_BUILTIN_NAME: builtin_profile(), **profiles}
+
+
+def completion_base_url(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("请输入有效的 HTTP 或 HTTPS 接口地址。")
+    try:
+        url = parse_base_url(value.strip())
+    except ValueError:
+        raise ValueError("请输入有效的 HTTP 或 HTTPS 接口地址。") from None
+    return urlunsplit((url.scheme, url.netloc, url.path.rstrip("/") or "/v1", "", ""))
+
+
+def save_local_profile(path: Path, data: dict) -> tuple[dict[str, ModelProfile], str]:
+    fields = {"name", "base_url", "model", "context_window", "api_key_env", "stream_only", "update_shared"}
+    if data.keys() - fields or any(not isinstance(data.get(key), str) or not data[key].strip()
+                                  for key in ("name", "base_url", "model")):
+        raise ValueError("请填写 Profile 名称、接口地址和模型 ID。")
+    name = data["name"].strip()
+    address = completion_base_url(data["base_url"])
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raw = {"profiles": {}}
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("本地模型配置无法读取。请先修正 models.local.json。") from None
+    _parse_profiles(raw, path)
+    definitions = raw.get("profiles", {})
+    if isinstance(definitions, list):
+        definitions = {item["name"]: item for item in definitions}
+    previous = definitions.get(name, {})
+    updated = {**previous, "base_url": address, "model": data["model"].strip(),
+               "context_window": data.get("context_window"), "stream_only": data.get("stream_only", False)}
+    if "api_key_env" in data:
+        if not isinstance(data["api_key_env"], str):
+            raise ValueError("密钥环境变量名必须是文本。")
+        if key := data["api_key_env"].strip():
+            updated.pop("api_key_file", None)
+            updated["api_key_env"] = key
+        else:
+            updated.pop("api_key_env", None)
+    if data.get("update_shared") is True and (old := previous.get("base_url")):
+        definitions = {key: ({**value, "base_url": address} if value.get("base_url") == old else value)
+                       for key, value in definitions.items()}
+    definitions[name] = updated
+    document = {"profiles": definitions, "default": raw.get("default") or name}
+    profiles, default = _parse_profiles(document, path)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        staged = Path(file.name)
+        try:
+            json.dump(document, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+            file.close()
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
+    return profiles, default or name
 
 
 def select_profile(path: Path | None = None, name: str | None = None, *,
