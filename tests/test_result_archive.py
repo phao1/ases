@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ases import __version__, cli, result_archive
+from ases import __version__, cli, platform, result_archive
 from ases.result_archive.privacy import Redactions
 from ases.bench.schema import RunResult, Task, read_results, read_tasks, write_jsonl
 from ases.result_archive import privacy
@@ -273,6 +273,8 @@ def test_summary_preserves_outcomes_and_series(experiment):
     ("handoffs/extra/more.jsonl", "Unexpected file name"),
 ])
 def test_import_refuses_unsafe_members(tmp_path, name, error):
+    if platform.WINDOWS and "\\" in name:
+        pytest.skip("zipfile turns backslashes into slashes on Windows")
     bundle, destination = tmp_path / "invalid.zip", tmp_path / "restored"
     with zipfile.ZipFile(bundle, "w") as archive:
         archive.writestr("manifest.json", b"{}")

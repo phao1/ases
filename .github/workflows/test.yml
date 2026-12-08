@@ -46,12 +46,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pytest --basetemp "$env:RUNNER_TEMP\at"
       - name: Install ASES and Pi from source
+        if: ${{ !cancelled() }}
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup_source.ps1
       - name: Smoke test with the scripted model
+        if: ${{ !cancelled() }}
         shell: powershell
         run: .\.venv\Scripts\ases.exe doctor --kernel pi --smoke --fake-model
       - name: Check the live portal
+        if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'

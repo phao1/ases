@@ -37,7 +37,7 @@ def hide_installed_docker(monkeypatch):
 def local_workspace(monkeypatch):
     with TemporaryDirectory(prefix="ases-test-work-") as directory:
         monkeypatch.setenv("ASES_WORK_DIR", directory)
-        yield Path(directory)
+        yield Path(directory).resolve()
 
 
 @pytest.fixture

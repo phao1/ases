@@ -357,7 +357,7 @@ def edit_case(exp: Experiment, seeds: set[int]) -> dict | None:
         return None
     _, _, _, _, task, row, controls = min(eligible, key=lambda item: item[:4])
     with TemporaryDirectory(prefix="ases-showcase-") as directory:
-        workdir = prepare_workdir(task, Path(directory) / "repo")
+        workdir = prepare_workdir(task, Path(directory).resolve() / "repo")
         steps, touched = [], set()
         known, tested = True, None
 
