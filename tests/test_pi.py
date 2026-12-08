@@ -24,9 +24,10 @@ def test_models_and_settings_json():
             "baseUrl": base_url,
             "api": "openai-completions",
             "apiKey": "$SCA_MODEL_KEY",
-            "models": [{"id": "test-model", "contextWindow": 10_000, "maxTokens": 2000}],
+            "models": [{"id": "test-model", "contextWindow": 10_000, "maxTokens": 2000, "reasoning": False}],
         }},
     }
+    assert "reasoning" not in json.loads(models_json(cfg, base_url, "deepseek-flash"))["providers"]["sca"]["models"][0]
     assert json.loads(settings_json(cfg)) == {
         "compaction": {"enabled": True, "reserveTokens": 2500, "keepRecentTokens": 2000},
     }

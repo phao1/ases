@@ -10,15 +10,18 @@ import subprocess
 import time
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Event, RLock, Thread
 from uuid import uuid4
 
 from ases import config, tokens
+from ases.agents.isolation import Isolation, resolve_isolation, work_root
+from ases.agents.kernels import Kernel, KernelUnavailable, kernel_choice, resolve_kernel
+from ases.agents.opencode import LocalOpenCodeRunner
 from ases.agents.pi import LocalPiRunner, PiRunner
-from ases.agents.rlm import RLMRunner
+from ases.agents.rlm import LocalRepl, RLMRunner, configured_runner
 from ases.bench.runners import RunContext, infra_error, run_agent, task_prompt, user_b0_output
 from ases.bench.schema import RunResult, Task
 from ases.bench.synth.tasks import prepare_workdir
@@ -38,7 +41,7 @@ from .source import RepoSource
 from .spec import CompareSpec
 
 TERMINAL_STATES = {"completed", "failed", "cancelled", "budget_exhausted"}
-PiFactory = Callable[[str, int, Path, Event], LocalPiRunner | PiRunner | None]
+PiFactory = Callable[[str, int, Path, Event], Kernel | None]
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,11 @@ class CompareRuntime:
     rlm: RLMRunner | None = None
     profile: ModelProfile = field(default_factory=builtin_profile)
     env_file: Path | None = field(default=None, repr=False)
+    kernel: str | None = None
+    isolation: str | None = None
+    sandbox_tests: bool = False
+    rlm_local: bool = False
+    rlm_batch: bool = False
 
     def __post_init__(self) -> None:
         if self.upstream_base_url is not None:
@@ -143,10 +151,35 @@ class ComparisonJob:
             raise ValueError("The job directory must be distinct from the repository")
         if self.source.local and any(self.source.local.is_relative_to(folder) for folder in omit):
             raise ValueError("The source repository must be outside the portal jobs directory")
+        requested = kernel_choice(spec.kernel if spec.kernel is not None else self.runtime.kernel)
+        self.kernel = None
+        self.kernel_error = "infra: Install Pi or OpenCode with scripts/setup_source.sh."
+        if self.runtime.pi_factory is None:
+            try:
+                self.kernel = resolve_kernel(requested)
+            except KernelUnavailable as exc:
+                if requested is not None:
+                    raise
+                self.kernel_error = f"infra: {exc}"
+        local = self.kernel is not None and self.kernel.local
+        sandbox_tests = spec.sandbox_tests or self.runtime.sandbox_tests
+        isolation = None
+        if local or sandbox_tests or self.runtime.rlm_local:
+            isolation = resolve_isolation(spec.isolation if spec.isolation is not None else self.runtime.isolation)
+        self.isolation = isolation if local else None
+        self.test_isolation = isolation if sandbox_tests else None
         self.path.mkdir(parents=True, exist_ok=True, mode=0o700)
         if any(self.path.iterdir()):
             raise ValueError("Use an empty job directory")
-        self.omit = (self.path, *omit, *self.runtime.private_paths())
+        self.work = work_root(self.path) if local else self.path / "work"
+        self.omit = (self.path, self.work, *omit, *self.runtime.private_paths())
+        self.rlm = self.runtime.rlm
+        if "R" in spec.groups:
+            if self.rlm is None:
+                self.rlm = configured_runner(local=local or self.runtime.rlm_local, batch=self.runtime.rlm_batch,
+                                             isolation=isolation)
+            elif local:
+                self.rlm = replace(self.rlm, repl=LocalRepl(isolation))
         self.redact = self.runtime.redactor(job_dir=self.path, source=self.source.local)
         self.pristine = self.path / "pristine"
         self.ledger = Ledger(self.path / "ledger.jsonl")
@@ -154,7 +187,11 @@ class ComparisonJob:
         self.lock = RLock()
         self.rows: dict[str, RunResult] = {}
         self.active_trace: dict[str, list[dict]] = {group: [] for group in spec.groups}
-        fields = asdict(spec)
+        self.kernel_meta = {"kernel": self.kernel.name if self.kernel else None,
+                            "kernel_version": self.kernel.version if self.kernel else None}
+        if isolation is not None:
+            self.kernel_meta["isolation"] = isolation.mode
+        fields = {**asdict(spec), **self.kernel_meta, "sandbox_tests": sandbox_tests}
         if spec.protocol == "v1":
             del fields["protocol"]
         self.state = {
@@ -213,37 +250,32 @@ class ComparisonJob:
     def _new_row(self, group: str) -> RunResult:
         info = self.state["groups"][group]
         return RunResult(self.id, group, info["run_id"], None, meta={
-            "window": info["window"], "protocol": self.spec.protocol,
+            "window": info["window"], "protocol": self.spec.protocol, **self.kernel_meta,
             "files_changed": [], "diff_stat": "", "diff": "", "diff_truncated": False,
             "call_series": [], "max_delivered_tokens": 0, "unmetered_calls": 0,
         })
 
-    def _pi(self, group: str, port: int) -> PiRunner | LocalPiRunner | None:
+    def _pi(self, group: str, port: int) -> Kernel | None:
         if group not in {"A", "B"} and (group != "C" or self.spec.mode != "edit"):
             return None
         state_dir = self.path / "pi"
         if self.runtime.pi_factory is not None:
             pi = self.runtime.pi_factory(group, port, state_dir, self.cancelled)
             if pi is None and group in {"A", "B"}:
-                raise _PiUnavailable("infra: Docker Pi runner is unavailable")
+                raise _KernelUnavailable(self.kernel_error)
             return pi
+        if self.kernel is None:
+            if group in {"A", "B"}:
+                raise _KernelUnavailable(self.kernel_error)
+            return None
         profile = self.runtime.profile
         redact = SecretRedactor(self.runtime.api_key, base_url=self.runtime.endpoint,
                                 header_values=profile.headers().values())
-        docker = PiRunner(port, runs_dir=state_dir, cancelled=self.cancelled, profile=profile, redact=redact)
-        if group in {"A", "B"}:
-            if error := docker.availability_error():
-                raise _PiUnavailable(error)
-            return docker
-        if not docker.availability_error():
-            return docker
-        if pi := shutil.which("pi"):
-            return LocalPiRunner(pi, port=port, runs_dir=state_dir,
-                                 cancelled=self.cancelled, profile=profile, redact=redact)
-        return None
+        return self.kernel.create(port, state_dir, cancelled=self.cancelled, profile=profile, redact=redact,
+                                  isolation=self.isolation or Isolation())
 
     def _check(self, workdir: Path) -> TestRun:
-        result = run_test(self.spec.test_command, workdir, self.cancelled)
+        result = run_test(self.spec.test_command, workdir, self.cancelled, isolation=self.test_isolation)
         if self.cancelled.is_set():
             raise _Cancelled
         output = self.redact.text(result.output)
@@ -251,7 +283,7 @@ class ComparisonJob:
         return TestRun(result.exit_code == 0, f"{output}\n{status}", output)
 
     def _grade(self, workdir: Path) -> dict:
-        result = run_test(self.spec.test_command, workdir, self.cancelled)
+        result = run_test(self.spec.test_command, workdir, self.cancelled, isolation=self.test_isolation)
         return self.redact.json({**asdict(result), "success": result.exit_code == 0})
 
     def _group(self, group: str, task: Task, port: int) -> tuple[RunResult, str]:
@@ -266,12 +298,16 @@ class ComparisonJob:
             self._event(group, "started", run_id=row.run_id, window=state["window"])
             self._save()
         started = time.monotonic()
-        workdir = self.path / "work" / row.run_id / self.source.package_name
+        workdir = None
         recorder = (HandoffRecorder(self.path / "handoffs" / f"{row.run_id}.jsonl", row.run_id,
                                     redact=self.redact.text) if group in {"C", "C1"} else None)
         pi = None
         try:
             pi = self._pi(group, port)
+            root = self.work
+            if self.isolation is None and isinstance(pi, (LocalPiRunner, LocalOpenCodeRunner)):
+                root = work_root(self.path)
+            workdir = root / row.run_id / self.source.package_name
             prepare_workdir(task, workdir)
             if self.cancelled.is_set():
                 raise _Cancelled
@@ -283,27 +319,28 @@ class ComparisonJob:
             elif group == "R":
                 self._activity(group, {"kind": "repl_start", "detail": "Starting the RLM REPL"})
             else:
-                self._activity(group, {"kind": "pi_start", "detail": "Starting Pi"})
+                name = self.kernel.name if self.kernel is not None else "Pi"
+                self._activity(group, {"kind": "pi_start", "detail": f"Starting {name}"})
             profile = self.runtime.profile
             llm = ProxyClient(port=port, model=profile.model, timeout_s=profile.client_timeout_s)
             ctx = RunContext(self.path, self.ledger, llm, pi,
                              small_window=self.spec.small_window, big_window=self.spec.big_window, port=port,
-                             rlm=self.runtime.rlm, cancelled=self.cancelled,
-                             index_profile=self.spec.index_profile, protocol=self.spec.protocol, profile=profile)
+                             rlm=self.rlm, cancelled=self.cancelled, index_profile=self.spec.index_profile,
+                             protocol=self.spec.protocol, profile=profile, kernel=self.kernel, isolation=self.isolation)
             run_agent(ctx, task, workdir, row, on_event=lambda event: self._activity(group, event),
                       run_check=self._check if self.spec.test_command else None, recorder=recorder)
         except _Cancelled:
             pass
-        except _PiUnavailable as exc:
+        except _KernelUnavailable as exc:
             row.error = str(exc)
         except BudgetExhausted:
             row.error = "Budget exhausted"
         except subprocess.SubprocessError as exc:
-            row.error = "infra: Docker Pi could not run" if isinstance(pi, PiRunner) else str(exc)
+            row.error = self.kernel_error if isinstance(pi, PiRunner) else type(exc).__name__
         except Exception as exc:
             row.error = str(exc) or type(exc).__name__
 
-        if workdir.is_dir():
+        if workdir is not None and workdir.is_dir() and not workdir.is_symlink():
             try:
                 row.meta.update(asdict(changes(self.pristine, workdir, self.path)))
                 if self.spec.test_command and not self.cancelled.is_set():
@@ -315,8 +352,8 @@ class ComparisonJob:
                 pass
             except (OSError, ValueError) as exc:
                 row.error = row.error or str(exc)
-            finally:
-                shutil.rmtree(workdir.parent, ignore_errors=True)
+        if workdir is not None:
+            shutil.rmtree(workdir.parent, ignore_errors=True)
 
         row.secs = time.monotonic() - started
         entries = self._account(row)
@@ -439,7 +476,8 @@ class ComparisonJob:
         if self.cancelled.is_set():
             raise _Cancelled
         if self.spec.test_command:
-            with TemporaryDirectory(prefix=".baseline-", dir=self.path) as temp:
+            self.work.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix=".baseline-", dir=self.work) as temp:
                 workdir = prepare_workdir(task, Path(temp) / self.source.package_name)
                 baseline = self._grade(workdir)
             with self.lock:
@@ -464,7 +502,7 @@ class _Cancelled(Exception):
     pass
 
 
-class _PiUnavailable(RuntimeError):
+class _KernelUnavailable(RuntimeError):
     pass
 
 

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from ases import cli, cli_compare, cli_solve
+from ases.agents.kernels import KERNELS, KernelSelection
 from ases.bench import cli_run
 from ases.bench.schema import read_results, read_tasks
 from ases.compare import CompareRuntime, engine
@@ -21,7 +22,7 @@ def test_run_and_report_cli(tmp_path, monkeypatch, kind):
     answer = ", ".join(qa.meta["violations"]) if kind == "T6" else qa.answer
     llm = FakeClient(replies=[f"ANSWER={answer}"])
     monkeypatch.setattr(cli_run, "ProxyClient", lambda **kw: llm)
-    monkeypatch.setattr(cli_run, "_image_id", lambda image: "fake-image")
+    monkeypatch.setitem(KERNELS, "pi-docker", lambda: KernelSelection("pi-docker", "1.5.2", image_id="fake-image"))
     revision = "9876543210" * 4
 
     def git(command, **_):
@@ -43,6 +44,7 @@ def test_run_and_report_cli(tmp_path, monkeypatch, kind):
     settings = json.loads((exp / "exp.json").read_text())
     assert Path(settings["tasks"]) == tasks_path
     assert settings["git_commit"] == revision
+    assert (settings["kernel"], settings["kernel_version"], settings["pi_image"]) == ("pi-docker", "1.5.2", "fake-image")
     assert cli.main(["report", "--exp", str(exp)]) == 0
     assert f"| B0 | {kind} | 1 | 100.0%" in (exp / "report.md").read_text()
 
@@ -54,7 +56,6 @@ def test_run_v2_records_protocol_and_writes_board(tmp_path, monkeypatch):
     qa = next(task for task in read_tasks(tasks_path) if task.type == "T6")
     llm = FakeClient(replies=[json.dumps({"action": "answer", "value": qa.meta["violations"]})])
     monkeypatch.setattr(cli_run, "ProxyClient", lambda **kw: llm)
-    monkeypatch.setattr(cli_run, "_image_id", lambda image: "fake-image")
     args = ["run", "--tasks", str(tasks_path), "--groups", "C1", "--exp", str(exp), "--proxy-port", "12345",
             "--only-ids", qa.id, "--keep-workdirs"]
     assert cli.main([*args, "--protocol", "v2"]) == 0

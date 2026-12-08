@@ -9,7 +9,6 @@ import pytest
 
 from ases import cli, portal
 from ases.agents.pi import LocalPiRunner, PiRunner, scaled
-from ases.bench import cli_run
 from ases.bench.schema import Task, read_results, write_jsonl
 from ases.compare import CompareRuntime
 from ases.gateway.chat import estimate_prompt
@@ -125,7 +124,6 @@ def test_run_free_profile_windows_index_manifest_resume_and_redaction(tmp_path, 
     task = Task("sample", "T2", 91, 8000, "What is the requested answer?", answer=7)
     tasks, exp = tmp_path / "tasks.jsonl", tmp_path / "exp"
     write_jsonl(tasks, [task])
-    monkeypatch.setattr(cli_run, "_image_id", lambda _: "mocked-pi-image")
     monkeypatch.setenv("ASES_TEST_ENDPOINT_KEY", _KEY)
     monkeypatch.setenv("ASES_TEST_ENDPOINT_HEADER", _HEADER)
 
@@ -254,7 +252,6 @@ def test_solve_free_keyless_profile_and_reply_cutoff(tmp_path, http_upstream, ca
 
 
 def test_bench_reports_output_limit_instead_of_grading_empty_answer(tmp_path, http_upstream, monkeypatch):
-    monkeypatch.setattr(cli_run, "_image_id", lambda _: "mocked-pi-image")
     tasks, exp = tmp_path / "tasks.jsonl", tmp_path / "exp"
     write_jsonl(tasks, [Task("sample", "T2", 91, 8000, "Read the answer.", answer=7)])
     with http_upstream(lambda _: _reply(None, reasoning_content="Thinking", finish_reason="length")) as (url, _):
@@ -306,6 +303,7 @@ def test_pi_profile_model_window_output_and_privacy(tmp_path, monkeypatch, fake_
     model = "https://pi-endpoint.fixture.internal/v1"
     monkeypatch.setenv("ASES_TEST_ENDPOINT_KEY", _KEY)
     profile = ModelProfile("work", model, _MODEL, 10_000, max_output=3500, api_key_env="ASES_TEST_ENDPOINT_KEY",
+                           token_param="max_completion_tokens",
                            extra_headers={"X-Extra": _HEADER})
     pi = fake_pi('''
         import json
@@ -315,7 +313,8 @@ def test_pi_profile_model_window_output_and_privacy(tmp_path, monkeypatch, fake_
         known = json.loads((Path(os.environ["PI_CODING_AGENT_DIR"]) / "models.json").read_text())
         assert "ASES_TEST_ENDPOINT_KEY" not in os.environ and os.environ["SCA_MODEL_KEY"] == "dummy"
         resolved = known["providers"]["sca"]
-        assert resolved["models"] == [{"id": "org/fixture-chat:1m", "contextWindow": 8000, "maxTokens": 3500}]
+        assert resolved["models"] == [{"id": "org/fixture-chat:1m", "contextWindow": 8000, "maxTokens": 3500,
+                                       "reasoning": False, "compat": {"maxTokensField": "max_completion_tokens"}}]
         assert resolved["baseUrl"].startswith("http://127.0.0.1:")
         assert "org/fixture-chat:1m" in sys.argv
         sys.stdin.read()

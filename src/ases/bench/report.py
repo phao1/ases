@@ -228,7 +228,8 @@ def build_report(tasks: list[Task], results: list[RunResult], *, eps: float = 0.
     if n_boot < 1 or eps < 0:
         raise ValueError("Expected positive n_boot and nonnegative epsilon")
     task_types = {task.id: task.type for task in tasks}
-    results, infra = split_infra(latest_results(results).values())
+    latest = latest_results(results).values()
+    results, infra = split_infra(latest)
     grouped: dict[tuple[str, str], list[RunResult]] = defaultdict(list)
     for row in results:
         grouped[row.group, task_types[row.task_id]].append(row)
@@ -256,6 +257,10 @@ def build_report(tasks: list[Task], results: list[RunResult], *, eps: float = 0.
               *_cost_lines(results)]
     if ledger is not None:
         lines.append(f"Total recorded in the ledger: ${ledger.total_cost():.6f}.")
+    audited = [row for row in latest if row.group in {"A", "B"} and "outside_access" in row.meta]
+    if audited:
+        count = sum(bool(row.meta["outside_access"]) for row in audited)
+        lines += ["", f"Local A/B runs with outside access attempts: {count} / {len(audited)}."]
     if cut_off := [row.run_id for row in results if REPLY_TRUNCATED_HINT in row.error]:
         lines += ["", "## Truncated replies", "",
                   "These calls reached the output limit before returning an answer. Raise `max_output` or disable thinking.",

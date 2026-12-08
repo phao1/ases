@@ -5,7 +5,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from ases.agents.rlm import configured_runner
+from ases.agents.kernels import add_kernel_args
 from ases.compare import CompareSpec, ComparisonJob, estimate
 from ases.compare.engine import CompareRuntime
 from ases.compare.spec import BIG_WINDOW, SMALL_WINDOW
@@ -40,6 +40,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     compare.add_argument("--confirm-cost", action="store_true")
     compare.add_argument("--env-file", type=Path, default=Path(".env"))
     add_model_args(compare)
+    add_kernel_args(compare)
     compare.set_defaults(handler=_compare)
     portal = subparsers.add_parser("portal", help="serve the live comparison portal")
     commands = portal.add_subparsers(dest="portal_command", required=True)
@@ -51,6 +52,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     serve.add_argument("--allow-remote", action="store_true")
     serve.add_argument("--env-file", type=Path, default=Path(".env"))
     add_model_args(serve)
+    add_kernel_args(serve)
     serve.set_defaults(handler=_serve)
 
 
@@ -77,8 +79,7 @@ def _compare_repository(args: argparse.Namespace, runtime: CompareRuntime) -> in
         result = estimate(spec, runtime.profile, omit=runtime.private_paths())
         print(json.dumps(runtime.redactor().json(result), ensure_ascii=False, indent=2))
         return 0
-    if "R" in spec.groups:
-        runtime = replace(runtime, rlm=configured_runner(local=args.rlm_local, batch=args.rlm_batch))
+    runtime = replace(runtime, rlm_local=args.rlm_local, rlm_batch=args.rlm_batch)
     job = ComparisonJob(spec, args.job_dir, runtime=runtime)
     report = job.run()
     if report["error"]:
@@ -96,8 +97,10 @@ def _runtime(env_file: Path, profile: ModelProfile | None = None) -> CompareRunt
 def _serve(args: argparse.Namespace) -> int:
     from ases.portal import make_server
 
+    runtime = replace(_runtime(args.env_file, profile_from_args(args)), kernel=args.kernel, isolation=args.isolation,
+                      sandbox_tests=args.sandbox_tests)
     with make_server(args.host, args.port, jobs_dir=args.jobs_dir, max_usd=args.max_usd,
-                     allow_remote=args.allow_remote, runtime=_runtime(args.env_file, profile_from_args(args))) as server:
+                     allow_remote=args.allow_remote, runtime=runtime) as server:
         host = f"[{args.host}]" if ":" in args.host else args.host
         print(f"ASES portal at http://{host}:{server.server_port}", flush=True)
         server.serve_forever()

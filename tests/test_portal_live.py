@@ -86,6 +86,39 @@ def test_live_mode_static_placeholder_and_api_validation(serve_portal, repo):
         assert request("GET", "/api/jobs")[1]["jobs"] == []
 
 
+def test_portal_uses_default_kernel_for_queued_jobs(serve_portal, upstream, repo, fake_pi, local_workspace, monkeypatch):
+    opencode = fake_pi('''
+        import json
+        import sys
+
+        if sys.argv[1:] == ["--version"]:
+            print("1.19.6")
+        else:
+            assert "What is VALUE?" in sys.stdin.read()
+            print(json.dumps({"type": "text", "part": {"text": "1"}}))
+    ''', "opencode")
+    monkeypatch.setenv("ASES_OPENCODE_BIN", str(opencode))
+    with upstream(FakeClient([action("answer", value="1")])) as port:
+        runtime = CompareRuntime(TEST_TOKEN, f"http://127.0.0.1:{port}/v1", kernel="opencode", isolation="none")
+        with serve_portal(runtime) as request:
+            status, queued = request("POST", "/api/jobs", {
+                "repo": str(repo), "mode": "qa", "groups": "C,B", "prompt": "What is VALUE?", "confirm_cost": True,
+                "small_window": 10_000, "big_window": 20_000,
+            }, authorized=True)
+            assert status == 202, queued
+            root = f"/api/jobs/{queued['id']}"
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                _, job = request("GET", root)
+                if job["status"] == "completed":
+                    break
+                threading.Event().wait(.02)
+            assert job["status"] == "completed", job
+            assert job["spec"]["kernel"] == "opencode" and job["spec"]["kernel_version"] == "1.19.6"
+            status, report = request("GET", root + "/report")
+            assert status == 200 and [run["answer"] for run in report["groups"]] == ["1", "1"]
+
+
 def test_api_lanes_report_elapsed_group_wall_time(serve_portal, tmp_path, monkeypatch):
     job_id = "1" * 32
     path = tmp_path / "jobs" / job_id

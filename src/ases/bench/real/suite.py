@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ases.agents.isolation import WORK, Isolation, test_launch
+
 from ..schema import Task
 from . import TEST_DIR, Profile, copy_tree, profile_for, verified_source
 
@@ -81,19 +83,20 @@ def parse_suite(output: str, returncode: int, workdir: Path, package: str) -> Su
     return SuiteResult({}, f"Suite did not produce a complete unittest result (exit {returncode}).\n{tail}")
 
 
-def run_suite(workdir: Path, profile: Profile, *, bytecode_prefix: str | None = None) -> SuiteResult:
+def run_suite(workdir: Path, profile: Profile, *, bytecode_prefix: str | None = None,
+              isolation: Isolation | None = None) -> SuiteResult:
     env = {"PATH": os.defpath, "PYTHONPATH": ".", "PYTHONHASHSEED": "0",
            "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
     if bytecode_prefix is not None:
         env["PYTHONPYCACHEPREFIX"] = bytecode_prefix
     try:
-        proc = subprocess.run(
-            [sys.executable, *profile.test_args], cwd=workdir, env=env, timeout=TIMEOUT_S,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-        )
+        with test_launch([sys.executable, *profile.test_args], workdir, env, isolation) as (argv, child_env):
+            proc = subprocess.run(argv, cwd=workdir, env=child_env, timeout=TIMEOUT_S, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         return SuiteResult({}, f"Suite timed out after {TIMEOUT_S} seconds.")
-    return parse_suite(proc.stdout, proc.returncode, workdir, profile.name)
+    root = WORK if isolation is not None and isolation.bwrap else workdir
+    return parse_suite(proc.stdout, proc.returncode, root, profile.name)
 
 
 def failure_report(failures: dict[str, list[str]]) -> str:
@@ -115,7 +118,7 @@ def failure_report(failures: dict[str, list[str]]) -> str:
     return report
 
 
-def check_repair(task: Task, workdir: Path) -> tuple[bool, str]:
+def check_repair(task: Task, workdir: Path, *, isolation: Isolation | None = None) -> tuple[bool, str]:
     if not task.repo or task.repo.get("kind") != "real":
         return False, "R4 requires a real repository."
     try:
@@ -128,7 +131,7 @@ def check_repair(task: Task, workdir: Path) -> tuple[bool, str]:
         copy_tree(pristine / TEST_DIR, tests)
         # The agent may have left bytecode that predates a same-length source edit.
         with TemporaryDirectory(prefix="ases-bytecode-") as cache:
-            result = run_suite(workdir, profile_for(task.repo["name"]), bytecode_prefix=cache)
+            result = run_suite(workdir, profile_for(task.repo["name"]), bytecode_prefix=cache, isolation=isolation)
     except (OSError, ValueError) as exc:
         return False, f"Could not restore or run the pristine test suite: {exc}"
     if result.problem:

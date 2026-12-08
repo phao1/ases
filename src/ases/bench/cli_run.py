@@ -1,6 +1,7 @@
 """Experiment CLI and lifecycle of the in-process gateway."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import subprocess
@@ -11,11 +12,12 @@ from pathlib import Path
 from typing import get_args
 
 from ases import config
-from ases.agents.pi import PiRunner
+from ases.agents.isolation import Isolation, resolve_isolation, work_root
+from ases.agents.kernels import KernelUnavailable, add_kernel_args, kernel_choice, resolve_kernel
 from ases.agents.rlm import DockerRepl, configured_runner
 from ases.bench.report import group_window, write_report
 from ases.bench.runners import GROUPS, RunContext, run_many
-from ases.bench.schema import TaskType, read_tasks
+from ases.bench.schema import QA_TYPES, Task, TaskType, read_tasks
 from ases.core.messages import PROTOCOLS
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
@@ -35,6 +37,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     run.add_argument("--small-window", type=int, default=config.SMALL_WINDOW)
     run.add_argument("--big-window", type=int, default=config.BIG_WINDOW)
     add_model_args(run)
+    add_kernel_args(run)
     run.add_argument("--exp", type=Path, required=True)
     run.add_argument("--reps", type=int, default=1)
     run.add_argument("--concurrency", type=int, default=2)
@@ -57,12 +60,6 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 def _report(args: argparse.Namespace) -> None:
     print(write_report(args.exp))
-
-
-def _image_id(image: str) -> str:
-    out = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", image],
-                         capture_output=True, text=True)
-    return out.stdout.strip() or "unknown"
 
 
 def _dirty() -> bool:
@@ -112,6 +109,13 @@ def _run_experiment(args: argparse.Namespace, groups: list[str], profile: ModelP
         raise ValueError("No tasks selected")
     exp = args.exp.resolve()
     exp.mkdir(parents=True, exist_ok=True)
+    with (exp / ".exp.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _run_locked(args, groups, tasks, exp, profile, key, redact)
+
+
+def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], exp: Path,
+                profile: ModelProfile, key: str | None, redact: SecretRedactor) -> int:
     ledger = Ledger(exp / "ledger.jsonl")
     meta_path = exp / "exp.json"
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=config.REPO_ROOT,
@@ -137,24 +141,46 @@ def _run_experiment(args: argparse.Namespace, groups: list[str], profile: ModelP
         for key_name in keys:
             if key_name in previous and settings[key_name] != previous[key_name]:
                 raise ValueError(f"Cannot resume this experiment with a different {key_name}")
+    requested = kernel_choice(args.kernel)
+    previous_kernel = previous.get("kernel") or ("pi-docker" if "pi_image" in previous else None)
+    if previous_kernel and requested not in (None, "auto", previous_kernel):
+        raise ValueError("Cannot resume this experiment with a different kernel")
+    choice = requested or previous_kernel or ("pi" if groups == ["R"] else None)
+    try:
+        kernel = resolve_kernel(choice)
+    except KernelUnavailable:
+        if (requested or previous_kernel or {"A", "B"}.intersection(groups)
+                or "C" in groups and any(task.type not in QA_TYPES for task in tasks)):
+            raise
+        kernel = None
+    if previous_kernel and (kernel is None or kernel.name != previous_kernel):
+        raise ValueError("Cannot resume this experiment with a different kernel")
+    settings.update(kernel=kernel.name if kernel else None, kernel_version=kernel.version if kernel else None)
+    if previous.get("kernel_version") and previous["kernel_version"] != settings["kernel_version"]:
+        raise ValueError("Cannot resume this experiment with a different kernel version")
     if args.proxy_port is None and profile.needs_key and not key:
         print(f"{profile.api_key_env or 'A key file'} is required to start the proxy.", file=sys.stderr)
         return 2
-    if set(groups) - {"R"}:
-        try:
-            settings["pi_image"] = redact.text(_image_id(config.PI_IMAGE))
-        except FileNotFoundError:
-            if "R" not in groups:
-                raise
-            settings["pi_image"] = "unknown"
+    if kernel and kernel.image_id:
+        settings["pi_image"] = redact.text(kernel.image_id)
         if "pi_image" in previous and settings["pi_image"] != previous["pi_image"]:
             raise ValueError("Cannot resume this experiment with a different pi_image")
-    rlm = configured_runner(local=args.rlm_local, batch=args.rlm_batch) if "R" in groups else None
+    local = kernel is not None and kernel.local
+    use_local_repl = local or args.rlm_local
+    isolation = resolve_isolation(args.isolation) if local or use_local_repl or args.sandbox_tests else None
+    if local:
+        work_root(exp)
+    if isolation is not None:
+        settings["isolation"] = isolation.mode
+    else:
+        settings.pop("isolation", None)
+    rlm = (configured_runner(local=use_local_repl, batch=args.rlm_batch, isolation=isolation)
+           if "R" in groups else None)
     if rlm is not None and isinstance(rlm.repl, DockerRepl):
         settings["rlm_image"] = redact.text(rlm.repl.image)
     with ExitStack() as stack:
         port = args.proxy_port
-        cancelled = threading.Event() if not profile.builtin or "R" in groups else None
+        cancelled = threading.Event() if local or not profile.builtin or "R" in groups else None
         if port is None:
             server = stack.enter_context(make_server(0, key, ledger, args.budget, profile=profile, cancelled=cancelled))
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -164,11 +190,14 @@ def _run_experiment(args: argparse.Namespace, groups: list[str], profile: ModelP
             port = server.server_port
         meta_path.write_text(json.dumps(settings, indent=2) + "\n")
         llm = ProxyClient(port=port, model=profile.model, timeout_s=profile.client_timeout_s)
-        pi = PiRunner(port=port, runs_dir=exp / "pi", profile=profile, redact=redact, cancelled=cancelled)
+        pi = (kernel.create(port, exp / "pi", profile=profile, redact=redact, cancelled=cancelled,
+                            isolation=isolation or Isolation()) if kernel else None)
         ctx = RunContext(exp, ledger, llm, pi, small_window=args.small_window, big_window=args.big_window, port=port,
                          git_commit=revision + ("+dirty" if _dirty() else ""), rlm=rlm,
                          record_handoffs=True, protocol=args.protocol, index_profile=args.index_profile,
-                         cancelled=cancelled, profile=profile, redact=redact)
+                         cancelled=cancelled, profile=profile, redact=redact, kernel=kernel,
+                         isolation=isolation if local else None,
+                         test_isolation=isolation if args.sandbox_tests else None)
         run_many(groups, tasks, ctx, reps=args.reps, concurrency=args.concurrency,
                  budget_usd=args.budget, results_path=exp / "results.jsonl", keep_workdirs=args.keep_workdirs)
     print(redact.text(str(write_report(exp))))

@@ -1,0 +1,10 @@
+{
+  "name": "ases-source-tools",
+  "private": true,
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.5.2"
+  },
+  "devDependencies": {
+    "opencode-ai": "1.19.6"
+  }
+}

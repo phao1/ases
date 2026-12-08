@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ases import tokens
+from ases.agents.isolation import Isolation, test_launch
 from ases.index.codegraph import CodeGraph, Symbol
 
 
@@ -62,16 +63,17 @@ class TestRun:
     raw_tail: str
 
 
-def run_tests(workdir: Path, args: tuple[str, ...] = ("tests",), timeout: int = 180) -> TestRun:
+def run_tests(workdir: Path, args: tuple[str, ...] = ("tests",), timeout: int = 180, *,
+              isolation: Isolation | None = None) -> TestRun:
     # Isolate bytecode so same-length edits made within one second are visible.
     with TemporaryDirectory() as cache:
         env = {"PATH": os.defpath, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
                "PYTHONPYCACHEPREFIX": cache, "PYTHONDONTWRITEBYTECODE": "1"}
         try:
-            proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p",
-                                   "no:cacheprovider", *args], cwd=workdir, env=env,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, errors="replace", timeout=timeout)
+            command = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *args]
+            with test_launch(command, workdir, env, isolation) as (argv, child_env):
+                proc = subprocess.run(argv, cwd=workdir, env=child_env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout)
             output = proc.stdout
             ok = proc.returncode == 0
         except subprocess.TimeoutExpired as exc:
