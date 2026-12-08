@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ases.agents.isolation import Isolation, test_launch
 from ases.knowledge.address import Address
 
 from .real.suite import check_repair
@@ -139,7 +140,7 @@ def _tail(output: str) -> str:
     return "\n".join(output.strip().splitlines()[-12:])[-1500:]
 
 
-def grade(task: Task, answer_text: str, workdir: Path) -> tuple[bool, str]:
+def grade(task: Task, answer_text: str, workdir: Path, *, isolation: Isolation | None = None) -> tuple[bool, str]:
     """Grade a read-only answer or run the appropriate test suite."""
     if task.type in {"T2", "T8"}:
         return _grade_answer(task, answer_text)
@@ -150,7 +151,7 @@ def grade(task: Task, answer_text: str, workdir: Path) -> tuple[bool, str]:
     if task.type == "R6":
         return _grade_localisation(task, answer_text)
     if task.type == "R4":
-        return check_repair(task, workdir)
+        return check_repair(task, workdir, isolation=isolation)
 
     hidden = workdir / "tests" / "_hidden"
     try:
@@ -174,11 +175,10 @@ def grade(task: Task, answer_text: str, workdir: Path) -> tuple[bool, str]:
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONPYCACHEPREFIX": str(hidden.resolve() / "bytecode"),
         }
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
-            cwd=workdir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            encoding="utf-8", errors="replace", timeout=_TIMEOUT_S,
-        )
+        command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"]
+        with test_launch(command, workdir, env, isolation) as (argv, child_env):
+            result = subprocess.run(argv, cwd=workdir, env=child_env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=_TIMEOUT_S)
         return result.returncode == 0, _tail(result.stdout) or f"pytest exited {result.returncode}"
     except subprocess.TimeoutExpired as exc:
         output = (exc.stdout or b"").decode("utf-8", errors="replace")

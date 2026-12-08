@@ -17,15 +17,22 @@ from pathlib import Path
 from typing import BinaryIO
 
 from ases import config, tokens
+from ases.agents.audit import outside_access
+from ases.agents.isolation import Isolation, work_root
+from ases.agents.kernels import Kernel, KernelSelection
+from ases.agents.local import AgentReplyTruncated
+from ases.agents.opencode import LocalOpenCodeRunner
 from ases.agents.pi import LocalPiRunner, PiRunner, cleanup, scaled
-from ases.agents.rlm import RLMRunner
+from ases.agents.rlm import DockerRepl, LocalRepl, RLMRunner
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import ProtocolVersion
 from ases.core.techniques import Techniques
 from ases.core.tools import TestRun
-from ases.gateway.client import LLMClient
+from ases.gateway.client import LLMClient, ReplyTruncated
 from ases.knowledge import IndexProfile
 from ases.ledger import Ledger
+from ases.models import ModelProfile
+from ases.privacy import SecretRedactor
 from ases.repository import excluded, scan_sources, source_documents
 
 from .grade import grade
@@ -56,7 +63,7 @@ class RunContext:
     exp_dir: Path
     ledger: Ledger
     llm: LLMClient
-    pi: PiRunner | LocalPiRunner | None
+    pi: Kernel | None
     small_window: int = config.SMALL_WINDOW
     big_window: int = config.BIG_WINDOW
     port: int = config.PROXY_PORT
@@ -68,9 +75,32 @@ class RunContext:
     index_profile: IndexProfile | None = None
     protocol: ProtocolVersion | None = None
     techniques: Techniques = Techniques()
+    profile: ModelProfile | None = None
+    redact: SecretRedactor | None = None
+    kernel: KernelSelection | None = None
+    isolation: Isolation | None = None
+    test_isolation: Isolation | None = None
 
     def __post_init__(self) -> None:
         self.techniques = self.techniques.with_aliases(index_profile=self.index_profile, protocol=self.protocol)
+
+    @property
+    def priced(self) -> bool:
+        return self.profile.has_price if self.profile is not None else config.MODEL in config.PRICING
+
+    @property
+    def local_isolation(self) -> Isolation | None:
+        if self.isolation is not None:
+            return self.isolation
+        if isinstance(self.pi, (LocalPiRunner, LocalOpenCodeRunner)):
+            return self.pi.isolation
+        return None
+
+    def kernel_meta(self) -> dict:
+        meta = {} if self.kernel is None else {"kernel": self.kernel.name, "kernel_version": self.kernel.version}
+        if (isolation := self.local_isolation) is not None:
+            meta["isolation"] = isolation.mode
+        return meta
 
 
 def _run_id(group: str, task: Task, rep: int) -> str:
@@ -151,7 +181,7 @@ def run_techniques(selection: Techniques, group: str, task: Task, regions: int =
 def _run_metadata(ctx: RunContext, group: str, task: Task) -> dict:
     techniques = run_techniques(ctx.techniques, group, task)
     version = techniques.protocol if group in CORE_GROUPS else ctx.techniques.protocol
-    return {"protocol": "v1" if version == "auto" else version, "techniques": asdict(techniques)}
+    return {"protocol": "v1" if version == "auto" else version, "techniques": asdict(techniques), **ctx.kernel_meta()}
 
 
 def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
@@ -160,6 +190,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
               recorder: HandoffRecorder | None = None) -> None:
     group, run_id = result.group, result.run_id
     window = ctx.big_window if group in {"B", "B0"} else ctx.small_window
+    if ctx.profile is not None:
+        ctx.profile.check_window(group, window)
     result.meta["window"] = window
     result.meta.update(_run_metadata(ctx, group, task))
     selection = result.meta["techniques"]
@@ -167,18 +199,35 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
     prompt = task_prompt(task)
     if group in {"A", "B"}:
         if ctx.pi is None:
-            raise ValueError("Pi runner required for group " + group)
+            raise ValueError("Install Pi or OpenCode with scripts/setup_source.sh to run group " + group)
         tools = "read,grep,find,ls" if task.tools_mode == "readonly" else None
-        outcome = ctx.pi.run(workdir, prompt, scaled(window, tools=tools), run_id=run_id)
+        audit = ctx.local_isolation is not None
+        if audit:
+            result.meta["outside_access"] = []
+        try:
+            outcome = ctx.pi.run(workdir, prompt, scaled(window, tools=tools), run_id=run_id)
+        except AgentReplyTruncated as exc:
+            if audit:
+                result.meta["outside_access"] = outside_access(exc.log_path, workdir, ctx.exp_dir)
+            raise
+        if audit and outcome.log_path.is_file():
+            result.meta["outside_access"] = outside_access(outcome.log_path, workdir, ctx.exp_dir)
         result.answer_text = outcome.final_text
-        if ctx.record_handoffs:
+        if not result.answer_text.strip():
+            entries = ctx.ledger.attempt_entries(run_id)
+            if entries and entries[-1].get("reply_truncated"):
+                raise ReplyTruncated()
+        kernel_name = ctx.kernel.name if ctx.kernel is not None else "Pi"
+        if ctx.record_handoffs and kernel_name != "opencode":
             result.meta["pi_log_dir"] = outcome.log_path.parent.name
         if outcome.timed_out or outcome.exit_code:
-            result.error = "Pi timed out" if outcome.timed_out else f"Pi exited {outcome.exit_code}"
+            result.error = f"{kernel_name} timed out" if outcome.timed_out else f"{kernel_name} exited {outcome.exit_code}"
     elif group == "B0":
-        max_tokens = B0_MAX_OUTPUT
-        if task.type == "U2" or synthdocs:
-            max_tokens = user_b0_output(window)
+        whole_repo = task.type == "U2" or synthdocs
+        max_tokens = user_b0_output(window) if whole_repo else B0_MAX_OUTPUT
+        if ctx.profile is not None and not ctx.profile.builtin:
+            max_tokens = ctx.profile.output_limit(user_b0_output(window), window)
+        if whole_repo:
             scan = scan_sources(workdir, prompt, limit=window - max_tokens)
             result.meta.update(skipped_files=scan.skipped_files, estimated_prompt_tokens=scan.prompt_tokens)
             content = scan.content
@@ -210,6 +259,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
         result.meta.update(max_llm_calls=calls, max_cost_usd=usd)
         context, skipped = _rlm_sources(task, workdir)
         runner = ctx.rlm or RLMRunner()
+        if (isolation := ctx.local_isolation) is not None and isinstance(runner.repl, DockerRepl):
+            runner = replace(runner, repl=LocalRepl(isolation))
         outcome = runner.run(context, prompt, llm=ctx.llm, run_id=run_id, window=window,
                              answer_line=task.type != "U2", cancelled=ctx.cancelled, on_event=on_event)
         result.answer_text, result.error = outcome.answer_text, outcome.error
@@ -241,6 +292,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
             options["techniques"] = ctx.techniques
         if selection["protocol"] == "v2":
             options.update(protocol="v2", state_dir=ctx.exp_dir)
+        if ctx.test_isolation is not None:
+            options["test_isolation"] = ctx.test_isolation
         if selection["index"] == "knowledge":
             from ases.core.index_cache import load_or_build
 
@@ -258,43 +311,49 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     run_id = _run_id(group, task, rep)
     if group in QA_ONLY_GROUPS and task.type not in QA_TYPES:
         return None
-    workdir = ctx.exp_dir / "work" / run_id
-    docker = isinstance(ctx.pi, PiRunner) and (group in {"A", "B"} or (group == "C" and task.type not in QA_TYPES))
+    local = ctx.local_isolation is not None
+    workdir = (work_root(ctx.exp_dir) if local else ctx.exp_dir / "work") / run_id
+    docker = not local and isinstance(ctx.pi, PiRunner) and (
+        group in {"A", "B"} or group == "C" and task.type not in QA_TYPES)
     remove_workdir = cleanup if docker else shutil.rmtree
     started = time.monotonic()
     # Ledger entries of earlier attempts (same run_id, e.g. an infra re-run) are not this run's.
     attempt = time.time()
     ctx.ledger.set_attempt_start(run_id, attempt)
     row = RunResult(task.id, group, run_id, False, meta=_run_metadata(ctx, group, task))
+    redact = ctx.redact.text if ctx.redact is not None else str
     recorder = None
     if ctx.record_handoffs:
         row.meta["attempt_start"] = attempt
         if group in {"C", "C1"}:
-            recorder = HandoffRecorder(ctx.exp_dir / "handoffs" / f"{run_id}.jsonl", run_id)
+            recorder = HandoffRecorder(ctx.exp_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact)
     try:
         # A previous interruption can leave a partially edited worktree.
         if workdir.is_symlink():
             raise ValueError("Run directory is a symlink")
         if workdir.exists():
             remove_workdir(workdir)
-        prepare_workdir(task, workdir)
+        if ctx.profile is not None and task.repo and task.repo.get("kind") == "path":
+            prepare_workdir(task, workdir, omit=ctx.profile.private_paths())
+        else:
+            prepare_workdir(task, workdir)
         run_agent(ctx, task, workdir, row, recorder=recorder)
         if not row.error:
             if group == "R" and task.type == "U2":
                 row.success = None
             else:
-                row.success, detail = grade(task, row.answer_text, workdir)
-                row.meta["grade_detail"] = detail[-500:]
+                row.success, detail = grade(task, row.answer_text, workdir, isolation=ctx.test_isolation)
+                row.meta["grade_detail"] = redact(detail)[-500:]
     except Exception as exc:
-        row.error = repr(exc)[:500]
+        row.error = redact(repr(exc))[:500]
     finally:
         if not ctx.keep_workdirs and workdir.is_dir() and not workdir.is_symlink():
             try:
                 remove_workdir(workdir)
             except OSError as exc:
                 # Preserve a completed grading decision even if the checkout needs manual cleanup.
-                row.meta["cleanup_error"] = repr(exc)[:500]
-                _LOG.warning("Could not clean run directory %s", workdir)
+                row.meta["cleanup_error"] = redact(repr(exc))[:500]
+                _LOG.warning("Could not clean run directory %s", redact(str(workdir)))
 
     # All helper calls are charged to the parent task.
     summary = ctx.ledger.summary(run_id, family=True, since=attempt)
@@ -312,6 +371,8 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
         row.error = infra
     row.meta["max_delivered_tokens"] = summary["max_delivered_tokens"]
     row.meta["unmetered_calls"] = summary["unmetered"]
+    if estimated := summary.get("usage_estimated"):
+        row.meta["estimated_usage_calls"] = estimated
     row.meta["prompt_tokens_total"] = summary["prompt_tokens"]
     row.meta["completion_tokens_total"] = summary["completion_tokens"]
     row.meta["cache_hit_total"] = summary["cache_hit"]
@@ -319,13 +380,13 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
         row.meta["git_commit"] = ctx.git_commit
     if group in {"C", "C1", "R"}:
         limits = config.Budget()
-        if (row.cost_usd > row.meta.get("max_cost_usd", limits.per_c_run_usd)
+        if (ctx.priced and row.cost_usd > row.meta.get("max_cost_usd", limits.per_c_run_usd)
                 or row.n_calls > row.meta.get("max_llm_calls", limits.per_c_run_calls)
                 or any(entry.get("budget_exhausted") for entry in entries)):
             row.success = False
             row.error = "budget exhausted"
     row.secs = time.monotonic() - started
-    return row
+    return RunResult(**ctx.redact.json(asdict(row))) if ctx.redact is not None else row
 
 
 def _completed(stream: BinaryIO, selection: Techniques = Techniques(), tasks: Mapping[str, Task] | None = None,
@@ -391,7 +452,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
         def execute(group: str, task: Task, rep: int) -> None:
             if ctx.cancelled is not None and ctx.cancelled.is_set():
                 return
-            if ctx.ledger.total_cost() >= budget_usd:
+            if ctx.priced and ctx.ledger.total_cost() >= budget_usd:
                 _LOG.warning("Experiment budget exhausted before %s-%s-r%s", group, task.id, rep)
                 return
             row = run_one(group, task, ctx, rep=rep)
@@ -411,7 +472,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
                     run_id = _run_id(group, task, rep)
                     if run_id in claimed or (group in QA_ONLY_GROUPS and task.type not in QA_TYPES):
                         continue
-                    if ctx.ledger.total_cost() >= budget_usd:
+                    if ctx.priced and ctx.ledger.total_cost() >= budget_usd:
                         _LOG.warning("Experiment budget exhausted; stopping scheduling")
                         break
                     pending.add(pool.submit(execute, group, task, rep))

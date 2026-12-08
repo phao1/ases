@@ -527,6 +527,26 @@ def test_static_portal_includes_latest_finished_launched_jobs(portal_status, mon
     assert len(block.encode("utf-8")) <= 1_500_000
 
 
+def test_static_portal_discovers_imported_experiments_and_jobs(portal_status):
+    root = portal_status
+    bundle = root / "runs/imported/transferred"
+    exp = bundle / "r1"
+    write_json(exp / "exp.json", {"tasks": "tasks.jsonl"})
+    write_jsonl(exp / "tasks.jsonl", [Task("transfer-task", "T2", 1, 500, "")])
+    write_jsonl(exp / "results.jsonl", [RunResult("transfer-task", "C", "C-transfer-task-r0", True)])
+    Ledger(exp / "ledger.jsonl").record({"cost_usd": .04})
+    write_launched_report(bundle / "compare", 21)
+    write_launched_report(bundle.parent / ".ases-import-temporary/compare", 22)
+
+    data = json.loads(payload(run_portal(root).read_text(encoding="utf-8")))
+    imported = [item for item in data["experiments"] if item["path"].startswith("runs/imported/")]
+    assert imported == [{"path": "runs/imported/transferred/r1",
+                         "rows": 1, "ok": 1, "failed": 0, "infra": 0, "ledger_usd": .04}]
+    r1 = next(ratio for ratio in data["ratios"] if ratio["id"] == "R1")
+    assert r1["exp"] == imported[0]["path"] and r1["groups"][0]["outcome"]["successes"] == 1
+    assert [job["id"] for job in data["launched_jobs"]] == ["job-21"]
+
+
 def test_comparison_export_reduces_large_snapshot(portal_status):
     root = portal_status
     exp = root / "runs/r2-final"

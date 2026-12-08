@@ -1,4 +1,4 @@
-"""Deterministic source index for Python repositories. Indexed code is never imported."""
+"""Deterministic Python and Java source index. Indexed code is never executed."""
 from __future__ import annotations
 
 import ast
@@ -7,10 +7,16 @@ import os
 import tokenize
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from io import StringIO
 from pathlib import Path
 
+from ases.index import java
+from ases.index.java_model import JavaFile
+from ases.java_source import JavaPaths, read_java
 from ases.tokens import estimate
+
+CODE_SUFFIXES = {".py", ".java"}
 
 
 @dataclass(frozen=True)
@@ -35,25 +41,42 @@ class CodeGraph:
     unresolved_calls: dict[str, set[str]] = field(default_factory=dict)
     const_reads: dict[str, set[str]] = field(default_factory=dict)
     files: dict[str, int] = field(default_factory=dict)
+    java_packages: dict[str, str] = field(default_factory=dict)
+    java_overloads: dict[str, list[str]] = field(default_factory=dict)
+
+    def _canonical_id(self, sym_id: str) -> str:
+        if self.java_overloads and sym_id not in self.symbols:
+            base = sym_id.partition("(")[0]
+            aliases = self.java_overloads.get(base)
+            if aliases and sym_id == aliases[0]:
+                return base
+        return sym_id
 
     def definition(self, sym_id: str) -> Symbol | None:
-        return self.symbols.get(sym_id)
+        return self.symbols.get(self._canonical_id(sym_id))
 
     def source(self, sym_id: str) -> str:
-        sym = self.symbols[sym_id]
+        sym = self.definition(sym_id)
+        if sym is None:
+            raise KeyError(sym_id)
+        if sym.file.endswith(".java"):
+            lines = StringIO(read_java(self.root / sym.file)).readlines()
+            return "".join(lines[sym.lineno - 1:sym.end_lineno])
         with tokenize.open(self.root / sym.file) as src:
             return "".join(src.readlines()[sym.lineno - 1:sym.end_lineno])
 
     def callers(self, sym_id: str) -> list[str]:
+        sym_id = self._canonical_id(sym_id)
         return sorted(caller for caller, targets in self.calls.items() if sym_id in targets)
 
     def callees(self, sym_id: str) -> list[str]:
-        return sorted(self.calls.get(sym_id, ()))
+        return sorted(self.calls.get(self._canonical_id(sym_id), ()))
 
     def consts_used(self, sym_id: str) -> list[Symbol]:
-        return [self.symbols[name] for name in sorted(self.const_reads.get(sym_id, ()))]
+        return [self.symbols[name] for name in sorted(self.const_reads.get(self._canonical_id(sym_id), ()))]
 
     def impact(self, sym_id: str) -> list[str]:
+        sym_id = self._canonical_id(sym_id)
         reverse: dict[str, set[str]] = defaultdict(set)
         for caller, targets in self.calls.items():
             for target in targets:
@@ -70,8 +93,24 @@ class CodeGraph:
         query = name.strip()
         if not query:
             return []
+        overloads = self.overloads(query)
+        if overloads:
+            return [ident for ident, _ in overloads]
+        if query not in self.symbols and (symbol := self.definition(query)) is not None:
+            return [symbol.id]
         matches = [key for key in self.symbols if query.casefold() in key.casefold()]
         return sorted(matches, key=lambda key: (key != query, not key.endswith("." + query), key))
+
+    def overloads(self, name: str) -> list[tuple[str, str]]:
+        """Return (symbol ID, accepted lookup spelling) pairs for a bare Java method name."""
+        if name in self.java_overloads:
+            bases = [name]
+        elif name in self.symbols or "(" in name or not name:
+            return []
+        else:
+            bases = sorted(base for base in self.java_overloads if base.endswith("." + name))
+        return [(base if i == 0 else alias, alias) for base in bases
+                for i, alias in enumerate(self.java_overloads[base])]
 
     def module_symbols(self, module_id: str) -> list[Symbol]:
         module = self.symbols.get(module_id)
@@ -111,6 +150,8 @@ class CodeGraph:
     def to_json(self) -> str:
         data = {key: {name: sorted(targets) for name, targets in getattr(self, key).items()}
                 for key in ("imports", "calls", "unresolved_calls", "const_reads")}
+        if self.java_packages:
+            data.update(java_packages=self.java_packages, java_overloads=self.java_overloads)
         return json.dumps({**data, "root": str(self.root), "files": self.files,
                            "symbols": {key: asdict(s) for key, s in self.symbols.items()}},
                           sort_keys=True, ensure_ascii=False)
@@ -284,15 +325,19 @@ def _function_edges(graph: CodeGraph, module: str, package: str, modules: set[st
 
 def source_paths(root: Path, include_tests: bool = False) -> Iterator[Path]:
     excluded = {"__pycache__", "venv", "node_modules"}
-    if not include_tests:
-        excluded.update({"test", "tests"})
+    java_paths = JavaPaths(root)
     for directory, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in excluded)
+        parent = Path(directory).relative_to(root)
+        python_tests = bool({"test", "tests"}.intersection(parent.parts))
         for name in sorted(files):
             path = Path(directory, name)
-            if name.startswith(".") or not name.endswith(".py") or path.is_symlink():
+            if name.startswith(".") or path.suffix not in CODE_SUFFIXES or path.is_symlink():
                 continue
-            if include_tests or not (name.startswith("test_") or name.endswith("_test.py")):
+            if path.suffix == ".java":
+                if java_paths.allowed(parent / name, include_tests=include_tests):
+                    yield path
+            elif include_tests or not (python_tests or name.startswith("test_") or name.endswith("_test.py")):
                 yield path
 
 
@@ -322,11 +367,46 @@ def _module_edges(graph: CodeGraph, module: str, package: str, imports: list[ast
         _function_edges(graph, module, package, modules, aliases, key, func)
 
 
+def _add_java(graph: CodeGraph, sources: list[JavaFile]) -> None:
+    if not sources:
+        return
+    from ases.index.java_edges import link
+
+    indexed = CodeGraph(graph.root)
+    link(indexed, sources)
+    # A Java type can have the same qualified name as a Python module or symbol.
+    collisions = graph.symbols.keys() & indexed.symbols.keys()
+    if collisions:
+        renames = {name: f"python:{graph.symbols[name].file}:{name}" for name in collisions}
+        for name, ident in renames.items():
+            graph.symbols[ident] = replace(graph.symbols.pop(name), id=ident)
+        for edges in (graph.imports, graph.calls, graph.unresolved_calls, graph.const_reads):
+            for name in collisions:
+                if name in edges:
+                    edges[renames[name]] = edges.pop(name)
+            if edges is not graph.unresolved_calls:
+                for targets in edges.values():
+                    renamed = targets & collisions
+                    targets.difference_update(renamed)
+                    targets.update(renames[target] for target in renamed)
+    for field_name in ("symbols", "files", "imports", "calls", "unresolved_calls", "const_reads",
+                       "java_packages", "java_overloads"):
+        getattr(graph, field_name).update(getattr(indexed, field_name))
+
+
 def build_sources(root: Path, sources: Callable[[], Iterable[tuple[Path, str]]], *,
-                  package_root: bool = False) -> CodeGraph:
-    """Index a repeatable stream of decoded Python files, retaining one AST at a time."""
+                  package_root: bool = False, include_tests: bool = False) -> CodeGraph:
+    """Index a repeatable stream of decoded source files, retaining one Python AST at a time."""
     graph = CodeGraph(root)
+    java_paths = JavaPaths(root)
+    java_files = []
     for rel, source in sources():
+        if rel.suffix == ".java":
+            if java_paths.allowed(rel, include_tests=include_tests):
+                java_files.append(java.parse(rel.as_posix(), source))
+            continue
+        if rel.suffix != ".py":
+            continue
         module = _module_name(root, rel, package_root)
         indexed = CodeGraph(root)
         try:
@@ -338,7 +418,7 @@ def build_sources(root: Path, sources: Callable[[], Iterable[tuple[Path, str]]],
         graph.files.update(indexed.files)
 
     modules = {symbol.id for symbol in graph.symbols.values() if symbol.kind == "module"}
-    for rel, source in sources():
+    for rel, source in sources() if modules else ():
         if rel.as_posix() not in graph.files:
             continue
         module = _module_name(root, rel, package_root)
@@ -350,6 +430,7 @@ def build_sources(root: Path, sources: Callable[[], Iterable[tuple[Path, str]]],
             _module_edges(graph, module, package, _module_imports(tree), functions, modules)
         except (SyntaxError, UnicodeError, RecursionError):
             continue
+    _add_java(graph, java_files)
     return graph
 
 
@@ -360,8 +441,16 @@ def build(root: Path, include_tests: bool = False, *, paths: Collection[Path] | 
     init = root / "__init__.py"
     package_root = init.is_file() if paths is None else init in paths
     pending = []
+    java_paths = JavaPaths(root)
+    java_files = []
     for path in source_paths(root, include_tests) if paths is None else paths:
         rel = path.relative_to(root)
+        if rel.suffix == ".java":
+            if paths is None or (java_paths.allowed(rel, include_tests=include_tests) and path.resolve() == path):
+                java_files.append(java.parse(rel.as_posix(), read_java(path)))
+            continue
+        if rel.suffix != ".py":
+            continue
         module = _module_name(root, rel, package_root)
         try:
             with tokenize.open(path) as src:
@@ -378,4 +467,5 @@ def build(root: Path, include_tests: bool = False, *, paths: Collection[Path] | 
     modules = {module for module, *_ in pending}
     for module, package, imports, functions in pending:
         _module_edges(graph, module, package, imports, functions, modules)
+    _add_java(graph, java_files)
     return graph

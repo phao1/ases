@@ -15,10 +15,11 @@ from ases.knowledge import IndexProfile, KnowledgeGraph
 from ases.knowledge.sources import source_paths as knowledge_paths
 from ases.knowledge.tree import KnowledgeTree, digest as knowledge_digest
 from ases.knowledge.view import KnowledgeView
+from ases.models import LOCAL_MODELS
 
-_VERSION = 1
-_KNOWLEDGE_VERSION = 1
-_EXCLUDED = {".ases", ".git", "__pycache__"}
+_VERSION = 2
+_KNOWLEDGE_VERSION = 2
+_EXCLUDED = {".ases", ".git", "__pycache__", LOCAL_MODELS}
 
 
 def _tracked_files(root: Path) -> set[Path] | None:
@@ -32,9 +33,12 @@ def _tracked_files(root: Path) -> set[Path] | None:
     return {root / os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
 
 
-def _tree(root: Path, state_dir: Path) -> tuple[str, list[Path]]:
+def _tree(root: Path, state_dir: Path, omit: tuple[Path, ...] = ()) -> tuple[str, list[Path]]:
     sources = list(codegraph.source_paths(root))
     tracked = _tracked_files(root)
+    if tracked is not None:
+        tracked = {path for path in tracked if path.suffix != ".java"}
+        tracked.update(path for path in sources if path.suffix == ".java")
     digest = hashlib.sha256()
     hashed: set[Path] = set()
     nested_state = state_dir != root and state_dir.is_relative_to(root)
@@ -42,7 +46,7 @@ def _tree(root: Path, state_dir: Path) -> tuple[str, list[Path]]:
         rel = path.relative_to(root)
         if any(part in _EXCLUDED or part == ".env" or part.startswith(".env.") for part in rel.parts):
             continue
-        if nested_state and path.is_relative_to(state_dir):
+        if path in omit or nested_state and path.is_relative_to(state_dir):
             continue
         if path.resolve() != path or not path.is_file():
             continue
@@ -135,14 +139,14 @@ def _write_json(path: Path, data: object) -> None:
 
 
 def _load_knowledge(root: Path, state_dir: Path, run_id: str, window: int,
-                    halo_tokens: int, summaries: bool, llm: LLMClient | None) -> orchestrator.Index:
+                    halo_tokens: int, summaries: bool, llm: LLMClient | None,
+                    omit: tuple[Path, ...]) -> orchestrator.Index:
     root, state_dir = root.resolve(), state_dir.resolve()
     cache = state_dir / "knowledge-index"
-    omit = ()
     if state_dir == root:
-        omit = (cache, root / "sessions", root / "pi")
+        omit = (*omit, cache, root / "sessions", root / "pi")
     elif state_dir.is_relative_to(root):
-        omit = (state_dir,)
+        omit = (*omit, state_dir)
     tree_hash, sources = _knowledge_tree(root, omit)
     options = (_KNOWLEDGE_VERSION, window, halo_tokens, summaries)
     package = root.name if "__init__.py" in sources else ""
@@ -176,17 +180,18 @@ def _load_knowledge(root: Path, state_dir: Path, run_id: str, window: int,
 
 def load_or_build(root: Path, state_dir: Path, *, run_id: str, window: int,
                   profile: IndexProfile = "code", halo_tokens: int = 0,
-                  summaries: bool = False, llm: LLMClient | None = None) -> orchestrator.Index:
+                  summaries: bool = False, llm: LLMClient | None = None,
+                  omit: tuple[Path, ...] = ()) -> orchestrator.Index:
     if profile == "knowledge":
-        return _load_knowledge(root, state_dir, run_id, window, halo_tokens, summaries, llm)
+        return _load_knowledge(root, state_dir, run_id, window, halo_tokens, summaries, llm, omit)
     if profile != "code":
         raise ValueError("Unknown index profile")
-    digest, sources = _tree(root, state_dir)
+    digest, sources = _tree(root, state_dir, omit)
     path = state_dir / "index" / digest
     cached = _read_index(path, root, window, sources)
     if cached is None:
         index = orchestrator.build_index(root, llm=None, run_id=run_id, window=window, paths=sources)
-        if _tree(root, state_dir)[0] != digest:
+        if _tree(root, state_dir, omit)[0] != digest:
             return index
     else:
         index, changed_window = cached

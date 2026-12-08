@@ -1,5 +1,6 @@
 .env
 .env.*
+models.local.json
 .tools/
 .venv/
 __pycache__/

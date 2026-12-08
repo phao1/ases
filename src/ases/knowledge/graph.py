@@ -15,7 +15,8 @@ from .headings import sections
 from .references import References
 from .settings import CONFIG_SUFFIXES, config_keys
 from .sources import (
-    ConfigSource, DocumentSource, PythonSource, TextSource, Unit, content_hash, has_headings, read_source, source_paths,
+    CodeSource, ConfigSource, DocumentSource, TextSource, Unit, content_hash, has_headings, read_index_source,
+    source_paths,
 )
 
 
@@ -27,6 +28,10 @@ class KnowledgeGraph:
     hashes: dict[str, str]
     edges: dict[str, dict[str, int]]
     targets: dict[str, str]
+
+    @property
+    def java_packages(self) -> dict[str, str]:
+        return self.code.java_packages
 
     def file_edges(self) -> Iterator[tuple[str, str, int]]:
         for source, targets in self.edges.items():
@@ -64,26 +69,28 @@ class KnowledgeGraph:
         return cls(code, data["files"], units, data["hashes"], data["edges"], data["targets"])
 
 
-def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path, ...] = ()) -> KnowledgeGraph:
+def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path, ...] = (),
+          include_tests: bool = False) -> KnowledgeGraph:
     root = root.resolve()
     selected = None if paths is None else set(paths)
-    sources = {p.relative_to(root): p for p in source_paths(root, omit=omit)
+    sources = {p.relative_to(root): p for p in source_paths(root, omit=omit, include_tests=include_tests)
                if selected is None or p in selected}
-    python = [(rel, path) for rel, path in sources.items() if rel.suffix == ".py"]
+    code_paths = [(rel, path) for rel, path in sources.items() if rel.suffix in codegraph.CODE_SUFFIXES]
 
-    def python_sources() -> Iterator[tuple[Path, str]]:
-        for rel, path in python:
-            if (text := read_source(path)) is not None:
+    def code_sources() -> Iterator[tuple[Path, str]]:
+        for rel, path in code_paths:
+            if (text := read_index_source(path)) is not None:
                 yield rel, text
 
-    code = codegraph.build_sources(root, python_sources, package_root=Path("__init__.py") in sources)
-    python_adapter = PythonSource(code)
+    code = codegraph.build_sources(root, code_sources, package_root=Path("__init__.py") in sources,
+                                   include_tests=include_tests)
+    code_adapter = CodeSource(code)
     files: dict[str, int] = {}
     hashes: dict[str, str] = {}
     headings = {}
     configs = {}
     for relative, path in sources.items():
-        if (text := read_source(path)) is None:
+        if (text := read_index_source(path)) is None:
             continue
         name = relative.as_posix()
         files[name] = code.files[name] if name in code.files else tokens.estimate(text)
@@ -95,6 +102,8 @@ def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path
 
     refs = References(files, code.symbols)
     refs.addresses.update((refs.symbols[name], symbol.file) for name, symbol in code.symbols.items())
+    for base, aliases in code.java_overloads.items():
+        refs.symbols[aliases[0]] = refs.symbols[base]
     for path, headers in headings.items():
         for header in headers:
             address = str(Address("heading", path, header.path))
@@ -110,10 +119,10 @@ def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path
     units = {}
     for relative, path in sources.items():
         name = relative.as_posix()
-        if name not in files or (text := read_source(path)) is None:
+        if name not in files or (text := read_index_source(path)) is None:
             continue
-        if name in python_adapter.by_file:
-            entries = python_adapter.units(name, text)
+        if name in code_adapter.by_file:
+            entries = code_adapter.units(name, text)
         elif name in headings:
             entries = DocumentSource(refs, headings[name]).units(name, text)
         elif name in configs:

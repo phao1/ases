@@ -14,6 +14,7 @@ Flows
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 from collections.abc import Callable, Collection
@@ -22,6 +23,8 @@ from difflib import unified_diff
 from pathlib import Path
 
 from ases import tokens
+from ases.agents.isolation import Isolation
+from ases.agents.kernels import Kernel
 from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task
 from ases.config import Budget
@@ -38,9 +41,11 @@ from ases.core.sweep import sweep
 from ases.core.techniques import Techniques
 from ases.gateway.client import ContextOverflow, LLMClient
 from ases.index import codegraph, partition, repomap
+from ases.java_source import decode_java, normalize_newlines
 from ases.knowledge import IndexProfile, resolve
 from ases.knowledge.graph import build as build_knowledge_graph
 from ases.knowledge.resolve import resolve_page
+from ases.knowledge.spans import SourceFile
 from ases.knowledge.view import KnowledgeView, build_view
 from ases.repository import MAX_SOURCE_BYTES
 
@@ -127,7 +132,7 @@ def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: in
                 cards_dir = cards_dir / ".ases" / "knowledge-summaries"
             if cards_dir.is_relative_to(root):
                 omit = tuple(dict.fromkeys((*omit, cards_dir)))
-        graph = build_knowledge_graph(workdir, paths=paths, omit=omit)
+        graph = build_knowledge_graph(workdir, paths=paths, omit=omit, include_tests=include_tests)
         b = Budgets.for_window(window)
         view = build_view(graph, region_cap=b.region_cap, window=window, run_id=run_id,
                           halo_tokens=halo_tokens, omit=omit, summaries=summaries, llm=llm,
@@ -219,7 +224,7 @@ Cite evidence by address: path:L10-42, path#heading/sub-heading, sym:pkg.mod.fun
 def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
             paged_regions: bool = False, user_task: bool = False, knowledge: bool = False,
             protocol: ProtocolVersion = "v1", consulting: bool = True, verifying: bool = True,
-            hierarchy: bool = True, file_tools: bool = False) -> str:
+            hierarchy: bool = True, file_tools: bool = False, java: bool = False) -> str:
     """`multi_agent=False` is the C1 ablation: same tools and loop, no helper agents."""
     role = ("You are the orchestrator of ASES, answering questions about a Python repository."
             if kind == "qa" else
@@ -301,6 +306,19 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
             if not verifying:
                 help_text = help_text.replace("Check addressed findings and resolve conflicts", "Resolve conflicts")
             tools_text += help_text
+    if java:
+        if knowledge:
+            role = role.replace("containing code", "containing Java source and other code")
+        else:
+            role = role.replace("a repository" if user_task or file_tools else "a Python repository",
+                                "a repository with Java source")
+        tools_text = (tools_text.replace("relpath.py", "relpath.java")
+                      .replace("pkg.module.func", "pkg.Type.method").replace("pkg.mod.func", "pkg.Type.method")
+                      .replace("<python regex>", "<regular expression>")
+                      .replace("matching lines file:line", "matching source and Java configuration lines file:line")
+                      .replace("Python semantics: // floors", "// floors")
+                      .replace("the Python symbol map", "the symbol map"))
+        tools_text += "For a Java method with overloads, use one of the full IDs returned by read_symbol.\n"
     return f"{role}\n\n{rules}\n{tools_text}"
 
 
@@ -499,12 +517,18 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         return tools.calc(str(a.get("expr", a.get("expression", ""))))
     if action.action in ("callers", "impact"):
         sym = str(a.get("symbol", ""))
-        if sym not in g.symbols:
+        if overloads := g.overloads(sym):
+            targets = [ident for ident, _ in overloads]
+        elif symbol := g.definition(sym):
+            targets = [symbol.id]
+        else:
             cands = g.resolve(sym)
             if not cands:
                 return f"Unknown symbol {sym!r}."
             sym = cands[0]
-        ids = g.callers(sym) if action.action == "callers" else g.impact(sym)
+            targets = [sym]
+        query = g.callers if action.action == "callers" else g.impact
+        ids = sorted({caller for target in targets for caller in query(target)})
         lines = [f"{s} @ {g.symbols[s].file}:{g.symbols[s].lineno}" for s in ids if s in g.symbols]
         return f"{action.action} of {sym}:\n" + ("\n".join(lines) or "(none)")
     if action.action == "ask_region" and multi_agent:
@@ -554,7 +578,8 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
     user_task = task.type == "U2"
     system = _system("qa", multi_agent, sweeping=sweeping, paged_regions=paged or flat, user_task=user_task,
                      knowledge=knowledge, protocol=techniques.protocol, consulting=consulting,
-                     verifying=verifying, hierarchy=not flat, file_tools=file_tools)
+                     verifying=verifying, hierarchy=not flat, file_tools=file_tools,
+                     java=_has_java(idx.graph, workdir))
     if user_task and context is None:
         system += "\nPlace your full final response in the answer action's string value, in the task's requested format."
     elif user_task:
@@ -663,7 +688,14 @@ def _apply_replace(workdir: Path, file: str, old: str, new: str, *, standalone: 
     path = _edit_path(workdir, file, standalone)
     if path is None or not path.is_file():
         return f"replace failed: no such file {file!r}"
-    text = path.read_text()
+    java_file = path.suffix == ".java"
+    if java_file:
+        original, encoding = decode_java(path.read_bytes())
+        source = SourceFile.from_text(file, original)
+        text = source.text
+        old, new = normalize_newlines(old), normalize_newlines(new)
+    else:
+        text = path.read_text()
     n = text.count(old) if old else 0
     if n != 1:
         return (f"replace failed: `old` occurs {n} times in {file} (must be exactly once). "
@@ -671,20 +703,32 @@ def _apply_replace(workdir: Path, file: str, old: str, new: str, *, standalone: 
     if standalone and old == new:
         return f"replace failed: replacement leaves {file!r} unchanged"
     updated = text.replace(old, new, 1)
-    path.write_text(updated)
-    diff = _file_diff(file, text, updated) if standalone else _git(workdir, "diff", "--", file)
+    if java_file:
+        start = text.index(old)
+        end = start + len(old)
+        newline = re.search(r"\r\n|\r|\n", source.exact(((start, end),))) or re.search(r"\r\n|\r|\n", original)
+        before = source.exact(((0, start),))
+        after = source.exact(((end, len(text)),))
+        try:
+            path.write_bytes((before + new.replace("\n", newline[0] if newline else "\n") + after).encode(encoding))
+        except UnicodeEncodeError:
+            return f"replace failed: replacement cannot be encoded as {encoding} in {file!r}"
+    else:
+        path.write_text(updated)
+    diff = _file_diff(file, text, updated) if standalone or java_file else _git(workdir, "diff", "--", file)
     return "replace applied. Diff:\n" + tokens.truncate_to(diff, 800)
 
 
-def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, window: int,
+def _delegate(workdir: Path, file: str, instruction: str, pi: Kernel | None, run_id: str, window: int,
               graph: codegraph.CodeGraph, n: int = 1, *, standalone: bool = False,
               on_event: Callable[[dict], None] | None = None,
               recorder: HandoffRecorder | None = None, step: int = 0) -> tuple[str, bool]:
     if pi is None:
         return "delegate unavailable in this environment; use replace.", False
     from ases.agents.pi import scaled
-    path = _edit_path(workdir, file, standalone) if standalone else None
-    if standalone and (path is None or (path.exists() and not path.is_file())):
+    java_file = Path(file).suffix == ".java"
+    path = _edit_path(workdir, file, standalone) if standalone or java_file else None
+    if (standalone or java_file) and (path is None or (path.exists() and not path.is_file())):
         return f"delegate failed: invalid file {file!r}", False
     before = path.read_bytes() if path is not None and path.is_file() else None
     ctx = "\n".join(f"- {s.id}: {s.signature}" for s in graph.symbols.values()
@@ -712,8 +756,9 @@ def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, windo
     else:
         current = _edit_path(workdir, file, standalone)
         after = current.read_bytes() if current is not None and current.is_file() else None
-        diff = _file_diff(file, (before or b"").decode(errors="replace"),
-                          (after or b"").decode(errors="replace"))
+        original = decode_java(before or b"")[0] if java_file else (before or b"").decode(errors="replace")
+        updated = decode_java(after or b"")[0] if java_file else (after or b"").decode(errors="replace")
+        diff = _file_diff(file, original, updated)
     observation = (f"worker finished (exit={result.exit_code}): {tokens.truncate_to(result.final_text, 200)}\n"
                    f"Diff of {file}:\n{tokens.truncate_to(diff, 900)}")
     if recorder is not None:
@@ -722,29 +767,32 @@ def _delegate(workdir: Path, file: str, instruction: str, pi, run_id: str, windo
     return observation, before != after
 
 
-def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run_id: str,
+def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Kernel | None, run_id: str,
                window: int, max_steps: int = 30, multi_agent: bool = True, standalone: bool = False,
                on_event: Callable[[dict], None] | None = None,
                run_check: Callable[[Path], tools.TestRun] | None = None,
                recorder: HandoffRecorder | None = None, protocol: ProtocolVersion | None = None,
-               state_dir: Path | None = None, techniques: Techniques = Techniques()) -> SolveOutcome:
+               state_dir: Path | None = None, techniques: Techniques = Techniques(),
+               test_isolation: Isolation | None = None) -> SolveOutcome:
     view = idx.knowledge
     selected = _indexed_techniques(techniques, idx, protocol, multi_agent=multi_agent, qa=False)
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
                       large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
-                              run_check=run_check, recorder=recorder, context=context, techniques=selected)
+                              run_check=run_check, recorder=recorder, context=context, techniques=selected,
+                              test_isolation=test_isolation)
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
     outcome.meta["techniques"] = asdict(selected)
     return outcome
 
 
-def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, run_id: str,
+def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Kernel | None, run_id: str,
                 window: int, max_steps: int, multi_agent: bool, standalone: bool,
                 on_event: Callable[[dict], None] | None, run_check: Callable[[Path], tools.TestRun] | None,
-                recorder: HandoffRecorder | None, context: ProtocolRun | None, techniques: Techniques) -> SolveOutcome:
+                recorder: HandoffRecorder | None, context: ProtocolRun | None,
+                techniques: Techniques, test_isolation: Isolation | None) -> SolveOutcome:
     user_task = task.type == "U1"
     flat = idx.knowledge is not None and techniques.global_view == "off"
     flat_map = _flat_map(idx) if flat else None
@@ -753,8 +801,12 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, ru
         nonlocal flat_map
         view = idx.knowledge
         if view is None:
-            idx.graph = _user_graph(workdir) if user_task else codegraph.build(
+            fresh_graph = _user_graph(workdir) if user_task else codegraph.build(
                 workdir, include_tests=task.type == "R4", skip_invalid=context is not None)
+            if idx.graph.java_packages or fresh_graph.java_packages:
+                fresh = index_for_window(fresh_graph, window)
+                idx.repo_map, idx.regions = fresh.repo_map, fresh.regions
+            idx.graph = fresh_graph
             return
         fresh = build_index(workdir, llm=llm, run_id=run_id, window=window, profile="knowledge",
                             halo_tokens=view.halo_tokens, summaries=view.summarize, cards_dir=view.summary_cache,
@@ -771,12 +823,12 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, ru
                 return True, "No test command configured."
             result = run_check(workdir)
         elif task.type == "R4":
-            ok, detail = check_repair(task, workdir)
+            ok, detail = check_repair(task, workdir, isolation=test_isolation)
             result = tools.TestRun(ok, detail, detail)
         elif standalone and not (workdir / "tests").is_dir():
             return True, "No visible tests directory."
         else:
-            result = tools.run_tests(workdir)
+            result = tools.run_tests(workdir, isolation=test_isolation)
         return result.ok, "All tests pass." if result.ok else tools_summary(result, idx.budgets)
 
     if not standalone:
@@ -785,7 +837,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi, ru
         _git(workdir, "-c", "user.email=ases@local", "-c", "user.name=ases", "commit", "-qm", "base")
     system = _system("edit", multi_agent, user_task=user_task, knowledge=idx.knowledge is not None,
                      protocol=techniques.protocol, consulting=techniques.consult == "on",
-                     verifying=techniques.verify == "on", hierarchy=not flat, paged_regions=flat)
+                     verifying=techniques.verify == "on", hierarchy=not flat, paged_regions=flat,
+                     java=_has_java(idx.graph, workdir))
     workers = 0
     last_ok, first = run_tests("initial")
     st = LoopState(task_text=task.prompt)
@@ -887,15 +940,20 @@ def tools_summary(res, b: "Budgets") -> str:
 
 def _user_graph(workdir: Path) -> codegraph.CodeGraph:
     paths = [path for path in codegraph.source_paths(workdir, include_tests=True)
-             if path.is_file() and path.stat().st_size <= MAX_SOURCE_BYTES
+             if path.is_file() and (path.suffix == ".java" or path.stat().st_size <= MAX_SOURCE_BYTES)
              and repository_tools.repo_path(workdir, path.relative_to(workdir).as_posix()) is not None]
     return codegraph.build(workdir, paths=paths, skip_invalid=True)
+
+
+def _has_java(graph: codegraph.CodeGraph, workdir: Path) -> bool:
+    return bool(graph.java_packages) or any(path.suffix == ".java"
+                                           for path in codegraph.source_paths(workdir, include_tests=True))
 
 
 # --------------------------------------------------------------------------------------------
 # Entry point used by the runners
 # --------------------------------------------------------------------------------------------
-def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window: int,
+def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_id: str, window: int,
           cards_dir: Path | None = None, multi_agent: bool = True,
           on_region_count: Callable[[int], None] | None = None,
           on_event: Callable[[dict], None] | None = None, index: Index | None = None,
@@ -903,7 +961,7 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window:
           recorder: HandoffRecorder | None = None,
           profile: IndexProfile | None = None, halo_tokens: int = 0, summaries: bool = False,
           protocol: ProtocolVersion | None = None, state_dir: Path | None = None,
-          techniques: Techniques = Techniques()) -> SolveOutcome:
+          techniques: Techniques = Techniques(), test_isolation: Isolation | None = None) -> SolveOutcome:
     selection = techniques.with_aliases(index_profile=profile, protocol=protocol)
     idx = index
     selected = selection.resolve(default_index=idx.profile if idx else "code", multi_agent=multi_agent,
@@ -929,7 +987,7 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi, run_id: str, window:
     else:
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
                          multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check,
-                         recorder=recorder, techniques=selection, state_dir=state_dir)
+                         recorder=recorder, techniques=selection, state_dir=state_dir, test_isolation=test_isolation)
     shown = _flat_map(idx) if idx.knowledge is not None and selected.global_view == "off" else idx.repo_map
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent,
                     regions=len(idx.regions), map_tokens=tokens.estimate(shown))

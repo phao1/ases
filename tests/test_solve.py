@@ -87,7 +87,8 @@ def _events(text):
     return [json.loads(line) for line in text.splitlines()]
 
 
-def test_edit_runs_pi_and_flushes_events_to_file(repo, tmp_path, monkeypatch, fake_pi, upstream, capsys):
+@pytest.mark.parametrize("model", ["deepseek-v4-pro", "sandbox-model"])
+def test_edit_runs_pi_and_flushes_events_to_file(repo, tmp_path, monkeypatch, fake_pi, upstream, capsys, model):
     tests = repo / "tests"
     tests.mkdir()
     (tests / "test_rules.py").write_text("from rules import value\n\ndef test_value():\n    assert value() == 8\n")
@@ -102,7 +103,7 @@ def test_edit_runs_pi_and_flushes_events_to_file(repo, tmp_path, monkeypatch, fa
 
         assert "ASES_SOLVE_TEST_KEY" not in os.environ
         assert "Edit ONLY the file rules.py." in sys.stdin.read()
-        assert "--model" in sys.argv and "sandbox-model" in sys.argv
+        assert sys.argv[sys.argv.index("--model") + 1] in {"deepseek-v4-pro", "sandbox-model"}
         path = Path("rules.py")
         path.write_text(path.read_text().replace("return 7", "return 8"))
         print(json.dumps({"type": "message_end", "message": {"role": "assistant", "content": "Changed the value"}}))
@@ -115,7 +116,7 @@ def test_edit_runs_pi_and_flushes_events_to_file(repo, tmp_path, monkeypatch, fa
         _action("done", summary="Changed the value to 8.", scratchpad="The tests pass."),
     ]
     with upstream(replies, lambda: live.append(_events(events_path.read_text()))) as (url, calls):
-        assert cli.main(_args(repo, url, "--prompt-env", "ASES_TEST_PROMPT", "--model", "sandbox-model",
+        assert cli.main(_args(repo, url, "--prompt-env", "ASES_TEST_PROMPT", "--model", model,
                               "--events", str(events_path))) == 0
     assert capsys.readouterr() == ("", "")
     events = _events(events_path.read_text())
@@ -140,12 +141,13 @@ def test_edit_runs_pi_and_flushes_events_to_file(repo, tmp_path, monkeypatch, fa
     for path, authorization, request in calls:
         assert path == "/gateway/v1/chat/completions"
         assert authorization == f"Bearer {_KEY}"
-        assert request["model"] == "sandbox-model" and request["thinking"] == {"type": "disabled"}
+        assert request["model"] == model and request["thinking"] == {"type": "disabled"}
 
     state = repo / ".ases"
     ledger = Ledger(state / "ledger.jsonl")
     assert all(entry["window"] == _WINDOW and entry["status"] == 200 for entry in ledger.entries())
-    assert events[-1]["cost_usd"] == ledger.total_cost() > 0
+    assert events[-1]["cost_usd"] == ledger.total_cost()
+    assert (ledger.total_cost() > 0) == (model == "deepseek-v4-pro")
     session = json.loads((state / "sessions" / f"{session_id}.json").read_text())
     assert session["turns"] == [{"prompt": "Make the test pass", "final_message": events[-2]["text"],
                                  "scratchpad": "The tests pass."}]

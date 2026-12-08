@@ -127,21 +127,31 @@ def test_run_flags_aliases_and_resume_use_canonical_settings(tmp_path, monkeypat
         run_many(["C"], [task], context, results_path=exp / "results.jsonl")
 
 
-def test_compare_uses_techniques_object(tmp_path, monkeypatch):
+@pytest.mark.parametrize("protocol", ["v1", "v2"])
+def test_compare_uses_techniques_object_with_java_knowledge_index(tmp_path, monkeypatch, protocol):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "notes.md").write_text("# Rules\nFive.\n")
+    (repo / "Calc.java").write_bytes(
+        b"package demo;\r\nclass Calc {\r\n    int value() { return 5; }\r\n}\r\n"
+    )
     spec = CompareSpec.parse({"repo": str(repo), "mode": "qa", "prompt": "What do the notes say?", "groups": "C",
-                              "techniques": {"index": "knowledge", "protocol": "v2", "global_view": "off",
+                              "techniques": {"index": "knowledge", "protocol": protocol, "global_view": "off",
                                              "consult": "off", "verify": "off"}})
     gateway = SimpleNamespace(server_port=12345, serve_forever=lambda **kw: None, shutdown=lambda: None)
     monkeypatch.setattr(engine, "make_server", lambda *args, **kwargs: nullcontext(gateway))
-    llm = FakeClient([_action("read", address="notes.md#rules"), _action("answer", value="Five.")])
+    llm = FakeClient([_action("read", address="sym:demo.Calc.value"), _action("read", address="notes.md#rules"),
+                      _action("answer", value="Five.")])
     monkeypatch.setattr(engine, "ProxyClient", lambda **_: llm)
     job = ComparisonJob(spec, tmp_path / "job", runtime=CompareRuntime(api_key="test-placeholder"))
     assert job.run()["status"] == "completed"
     [row] = read_results(job.path / "results.jsonl")
     assert row.answer_text == "Five."
-    assert row.meta["techniques"] == asdict(Techniques("knowledge", "v2", "off", "off", "off", "off"))
-    assert "notes.md" in llm.calls[0]["messages"][1]["content"]
-    assert "Knowledge map" not in llm.calls[0]["messages"][1]["content"]
+    assert row.meta["techniques"] == asdict(Techniques("knowledge", protocol, "off", "off", "off", "off"))
+    system, user = [msg["content"] for msg in llm.calls[0]["messages"]]
+    assert "Java source" in system and "- expand {" not in system and "- consult {" not in system
+    assert "notes.md" in user and "Knowledge map" not in user
+    assert ("# BOARD" in user) == (protocol == "v2")
+    assert "3|     int value() { return 5; }" in llm.calls[1]["messages"][1]["content"]
+    assert "Five." in llm.calls[2]["messages"][1]["content"]
+    assert "Calc.java:3-3" in (job.path / "handoffs" / f"{row.run_id}.jsonl").read_text()

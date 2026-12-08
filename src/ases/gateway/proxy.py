@@ -3,17 +3,27 @@
 import http.client
 import json
 import re
+import ssl
 import time
 from _thread import LockType
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
-from threading import Condition, Event, Lock
+from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlsplit
+from threading import BoundedSemaphore, Condition, Event, Lock
+from urllib.parse import unquote
 
 from ases import config
+from ases.gateway.chat import (
+    BUDGET_EXHAUSTED_MESSAGE, budget_error, context_error, encode_request, estimate_completion,
+    json_object, profile_request, reply_truncated, response_usage, token_count, usable_usage,
+)
 from ases.ledger import Ledger
+from ases.models import ModelProfile, parse_base_url
+from ases.privacy import SecretRedactor
 
 _Response = tuple[int, list[tuple[str, str]], bytes]
 Upstream = Callable[[str, str, bytes | None, dict], _Response]
@@ -65,28 +75,31 @@ def _https_upstream(method: str, path: str, body: bytes | None, headers: dict) -
     return _request_upstream(connection, method, path, body, headers)
 
 
-def _url_upstream(url: str) -> Upstream:
-    base = urlsplit(url)
+def _url_upstream(url: str, profile: ModelProfile | None = None) -> Upstream:
+    base = parse_base_url(url)
     host, port = base.hostname, base.port
-    if (base.scheme not in {"http", "https"} or not host or base.username is not None
-            or base.query or base.fragment):
-        raise ValueError("Expected an HTTP or HTTPS upstream base URL with an optional path")
     connection_type = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
     prefix = base.path.rstrip("/")
+    options = {"timeout": profile.timeout_s if profile is not None else 600}
+    if base.scheme == "https" and profile is not None:
+        if not profile.verify_tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            options["context"] = context
+        elif profile.ca_file is not None:
+            try:
+                context = ssl.create_default_context()
+                context.load_verify_locations(cafile=str(profile.ca_file))
+            except (OSError, ValueError):
+                raise ValueError(f"Model profile {profile.name!r}: unable to load ca_file") from None
+            options["context"] = context
 
     def forward(method: str, path: str, body: bytes | None, headers: dict) -> _Response:
-        connection = connection_type(host, port, timeout=600)
+        connection = connection_type(host, port, **options)
         return _request_upstream(connection, method, prefix + path.removeprefix("/v1"), body, headers)
 
     return forward
-
-
-def _json_object(body: bytes) -> dict:
-    try:
-        value = json.loads(body)
-    except (ValueError, RecursionError):
-        return {}
-    return value if isinstance(value, dict) else {}
 
 
 def _rewrite(body: bytes | None, request: dict, no_think: bool) -> bytes | None:
@@ -103,31 +116,14 @@ def _rewrite(body: bytes | None, request: dict, no_think: bool) -> bytes | None:
     return json.dumps(request).encode() if no_think or streaming else body
 
 
-def _response_usage(body: bytes) -> dict:
-    usage = _json_object(body).get("usage")
-    if isinstance(usage, dict):
-        return usage
-    last = {}
-    for line in body.splitlines():
-        line = line.lstrip()
-        if line.startswith(b"data:"):
-            usage = _json_object(line[5:].strip()).get("usage")
-            if isinstance(usage, dict):
-                last = usage
-    return last
-
-
-def _token_count(usage: dict, field: str, default: int = 0) -> int:
-    value = usage.get(field)
-    return value if type(value) is int and value >= 0 else default
-
-
 # No tokenizer covers more than this many request bytes per token (long whitespace runs are the
 # worst case), so bytes / this is a safe lower bound used to refuse gross overflows before any
 # upstream cost is incurred. The exact check uses the upstream usage afterwards.
 _MAX_BYTES_PER_TOKEN = 10
 _FUSED_GROUPS = {"C", "C1", "R"}
 _TASK_FAMILY = re.compile(r"((?:C1?|R)-.+-r[0-9]+)(?:\.[A-Za-z0-9_]+)?")
+_RETRY_STATUSES = {429, 502, 503, 504}
+_PRIVATE_REQUEST_HEADERS = _HOP_HEADERS | {"authorization", "host", "accept-encoding"}
 
 
 def _family(run_id: str) -> str:
@@ -152,6 +148,25 @@ def _overflow(window: int, tokens: int) -> _Response:
 def _error(status: int, message: str, kind: str, code: str) -> _Response:
     body = json.dumps({"error": {"message": message, "type": kind, "code": code}}).encode()
     return status, [("Content-Type", "application/json")], body
+
+
+def _cancelled_response() -> _Response:
+    return _error(409, "Comparison cancelled", "cancelled", "cancelled")
+
+
+def _retry_delay(headers: list[tuple[str, str]], retry: int) -> float:
+    value = next((value for name, value in headers if name.lower() == "retry-after"), "")
+    try:
+        after = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            after = date.timestamp() - time.time()
+        except (ValueError, OverflowError, OSError):
+            after = 0
+    return min(60, max(2 ** min(retry, 6), after))
 
 
 class _SpendLimit:
@@ -189,42 +204,93 @@ class _SpendLimit:
                 self.changed.notify_all()
 
 
-def _maximum_charge(raw: bytes, request: dict) -> float:
+def _maximum_charge(raw: bytes, request: dict, model: str, output: int,
+                    profile: ModelProfile | None) -> float:
     # Charge at peak and assume no cache hit. The serialized input bounds the text bytes;
     # reserve additional framing for the provider's chat template and tool definitions.
     frames = sum(len(value) for key in ("messages", "tools") if isinstance(value := request.get(key), list))
     input_tokens = len(raw) + 256 * (frames + 1)
-    return config.cost_usd(config.MODEL, 0, input_tokens, request["max_tokens"], peak=True)
+    if profile is None:
+        return config.cost_usd(model, 0, input_tokens, output, peak=True)
+    if profile.price_cache_hit > profile.price_input:
+        return profile.cost_usd(input_tokens, 0, output, peak=True)
+    return profile.cost_usd(0, input_tokens, output, peak=True)
 
 
-def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
+@dataclass(frozen=True)
+class _Request:
+    body: bytes | None
+    fields: dict
+    model: str | None
+    max_tokens: int | None
+    estimated_prompt: int
+    preflight_tokens: int
+    invalid: bool
+
+
+def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *,
                 no_think: bool = True, upstream: Upstream | None = None,
                 upstream_base_url: str | None = None, job_windows: Mapping[str, int] | None = None,
-                cancelled: Event | None = None, on_call: Callable[[dict], None] | None = None
+                cancelled: Event | None = None, on_call: Callable[[dict], None] | None = None,
+                profile: ModelProfile | None = None,
                 ) -> ThreadingHTTPServer:
     if upstream_base_url is not None:
         if upstream is not None:
             raise ValueError("Specify one upstream transport")
-        upstream = _url_upstream(upstream_base_url)
+        upstream = _url_upstream(upstream_base_url, profile)
+    elif upstream is None and profile is not None:
+        upstream = _url_upstream(profile.base_url, profile)
     forward = _https_upstream if upstream is None else upstream
+    if not key and profile is not None:
+        key = profile.read_key()
+    extra_headers = profile.headers() if profile is not None else {}
+    overrides = {name.lower(): (name, value) for name, value in extra_headers.items()
+                 if name.lower() not in _PRIVATE_REQUEST_HEADERS}
+    endpoint = upstream_base_url or (profile.base_url if profile is not None else None)
+    redact = SecretRedactor(key, base_url=endpoint, header_values=extra_headers.values())
+    redact_secrets = SecretRedactor(key, header_values=extra_headers.values())
+    custom = profile is not None and not profile.builtin
+    max_retries = profile.max_retries if custom else 0
+    slots = BoundedSemaphore(profile.max_concurrency) if profile is not None and profile.max_concurrency else None
+    without_json = Event()
 
     per_run_locks = defaultdict(Lock)
     in_flight: dict[str, int] = defaultdict(int)
     locks_guard = Lock()
     limits = config.Budget()
-    spend_limit = _SpendLimit(ledger, budget_usd, cancelled) if job_windows is not None else None
+    job = job_windows is not None
+    job_priced = profile.has_price if profile is not None else config.MODEL in config.PRICING
+    spend_limit = _SpendLimit(ledger, budget_usd, cancelled) if job and job_priced else None
+
+    def stopped() -> bool:
+        return cancelled is not None and cancelled.is_set()
 
     @contextmanager
-    def budget_slot(family: str, caps: tuple[int, float] | None, parallel_lock: LockType | None, post: bool
+    def upstream_slot() -> Iterator[bool]:
+        if slots is None:
+            yield not stopped()
+            return
+        while not stopped():
+            if slots.acquire(timeout=0.1):
+                try:
+                    yield not stopped()
+                finally:
+                    slots.release()
+                return
+        yield False
+
+    @contextmanager
+    def budget_slot(family: str, caps: tuple[int, float] | None, parallel_lock: LockType | None,
+                    post: bool, priced: bool,
                     ) -> Iterator[tuple[bool, list[dict]]]:
         recorded: list[dict] = []
         with parallel_lock or nullcontext():
-            exhausted = ledger.total_cost() >= budget_usd
+            exhausted = priced and ledger.total_cost() >= budget_usd
             if not exhausted and family:
                 usage = ledger.summary(family, family=True, since=ledger.attempt_start(family))
                 calls, usd = caps if caps is not None else limits.c_task_caps(0)
                 exhausted = (usage["n_calls"] + in_flight[family] >= calls
-                             or usage["cost_usd"] >= usd)
+                             or priced and usage["cost_usd"] >= usd)
             reserved = parallel_lock is not None and post and not exhausted
             if reserved:
                 in_flight[family] += 1
@@ -259,12 +325,14 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                 raise ValueError("Incomplete request body")
             return body
 
-        def _call_upstream(self, path: str, body: bytes | None) -> _Response:
+        def _send_upstream(self, path: str, body: bytes | None) -> _Response:
             headers = {
                 name: value for name, value in _headers_to_forward(list(self.headers.items()))
-                if name.lower() not in {"authorization", "host", "accept-encoding"}
+                if name.lower() not in _PRIVATE_REQUEST_HEADERS and name.lower() not in overrides
             }
-            headers["Authorization"] = f"Bearer {key}"
+            headers.update(overrides.values())
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
             headers["Accept-Encoding"] = "identity"
             if body is not None:
                 headers["Content-Length"] = str(len(body))
@@ -274,10 +342,37 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                 # Upstream exceptions can contain request headers.
                 return _error(502, "ASES upstream request failed", "upstream_error", "upstream_error")
 
+        def _call_upstream(self, path: str, body: bytes | None,
+                           request: dict) -> tuple[_Response, bytes | None, int, bool]:
+            attempts = backoffs = 0
+            dropped_json = False
+            while True:
+                with upstream_slot() as admitted:
+                    if not admitted:
+                        return _cancelled_response(), body, max(0, attempts - 1), dropped_json
+                    if custom and without_json.is_set() and "response_format" in request:
+                        request.pop("response_format")
+                        body = encode_request(request)
+                        dropped_json = True
+                    response = self._send_upstream(path, body)
+                    attempts += 1
+                status, headers, payload = response
+                if custom and status == 400 and "response_format" in request and b"response_format" in payload.lower():
+                    without_json.set()
+                    continue
+                if status not in _RETRY_STATUSES or backoffs == max_retries or budget_error(status, payload):
+                    return response, body, attempts - 1, dropped_json
+                delay = _retry_delay(headers, backoffs)
+                backoffs += 1
+                if cancelled is None:
+                    time.sleep(delay)
+                elif cancelled.wait(delay):
+                    return _cancelled_response(), body, attempts - 1, dropped_json
+
         def _respond(self, status: int, headers: list[tuple[str, str]], body: bytes) -> None:
             self.send_response_only(status)
             for name, value in _headers_to_forward(headers):
-                self.send_header(name, value)
+                self.send_header(name, redact.text(value))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             try:
@@ -295,12 +390,17 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                                             or path != "/v1/chat/completions" or self.command != "POST"):
                 self._respond(*_error(404, "Unknown comparison route", "invalid_request_error", "not_found"))
                 return
+            if profile is not None and window > profile.context_window:
+                self._respond(*_overflow(profile.context_window, window))
+                return
+            if custom and not window:
+                window = profile.context_window
             if _fused(run_id):
                 family = _family(run_id)
                 with locks_guard:
                     lock = per_run_locks[family]
                 caps = ledger.run_caps(family)
-                if caps is not None:
+                if caps is not None or custom:
                     self._forward(run_id, window, path, family=family, caps=caps, parallel_lock=lock)
                 else:
                     # Keep the serial check/charge transaction for existing runs.
@@ -309,101 +409,140 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
             else:
                 self._forward(run_id, window, path)
 
+        def _prepare_request(self, window: int) -> _Request:
+            raw = None
+            invalid_body = False
+            if self.command == "POST":
+                try:
+                    raw = self._read_body()
+                except (OSError, ValueError, OverflowError):
+                    invalid_body = True
+
+            request = json_object(raw) if raw else {}
+            prompt_estimate = 0
+            if job and not isinstance(request.get("messages"), list):
+                invalid_body = True
+            if "messages" in request and custom:
+                request, prompt_estimate = profile_request(request, profile, window, job=job)
+                raw = encode_request(request)
+            else:
+                changed_model = (profile is not None and "messages" in request and request.get("model") != profile.model)
+                if changed_model:
+                    request["model"] = profile.model
+                raw = _rewrite(raw, request, no_think)
+                if changed_model and not no_think and request.get("stream") is not True:
+                    raw = json.dumps(request).encode()
+                if job and not invalid_body:
+                    output = request.pop("max_completion_tokens", request.get("max_tokens"))
+                    request["max_tokens"] = min(output, window) if type(output) is int and output > 0 else min(4096, window)
+                    request["model"] = config.MODEL if profile is None else profile.model
+                    request.pop("n", None)  # All comparison groups request one completion.
+                    raw = encode_request(request)
+
+            model = profile.model if profile is not None else request.get("model")
+            max_tokens = request.get("max_tokens")
+            if max_tokens is None:
+                max_tokens = request.get("max_completion_tokens")
+            pre_tokens = len(raw or b"") // _MAX_BYTES_PER_TOKEN
+            if window and prompt_estimate >= window:
+                pre_tokens = max(pre_tokens, prompt_estimate + 1)
+            return _Request(raw, request, model if isinstance(model, str) else None,
+                            max_tokens if type(max_tokens) is int else None, prompt_estimate, pre_tokens, invalid_body)
+
         def _forward(self, run_id: str, window: int, path: str, *, family: str = "",
                      caps: tuple[int, float] | None = None, parallel_lock: LockType | None = None) -> None:
             ts = time.time()
             started = time.monotonic()
             post = self.command == "POST"
-            raw = None
-            invalid_body = False
-            if post:
-                try:
-                    raw = self._read_body()
-                except (ValueError, OverflowError):
-                    invalid_body = True
-
-            request = _json_object(raw) if raw else {}
-            raw = _rewrite(raw, request, no_think)
+            request = self._prepare_request(window)
+            priced_model = request.model if request.model is not None else config.MODEL
+            priced = profile.has_price if profile is not None else priced_model in config.PRICING
             maximum = None
-            if spend_limit is not None and not invalid_body:
-                if not isinstance(request.get("messages"), list):
-                    invalid_body = True
-                else:
-                    output = request.pop("max_completion_tokens", request.get("max_tokens"))
-                    request["max_tokens"] = min(output, window) if type(output) is int and output > 0 else min(4096, window)
-                    request["model"] = config.MODEL
-                    request.pop("n", None)  # All comparison groups request one completion.
-                    raw = json.dumps(request, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
-                    if len(raw) // _MAX_BYTES_PER_TOKEN <= window:
-                        maximum = _maximum_charge(raw, request)
+            if spend_limit is not None and not request.invalid and request.preflight_tokens <= window:
+                maximum = _maximum_charge(request.body or b"", request.fields, priced_model,
+                                          request.max_tokens or window, profile)
 
             reservation = spend_limit.reserve(maximum) if spend_limit is not None and maximum is not None else nullcontext("")
-            with reservation as denial, budget_slot(family, caps, parallel_lock, post) as (exhausted, recorded):
-                response, entry = self._meter(run_id, window, path, ts, started, raw, request,
-                                              invalid_body, exhausted or denial == "budget", denial == "cancelled")
+            with reservation as denial, budget_slot(family, caps, parallel_lock, post, priced) as (exhausted, recorded):
+                response, entry = self._meter(run_id, window, path, ts, started, request,
+                                              exhausted or denial == "budget")
                 if entry is not None:
-                    if spend_limit is not None and entry.get("budget_exhausted"):
-                        entry["budget_scope"] = "job" if denial == "budget" or ledger.total_cost() >= budget_usd else "task"
+                    if job and entry.get("budget_exhausted"):
+                        job_exhausted = denial == "budget" or priced and ledger.total_cost() >= budget_usd
+                        entry["budget_scope"] = "job" if job_exhausted else "task"
                     if maximum is not None and entry.get("unmetered"):
                         entry.update(cost_usd=maximum, cost_estimated=True)
                     recorded.append(entry)
-            self._respond(*response)
+            status, headers, body = response
+            # Provider errors can echo the endpoint. In a model reply, only credentials are replaced: a host
+            # name can be ordinary text in the code that an agent is about to edit.
+            hide = redact if status >= 400 else redact_secrets
+            structured = (bool(json_object(body)) if status >= 400 else body.lstrip().startswith((b"{", b"[", b"data:")))
+            body = hide.structured_bytes(body) if structured else hide.bytes(body)
+            self._respond(status, headers, body)
 
         def _meter(self, run_id: str, window: int, path: str, ts: float, started: float,
-                   raw: bytes | None, request: dict, invalid_body: bool,
-                   budget_exhausted: bool, was_cancelled: bool = False) -> tuple[_Response, dict | None]:
+                   request: _Request, budget_exhausted: bool) -> tuple[_Response, dict | None]:
             post = self.command == "POST"
-            lower_bound = len(raw or b"") // _MAX_BYTES_PER_TOKEN
-            pre_rejected = post and 0 < window < lower_bound
+            was_cancelled = stopped()
+            pre_rejected = post and 0 < window < request.preflight_tokens
+            raw = request.body
+            retries, dropped_json = 0, False
             if was_cancelled:
-                response = _error(409, "Comparison cancelled", "cancelled", "cancelled")
+                response = _cancelled_response()
             elif budget_exhausted:
-                response = _error(429, "ASES budget exhausted", "budget_exhausted", "budget_exhausted")
-            elif invalid_body:
+                response = _error(429, BUDGET_EXHAUSTED_MESSAGE, "budget_exhausted", "budget_exhausted")
+            elif request.invalid:
                 response = _error(400, "Invalid request body", "invalid_request_error", "invalid_body")
             elif pre_rejected:
-                response = _overflow(window, lower_bound)
+                response = _overflow(window, request.preflight_tokens)
             else:
-                response = self._call_upstream(path, raw)
+                response, raw, retries, dropped_json = self._call_upstream(path, raw, request.fields)
 
             # Buffer the entire response so even SSE can be rejected before any bytes reach the client.
-            usage = _response_usage(response[2])
-            prompt_tokens = _token_count(usage, "prompt_tokens")
-            used = prompt_tokens + _token_count(usage, "completion_tokens")
+            status, _, payload = response
+            usage = response_usage(payload)
+            success = post and 200 <= status < 300
+            unmetered = success and (not usage or (job or custom) and not usable_usage(usage))
+            estimated = custom and unmetered
+            prompt_tokens = token_count(usage, "prompt_tokens", request.estimated_prompt if estimated else 0)
+            completion_tokens = token_count(usage, "completion_tokens", -1)
+            if completion_tokens < 0:
+                completion_tokens = estimate_completion(payload) if estimated else 0
+            used = prompt_tokens + completion_tokens
             # Window invariant: everything the model holds (input + generated output) fits in W.
-            rejected = pre_rejected or 0 < window < used
+            upstream_overflow = custom and context_error(status, payload)
+            rejected = pre_rejected or upstream_overflow or 0 < window < used
             if rejected and not pre_rejected:
-                response = _overflow(window, used)
-            unmetered = post and 200 <= response[0] < 300 and (not usage or spend_limit is not None and any(
-                _token_count(usage, field, -1) < 0 for field in ("prompt_tokens", "completion_tokens")))
+                response = _overflow(window, max(window + 1, request.estimated_prompt + 1, used)
+                                     if upstream_overflow else used)
 
-            if post or budget_exhausted:
-                model = request.get("model")
-                if not isinstance(model, str):
-                    model = None
-                max_tokens = request.get("max_tokens")
-                if max_tokens is None:
-                    max_tokens = request.get("max_completion_tokens")
-                messages, tools = request.get("messages"), request.get("tools")
-                completion_tokens = _token_count(usage, "completion_tokens")
-                cache_hit = _token_count(usage, "prompt_cache_hit_tokens")
-                cache_miss = _token_count(usage, "prompt_cache_miss_tokens", prompt_tokens)
-                peak = config.is_peak()
-                cost = config.cost_usd(
-                    model if model is not None else config.MODEL,
-                    cache_hit, cache_miss, completion_tokens, peak=peak,
-                )
+            if post or budget_exhausted or retries:
+                messages, tools = request.fields.get("messages"), request.fields.get("tools")
+                cache_hit = token_count(usage, "prompt_cache_hit_tokens")
+                cache_miss = token_count(usage, "prompt_cache_miss_tokens", prompt_tokens)
+                if not {"prompt_cache_hit_tokens", "prompt_cache_miss_tokens"} & usage.keys():
+                    if isinstance(details := usage.get("prompt_tokens_details"), dict):
+                        cache_hit = min(prompt_tokens, token_count(details, "cached_tokens"))
+                        cache_miss = prompt_tokens - cache_hit
+                priced_model = request.model if request.model is not None else config.MODEL
+                peak_pricing = profile.peak_pricing if profile is not None else priced_model in config.PRICING
+                peak = peak_pricing and config.is_peak()
+                if profile is not None:
+                    cost = profile.cost_usd(cache_hit, cache_miss, completion_tokens, peak=peak)
+                else:
+                    cost = config.cost_usd(priced_model, cache_hit, cache_miss, completion_tokens, peak=peak)
                 entry = {
                     "ts": ts,
                     "run_id": run_id,
                     "window": window,
-                    "model": model,
+                    "model": redact.text(request.model) if request.model is not None else None,
                     "status": response[0],
                     "rejected": rejected,
                     "n_msgs": len(messages) if isinstance(messages, list) else 0,
                     "n_tools": len(tools) if isinstance(tools, list) else 0,
                     "req_bytes": len(raw or b""),
-                    "max_tokens": max_tokens if type(max_tokens) is int else None,
+                    "max_tokens": request.max_tokens,
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "cache_hit": cache_hit,
@@ -416,18 +555,28 @@ def make_server(port: int, key: str, ledger: Ledger, budget_usd: float, *,
                     entry["budget_exhausted"] = True
                 if pre_rejected:
                     entry["pre_rejected"] = True
-                if unmetered:
+                if unmetered and (not rejected or estimated):
                     entry["unmetered"] = True
+                if estimated:
+                    entry["usage_estimated"] = True
+                    if profile.has_price:
+                        entry["cost_estimated"] = True
+                if custom:
+                    entry["retries"] = retries
+                    if dropped_json:
+                        entry["response_format_dropped"] = True
+                if success and not rejected and reply_truncated(payload):
+                    entry["reply_truncated"] = True
                 return response, entry
             return response, None
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    if spend_limit is not None:
+    if job:
         server.daemon_threads = False  # Finish accounting for admitted calls on cancellation.
     return server
 
 
-def serve(port: int, key: str, ledger: Ledger, budget_usd: float, *,
-          no_think: bool = True, upstream: Upstream | None = None) -> None:
-    with make_server(port, key, ledger, budget_usd, no_think=no_think, upstream=upstream) as server:
+def serve(port: int, key: str | None, ledger: Ledger, budget_usd: float, *,
+          no_think: bool = True, upstream: Upstream | None = None, profile: ModelProfile | None = None) -> None:
+    with make_server(port, key, ledger, budget_usd, no_think=no_think, upstream=upstream, profile=profile) as server:
         server.serve_forever()

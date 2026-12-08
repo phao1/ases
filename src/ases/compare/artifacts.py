@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 
+from ases.agents.isolation import Isolation, test_launch
 from ases.repository import repo_files
 
 from .source import git_env
@@ -76,13 +77,14 @@ def _capture(command: str | list[str], cwd: Path, env: dict[str, str], *, timeou
     return Captured(exit_code, output.decode("utf-8", errors="replace"), timed_out, truncated)
 
 
-def run_test(command: str, workdir: Path, cancelled: Event) -> Captured:
+def run_test(command: str, workdir: Path, cancelled: Event, *, isolation: Isolation | None = None) -> Captured:
     with TemporaryDirectory(prefix=".test-home-", dir=workdir.parent) as home:
         path = str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", os.defpath)
         env = {"HOME": home, "PATH": path, "PYTHONDONTWRITEBYTECODE": "1"}
         try:
-            return _capture(command, workdir, env, timeout=TEST_TIMEOUT, limit=8000,
-                            cancelled=cancelled, tail=True)
+            with test_launch(command, workdir, env, isolation) as (argv, child_env):
+                return _capture(argv, workdir, child_env, timeout=TEST_TIMEOUT, limit=8000,
+                                cancelled=cancelled, tail=True)
         except OSError as exc:
             return Captured(None, f"Could not start the test command: {exc.strerror}")
 
@@ -116,14 +118,14 @@ def _diff_paths(original: Path, workdir: Path, relative: Path, job_dir: Path, *,
     old, new = _file_mode(a) if existed else 0, _file_mode(b) if exists else 0
     if _same_file(a, b, old, new):
         return "", ""
-    left = a.relative_to(job_dir).as_posix() if stat.S_ISREG(old) or stat.S_ISLNK(old) else os.devnull
-    right = b.relative_to(job_dir).as_posix() if stat.S_ISREG(new) or stat.S_ISLNK(new) else os.devnull
+    left = os.path.relpath(a, job_dir) if stat.S_ISREG(old) or stat.S_ISLNK(old) else os.devnull
+    right = os.path.relpath(b, job_dir) if stat.S_ISREG(new) or stat.S_ISLNK(new) else os.devnull
     return left, right
 
 
 def changes(original: Path, workdir: Path, job_dir: Path) -> Changes:
     old_paths, new_paths = set(repo_files(original)), set(repo_files(workdir))
-    prefix_a, prefix_b = f"{original.relative_to(job_dir)}/", f"{workdir.relative_to(job_dir)}/"
+    prefix_a, prefix_b = f"{os.path.relpath(original, job_dir)}/", f"{os.path.relpath(workdir, job_dir)}/"
     prefixes = re.compile(rf'(?<=[ "\t])([ab]/)(?:{re.escape(prefix_a)}|{re.escape(prefix_b)})')
     files, stats, patches = [], [], []
     insertions = deletions = 0

@@ -6,26 +6,32 @@ from types import SimpleNamespace
 import pytest
 
 from ases import cli
+from ases.agents.kernels import KERNELS, KernelSelection
 from ases.bench import cli_run
 from ases.bench.schema import read_results, write_jsonl
 from ases.bench.synthdocs import make_tasks
 from ases.gateway.client import FakeClient
 
 
-def test_ablate_runs_paired_arms_and_writes_chinese_verdicts(tmp_path, monkeypatch):
+def test_ablate_runs_paired_arms_and_writes_chinese_verdicts(tmp_path, monkeypatch, local_workspace):
     [audit, *_] = make_tasks(42, 8_000)
     tasks = [replace(audit, id=f"{audit.id}-{number}") for number in range(7)]
     task_path, exp = tmp_path / "tasks.jsonl", tmp_path / "exp"
     write_jsonl(task_path, tasks)
+    models = tmp_path / "models.json"
+    models.write_text(json.dumps({"profiles": {"paid": {
+        "base_url": "https://model.example.invalid/v1", "model": "default-model",
+        "context_window": 200_000, "price_input": 1,
+    }}}))
     gateways, clients = {}, []
 
-    def gateway(port, key, ledger, budget):
-        assert budget == 2
+    def gateway(port, key, ledger, budget, *, profile, cancelled):
+        assert budget == 2 and profile.model == "experiment-model"
         port = 32000 + len(gateways)
         gateways[port] = ledger
-        return nullcontext(SimpleNamespace(server_port=port, serve_forever=lambda: None, shutdown=lambda: None))
+        return nullcontext(SimpleNamespace(server_port=port, serve_forever=lambda **_: None, shutdown=lambda: None))
 
-    def client(*, port, model):
+    def client(*, port, model, timeout_s):
         assert model == "experiment-model"
         ledger = gateways[port]
         arm = ledger.path.parent.name
@@ -49,12 +55,13 @@ def test_ablate_runs_paired_arms_and_writes_chinese_verdicts(tmp_path, monkeypat
         clients.append(llm)
         return llm
 
-    monkeypatch.setattr(cli, "_key_from_file", lambda _: "test-placeholder")
+    monkeypatch.setitem(KERNELS, "pi", lambda: KernelSelection("pi", "1.5.2"))
     monkeypatch.setattr(cli_run, "make_server", gateway)
     monkeypatch.setattr(cli_run, "ProxyClient", client)
     args = ["ablate", "--tasks", str(task_path), "--exp", str(exp), "--switches", "consult,protocol",
             "--reps", "2", "--limit", "6", "--concurrency", "1", "--budget", "6", "--group", "C",
-            "--model", "experiment-model", "--kernel", "local"]
+            "--models-file", str(models), "--model-profile", "paid", "--model", "experiment-model",
+            "--kernel", "local", "--isolation", "none"]
     assert cli.main(args) == 0
     report = json.loads((exp / "ablation.json").read_text(encoding="utf-8"))
     arms = {name: read_results(exp / name / "results.jsonl") for name in report["arms"]}

@@ -10,6 +10,8 @@ from pathlib import Path
 from statistics import fmean
 
 from ases.core.techniques import Techniques
+from ases.model_options import profile_from_args
+from ases.models import ModelProfile
 
 from .cli_run import add_run_arguments, csv_values, experiment_lock, run_experiment, select_tasks
 from .grade import synthdocs_audit_entries
@@ -136,19 +138,21 @@ def _arms(switches: list[str], tasks: list[Task], group: str) -> dict[str, Techn
 
 
 def _run_ablation(args: argparse.Namespace) -> int:
-    tasks = select_tasks(args)
+    profile = profile_from_args(args)
+    tasks = select_tasks(args, [args.group], profile)
     switches = csv_values(args.switches)
     arms = _arms(switches, tasks, args.group)
     with experiment_lock(args.exp):
-        return _run_arms(args, tasks, switches, arms)
+        return _run_arms(args, tasks, switches, arms, profile)
 
 
-def _run_arms(args: argparse.Namespace, tasks: list[Task], switches: list[str], arms: dict[str, Techniques]) -> int:
-    budget = args.budget / len(arms)
+def _run_arms(args: argparse.Namespace, tasks: list[Task], switches: list[str], arms: dict[str, Techniques],
+              profile: ModelProfile) -> int:
+    budget = args.budget / len(arms) if profile.has_price else args.budget
     by_arm = {}
     for name, selected in arms.items():
         exp = args.exp / name
-        code = run_experiment(args, [args.group], tasks, selected, exp=exp, budget=budget)
+        code = run_experiment(args, [args.group], tasks, selected, exp=exp, budget=budget, profile=profile)
         if code:
             return code
         results = exp / "results.jsonl"
@@ -162,7 +166,7 @@ def _run_arms(args: argparse.Namespace, tasks: list[Task], switches: list[str], 
                          and getattr(arms[arm], name) != getattr(arms["full"], name)]
         comparisons[switch] = {"arm": arm, "also_disabled": also_disabled, **result}
     report = {"group": args.group, "tasks": str(args.tasks.resolve()), "reps": args.reps,
-              "budget_usd": args.budget, "budget_per_arm_usd": budget,
+              "budget_usd": args.budget, "budget_per_arm_usd": budget if profile.has_price else None,
               "arms": {name: asdict(selected) for name, selected in arms.items()}, "comparisons": comparisons}
     write_markdown(args.exp / "ablation.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     print(write_markdown(args.exp / "ablation.md", _markdown(report)))
@@ -171,7 +175,7 @@ def _run_arms(args: argparse.Namespace, tasks: list[Task], switches: list[str], 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser("ablate", help="compare full ASES with individual techniques disabled",
-                                   description="The experiment budget is divided evenly between the arms.")
+                                   description="For priced models, the budget is divided evenly between the arms.")
     add_run_arguments(parser)
     parser.add_argument("--switches", required=True, help="comma-separated technique names")
     parser.add_argument("--group", choices=("C", "C1"), default="C")

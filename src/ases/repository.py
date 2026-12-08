@@ -7,9 +7,11 @@ from pathlib import Path
 
 from ases import tokens
 from ases.bench.real import tree_sha256 as _tree_sha256
+from ases.java_source import JavaPaths, is_java_config, read_java
+from ases.models import LOCAL_MODELS
 
 MAX_SOURCE_BYTES = 200_000
-_EXCLUDED = {".git", "__pycache__", "node_modules", ".venv", ".pytest_cache"}
+_EXCLUDED = {".git", "__pycache__", "node_modules", ".venv", ".pytest_cache", LOCAL_MODELS}
 _SOURCE_EXTENSIONS = set("""
     .asm .astro .bash .c .cc .cfg .clj .cmake .conf .cpp .cs .css .csv .cxx .dart .el .erb .ex .exs
     .fs .go .gradle .graphql .groovy .h .hpp .hs .htm .html .ini .java .jinja .jl .js .json .jsonc
@@ -59,7 +61,8 @@ def repo_files(root: Path, *, omit: tuple[Path, ...] = ()) -> Iterator[Path]:
     paths = []
     for directory, dirs, files in root.walk():
         dirs[:] = [name for name in dirs if not excluded(name) and directory / name not in omit]
-        paths.extend((directory / name).relative_to(root) for name in files if not excluded(name))
+        paths.extend((directory / name).relative_to(root) for name in files
+                     if not excluded(name) and directory / name not in omit)
     yield from sorted(paths, key=Path.as_posix)
 
 
@@ -67,14 +70,24 @@ def is_source(path: Path) -> bool:
     return path.suffix.lower() in _SOURCE_EXTENSIONS or path.name.lower() in _SOURCE_NAMES
 
 
-def source_documents(root: Path, *, omit: tuple[Path, ...] = ()) -> Iterator[tuple[Path, str | None]]:
-    """Yield small UTF-8 source documents and identify the files that were skipped."""
-    for relative in repo_files(root, omit=omit):
+def source_documents(root: Path, *, omit: tuple[Path, ...] = (),
+                     for_grep: bool = False) -> Iterator[tuple[Path, str | None]]:
+    """Yield source documents and identify the files that were skipped."""
+    java = JavaPaths(root)
+    paths = list(repo_files(root, omit=omit))
+    java_configs = for_grep and any(path.suffix == ".java" and java.allowed(path, include_tests=True)
+                                   and not (root / path).is_symlink() for path in paths)
+    for relative in paths:
         path = root / relative
         content = None
-        if is_source(path) and not path.is_symlink() and path.is_file() and path.stat().st_size <= MAX_SOURCE_BYTES:
+        java_file = path.suffix == ".java"
+        java_config = java_configs and is_java_config(path)
+        if (java_file or java_config) and not java.allowed(relative, include_tests=True):
+            continue
+        if ((is_source(path) or java_config) and not path.is_symlink() and path.is_file()
+                and (for_grep and java_file or path.stat().st_size <= MAX_SOURCE_BYTES)):
             try:
-                content = path.read_text(encoding="utf-8-sig")
+                content = read_java(path) if java_file or java_config else path.read_text(encoding="utf-8-sig")
                 if "\0" in content:
                     content = None
             except UnicodeError:

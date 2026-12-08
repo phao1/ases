@@ -1,5 +1,6 @@
 """Partition a weighted file graph under a token budget."""
 
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
@@ -88,7 +89,35 @@ def groups(files: Mapping[str, int], edges: Iterable[tuple[str, str, int]],
 
 
 def regions(graph: FileGraph, cap_tokens: int = 5500) -> list[Region]:
-    return groups(graph.files, graph.file_edges(), cap_tokens)
+    packages: Mapping[str, str] = getattr(graph, "java_packages", {})
+    if not packages:
+        return groups(graph.files, graph.file_edges(), cap_tokens)
+
+    # Pack related Java files within each source package before sharing spare room
+    # across packages or with other languages. Both passes use dependency weights.
+    package_files: dict[str, dict[str, int]] = defaultdict(dict)
+    package_edges: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
+    for file, package in packages.items():
+        package_files[package][file] = graph.files[file]
+    for a, b, weight in graph.file_edges():
+        if a != b and a in packages and packages[a] == packages.get(b):
+            package_edges[packages[a]].append((a, b, weight))
+
+    representatives: dict[str, str] = {}
+    bundles: dict[str, list[str]] = {}
+    sizes = {file: count for file, count in graph.files.items() if file not in packages}
+    for package, files in package_files.items():
+        for region in groups(files, package_edges[package], cap_tokens):
+            representative = region.files[0]
+            sizes[representative] = region.tokens
+            bundles[representative] = region.files
+            representatives.update(dict.fromkeys(region.files, representative))
+    edges = ((representatives.get(a, a), representatives.get(b, b), weight)
+             for a, b, weight in graph.file_edges())
+    result = groups(sizes, edges, cap_tokens)
+    for region in result:
+        region.files = sorted(file for path in region.files for file in bundles.get(path, [path]))
+    return result
 
 
 def region_of(regions: list[Region], relpath: str) -> str:

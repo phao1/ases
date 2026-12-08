@@ -5,28 +5,31 @@ import fcntl
 import hashlib
 import json
 import math
-import os
 import subprocess
 import sys
 import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import get_args
 
 from ases import config
-from ases.agents.pi import LocalPiRunner, PiRunner
+from ases.agents.isolation import Isolation, resolve_isolation, work_root
+from ases.agents.kernels import KernelUnavailable, add_kernel_args, kernel_choice, resolve_kernel
 from ases.agents.rlm import DockerRepl, configured_runner
-from ases.bench.report import write_markdown, write_report
-from ases.bench.runners import GROUPS, RunContext, run_many, run_techniques
-from ases.bench.schema import QA_TYPES, Task, TaskType, read_tasks
+from ases.bench.report import group_window, write_markdown, write_report
+from ases.bench.runners import CORE_GROUPS, GROUPS, RunContext, run_many, run_techniques
+from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task, TaskType, read_tasks
 from ases.core.messages import PROTOCOLS
 from ases.core.techniques import Techniques
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
 from ases.knowledge import PROFILES
 from ases.ledger import Ledger
+from ases.model_options import add_model_args, profile_from_args, read_key
+from ases.models import ModelProfile
+from ases.privacy import SecretRedactor
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -51,8 +54,11 @@ def add_run_arguments(parser: argparse.ArgumentParser, *, tasks_default: Path | 
     parser.add_argument("--reps", type=int, default=1)
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--budget", type=float, default=config.Budget().total_usd)
-    parser.add_argument("--model", default=config.MODEL)
-    parser.add_argument("--kernel", choices=("docker", "local"), default="docker", help="Pi execution backend")
+    parser.add_argument("--small-window", type=int, default=config.SMALL_WINDOW)
+    parser.add_argument("--big-window", type=int, default=config.BIG_WINDOW)
+    parser.add_argument("--model", help="override the upstream model ID in the selected profile")
+    add_model_args(parser)
+    add_kernel_args(parser)
     parser.add_argument("--only-types")
     parser.add_argument("--only-ids")
     parser.add_argument("--limit", type=int)
@@ -66,12 +72,6 @@ def _report(args: argparse.Namespace) -> None:
     print(write_report(args.exp))
 
 
-def _image_id(image: str) -> str:
-    out = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", image],
-                         capture_output=True, text=True)
-    return out.stdout.strip() or "unknown"
-
-
 def _dirty() -> bool:
     # Only code changes make a result non-reproducible; docs/report edits during a run do not.
     out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no", "--", "src"],
@@ -83,12 +83,12 @@ def csv_values(text: str) -> list[str]:
     return list(dict.fromkeys(item.strip() for item in text.split(",") if item.strip()))
 
 
-def select_tasks(args: argparse.Namespace) -> list[Task]:
+def select_tasks(args: argparse.Namespace, groups: list[str], profile: ModelProfile) -> list[Task]:
     if (min(args.reps, args.concurrency) < 1 or not 0 <= args.budget < math.inf
             or (args.limit is not None and args.limit < 1)):
         raise ValueError("reps, concurrency and limit must be positive and budget finite and nonnegative")
-    if not args.model.strip():
-        raise ValueError("model must be nonempty")
+    for group in groups:
+        profile.check_window(group, group_window(group, args.small_window, args.big_window))
     tasks = read_tasks(args.tasks)
     if args.only_ids:
         ids = set(csv_values(args.only_ids))
@@ -111,92 +111,142 @@ def _run(args: argparse.Namespace) -> int:
     if not groups or set(groups).difference(GROUPS):
         raise ValueError(f"groups must be selected from {','.join(GROUPS)}")
     techniques = Techniques.from_flags(args.tech).with_aliases(index_profile=args.index_profile, protocol=args.protocol)
-    return run_experiment(args, groups, select_tasks(args), techniques, exp=args.exp, budget=args.budget)
+    profile = profile_from_args(args)
+    return run_experiment(args, groups, select_tasks(args, groups, profile), techniques,
+                          exp=args.exp, budget=args.budget, profile=profile)
 
 
 def run_experiment(args: argparse.Namespace, groups: list[str], tasks: list[Task], techniques: Techniques, *,
-                   exp: Path, budget: float) -> int:
-    for task in tasks:
+                   exp: Path, budget: float, profile: ModelProfile) -> int:
+    port = getattr(args, "proxy_port", None)
+    key = read_key(profile, args.env_file if port is None else None)
+    redact = SecretRedactor(key, base_url=profile.base_url, header_values=profile.headers().values())
+    try:
         for group in groups:
-            run_techniques(techniques, group, task)
-    exp = exp.resolve()
-    with experiment_lock(exp):
-        return _execute(args, groups, tasks, techniques, exp=exp, budget=budget)
+            for task in tasks:
+                run_techniques(techniques, group, task)
+        exp = exp.resolve()
+        with experiment_lock(exp):
+            return _run_locked(args, groups, tasks, techniques, exp=exp, budget=budget,
+                               profile=profile, key=key, redact=redact, port=port)
+    except (OSError, ValueError) as exc:
+        raise ValueError(redact.text(str(exc))) from None
 
 
 @contextmanager
 def experiment_lock(exp: Path) -> Iterator[None]:
     exp.mkdir(parents=True, exist_ok=True)
-    with (exp / ".experiment.lock").open("a") as lock:
+    with (exp / ".exp.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
-def _execute(args: argparse.Namespace, groups: list[str], tasks: list[Task], techniques: Techniques, *,
-             exp: Path, budget: float) -> int:
-    from ases.cli import _key_from_file
+def _same_techniques(previous: dict, techniques: Techniques, groups: list[str], tasks: list[Task]) -> bool:
+    if "techniques" in previous:
+        return Techniques.parse(previous["techniques"]) == techniques
+    # Before technique flags, SynthDocs always used knowledge and v2 in the core groups.
+    legacy = Techniques(index=previous.get("index_profile", "auto"), protocol=previous.get("protocol", "auto"))
+    if replace(techniques, index=legacy.index, protocol=legacy.protocol) != legacy:
+        return False
+    if any(group not in CORE_GROUPS for group in groups) and (legacy.protocol == "v2") != (techniques.protocol == "v2"):
+        return False
+    return all(run_techniques(legacy if task.type not in SYNTHDOCS_TYPES else Techniques(), group, task)
+               == run_techniques(techniques, group, task) for task in tasks for group in groups)
 
+
+def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], techniques: Techniques, *,
+                exp: Path, budget: float, profile: ModelProfile, key: str | None,
+                redact: SecretRedactor, port: int | None) -> int:
     ledger = Ledger(exp / "ledger.jsonl")
     meta_path = exp / "exp.json"
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=config.REPO_ROOT,
                               capture_output=True, text=True).stdout.strip()
-    excluded = {"handler", "tech", "protocol", "index_profile", "switches", "group"}
-    settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k not in excluded}
+    private = {"handler", "models_file", "upstream_base_url", "api_key_env", "env_file",
+               "tech", "protocol", "index_profile", "switches", "group"}
+    settings = {name: str(value) if isinstance(value, Path) else value
+                for name, value in vars(args).items() if name not in private}
     if techniques.protocol == "v2":
         settings["protocol"] = "v2"
     settings.update(tasks=str(args.tasks.resolve()), tasks_sha256=hashlib.sha256(args.tasks.read_bytes()).hexdigest(),
-                    git_commit=revision, small_window=config.SMALL_WINDOW, big_window=config.BIG_WINDOW,
-                    groups=",".join(groups), exp=str(exp), budget=budget, techniques=asdict(techniques))
-    uses_pi = bool({"A", "B"}.intersection(groups)) or ("C" in groups and any(task.type not in QA_TYPES for task in tasks))
-    if uses_pi and args.kernel == "docker":
-        try:
-            settings["pi_image"] = _image_id(config.PI_IMAGE)
-        except FileNotFoundError:
-            if "R" not in groups:
-                raise
-            settings["pi_image"] = "unknown"
-    rlm = configured_runner(local=args.rlm_local, batch=args.rlm_batch) if "R" in groups else None
-    if rlm is not None and isinstance(rlm.repl, DockerRepl):
-        settings["rlm_image"] = rlm.repl.image
-    if meta_path.exists():
-        previous = json.loads(meta_path.read_text())
-        old_techniques = Techniques.parse(previous["techniques"]) if "techniques" in previous else Techniques(
-            index=previous.get("index_profile", "auto"), protocol="v2" if previous.get("protocol") == "v2" else "auto")
-        if old_techniques != techniques:
+                    git_commit=revision, groups=",".join(groups), exp=str(exp), budget=budget,
+                    model=profile.model, model_profile=profile.name, context_window=profile.context_window,
+                    index_profile="code" if techniques.index == "auto" else techniques.index,
+                    techniques=asdict(techniques))
+    settings = {name: redact.json(value) for name, value in settings.items()}
+    previous = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    if previous:
+        if not _same_techniques(previous, techniques, groups, tasks):
             raise ValueError("Cannot resume this experiment with different techniques")
-        previous.setdefault("kernel", "docker")
-        keys = ["tasks_sha256", "small_window", "big_window", "model", "kernel", "pi_image"]
+        previous.setdefault("model_profile", "deepseek-flash")
+        keys = ["tasks_sha256", "small_window", "big_window", "model", "model_profile", "context_window"]
         if not args.allow_code_change:
             keys.append("git_commit")
-        for k in keys:
-            if k in previous and k in settings and settings[k] != previous[k]:
-                raise ValueError(f"Cannot resume this experiment with a different {k}")
+        for name in keys:
+            if name in previous and settings[name] != previous[name]:
+                raise ValueError(f"Cannot resume this experiment with a different {name}")
+        if previous.get("sandbox_tests", False) != args.sandbox_tests:
+            raise ValueError("Cannot resume this experiment with different test isolation")
+
+    requested = kernel_choice(args.kernel)
+    saved_kernel = previous.get("kernel") or ("pi-docker" if "pi_image" in previous else None)
+    previous_kernel = kernel_choice(saved_kernel) if saved_kernel is not None else None
+    if previous_kernel and requested not in (None, "auto", previous_kernel):
+        raise ValueError("Cannot resume this experiment with a different kernel")
+    choice = requested or previous_kernel or ("pi" if groups == ["R"] else None)
+    try:
+        kernel = resolve_kernel(choice)
+    except KernelUnavailable:
+        if (requested or previous_kernel or {"A", "B"}.intersection(groups)
+                or "C" in groups and any(task.type not in QA_TYPES for task in tasks)):
+            raise
+        kernel = None
+    kernel_name = kernel.name if kernel else None
+    if (previous_kernel or "kernel" in previous) and kernel_name != previous_kernel:
+        raise ValueError("Cannot resume this experiment with a different kernel")
+    settings.update(kernel=kernel_name, kernel_version=kernel.version if kernel else None)
+    if previous.get("kernel_version") and previous["kernel_version"] != settings["kernel_version"]:
+        raise ValueError("Cannot resume this experiment with a different kernel version")
+    if kernel and kernel.image_id:
+        settings["pi_image"] = redact.text(kernel.image_id)
+        if "pi_image" in previous and settings["pi_image"] != previous["pi_image"]:
+            raise ValueError("Cannot resume this experiment with a different pi_image")
+
+    local = kernel is not None and kernel.local
+    use_local_repl = local or getattr(args, "rlm_local", False)
+    isolation = resolve_isolation(args.isolation) if use_local_repl or args.sandbox_tests else None
+    settings.pop("isolation", None)
+    if isolation is not None:
+        settings["isolation"] = isolation.mode
+    if "isolation" in previous and settings.get("isolation") != previous["isolation"]:
+        raise ValueError("Cannot resume this experiment with different isolation")
+    if port is None and profile.needs_key and not key:
+        print(f"{profile.api_key_env or 'A key file'} is required to start the proxy.", file=sys.stderr)
+        return 2
+    if local:
+        work_root(exp)
+    rlm = (configured_runner(local=use_local_repl, batch=args.rlm_batch, isolation=isolation)
+           if "R" in groups else None)
+    if rlm is not None and isinstance(rlm.repl, DockerRepl):
+        settings["rlm_image"] = redact.text(rlm.repl.image)
     with ExitStack() as stack:
-        port = getattr(args, "proxy_port", None)
-        key = None
+        cancelled = threading.Event() if local or not profile.builtin or "R" in groups else None
         if port is None:
-            key = _key_from_file(args.env_file) or os.environ.get("DEEPSEEK_API_KEY")
-            if not key:
-                print("DEEPSEEK_API_KEY is required to start the proxy.", file=sys.stderr)
-                return 2
-            server = stack.enter_context(make_server(0, key, ledger, budget))
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            server = stack.enter_context(make_server(0, key, ledger, budget, profile=profile, cancelled=cancelled))
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             stack.callback(thread.join)
             stack.callback(server.shutdown)
             port = server.server_port
         write_markdown(meta_path, json.dumps(settings, indent=2) + "\n")
-        pi = None
-        if uses_pi:
-            if args.kernel == "local":
-                pi = LocalPiRunner("pi", port=port, runs_dir=exp / "pi", model=args.model, api_key=key)
-            else:
-                pi = PiRunner(port=port, runs_dir=exp / "pi", model=args.model)
-        ctx = RunContext(exp, ledger, ProxyClient(port=port, model=args.model), pi,
-                         small_window=config.SMALL_WINDOW, big_window=config.BIG_WINDOW, port=port,
-                         git_commit=revision + ("+dirty" if _dirty() else ""), rlm=rlm,
-                         record_handoffs=True, techniques=techniques)
+        llm = ProxyClient(port=port, model=profile.model, timeout_s=profile.client_timeout_s)
+        pi = (kernel.create(port, exp / "pi", profile=profile, redact=redact, cancelled=cancelled,
+                            isolation=isolation or Isolation()) if kernel else None)
+        ctx = RunContext(exp, ledger, llm, pi, small_window=args.small_window, big_window=args.big_window, port=port,
+                         git_commit=revision + ("+dirty" if _dirty() else ""), rlm=rlm, record_handoffs=True,
+                         techniques=techniques, cancelled=cancelled, profile=profile, redact=redact,
+                         kernel=kernel, isolation=isolation if local else None,
+                         test_isolation=isolation if args.sandbox_tests else None)
         run_many(groups, tasks, ctx, reps=args.reps, concurrency=args.concurrency,
                  budget_usd=budget, results_path=exp / "results.jsonl", keep_workdirs=args.keep_workdirs)
-    print(write_report(exp))
+    print(redact.text(str(write_report(exp))))
     return 0

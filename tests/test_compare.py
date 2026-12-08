@@ -188,7 +188,7 @@ def test_cli_compares_c_and_rlm_for_qa(repo, upstream, monkeypatch, tmp_path, ca
     assert rows(job)["R"].meta["trace"][0]["sub_calls"] == 1
 
 
-def test_edit_compares_fake_local_pi_and_ases_through_proxy(repo, upstream, fake_pi, tmp_path):
+def test_edit_compares_fake_local_pi_and_ases_through_proxy(repo, upstream, fake_pi, tmp_path, local_workspace):
     pi = fake_pi('''
         import json
         import sys
@@ -370,7 +370,7 @@ def test_gateway_reserves_concurrent_spend(upstream, tmp_path, monkeypatch):
     assert len(fake.calls) == 1 and 0 < ledger.total_cost() <= cap
 
 
-def test_cancel_kills_pi_and_stops_next_group(repo, fake_pi, tmp_path, loopback_http):
+def test_cancel_kills_pi_and_stops_next_group(repo, fake_pi, tmp_path, loopback_http, local_workspace):
     marker = tmp_path / "pi-started"
     pi = fake_pi(f'''
         import os
@@ -404,7 +404,7 @@ def test_docker_missing_is_infra_only_for_pi_controls(repo, upstream, monkeypatc
                              runtime=CompareRuntime(TEST_TOKEN, f"http://127.0.0.1:{port}/v1"))
     c, b = report["groups"]
     assert c["answer"] == "1" and c["state"] == "completed"
-    assert b["status"] == "infra" and b["error"].startswith("infra: Docker")
+    assert b["status"] == "infra" and "Install Pi" in b["error"]
 
 
 def test_runtime_reads_key_from_env_file(tmp_path, monkeypatch):

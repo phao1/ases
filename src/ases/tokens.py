@@ -20,8 +20,15 @@ _CJK = re.compile(
 
 
 def estimate(text: str) -> int:
-    cjk = 0 if text.isascii() else sum(1 for _ in _CJK.finditer(text))
-    return ceil((len(text) - cjk) / CHARS_PER_TOKEN + cjk / _CJK_CHARS_PER_TOKEN)
+    return estimate_counts(len(text), cjk_count(text))
+
+
+def cjk_count(text: str) -> int:
+    return 0 if text.isascii() else sum(1 for _ in _CJK.finditer(text))
+
+
+def estimate_counts(chars: int, cjk: int) -> int:
+    return ceil((chars - cjk) / CHARS_PER_TOKEN + cjk / _CJK_CHARS_PER_TOKEN)
 
 
 def calibrate(samples: list[tuple[int, int]]) -> float:

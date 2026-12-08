@@ -14,10 +14,11 @@ from threading import Event
 from typing import Literal, TypedDict
 
 from ases import tokens
+from ases.agents.isolation import Isolation
 from ases.agents.rlm_driver import MAX_ANSWER_CHARS, MAX_FRAME_BYTES
 from ases.agents.rlm_repl import (POLL_S, Backend, DockerRepl, LocalRepl, ReplError, ReplSession,
                                   ReplTimeout, open_repl, time_left)
-from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError, ProxyClient
+from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError, ProxyClient, ReplyTruncated
 
 _CHAT_MARGIN = 200
 _PATH_TOKENS = 512
@@ -167,6 +168,8 @@ class _Model:
             return self._chat([{"role": "user", "content": prompt}], f"{self.run_id}.sub", max_tokens, deadline)
         except ContextOverflow:
             return f"llm_query error: context window exceeded ({self.window} tokens). Split the prompt and retry."
+        except ReplyTruncated as exc:
+            return f"llm_query error: {exc}"
         except (LLMError, OSError):
             return "llm_query error: model request failed."
 
@@ -216,6 +219,8 @@ class RLMRunner:
             return RLMResult("", trace, str(exc))
         except BudgetExhausted:
             return RLMResult("", trace, "budget exhausted")
+        except ReplyTruncated as exc:
+            return RLMResult("", trace, str(exc))
         except (LLMError, OSError):
             return RLMResult("", trace, "RLM model request failed")
         finally:
@@ -284,5 +289,5 @@ class RLMRunner:
         return None, label + tokens.truncate_to(output, self.cfg.observation_tokens, marker=_TRUNCATED)
 
 
-def configured_runner(*, local: bool, batch: bool) -> RLMRunner:
-    return RLMRunner(RLMConfig(batch=batch), LocalRepl() if local else DockerRepl())
+def configured_runner(*, local: bool, batch: bool, isolation: Isolation | None = None) -> RLMRunner:
+    return RLMRunner(RLMConfig(batch=batch), LocalRepl(isolation) if local else DockerRepl())

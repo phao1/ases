@@ -33,7 +33,7 @@ def group_view(group: str, state: str, window: int, entries: list[dict], *,
                row: RunResult | None = None, trace: Sequence[dict] = (), seconds: float = 0.0) -> dict:
     summary = summarize(entries)
     series = call_series(entries)
-    delivered = [used for _, used, state in series if state == "delivered" and used is not None]
+    delivered = [used for _, used, state in series if state in {"delivered", "unmetered"} and used is not None]
     maximum = max(delivered, default=None)
     compliant = None
     if maximum is not None:
@@ -48,6 +48,8 @@ def group_view(group: str, state: str, window: int, entries: list[dict], *,
         "max_delivered": maximum, "window_compliant": compliant,
         "series": series, "trace": steps, "trace_count": len(steps), "map_tokens": meta.get("map_tokens"),
     }
+    if estimated := summary.get("usage_estimated"):
+        view["estimated_usage_calls"] = estimated
     if row is not None:
         if state in {"completed", "failed"}:
             view["status"] = ("infra" if row.error.startswith("infra:") else "error" if row.error else
@@ -57,6 +59,8 @@ def group_view(group: str, state: str, window: int, entries: list[dict], *,
                     diff=meta.get("diff", ""), diff_stat=meta.get("diff_stat", ""),
                     diff_truncated=meta.get("diff_truncated", False), skipped_files=meta.get("skipped_files", []),
                     call_series=entries)
+        if "outside_access" in meta:
+            view["outside_access"] = meta["outside_access"]
     return view
 
 
@@ -86,6 +90,7 @@ def comparison_report(job: dict, rows: dict[str, RunResult], status: str) -> dic
     return {"id": job["id"], "status": status, "spec": spec, "repo": job.get("repo"),
             "baseline": job.get("baseline"), "error": job.get("error", ""), "groups": views,
             "cost_usd": sum(run["usd"] for run in views),
+            "outside_access_runs": sum(bool(run.get("outside_access")) for run in views),
             "ratios": {"cost_c_over_b": ratio("usd"), "seconds_c_over_b": ratio("seconds")},
             "takeaway": comparison_takeaway(views, has_tests=bool(spec["test_command"])),
             "c_trace": {"map_tokens": c["map_tokens"], "steps": c["trace"],
@@ -99,6 +104,8 @@ def outcome(run: dict) -> str:
 def window_status(run: dict) -> str:
     if run["window_compliant"] is False:
         return "超窗"
+    if run.get("estimated_usage_calls"):
+        return "含令牌估算，计量不完整"
     if run["unmetered"]:
         return "计量不完整"
     return "窗口内" if run["window_compliant"] else "无已计量交付"
@@ -175,6 +182,8 @@ def markdown(report: dict) -> str:
         lines.append(f"| {run['group']} | {outcome(run)} | {run['calls']} | {run['usd']:.6f} | "
                      f"{run['seconds']:.2f} | {peak} / {run['window']:,} | {run['unmetered']} | {window_status(run)} |")
     lines.extend(["", f"总费用 {report['cost_usd']:.6f} USD，预算上限 {spec['budget_usd']:.6f} USD。", ""])
+    if any("outside_access" in run for run in report["groups"]):
+        lines.extend([f"尝试访问工作区外评测文件的本地 A/B 组运行数为 {report['outside_access_runs']}。", ""])
     if any(entry.get("cost_estimated") for run in report["groups"] for entry in run["call_series"]):
         lines.extend(["未计量的回复按预留费用上限计费。", ""])
     for label, value in zip(("费用 C/B", "耗时 C/B"), report["ratios"].values(), strict=True):
@@ -207,7 +216,8 @@ def markdown(report: dict) -> str:
                 entry = run["call_series"][ordinal - 1]
                 usage = [str(entry.get(field, 0)) if used is not None else "—"
                          for field in ("prompt_tokens", "completion_tokens", "cache_hit")]
-                lines.append(f"| {ordinal} | {' | '.join(usage)} | {CALL_LABELS[state]} |")
+                label = CALL_LABELS[state] + "（令牌估算）" if entry.get("usage_estimated") else CALL_LABELS[state]
+                lines.append(f"| {ordinal} | {' | '.join(usage)} | {label} |")
             if len(run["series"]) < run["call_count"]:
                 lines.extend(["", "完整调用记录见 `report.json`。"])
     return "\n".join(lines) + "\n"

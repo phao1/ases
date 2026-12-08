@@ -167,8 +167,10 @@ def launched_jobs(root: Path, glossary: dict, clean: Callable[[str], str]) -> tu
         locations.append((configured, configured))
     candidates: dict[Path, tuple[float, Path]] = {}
     for runs, trusted_root in locations:
-        for directory in (runs / "portal-jobs", runs / "compare"):
-            for path in directory.glob("*/report.json"):
+        for pattern in ("portal-jobs/*/report.json", "compare/*/report.json", "imported/**/report.json"):
+            for path in runs.glob(pattern):
+                if any(part.startswith(".ases-import-") for part in path.parts):
+                    continue
                 try:
                     report = artifact(path, trusted_root)
                     if report is None or path.is_symlink() or path.parent.is_symlink() or not report.is_file():

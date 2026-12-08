@@ -12,9 +12,9 @@ def call_series(entries: Sequence[dict]) -> list[Call]:
     series = []
     for i, entry in enumerate(entries, 1):
         status = entry.get("status", 200)
-        state = ("unmetered" if entry.get("unmetered") else "rejected" if entry.get("rejected")
+        state = ("rejected" if entry.get("rejected") else "unmetered" if entry.get("unmetered")
                  else "delivered" if 200 <= status < 300 else "error")
-        has_usage = not entry.get("unmetered") and not entry.get("pre_rejected") and any(
+        has_usage = (not entry.get("unmetered") or entry.get("usage_estimated")) and not entry.get("pre_rejected") and any(
             key in entry for key in ("prompt_tokens", "completion_tokens"))
         used = entry.get("prompt_tokens", 0) + entry.get("completion_tokens", 0) if has_usage else None
         series.append((i, used if used or state == "delivered" else None, state))

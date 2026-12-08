@@ -93,9 +93,10 @@ class ProtocolRun:
 
     def read(self, action: str, args: dict, graph: CodeGraph, budget: int) -> ToolResult:
         if action == "read_symbol":
-            symbol = graph.definition(str(args.get("symbol", "")))
-            if symbol is None:
-                return ToolResult(tools.read_symbol(graph, str(args.get("symbol", "")), max_tokens=budget))
+            name = str(args.get("symbol", ""))
+            symbol = graph.definition(name)
+            if symbol is None or graph.overloads(name.strip()):
+                return ToolResult(tools.read_symbol(graph, name, max_tokens=budget))
             address = Address("symbol", symbol=symbol.id)
         else:
             symbol = None
@@ -115,7 +116,7 @@ class ProtocolRun:
             location = f" ({file.name})" if address.kind == "symbol" else ""
             return ToolResult.source(file, page_source(source, f"# {address}{location}\n", page, budget))
         start, end = source.spans[0]
-        text = tools.read_symbol(graph, symbol.id, max_tokens=budget, source=file.text[start:end])
+        text = tools.read_symbol(graph, name, max_tokens=budget, source=file.text[start:end])
         header = len(tools.symbol_header(symbol)) + 1
         visible = len(text.removesuffix("\n[...truncated]")) - header
         offsets = file.offsets[symbol.lineno - 1:symbol.end_lineno + 1]
