@@ -186,15 +186,18 @@ def load_or_build(root: Path, state_dir: Path, *, run_id: str, window: int,
         return _load_knowledge(root, state_dir, run_id, window, halo_tokens, summaries, llm, omit)
     if profile != "code":
         raise ValueError("Unknown index profile")
+    if state_dir != root and state_dir.is_relative_to(root):
+        omit = (*omit, state_dir)
     digest, sources = _tree(root, state_dir, omit)
     path = state_dir / "index" / digest
     cached = _read_index(path, root, window, sources)
     if cached is None:
-        index = orchestrator.build_index(root, llm=None, run_id=run_id, window=window, paths=sources)
+        index = orchestrator.build_index(root, llm=None, run_id=run_id, window=window, paths=sources, omit=omit)
         if _tree(root, state_dir, omit)[0] != digest:
             return index
     else:
         index, changed_window = cached
+        index.omit = omit
         if not changed_window:
             return index
     path.parent.mkdir(parents=True, exist_ok=True)

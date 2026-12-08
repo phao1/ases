@@ -24,6 +24,7 @@ from ases.agents.local import AgentReplyTruncated
 from ases.agents.opencode import LocalOpenCodeRunner
 from ases.agents.pi import LocalPiRunner, PiRunner, cleanup, scaled
 from ases.agents.rlm import DockerRepl, LocalRepl, RLMRunner
+from ases.core.grep import TOOLS_VERSION
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import ProtocolVersion
 from ases.core.techniques import Techniques
@@ -229,13 +230,15 @@ def validate_techniques(selection: Techniques, groups: Collection[str], tasks: C
 
 
 def _run_metadata(ctx: RunContext, group: str, task: Task) -> dict:
+    tool_meta = {"tools_version": TOOLS_VERSION} if group in CORE_GROUPS else {}
     if ctx.plan is not None:
         techniques = ctx.plan.techniques[group, task.type]
         return {"protocol": techniques.protocol, "techniques": techniques.to_dict(),
-                **ctx.kernel_meta(), **ctx.plan.identity()}
+                **ctx.kernel_meta(), **ctx.plan.identity(), **tool_meta}
     techniques = run_techniques(ctx.techniques, group, task)
     version = techniques.protocol if group in CORE_GROUPS else ctx.techniques.protocol
-    return {"protocol": "v1" if version == "auto" else version, "techniques": techniques.to_dict(), **ctx.kernel_meta()}
+    return {"protocol": "v1" if version == "auto" else version, "techniques": techniques.to_dict(),
+            **ctx.kernel_meta(), **tool_meta}
 
 
 def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
