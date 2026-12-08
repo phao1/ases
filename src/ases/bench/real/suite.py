@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 
+from ases import platform
 from ases.agents.isolation import WORK, Isolation, test_launch
+from ases.platform import rmtree, run_process
 
 from ..schema import Task
 from . import TEST_DIR, Profile, copy_tree, profile_for, verified_source
@@ -45,9 +47,12 @@ def _failure_lines(text: str, package_path: re.Pattern[str]) -> list[str]:
             continue
         skipped_indent = None
         frame = _FRAME.match(line)
-        if frame and not frame[2].startswith(f"{TEST_DIR}/"):
-            skipped_indent = indent
-            continue
+        if frame:
+            path = frame[2].replace("\\", "/") if platform.WINDOWS else frame[2]
+            if not path.startswith(f"{TEST_DIR}/"):
+                skipped_indent = indent
+                continue
+            line = line[:frame.start(2)] + path + line[frame.end(2):]
         if line.strip() and not line.startswith("Traceback (most recent call last):"):
             lines.append(package_path.sub("[package path]", line.rstrip()))
     return lines[:6]
@@ -55,7 +60,11 @@ def _failure_lines(text: str, package_path: re.Pattern[str]) -> list[str]:
 
 def parse_suite(output: str, returncode: int, workdir: Path, package: str) -> SuiteResult:
     """Read test ids (including subtest labels) and keep only diagnostic text safe for prompts."""
-    output = _ADDRESS.sub("[address]", output.replace(f"{workdir.resolve()}{os.sep}", ""))
+    root = workdir.resolve()
+    output = output.replace(f"{root}{os.sep}", "")
+    if platform.WINDOWS:
+        output = output.replace(f"{root.as_posix()}/", "")
+    output = _ADDRESS.sub("[address]", output)
     path_chars = r"""[^\s"'<>:,()\[\]]"""
     package_path = re.compile(
         rf"(?:{path_chars}*[/\\])?\b{re.escape(package)}[/\\]{path_chars}*(?::\d+(?::\d+)?)?"
@@ -84,15 +93,15 @@ def parse_suite(output: str, returncode: int, workdir: Path, package: str) -> Su
 
 
 def run_suite(workdir: Path, profile: Profile, *, bytecode_prefix: str | None = None,
-              isolation: Isolation | None = None) -> SuiteResult:
+              isolation: Isolation | None = None, cancelled: Event | None = None) -> SuiteResult:
     env = {"PATH": os.defpath, "PYTHONPATH": ".", "PYTHONHASHSEED": "0",
            "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
     if bytecode_prefix is not None:
         env["PYTHONPYCACHEPREFIX"] = bytecode_prefix
     try:
         with test_launch([sys.executable, *profile.test_args], workdir, env, isolation) as (argv, child_env):
-            proc = subprocess.run(argv, cwd=workdir, env=child_env, timeout=TIMEOUT_S, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+            proc = run_process(argv, cwd=workdir, env=child_env, timeout=TIMEOUT_S, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", cancelled=cancelled)
     except subprocess.TimeoutExpired:
         return SuiteResult({}, f"Suite timed out after {TIMEOUT_S} seconds.")
     root = WORK if isolation is not None and isolation.bwrap else workdir
@@ -118,7 +127,8 @@ def failure_report(failures: dict[str, list[str]]) -> str:
     return report
 
 
-def check_repair(task: Task, workdir: Path, *, isolation: Isolation | None = None) -> tuple[bool, str]:
+def check_repair(task: Task, workdir: Path, *, isolation: Isolation | None = None,
+                 cancelled: Event | None = None) -> tuple[bool, str]:
     if not task.repo or task.repo.get("kind") != "real":
         return False, "R4 requires a real repository."
     try:
@@ -127,11 +137,12 @@ def check_repair(task: Task, workdir: Path, *, isolation: Isolation | None = Non
         if tests.is_symlink() or tests.is_file():
             tests.unlink()
         elif tests.exists():
-            shutil.rmtree(tests)
+            rmtree(tests)
         copy_tree(pristine / TEST_DIR, tests)
         # The agent may have left bytecode that predates a same-length source edit.
         with TemporaryDirectory(prefix="ases-bytecode-") as cache:
-            result = run_suite(workdir, profile_for(task.repo["name"]), bytecode_prefix=cache, isolation=isolation)
+            result = run_suite(workdir, profile_for(task.repo["name"]), bytecode_prefix=cache, isolation=isolation,
+                               cancelled=cancelled)
     except (OSError, ValueError) as exc:
         return False, f"Could not restore or run the pristine test suite: {exc}"
     if result.problem:

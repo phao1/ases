@@ -11,7 +11,8 @@ from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
-from ases import config
+from ases import config, platform
+from ases.agents import windows
 from ases.agents.isolation import Isolation, resolve_isolation, work_base
 from ases.agents.kernels import KernelUnavailable, add_kernel_args, find_node, kernel_choice, resolve_kernel
 from ases.cli_models import Check, _diagnose, _unavailable
@@ -32,8 +33,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 def _git_check() -> Check:
     try:
-        result = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=5,
-                                env={"PATH": os.environ.get("PATH", os.defpath)})
+        result = platform.run_git("--version", capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+                                  env={"PATH": platform.host_path()})
         if result.returncode == 0 and result.stdout.startswith("git version "):
             return Check("git", "pass", "Git " + result.stdout.removeprefix("git version ").strip())
     except (OSError, subprocess.TimeoutExpired):
@@ -54,7 +55,9 @@ def _resources() -> list[Check]:
     except (OSError, RuntimeError, StopIteration):
         disk = Check("disk", "fail", "无法检查工作盘。请检查 ASES_WORK_DIR。")
     try:
-        if sys.platform == "linux":
+        if platform.WINDOWS:
+            _, free = platform.windows_memory()
+        elif sys.platform == "linux":
             meminfo = Path("/proc/meminfo").read_text(encoding="ascii")
             free = int(next(line.split()[1] for line in meminfo.splitlines() if line.startswith("MemAvailable:"))) * 1024
         else:
@@ -62,7 +65,7 @@ def _resources() -> list[Check]:
         if free < 0:
             raise ValueError
         memory = Check("memory", "pass" if free >= gib else "warning", f"可用内存 {free / gib:.1f} GiB。")
-    except (OSError, ValueError, StopIteration):
+    except (AttributeError, OSError, ValueError, StopIteration):
         memory = Check("memory", "warning", "无法读取可用内存。")
     return [disk, memory]
 
@@ -100,7 +103,7 @@ def _run(args: argparse.Namespace) -> int:
     python_ok = sys.version_info >= (3, 12)
     checks = [Check("python", "pass" if python_ok else "fail",
                     "Python " + sys.version.split()[0] + ("" if python_ok else "，需要 3.12 或更新版本。")), _git_check()]
-    kernel = None
+    kernel = choice = None
     try:
         choice = kernel_choice(args.kernel) or "auto"
         kernel = resolve_kernel(choice)
@@ -111,10 +114,19 @@ def _run(args: argparse.Namespace) -> int:
         checks.append(Check("node", "pass", f"Node.js {node.version}"))
     except KernelUnavailable:
         need_node = kernel is None or kernel.name == "pi"
+        hint = ("下载地址 https://nodejs.org/en/download 。" if platform.WINDOWS
+                else "可运行 scripts/setup_source.sh --with-node。")
         checks.append(Check("node", "fail" if need_node else "warning",
-                            "需要 Node.js 22.19 或更新版本。可运行 scripts/setup_source.sh --with-node。"))
-    for name, label, installer in (("pi", "Pi", "scripts/setup_source.sh"),
-                                   ("opencode", "OpenCode", "scripts/setup_source.sh --with-opencode")):
+                            "需要 Node.js 22.19 或更新版本。" + hint))
+    if platform.WINDOWS:
+        bash = windows.git_bash()
+        needs_bash = choice in {"auto", "pi"}
+        checks.append(Check("git_bash", "pass" if bash else "fail" if needs_bash else "warning",
+                            "找到 Git Bash。" if bash else
+                            "Pi 需要 Git Bash。请安装 Git for Windows，或用 ASES_GIT_BASH 指定 bash.exe。"))
+    setup = "scripts/setup_source.ps1" if platform.WINDOWS else "scripts/setup_source.sh"
+    opencode_flag = "-WithOpenCode" if platform.WINDOWS else "--with-opencode"
+    for name, label, installer in (("pi", "Pi", setup), ("opencode", "OpenCode", f"{setup} {opencode_flag}")):
         try:
             found = kernel if kernel is not None and kernel.name == name else resolve_kernel(name)
             checks.append(Check(name, "pass", f"{label} {found.version}"))
@@ -134,7 +146,9 @@ def _run(args: argparse.Namespace) -> int:
             else:
                 checks.append(Check("isolation", "warning", "隔离为 none，命令以当前用户权限运行。"))
     except (OSError, ValueError):
-        checks.append(Check("isolation", "fail", "隔离设置不可用。请检查 bubblewrap、用户命名空间和 ASES_SANDBOX_RO。"))
+        detail = ("Windows 不支持 bwrap。请使用 --isolation none 或 auto。" if platform.WINDOWS
+                  else "隔离设置不可用。请检查 bubblewrap、用户命名空间和 ASES_SANDBOX_RO。")
+        checks.append(Check("isolation", "fail", detail))
     checks.extend(_resources())
     selected = _models(args, checks)
     checks.extend(_ports())

@@ -13,6 +13,7 @@ from random import Random
 from tempfile import TemporaryDirectory
 from typing import Literal
 
+from ases.platform import atomic_replace
 from ases.tokens import estimate
 
 from .._patches import Patch, apply_patches
@@ -80,8 +81,8 @@ def _killed(mutations: list[Mutation], source: Path, work: Path, profile: Profil
             with TemporaryDirectory(prefix=".writing-", dir=cache_dir) as temp:
                 staged = Path(temp) / path.name
                 staged.write_text(json.dumps({"baseline_failures": baseline, "result": asdict(result)},
-                                             ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-                staged.replace(path)
+                                             ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+                atomic_replace(staged, path)
         failures = result.regressions(baseline)
         if not result.problem and 1 <= len(failures) <= 15:
             generation.kept += 1

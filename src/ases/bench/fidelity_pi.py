@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import posixpath
 import re
 import tarfile
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from ases.bench.schema import RunResult
 from ases.core.handoff import Address
@@ -33,6 +34,12 @@ def _text(content: object) -> str:
 
 
 def _relative(path: str, cwd: str) -> str | None:
+    windows = PureWindowsPath(ntpath.normpath(path))
+    if windows.drive:
+        root = PureWindowsPath(cwd)
+        return windows.relative_to(root).as_posix() if windows.is_absolute() and windows.is_relative_to(root) else None
+    if PureWindowsPath(cwd).drive:
+        path = path.replace("\\", "/")
     path = posixpath.normpath(path)
     if path.startswith("/"):
         for root in dict.fromkeys((cwd.rstrip("/"), "/work")):
@@ -73,7 +80,8 @@ def _tool_addresses(tool: str, args: dict, output: str, cwd: str) -> tuple[Addre
             reported = _relative(match[1], cwd)
             if not reported or reported == ".":
                 continue
-            if not match[1].startswith("/") and path != "." and reported != path and not reported.startswith(path + "/"):
+            if (not match[1].startswith("/") and not PureWindowsPath(match[1]).anchor and path != "."
+                    and reported != path and not reported.startswith(path + "/")):
                 # Pi prints paths relative to the search root (or the basename of a searched file).
                 reported = path if PurePosixPath(path).name == reported else posixpath.join(path, reported)
             number = int(match[3])
@@ -245,4 +253,4 @@ def directory_transcripts(path: Path) -> Iterator[PiTranscript]:
         with models.open("rb") as stream:
             if run_id := _run_id(stream):
                 with log.open("rb") as output:
-                    yield _transcript(str(directory), (run_id, models.stat().st_mtime), _parse(output))
+                    yield _transcript(directory.as_posix(), (run_id, models.stat().st_mtime), _parse(output))

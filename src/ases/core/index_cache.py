@@ -16,6 +16,9 @@ from ases.knowledge.sources import source_paths as knowledge_paths
 from ases.knowledge.tree import KnowledgeTree, digest as knowledge_digest
 from ases.knowledge.view import KnowledgeView
 from ases.models import LOCAL_MODELS
+from ases.paths import repo_relative
+from ases.platform import atomic_replace, run_git
+from ases.repository import excluded
 
 _VERSION = 2
 _KNOWLEDGE_VERSION = 3
@@ -24,13 +27,13 @@ _EXCLUDED = {".ases", ".git", "__pycache__", LOCAL_MODELS}
 
 def _tracked_files(root: Path) -> set[Path] | None:
     try:
-        result = subprocess.run(["git", "ls-files", "-z", "--cached", "--", "."], cwd=root,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        result = run_git("ls-files", "-z", "--cached", "--", ".", cwd=root,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
         return None
     if result.returncode:
         return None
-    return {root / os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
+    return {root / path for name in result.stdout.split(b"\0") if (path := repo_relative(os.fsdecode(name))) is not None}
 
 
 def _tree(root: Path, state_dir: Path, omit: tuple[Path, ...] = ()) -> tuple[str, list[Path]]:
@@ -42,9 +45,9 @@ def _tree(root: Path, state_dir: Path, omit: tuple[Path, ...] = ()) -> tuple[str
     digest = hashlib.sha256()
     hashed: set[Path] = set()
     nested_state = state_dir != root and state_dir.is_relative_to(root)
-    for path in sorted(sources if tracked is None else tracked):
+    for path in sorted(sources if tracked is None else tracked, key=Path.as_posix):
         rel = path.relative_to(root)
-        if any(part in _EXCLUDED or part == ".env" or part.startswith(".env.") for part in rel.parts):
+        if any(part in _EXCLUDED or excluded(part) for part in rel.parts):
             continue
         if path in omit or nested_state and path.is_relative_to(state_dir):
             continue
@@ -133,9 +136,9 @@ def _read_knowledge(path: Path, root: Path, window: int, halo_tokens: int, summa
 def _write_json(path: Path, data: object) -> None:
     with TemporaryDirectory(dir=path.parent) as temp:
         staged = Path(temp) / "index.json"
-        with staged.open("w", encoding="utf-8") as stream:
+        with staged.open("w", encoding="utf-8", newline="\n") as stream:
             json.dump(data, stream)
-        staged.replace(path)
+        atomic_replace(staged, path)
 
 
 def _load_knowledge(root: Path, state_dir: Path, run_id: str, window: int,
@@ -205,6 +208,6 @@ def load_or_build(root: Path, state_dir: Path, *, run_id: str, window: int,
             "regions": [asdict(region) for region in index.regions]}
     with TemporaryDirectory(dir=path.parent) as temp:
         staged = Path(temp) / "index.json"
-        staged.write_text(json.dumps(data), encoding="utf-8")
-        staged.replace(path)
+        staged.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+        atomic_replace(staged, path)
     return index

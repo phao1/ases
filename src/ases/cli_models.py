@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Thread
 from typing import Literal
 
-from ases import config, tokens
+from ases import config, platform, tokens
 from ases.gateway.chat import estimate_prompt, json_object, response_usage, sse_objects, usable_usage
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMError, ProxyClient
 from ases.gateway.proxy import make_server
@@ -99,13 +99,17 @@ def _init(args: argparse.Namespace) -> None:
         values["api_key_env"] = profile.api_key_env
     payload = json.dumps({"default": name, "profiles": {name: values}}, ensure_ascii=False, indent=2) + "\n"
     try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete_on_close=False) as staged:
-            staged.write(payload)
-            staged.flush()
-            if args.force:
-                os.replace(staged.name, path)
-            else:
-                os.link(staged.name, path)
+        if args.force:
+            platform.atomic_write_text(path, payload)
+        else:
+            with TemporaryDirectory(dir=path.parent) as directory:
+                with NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=directory, delete=False) as file:
+                    file.write(payload)
+                staged = Path(file.name)
+                if platform.WINDOWS:
+                    staged.rename(path)
+                else:
+                    os.link(staged, path)
     except FileExistsError:
         raise ValueError("models.local.json 已存在。使用 --force 覆盖。") from None
     except OSError:

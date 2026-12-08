@@ -4,9 +4,9 @@ from ases.tokens import estimate
 
 
 def test_read_symbol_and_search(tmp_path):
-    (tmp_path / "tax.py").write_text("RATE = 7\ndef tax(amount):\n    return amount * RATE\n")
+    (tmp_path / "tax.py").write_text("RATE = 7\ndef tax(amount):\n    return amount * RATE\n", encoding="utf-8", newline="\n")
     (tmp_path / "orders.py").write_text(
-        "import tax\ndef total(amount):\n    return tax.tax(amount) + tax.RATE\n"
+        "import tax\ndef total(amount):\n    return tax.tax(amount) + tax.RATE\n", encoding="utf-8", newline="\n"
     )
     graph = build(tmp_path)
     text = tools.read_symbol(graph, "orders.total")
@@ -31,13 +31,13 @@ def test_pytest_returns_failure_locations_and_sees_edits(tmp_path):
     tests = tmp_path / "tests"
     tests.mkdir()
     file = tests / "test_total.py"
-    file.write_text("def test_total():\n    assert 1 == 2\n")
+    file.write_text("def test_total():\n    assert 1 == 2\n", encoding="utf-8", newline="\n")
     failed = tools.run_tests(tmp_path)
     assert not failed.ok
     assert "tests/test_total.py::test_total" in failed.summary
     assert "tests/test_total.py:2" in failed.summary and "assert 1 == 2" in failed.summary
     assert estimate(failed.summary) <= 1500
-    file.write_text("def test_total():\n    assert 1 == 1\n")
+    file.write_text("def test_total():\n    assert 1 == 1\n", encoding="utf-8", newline="\n")
     passed = tools.run_tests(tmp_path)
     assert passed.ok, passed.raw_tail
 

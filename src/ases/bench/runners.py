@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import re
-import shutil
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -16,7 +14,7 @@ from itertools import product
 from pathlib import Path
 from typing import BinaryIO
 
-from ases import config, tokens
+from ases import config, platform, tokens
 from ases.agents.audit import outside_access
 from ases.agents.isolation import Isolation, work_root
 from ases.agents.kernels import Kernel, KernelSelection
@@ -33,6 +31,7 @@ from ases.gateway.client import LLMClient, ReplyTruncated
 from ases.knowledge import IndexProfile
 from ases.ledger import Ledger, summarize
 from ases.models import ModelProfile
+from ases.platform import lock_file, rmtree
 from ases.privacy import SecretRedactor
 from ases.repository import excluded, scan_sources, source_documents
 
@@ -348,6 +347,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
             options.update(protocol="v2", state_dir=ctx.exp_dir)
         if ctx.test_isolation is not None:
             options["test_isolation"] = ctx.test_isolation
+        if platform.WINDOWS and ctx.cancelled is not None:
+            options["cancelled"] = ctx.cancelled
         if selection["index"] == "knowledge":
             from ases.core.index_cache import load_or_build
 
@@ -372,7 +373,7 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     workdir = (work_root(ctx.exp_dir) if local else ctx.exp_dir / "work") / run_id
     docker = not local and isinstance(ctx.pi, PiRunner) and (
         group in {"A", "B"} or group == "C" and task.type not in QA_TYPES)
-    remove_workdir = cleanup if docker else shutil.rmtree
+    remove_workdir = cleanup if docker else rmtree
     started = time.monotonic()
     # Ledger entries of earlier attempts (same run_id, e.g. an infra re-run) are not this run's.
     attempt = time.time()
@@ -403,7 +404,8 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
             if group == "R" and task.type == "U2":
                 row.success = None
             else:
-                row.success, detail = grade(task, row.answer_text, workdir, isolation=ctx.test_isolation)
+                row.success, detail = grade(task, row.answer_text, workdir, isolation=ctx.test_isolation,
+                                            cancelled=ctx.cancelled)
                 row.meta["grade_detail"] = redact(detail)[-500:]
     except Exception as exc:
         detail = redact(repr(exc))
@@ -510,6 +512,10 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
     """Append new results as they finish and return the rows produced by this call."""
     if concurrency < 1 or reps < 1 or budget_usd < 0:
         raise ValueError("Expected positive reps and concurrency and nonnegative budget")
+    if platform.WINDOWS:
+        ids = {task.id for task in tasks}
+        if len({name.casefold() for name in ids}) != len(ids):
+            raise ValueError("Task IDs must be distinct on a case-insensitive filesystem")
     if keep_workdirs is not None:
         ctx = replace(ctx, keep_workdirs=keep_workdirs)
     if "R" in groups and ctx.cancelled is None:
@@ -529,7 +535,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
 
     with results_path.open("a+b") as stream:
         # One coordinator per results file, including concurrent invocations of the CLI.
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        lock_file(stream)
         claimed = _completed(stream, ctx.techniques, {task.id: task for task in tasks}, groups,
                              retry_infra=retry_infra, plan=ctx.plan)
 

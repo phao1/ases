@@ -124,12 +124,12 @@ def test_custom_rewrite_headers_output_limit_and_openai_cache(tmp_path, monkeypa
     entry, = ledger.entries()
     assert entry["cache_hit"] == 15 and entry["cache_miss"] == 5 and entry["max_tokens"] == 12
     assert entry["cost_usd"] == 0 and not entry["peak"]
-    assert _BASE not in ledger.path.read_text() and "probe-header-value" not in ledger.path.read_text()
+    assert _BASE not in ledger.path.read_text(encoding="utf-8") and "probe-header-value" not in ledger.path.read_text(encoding="utf-8")
 
 
 def test_profile_reads_key_file_and_custom_pricing_ignores_peak(tmp_path, monkeypatch):
     key_file = tmp_path / "key"
-    key_file.write_text("fixture-local-file-key\n")
+    key_file.write_text("fixture-local-file-key\n", encoding="utf-8", newline="\n")
     profile = replace(_profile(api_key_file=key_file, price_input=1, price_output=2, price_cache_hit=.25),
                       model="deepseek-flash")
     ledger = Ledger(tmp_path / "ledger")

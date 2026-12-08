@@ -338,7 +338,7 @@ def _replacement(workdir: Path, args: dict) -> tuple[str, list[str]]:
     before = resolved.read_text(encoding="utf-8")
     if not old or before.count(old) != 1 or old == new:
         return "skipped", []
-    resolved.write_text(before.replace(old, new, 1), encoding="utf-8")
+    resolved.write_text(before.replace(old, new, 1), encoding="utf-8", newline="\n")
     changes = [excerpt(line, 185) for line in list(unified_diff(old.splitlines(), new.splitlines(), n=0))[2:]
                if line.startswith(("+", "-"))]
     return "applied", changes if len(changes) <= 6 else [*changes[:5], "…"]
@@ -357,7 +357,7 @@ def edit_case(exp: Experiment, seeds: set[int]) -> dict | None:
         return None
     _, _, _, _, task, row, controls = min(eligible, key=lambda item: item[:4])
     with TemporaryDirectory(prefix="ases-showcase-") as directory:
-        workdir = prepare_workdir(task, Path(directory) / "repo")
+        workdir = prepare_workdir(task, Path(directory).resolve() / "repo")
         steps, touched = [], set()
         known, tested = True, None
 

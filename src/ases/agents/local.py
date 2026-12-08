@@ -1,15 +1,15 @@
 """Shared process and log handling for local coding agents."""
 
 import json
-import os
-import signal
 import subprocess
 import time
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
+from ases import platform
 from ases.agents.isolation import Isolation, Mount
 from ases.gateway.client import ReplyTruncated
 from ases.privacy import SecretRedactor
@@ -51,13 +51,6 @@ def executable_in_sandbox(executable: Path) -> tuple[Path, Mount]:
     return target, Mount(real, target)
 
 
-def kill_group(process: subprocess.Popen) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-
 def run_local(command: list[str], workdir: Path, home: Path, env: dict[str, str], *,
               prompt: bytes, timeout_s: float, cancelled: Event | None, redact: SecretRedactor,
               isolation: Isolation, mounts: tuple[Mount, ...], private: tuple[Path, ...],
@@ -65,21 +58,24 @@ def run_local(command: list[str], workdir: Path, home: Path, env: dict[str, str]
     log_path = home.parent / "agent.log"
     log_path.touch()
     if cancelled is not None and cancelled.is_set():
-        return AgentResult("", -signal.SIGKILL, 0, log_path, False)
+        return AgentResult("", platform.KILLED_EXIT_CODE, 0, log_path, False)
     start = time.monotonic()
     timed_out = False
     argv = isolation.command(command, workdir, home, mounts=mounts, private=private)
-    with subprocess.Popen(argv, cwd=workdir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, start_new_session=True) as process:
+    pending = redact.bytes(prompt)
+    stdin = platform.input_file(pending) if platform.WINDOWS else nullcontext(subprocess.PIPE)
+    with stdin as source, platform.process_tree(argv, cwd=workdir, env=env, stdin=source, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE) as (process, kill):
         deadline = start + timeout_s
-        pending = redact.bytes(prompt)
+        if platform.WINDOWS:
+            pending = None
         try:
             while True:
                 remaining = deadline - time.monotonic()
                 stopped = cancelled is not None and cancelled.is_set()
                 if remaining <= 0 or stopped:
                     timed_out = not stopped
-                    kill_group(process)
+                    kill()
                     try:
                         stdout, stderr = process.communicate(timeout=1)
                     except subprocess.TimeoutExpired as exc:
@@ -92,7 +88,7 @@ def run_local(command: list[str], workdir: Path, home: Path, env: dict[str, str]
                 except subprocess.TimeoutExpired:
                     pending = None
         finally:
-            kill_group(process)
+            kill()
     log_path.write_bytes(redact.bytes(stdout))
     if stderr:
         log_path.with_name("agent.stderr.log").write_bytes(redact.bytes(stderr))

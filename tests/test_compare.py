@@ -1,15 +1,13 @@
 import http.server
 import json
 import shutil
-import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import pytest
 
-from ases import config
+from ases import config, platform
 from ases.agents.pi import LocalPiRunner
 from ases.bench.real import tree_sha256
 from ases.bench.schema import RunResult, Task, read_results
@@ -60,7 +58,7 @@ def upstream(loopback_http):
 def repo(tmp_path):
     path = tmp_path / "repo"
     path.mkdir()
-    (path / "amount.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (path / "amount.py").write_text("VALUE = 1\n", encoding="utf-8", newline="\n")
     return path
 
 
@@ -71,20 +69,18 @@ def rows(job_dir):
 def test_copy_and_verify_local_snapshot(repo, tmp_path, monkeypatch):
     for name in (".git", "node_modules", ".venv", "__pycache__", ".env"):
         (repo / name).mkdir()
-    (repo / "alias.py").symlink_to("amount.py")
     source = RepoSource.parse(str(repo))
     pristine = tmp_path / "pristine"
     digest = source.stage(pristine)
     assert digest == tree_sha256(pristine)
-    assert {path.name for path in pristine.iterdir()} == {"amount.py", "alias.py"}
+    assert {path.name for path in pristine.iterdir()} == {"amount.py"}
     task = Task("task", "U1", 0, 0, "Change the value", repo={
         "kind": "path", "path": str(pristine), "tree_sha256": digest,
     })
-    (repo / "amount.py").write_text("VALUE = 99\n", encoding="utf-8")
+    (repo / "amount.py").write_text("VALUE = 99\n", encoding="utf-8", newline="\n")
     work = prepare_workdir(task, tmp_path / "work")
-    assert (work / "amount.py").read_text() == "VALUE = 1\n"
-    assert (work / "alias.py").is_symlink()
-    (pristine / "amount.py").write_text("VALUE = 2\n", encoding="utf-8")
+    assert (work / "amount.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    (pristine / "amount.py").write_text("VALUE = 2\n", encoding="utf-8", newline="\n")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         prepare_workdir(task, tmp_path / "bad-work")
     assert not (tmp_path / "bad-work").exists()
@@ -95,34 +91,44 @@ def test_copy_and_verify_local_snapshot(repo, tmp_path, monkeypatch):
         RepoSource.parse(runs.as_uri())
     with pytest.raises(ValueError, match="readable directory"):
         RepoSource.parse(str(tmp_path / "missing"))
-    (repo / "external.py").symlink_to(tmp_path / "outside.py")
+
+
+def test_snapshot_keeps_relative_links_and_rejects_external_links(repo, tmp_path, symlink):
+    symlink(repo / "alias.py", "amount.py")
+    source = RepoSource.parse(str(repo))
+    snapshot = tmp_path / "snapshot"
+    assert source.stage(snapshot) == tree_sha256(snapshot)
+    assert (snapshot / "alias.py").is_symlink()
+    assert source.scan("").skipped_files == ["alias.py"]
+    symlink(repo / "external.py", tmp_path / "outside.py")
     with pytest.raises(ValueError, match="link leaves"):
         source.stage(tmp_path / "bad-source")
 
 
 def test_file_url_shallow_git_checkout_at_ref(repo, tmp_path):
     def git(*args):
-        return subprocess.check_output(["git", "-C", str(repo), *args], env=git_env(), text=True).strip()
+        return platform.run_git("-C", str(repo), *args, env=git_env(), check=True,
+                                capture_output=True, encoding="utf-8").stdout.strip()
 
     git("init", "-q", "-b", "main")
     git("add", "amount.py")
     git("-c", "user.name=ASES", "-c", "user.email=ases@local", "commit", "-qm", "one")
     revision = git("rev-parse", "HEAD")
-    (repo / "amount.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (repo / "amount.py").write_text("VALUE = 2\n", encoding="utf-8", newline="\n")
     git("-c", "user.name=ASES", "-c", "user.email=ases@local", "commit", "-qam", "two")
     bare = tmp_path / "upstream.git"
     git("clone", "-q", "--bare", str(repo), str(bare))
     for ref, expected in ((revision, 1), ("main", 2), ("", 2)):
         path = tmp_path / f"snapshot-{ref or 'head'}"
         digest = RepoSource.parse(bare.as_uri(), ref).stage(path)
-        assert (path / "amount.py").read_text() == f"VALUE = {expected}\n"
+        assert (path / "amount.py").read_text(encoding="utf-8") == f"VALUE = {expected}\n"
         assert not (path / ".git").exists() and tree_sha256(path) == digest
 
 
 def test_unified_diff_uses_relative_names_and_caps_large_patches(repo, tmp_path):
     work = tmp_path / "work"
     work.mkdir()
-    (work / "large.txt").write_text("abcd\n" * 50_000)
+    (work / "large.txt").write_text("abcd\n" * 50_000, encoding="utf-8", newline="\n")
     delta = changes(repo, work, tmp_path)
     assert delta.files_changed == ["amount.py", "large.txt"]
     assert "diff --git a/amount.py b/amount.py" in delta.diff
@@ -145,9 +151,8 @@ def test_cli_estimate_does_not_call_upstream(repo, upstream, monkeypatch, capsys
 
 def test_cli_compares_c_and_rlm_for_qa(repo, upstream, monkeypatch, tmp_path, capsys):
     (repo / "broken.py").write_bytes(b"\0\xff")
-    (repo / "large.txt").write_text("x" * 200_001)
+    (repo / "large.txt").write_text("x" * 200_001, encoding="utf-8", newline="\n")
     (repo / ".env").mkdir()
-    (repo / "alias.py").symlink_to("amount.py")
     job = tmp_path / "rlm-job"
     args = ["compare", "--repo", str(repo), "--prompt", "What is VALUE?", "--groups", "C,R",
             "--budget-usd", "1", "--small-window", "5000", "--answer-format", "JSON",
@@ -178,12 +183,12 @@ def test_cli_compares_c_and_rlm_for_qa(repo, upstream, monkeypatch, tmp_path, ca
         monkeypatch.setenv("ASES_UPSTREAM_BASE_URL", f"http://127.0.0.1:{port}/v1")
         assert main([*args, "--mode", "qa", "--confirm-cost", "--job-dir", str(job), "--rlm-local"]) == 0
 
-    report = json.loads((job / "report.json").read_text())
+    report = json.loads((job / "report.json").read_text(encoding="utf-8"))
     c, r = report["groups"]
     assert c["answer"] == r["answer"] == answer and c["status"] == r["status"] == "ungraded"
     assert r["window_compliant"] and r["calls"] == 3
     assert r["call_series"][1]["run_id"].endswith(".sub") and r["call_series"][1]["window"] == 5000
-    assert r["skipped_files"] == ["alias.py", "broken.py", "large.txt"] and not r["files_changed"]
+    assert r["skipped_files"] == ["broken.py", "large.txt"] and not r["files_changed"]
     assert r["trace"][0]["detail"].startswith("print(sorted(context))")
     assert rows(job)["R"].meta["trace"][0]["sub_calls"] == 1
 
@@ -217,7 +222,9 @@ def test_edit_compares_fake_local_pi_and_ases_through_proxy(repo, upstream, fake
 
     fake = FakeClient(responder=respond)
     job = tmp_path / "job"
-    spec = CompareSpec(str(repo), "Set VALUE to 2.", test_command="python -c 'from amount import VALUE; assert VALUE == 2; print(\"ok\")'")
+    (repo / "check_value.py").write_text("from amount import VALUE\nassert VALUE == 2\nprint('ok')\n",
+                                        encoding="utf-8", newline="\n")
+    spec = CompareSpec(str(repo), "Set VALUE to 2.", test_command="python check_value.py")
     with upstream(fake) as port:
         runtime = CompareRuntime(TEST_TOKEN, f"http://127.0.0.1:{port}/v1",
                                  lambda group, port, state, stop: MeteredPi(str(pi), runs_dir=state, port=port, cancelled=stop))
@@ -242,16 +249,16 @@ def test_edit_compares_fake_local_pi_and_ases_through_proxy(repo, upstream, fake
     assert report["ratios"]["cost_c_over_b"] > 0 and report["ratios"]["seconds_c_over_b"] > 0
     assert rows(job)["C"].success
     assert "C 通过测试；B 未通过测试。" in report["takeaway"]
-    saved = json.loads((job / "report.json").read_text())
+    saved = json.loads((job / "report.json").read_text(encoding="utf-8"))
     assert saved["takeaway"] == report["takeaway"]
     assert [run["status"] for run in saved["groups"]] == ["pass", "fail"]
-    document = (job / "report.md").read_text()
+    document = (job / "report.md").read_text(encoding="utf-8")
     for label in ("# 仓库任务对比", "## C 的步骤轨迹", "| C | 通过 |", "| B | 未通过 |",
                   "### 文件改动", "### 测试结果", "## 原始仓库基线测试"):
         assert label in document
-    events = [json.loads(line) for line in (job / "events.jsonl").read_text().splitlines()]
+    events = [json.loads(line) for line in (job / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert {event["type"] for event in events if event["group"] == "C"} == {"started", "activity", "call", "finished"}
-    assert (repo / "amount.py").read_text() == (job / "pristine/amount.py").read_text() == "VALUE = 1\n"
+    assert (repo / "amount.py").read_text(encoding="utf-8") == (job / "pristine/amount.py").read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
 def test_comparison_report_localizes_takeaway_and_window_check():
@@ -286,9 +293,9 @@ def test_comparison_report_localizes_takeaway_and_window_check():
 
 @pytest.mark.parametrize("big_window,fits", [(6000, False), (40_000, True)])
 def test_qa_whole_repo_window_and_generic_source_tools(repo, upstream, tmp_path, big_window, fits):
-    (repo / "main.ts").write_text("export const count = 42;\n", encoding="utf-8")
-    (repo / "README.md").write_text("Generated comparison fixture.\n" * 1100, encoding="utf-8")
-    (repo / "large.txt").write_text("x" * 200_001, encoding="utf-8")
+    (repo / "main.ts").write_text("export const count = 42;\n", encoding="utf-8", newline="\n")
+    (repo / "README.md").write_text("Generated comparison fixture.\n" * 1100, encoding="utf-8", newline="\n")
+    (repo / "large.txt").write_text("x" * 200_001, encoding="utf-8", newline="\n")
     (repo / "broken.ts").write_bytes(b"\0\xff")
 
     def respond(messages):
@@ -412,7 +419,7 @@ def test_runtime_reads_key_from_env_file(tmp_path, monkeypatch):
 
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     env = tmp_path / "env"
-    env.write_text('DEEPSEEK_API_KEY="sk-test-file"\n', encoding="utf-8")
+    env.write_text('DEEPSEEK_API_KEY="sk-test-file"\n', encoding="utf-8", newline="\n")
     assert _runtime(env).api_key == "sk-test-file"
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-env")
     assert _runtime(tmp_path / "missing").api_key == "sk-test-env"

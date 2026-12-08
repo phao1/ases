@@ -256,7 +256,7 @@ def _batch_archive(path: Path) -> bytes:
         for name in ("job.json", "exp.json", "tasks.jsonl"):
             (snapshot / name).write_bytes(_file(path / name).read_bytes())
         for name in ("results.jsonl", "ledger.jsonl"):
-            with (snapshot / name).open("w", encoding="utf-8") as stream:
+            with (snapshot / name).open("w", encoding="utf-8", newline="\n") as stream:
                 for row in records(_file(path / name)):
                     stream.write(json.dumps(row, ensure_ascii=False) + "\n")
         archive = root / "results.zip"

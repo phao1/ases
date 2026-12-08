@@ -6,7 +6,8 @@ from pathlib import Path
 from tempfile import mkdtemp
 from threading import Event
 
-from ases import config
+from ases import config, platform
+from ases.agents import windows
 from ases.agents.isolation import Isolation
 from ases.agents.local import AgentResult, executable_in_sandbox, json_events, run_local
 from ases.agents.pi import PiConfig, _profile_config, agent_redactor
@@ -85,7 +86,8 @@ class LocalOpenCodeRunner:
 
     def run(self, workdir: Path, prompt: str, cfg: PiConfig, *, run_id: str) -> AgentResult:
         cfg = _profile_config(cfg, self.profile, run_id)
-        found = shutil.which(self.opencode_bin)
+        found = (windows.native_executable(self.opencode_bin) if platform.WINDOWS
+                 else shutil.which(self.opencode_bin))
         if found is None:
             raise FileNotFoundError("OpenCode executable was not found")
         executable = Path(found).absolute()

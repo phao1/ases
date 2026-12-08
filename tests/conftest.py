@@ -3,6 +3,7 @@ import io
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ases import platform
 from ases.gateway import proxy
 
 
@@ -35,7 +37,7 @@ def hide_installed_docker(monkeypatch):
 def local_workspace(monkeypatch):
     with TemporaryDirectory(prefix="ases-test-work-") as directory:
         monkeypatch.setenv("ASES_WORK_DIR", directory)
-        yield Path(directory)
+        yield Path(directory).resolve()
 
 
 @pytest.fixture
@@ -98,15 +100,55 @@ def loopback_http(monkeypatch):
 
 
 @pytest.fixture
+def symlink():
+    def make(path, target, *, target_is_directory=False):
+        try:
+            path.symlink_to(target, target_is_directory=target_is_directory)
+        except OSError as exc:
+            if platform.WINDOWS and exc.winerror in (5, 1314):
+                pytest.skip("Windows symbolic links require Developer Mode or symlink privileges")
+            raise
+
+    return make
+
+
+@pytest.fixture
 def fake_pi(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    launchers = set()
+    pi_scripts = set()
 
-    def make(source, name="pi"):
-        path = bin_dir / name
-        path.write_text(f"#!{sys.executable}\n" + dedent(source), encoding="utf-8")
-        path.chmod(0o755)
+    def make(source, name="pi", *, directory=bin_dir):
+        if platform.WINDOWS and name == "pi":
+            package = directory / "node_modules/@earendil-works/pi-coding-agent"
+            package.mkdir(parents=True, exist_ok=True)
+            (package / "package.json").write_text('{"bin":{"pi":"cli.js"}}', encoding="utf-8", newline="\n")
+            (directory / "pi.cmd").touch()
+            path = package / "cli.js"
+            pi_scripts.add(path.resolve())
+        elif platform.WINDOWS:
+            path = directory / f"{name}.exe"
+            launchers.add(path.resolve())
+        else:
+            path = directory / name
+        path.write_text(f"#!{sys.executable}\n" + dedent(source), encoding="utf-8", newline="\n")
+        if not platform.WINDOWS:
+            path.chmod(0o755)
         return path
 
+    if platform.WINDOWS:
+        make("print('v22.19.0')", "node")
+        monkeypatch.setenv("ASES_GIT_BASH", str(make("", "bash")))
+        popen = subprocess.Popen
+
+        def launch(command, *args, **kwargs):
+            # Route only the fake npm executables to Python after normal kernel resolution.
+            if isinstance(command, list) and Path(command[0]).absolute() in launchers:
+                is_pi = len(command) > 1 and Path(command[1]).absolute() in pi_scripts
+                command = [sys.executable, "-X", "utf8", *command[int(is_pi):]]
+            return popen(command, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "Popen", launch)
     return make

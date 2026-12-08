@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from ases import tokens
+from ases import platform, tokens
 from ases.index.codegraph import CodeGraph, Symbol
 from ases.java_source import JavaPaths, decode_java, is_java_config, normalize_newlines as normalize_line_endings
+from ases.paths import repo_relative
 from ases.repository import MAX_SOURCE_BYTES, excluded, is_source, repo_files
 
 from .address import Address
@@ -51,9 +52,9 @@ def has_headings(path: str) -> bool:
 
 
 def source_path(root: Path, relative: str, *, omit: tuple[Path, ...] = ()) -> Path | None:
-    file = Path(relative)
-    if (file.is_absolute() or not file.parts or "\\" in relative or "\x00" in relative
-            or any(part in {"..", ".ases"} or excluded(part) for part in file.parts)
+    file = repo_relative(relative)
+    if (file is None or any(part == ".ases" or excluded(part) or platform.WINDOWS and part.casefold() == ".ases"
+                            for part in file.parts)
             or not (is_source(file) or file.suffix.lower() in _EXTRA_SUFFIXES)):
         return None
     path = root / file
@@ -71,14 +72,14 @@ def _git_ignored(root: Path, candidates: list[Path]) -> set[str]:
     if not (root / ".git").exists() or not candidates:
         return set()
     try:
-        result = subprocess.run(["git", "-C", str(root), "check-ignore", "-z", "--stdin"],
-                                input=b"\0".join(path.as_posix().encode() for path in candidates),
-                                capture_output=True, timeout=60, check=False)
+        result = platform.run_git("-C", str(root), "check-ignore", "-z", "--stdin",
+                                  input=b"\0".join(path.as_posix().encode("utf-8") for path in candidates),
+                                  capture_output=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return set()
     if result.returncode not in (0, 1):
         return set()
-    return {item.decode(errors="surrogateescape") for item in result.stdout.split(b"\0") if item}
+    return {item.decode("utf-8", errors="surrogateescape") for item in result.stdout.split(b"\0") if item}
 
 
 def source_paths(root: Path, *, omit: tuple[Path, ...] = (), include_tests: bool = False) -> Iterator[Path]:

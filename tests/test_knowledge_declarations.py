@@ -99,7 +99,7 @@ def repository(tmp_path):
     for name, source in files.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source, encoding="utf-8")
+        path.write_text(source, encoding="utf-8", newline="\n")
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs/events.txt").write_bytes(_LOG)
     return tmp_path
@@ -217,7 +217,7 @@ def test_new_addresses_verify_against_delivered_source_and_refresh(repository, t
                                     run_id="addresses", window=10_000, state_dir=state, protocol="v2",
                                     recorder=recorder)
     assert outcome.answer == 1
-    [entry] = json.loads((state / "board/addresses.json").read_text())["entries"]
+    [entry] = json.loads((state / "board/addresses.json").read_text(encoding="utf-8"))["entries"]
     assert entry["status"] == "verified"
     assert entry["address_hashes"][addresses[2]] == hashlib.sha256(_LOG.splitlines(keepends=True)[1]).hexdigest()
     loaded = {str(address) for event in read_events(recorder.path) for address in event.addresses}
@@ -246,7 +246,7 @@ def test_new_addresses_verify_against_delivered_source_and_refresh(repository, t
 
 
 def test_expert_reports_only_delivered_lines_from_a_large_log_request(tmp_path):
-    (tmp_path / "service.log").write_text("INFO handled shipment\n" * 700)
+    (tmp_path / "service.log").write_text("INFO handled shipment\n" * 700, encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="log-expert", window=10_000, profile="knowledge")
     requested = "log:service.log#L1-L700"
     first_line = "log:service.log#L1-L1"

@@ -1,7 +1,6 @@
 """Small end-to-end experiment and its scripted loopback model."""
 
 import json
-import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +17,7 @@ from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
 from ases.ledger import Ledger
 from ases.models import ModelProfile
+from ases.platform import rmtree
 from ases.privacy import SecretRedactor
 from ases.repository import tree_sha256
 
@@ -111,9 +111,9 @@ def smoke(kernel: KernelSelection, isolation: Isolation, profile: ModelProfile, 
         source, exp = root / "repo", root / "exp"
         (source / "shop").mkdir(parents=True)
         (source / "tests").mkdir()
-        (source / _FILE).write_text(_BEFORE + "\n", encoding="utf-8")
+        (source / _FILE).write_text(_BEFORE + "\n", encoding="utf-8", newline="\n")
         (source / "tests/test_value.py").write_text(
-            "from shop.value import VALUE\n\ndef test_value():\n    assert VALUE == 8\n", encoding="utf-8")
+            "from shop.value import VALUE\n\ndef test_value():\n    assert VALUE == 8\n", encoding="utf-8", newline="\n")
         repo = {"kind": "path", "path": str(source), "tree_sha256": tree_sha256(source)}
         tasks = [Task("smoke-qa", "T2", 0, 0, "Read shop/value.py and report VALUE as an integer.",
                       answer=7, tools_mode="readonly", repo=repo),
@@ -144,7 +144,7 @@ def smoke(kernel: KernelSelection, isolation: Isolation, profile: ModelProfile, 
         finally:
             deadline.cancel()
             if workspace is not None:
-                shutil.rmtree(workspace, ignore_errors=True)
+                rmtree(workspace, ignore_errors=True)
     results = {(row.task_id, row.group): row for row in rows}
     checks = []
     for task, label, groups in (("smoke-qa", "问答", ("C", "B", "B0")), ("smoke-edit", "修改", ("C", "B"))):

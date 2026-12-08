@@ -19,7 +19,7 @@ from ases.knowledge import resolve
 def _write(root: Path, name: str, text: str) -> Path:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
     return path
 
 
@@ -114,7 +114,7 @@ def test_knowledge_cache_and_address_resolution_include_java(tmp_path):
     assert "3|     int task() { return 2; }" in resolve(tmp_path, "sym:demo.Work.task")
     cached = index_cache.load_or_build(tmp_path, tmp_path / ".ases", **options)
     assert cached.graph.to_json() == first.graph.to_json() and cached.regions == first.regions
-    source.write_text("package demo;\nclass Work {\n    int revised() { return 4; }\n}\n", encoding="utf-8")
+    source.write_text("package demo;\nclass Work {\n    int revised() { return 4; }\n}\n", encoding="utf-8", newline="\n")
     new = index_cache.load_or_build(tmp_path, tmp_path / ".ases", **options)
     assert "sym:demo.Work.task" not in new.knowledge.graph.targets
     assert "sym:demo.Work.revised" in new.knowledge.graph.targets
@@ -133,12 +133,12 @@ def test_code_cache_indexes_untracked_java_and_rejects_older_version(tmp_path):
     assert set(indexed.graph.files) == {"Work.java", "tool.py"}
     digest, _ = index_cache._tree(tmp_path, state, ())
     path = state / "index" / digest
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     data.update(version=1, repo_map="STALE")
-    path.write_text(json.dumps(data), encoding="utf-8")
+    path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
     again = index_cache.load_or_build(tmp_path, state, **options)
     assert again.repo_map == indexed.repo_map and "STALE" not in again.repo_map
-    source.write_text("class Work { int revise() { return 3; } }\n", encoding="utf-8")
+    source.write_text("class Work { int revise() { return 3; } }\n", encoding="utf-8", newline="\n")
     revised = index_cache.load_or_build(tmp_path, state, **options)
     assert "Work.revise" in revised.graph.symbols and "Work.task" not in revised.graph.symbols
 

@@ -11,8 +11,9 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Protocol
 
-from ases import config
-from ases.agents.isolation import ISOLATIONS, Isolation
+from ases import config, platform
+from ases.agents import windows
+from ases.agents.isolation import ISOLATIONS, WINDOWS_BWRAP_ERROR, Isolation
 from ases.agents.opencode import OFFLINE_ENV, LocalOpenCodeRunner
 from ases.agents.pi import AgentResult, LocalPiRunner, PiConfig, PiRunner, _docker_env
 from ases.models import ModelProfile
@@ -20,6 +21,8 @@ from ases.privacy import SecretRedactor
 
 _VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][\w.+-]+)?")
 _INSTALL = "Install Pi with scripts/setup_source.sh or OpenCode with scripts/setup_source.sh --with-opencode."
+_WINDOWS_INSTALL = "Install Pi with scripts/setup_source.ps1 or OpenCode with scripts/setup_source.ps1 -WithOpenCode."
+GIT_BASH_REQUIRED = "Git Bash is required for Pi on Windows. Install Git for Windows or set ASES_GIT_BASH."
 
 
 class Kernel(Protocol):
@@ -43,6 +46,7 @@ class KernelSelection:
     binary: Path | None = None
     node: Path | None = None
     image_id: str | None = None
+    shell: Path | None = None
 
     @property
     def local(self) -> bool:
@@ -54,13 +58,23 @@ class KernelSelection:
         if not self.local:
             return PiRunner(image=self.image_id, **options)
         if self.name == "pi":
-            return LocalPiRunner(str(self.binary), str(self.node), isolation=isolation, **options)
+            return LocalPiRunner(str(self.binary), str(self.node), shell=self.shell, isolation=isolation, **options)
         return LocalOpenCodeRunner(str(self.binary), isolation=isolation, **options)
 
 
 def _executable(name: str) -> Path | None:
+    override = os.environ.get(f"ASES_{name.upper()}_BIN")
+    if platform.WINDOWS:
+        tools = config.REPO_ROOT / ".tools"
+        if name == "pi":
+            return windows.pi_entry(override)
+        if name == "node":
+            return windows.native_executable(override, tools / "node" / "node.exe", "node.exe")
+        modules = tools / "node_modules"
+        return windows.native_executable(override, modules / "opencode-windows-x64-baseline/bin/opencode.exe",
+                                         modules / "opencode-windows-x64/bin/opencode.exe", "opencode.exe")
     bundled = (Path("node/bin/node") if name == "node" else Path("node_modules/.bin") / name)
-    for candidate in (os.environ.get(f"ASES_{name.upper()}_BIN"), str(config.REPO_ROOT / ".tools" / bundled), name):
+    for candidate in (override, str(config.REPO_ROOT / ".tools" / bundled), name):
         if candidate and (found := shutil.which(str(Path(candidate).expanduser()))):
             return Path(found).absolute()
     return None
@@ -70,13 +84,19 @@ def _version(binary: Path, *, node: Path | None = None) -> str | None:
     with TemporaryDirectory(prefix="ases-version-") as directory:
         home = Path(directory)
         env = Isolation().environment(home)
+        command = [str(binary), "--version"]
         if node is not None:
-            (home / "node").symlink_to(node)
-            env["PATH"] = str(home) + os.pathsep + env["PATH"]
+            if platform.WINDOWS:
+                command.insert(0, str(node))
+                bin_dir = node.parent
+            else:
+                (home / "node").symlink_to(node)
+                bin_dir = home
+            env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
         env.update(OFFLINE_ENV, PI_OFFLINE="1", PI_TELEMETRY="0")
         try:
-            result = subprocess.run([str(binary), "--version"], cwd=home, env=env, capture_output=True,
-                                    encoding="utf-8", errors="replace", timeout=6)
+            result = platform.run_process(command, cwd=home, env=env, capture_output=True,
+                                          encoding="utf-8", errors="replace", timeout=6)
         except (OSError, subprocess.TimeoutExpired):
             return None
     version = result.stdout.strip()
@@ -85,7 +105,10 @@ def _version(binary: Path, *, node: Path | None = None) -> str | None:
 
 def find_node() -> Executable:
     if (path := _executable("node")) is None or (version := _version(path)) is None:
-        raise KernelUnavailable("Install Node.js ≥ 22.19 with scripts/setup_source.sh --with-node or set ASES_NODE_BIN.")
+        hint = ("Install Node.js ≥ 22.19 from https://nodejs.org/en/download or set ASES_NODE_BIN."
+                if platform.WINDOWS else
+                "Install Node.js ≥ 22.19 with scripts/setup_source.sh --with-node or set ASES_NODE_BIN.")
+        raise KernelUnavailable(hint)
     match = _VERSION.fullmatch(version)
     assert match is not None
     if tuple(map(int, match.groups())) < (22, 19, 0):
@@ -94,21 +117,27 @@ def find_node() -> Executable:
 
 
 def _local_pi() -> KernelSelection:
+    installer = _WINDOWS_INSTALL if platform.WINDOWS else _INSTALL
     if (path := _executable("pi")) is None:
-        raise KernelUnavailable("Pi executable unavailable. " + _INSTALL)
+        raise KernelUnavailable("Pi executable unavailable. " + installer)
     node = find_node()
     if (version := _version(path, node=node.path)) is None:
-        raise KernelUnavailable("Pi did not report a version. " + _INSTALL)
-    return KernelSelection("pi", version, path, node.path)
+        raise KernelUnavailable("Pi did not report a version. " + installer)
+    shell = windows.git_bash() if platform.WINDOWS else None
+    if platform.WINDOWS and shell is None:
+        raise KernelUnavailable(GIT_BASH_REQUIRED)
+    return KernelSelection("pi", version, path, node.path, shell=shell)
 
 
 def _local_opencode() -> KernelSelection:
     if (path := _executable("opencode")) is None or (version := _version(path)) is None:
-        raise KernelUnavailable("OpenCode unavailable. " + _INSTALL)
+        raise KernelUnavailable("OpenCode unavailable. " + (_WINDOWS_INSTALL if platform.WINDOWS else _INSTALL))
     return KernelSelection("opencode", version, path)
 
 
 def _docker_pi() -> KernelSelection:
+    if platform.WINDOWS:
+        raise KernelUnavailable("Pi Docker is unavailable in Windows source mode. Use --kernel pi.")
     error = "Pi image unavailable. " + _INSTALL
     if shutil.which("docker") is None:
         raise KernelUnavailable(error)
@@ -145,6 +174,8 @@ def resolve_kernel(requested: str | None = None) -> KernelSelection:
     choice = kernel_choice(requested)
     if choice in KERNELS:
         return KERNELS[choice]()
+    if platform.WINDOWS:
+        return KERNELS["pi"]()
     # An unspecified choice preserves the historical image preference for frozen runs.
     candidates = ("pi", "pi-docker") if choice == "auto" else ("pi-docker", "pi")
     failures = []
@@ -160,6 +191,13 @@ def resolve_kernel(requested: str | None = None) -> KernelSelection:
 
 def add_kernel_args(parser: argparse.ArgumentParser, *, test_option: bool = True) -> None:
     parser.add_argument("--kernel", type=kernel_choice, choices=KERNEL_CHOICES, help="coding kernel (ASES_KERNEL)")
-    parser.add_argument("--isolation", choices=ISOLATIONS, help="local process isolation (ASES_ISOLATION)")
+
+    def isolation_arg(value: str) -> str:
+        if platform.WINDOWS and value == "bwrap":
+            raise argparse.ArgumentTypeError(WINDOWS_BWRAP_ERROR)
+        return value
+
+    parser.add_argument("--isolation", type=isolation_arg, choices=ISOLATIONS,
+                        help="local process isolation (ASES_ISOLATION)")
     if test_option:
         parser.add_argument("--sandbox-tests", action="store_true", help="use bwrap for test commands when available")

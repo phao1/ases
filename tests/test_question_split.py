@@ -23,7 +23,7 @@ def _index_with_scattered_matches(root, profile):
         "zone.py": "def region():\n    return 'east'\n",
     }
     for name, source in files.items():
-        (root / name).write_text(source, encoding="utf-8")
+        (root / name).write_text(source, encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(root, llm=None, run_id="test", window=10_000, profile=profile)
     cap = 85
     sizes = idx.graph.files
@@ -64,8 +64,8 @@ def test_question_repacking_uses_lexical_scores_edges_and_a_run_local_cache(tmp_
 
 
 def test_cjk_terms_match_inside_longer_words(tmp_path):
-    (tmp_path / "policy.md").write_text("# 跨境退款规则\n订单可退还。\n", encoding="utf-8")
-    (tmp_path / "other.md").write_text("# 企业充值规则\n余额可增加。\n", encoding="utf-8")
+    (tmp_path / "policy.md").write_text("# 跨境退款规则\n订单可退还。\n", encoding="utf-8", newline="\n")
+    (tmp_path / "other.md").write_text("# 企业充值规则\n余额可增加。\n", encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="test", window=10_000, profile="knowledge")
     result = question_split.split_for_question(idx, "如何退款")
     assert result.top_files == ("policy.md",)
@@ -130,8 +130,8 @@ def test_auto_and_static_send_identical_prompts(tmp_path):
 def test_question_region_ids_resolve_for_recursive_experts(tmp_path, monkeypatch, tool):
     monkeypatch.setenv("ASES_SWEEP_CONCURRENCY", "1")
     (tmp_path / "policy.md").write_text("# Old policy\n" + "Archived settlement details.\n" * 700 +
-                                        "# Current surcharge\nThe current surcharge is 7913.\n")
-    (tmp_path / "dispatch.log").write_text("INFO dispatch completed\n" * 100)
+                                        "# Current surcharge\nThe current surcharge is 7913.\n", encoding="utf-8", newline="\n")
+    (tmp_path / "dispatch.log").write_text("INFO dispatch completed\n" * 100, encoding="utf-8", newline="\n")
     window = 5400
     task = Task("qa", "T2", 0, 0, "What is the current settlement surcharge?")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="qa", window=window, profile="knowledge")
@@ -165,7 +165,7 @@ def test_question_region_ids_resolve_for_recursive_experts(tmp_path, monkeypatch
                                 techniques=Techniques(protocol="v2", split="question", recursive="on", sweep="on"))
     assert result.answer == 7913 and leaves > 1
     assert result.meta["split"]["mode"] == "question"
-    board = json.loads((tmp_path / ".ases/board/qa.json").read_text())
+    board = json.loads((tmp_path / ".ases/board/qa.json").read_text(encoding="utf-8"))
     assert any(entry["author"] == f"expert:{region.id}" and entry["basis"] == "read" for entry in board["entries"])
     for call in client.calls:
         assert sum(tokens.estimate(message["content"]) for message in call["messages"]) + call["max_tokens"] <= window

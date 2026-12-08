@@ -5,10 +5,11 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from ases import tokens
+from ases import platform, tokens
 from ases.bench.real import tree_sha256 as _tree_sha256
 from ases.java_source import JavaPaths, is_java_config, read_java
 from ases.models import LOCAL_MODELS
+from ases.paths import repo_relative, windows_filename
 
 MAX_SOURCE_BYTES = 200_000
 _EXCLUDED = {".git", "__pycache__", "node_modules", ".venv", ".pytest_cache", LOCAL_MODELS}
@@ -23,7 +24,22 @@ _SOURCE_NAMES = {"cmakelists.txt", "dockerfile", "gemfile", "license", "makefile
 
 
 def excluded(name: str) -> bool:
-    return name in _EXCLUDED or name == ".env" or name.startswith(".env.")
+    folded = name.casefold()
+    return (folded if platform.WINDOWS else name) in _EXCLUDED or folded == ".env" or folded.startswith(".env.")
+
+
+def repo_path(root: Path, name: str) -> Path | None:
+    relative = repo_relative(name)
+    if relative is None or any(excluded(part) for part in relative.parts):
+        return None
+    try:
+        root = root.resolve()
+        path = (root / relative).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if path.is_relative_to(root) and not any(excluded(part) for part in path.relative_to(root).parts):
+        return path
+    return None
 
 
 def tree_sha256(root: Path) -> str:
@@ -42,12 +58,12 @@ def copy_snapshot(source: Path, dest: Path, *, omit: tuple[Path, ...] = ()) -> N
         result = set()
         for name in names:
             path = parent / name
-            if excluded(name) or path in omit:
+            if excluded(name) or path in omit or path.is_junction() or platform.WINDOWS and not windows_filename(name):
                 result.add(name)
             elif path.is_symlink():
                 target = path.resolve()
-                if path.readlink().is_absolute() or not target.is_relative_to(source):
-                    raise ValueError(f"Repository link leaves the source tree: {path.relative_to(source)}")
+                if path.readlink().anchor or not target.is_relative_to(source):
+                    raise ValueError(f"Repository link leaves the source tree: {path.relative_to(source).as_posix()}")
                 if (any(excluded(part) for part in target.relative_to(source).parts)
                         or any(target.is_relative_to(folder) for folder in omit)):
                     result.add(name)
@@ -60,7 +76,11 @@ def repo_files(root: Path, *, omit: tuple[Path, ...] = ()) -> Iterator[Path]:
     """Yield relative file and link paths, including directory links, in a stable order."""
     paths = []
     for directory, dirs, files in root.walk():
-        dirs[:] = [name for name in dirs if not excluded(name) and directory / name not in omit]
+        if platform.WINDOWS:
+            dirs[:] = list(filter(windows_filename, dirs))
+            files = list(filter(windows_filename, files))
+        dirs[:] = [name for name in dirs if not excluded(name) and directory / name not in omit
+                   and not (directory / name).is_junction()]
         paths.extend((directory / name).relative_to(root) for name in files
                      if not excluded(name) and directory / name not in omit)
     yield from sorted(paths, key=Path.as_posix)

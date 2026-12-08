@@ -55,7 +55,7 @@ def mixed(tmp_path: Path) -> Path:
     for name, content in files.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline="\n")
     return tmp_path
 
 
@@ -114,7 +114,7 @@ def test_resolve_original_numbered_source(mixed: Path, value: str, excerpt: str)
 
 def test_resolve_paginates_within_budget_and_preserves_long_lines(tmp_path: Path) -> None:
     line = "".join(chr(0x4e00 + i) for i in range(400))
-    (tmp_path / "events.log").write_text(f"first\n{line}\nlast\n", encoding="utf-8")
+    (tmp_path / "events.log").write_text(f"first\n{line}\nlast\n", encoding="utf-8", newline="\n")
     pages = []
     for page in range(1, 40):
         output = resolve(tmp_path, "events.log", max_tokens=53, page=page)
@@ -132,32 +132,39 @@ def test_resolve_paginates_within_budget_and_preserves_long_lines(tmp_path: Path
 def test_index_and_resolver_apply_source_policy(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     root.mkdir()
-    external = tmp_path / "elsewhere.md"
-    external.write_text("outside")
-    (root / "link.md").symlink_to(external)
     (root / "image.txt").write_bytes(b"\x00binary")
-    (root / "large.log").write_text("x" * (MAX_SOURCE_BYTES + 1))
-    (root / "large.txt").write_text("x" * (MAX_SOURCE_BYTES + 1))
-    (root / "unlisted.ext").write_text("other")
+    (root / "large.log").write_text("x" * (MAX_SOURCE_BYTES + 1), encoding="utf-8", newline="\n")
+    (root / "large.txt").write_text("x" * (MAX_SOURCE_BYTES + 1), encoding="utf-8", newline="\n")
+    (root / "unlisted.ext").write_text("other", encoding="utf-8", newline="\n")
     assert set(build(root).files) == {"large.log"}
     assert "1 lines" in resolve(root, "log:large.log#template/1")
-    for path in ("image.txt", "link.md", "large.txt", "unlisted.ext"):
+    for path in ("image.txt", "large.txt", "unlisted.ext"):
         assert "No readable source" in resolve(root, path)
     assert "Invalid address" in resolve(root, "../elsewhere.md")
 
 
+def test_index_and_resolver_skip_external_links(tmp_path, symlink):
+    root = tmp_path / "repo"
+    root.mkdir()
+    external = tmp_path / "elsewhere.md"
+    external.write_text("outside", encoding="utf-8", newline="\n")
+    symlink(root / "link.md", external)
+    assert not build(root).files
+    assert "No readable source" in resolve(root, "link.md")
+
+
 def test_rst_named_anchor_and_markdown_links(tmp_path: Path) -> None:
-    (tmp_path / "one.rst").write_text("Links\n=====\nRead :ref:\x60billing-rule\x60.\n")
-    (tmp_path / "two.rst").write_text(".. _billing-rule:\n\nThe rule\n========\nKeep cents.\n")
-    (tmp_path / "topic (notes).md").write_text("# Review\nDraft.\n")
-    (tmp_path / "guide.md").write_text("# See also\n[Review](<topic (notes).md#review>)\n")
+    (tmp_path / "one.rst").write_text("Links\n=====\nRead :ref:\x60billing-rule\x60.\n", encoding="utf-8", newline="\n")
+    (tmp_path / "two.rst").write_text(".. _billing-rule:\n\nThe rule\n========\nKeep cents.\n", encoding="utf-8", newline="\n")
+    (tmp_path / "topic (notes).md").write_text("# Review\nDraft.\n", encoding="utf-8", newline="\n")
+    (tmp_path / "guide.md").write_text("# See also\n[Review](<topic (notes).md#review>)\n", encoding="utf-8", newline="\n")
     graph = build(tmp_path)
     assert graph.units["one.rst"][0].refs == ["two.rst#the-rule"]
     assert graph.units["guide.md"][0].refs == ["topic (notes).md#review"]
 
 
 def test_toml_dotted_keys_and_inline_tables_have_source_addresses(tmp_path: Path) -> None:
-    (tmp_path / "limits.toml").write_text('shipping."quota.usd" = { normal = 5 }\n')
+    (tmp_path / "limits.toml").write_text('shipping."quota.usd" = { normal = 5 }\n', encoding="utf-8", newline="\n")
     assert '1| shipping."quota.usd" = { normal = 5 }' in resolve(
         tmp_path, "key:limits.toml#shipping.quota%2Eusd.normal"
     )
@@ -169,10 +176,10 @@ def test_knowledge_sources_follow_gitignore(tmp_path):
     from ases.knowledge.sources import source_paths
 
     (tmp_path / "docs").mkdir()
-    (tmp_path / "docs" / "spec.md").write_text("# Spec\n")
+    (tmp_path / "docs" / "spec.md").write_text("# Spec\n", encoding="utf-8", newline="\n")
     (tmp_path / "scratch").mkdir()
-    (tmp_path / "scratch" / "copy.py").write_text("x = 1\n")
-    (tmp_path / ".gitignore").write_text("scratch/\n")
+    (tmp_path / "scratch" / "copy.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
+    (tmp_path / ".gitignore").write_text("scratch/\n", encoding="utf-8", newline="\n")
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     names = {path.relative_to(tmp_path).as_posix() for path in source_paths(tmp_path)}
     assert "docs/spec.md" in names and "scratch/copy.py" not in names

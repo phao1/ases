@@ -76,10 +76,10 @@ def test_write_report_reads_experiment_manifest(tmp_path):
     write_jsonl(tmp_path / "tasks.jsonl", [_task("q")])
     write_jsonl(tmp_path / "results.jsonl", [_row("A", "q", 0, False)])
     Ledger(tmp_path / "ledger.jsonl").record({"cost_usd": 1.25})
-    (tmp_path / "exp.json").write_text(json.dumps({"tasks": "tasks.jsonl", "small_window": 5000}))
+    (tmp_path / "exp.json").write_text(json.dumps({"tasks": "tasks.jsonl", "small_window": 5000}), encoding="utf-8", newline="\n")
     path = write_report(tmp_path)
     assert path == tmp_path / "report.md"
-    report = path.read_text()
+    report = path.read_text(encoding="utf-8")
     assert "| A | 5000 |" in report and "$1.250000" in report
 
 

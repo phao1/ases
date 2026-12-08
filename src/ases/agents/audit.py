@@ -5,10 +5,13 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
-from ases import config
+from ases import config, platform
 from ases.agents.local import json_events
 
 _PATH = re.compile(r"""(?<![\w./:~-])(?:"(/[^"]+)"|'(/[^']+)'|(/(?!/)[^\s"'`|;&<>(){},]+))""")
+
+
+_WINDOWS_PATH = re.compile(r"""(?i)(?<!\w)(?:"([a-z]:[\\/][^"]+)"|'([a-z]:[\\/][^']+)'|([a-z]:[\\/][^\s"'`|;&<>(){},]+))""")
 
 
 def _tool_inputs(event: dict) -> Iterator[object]:
@@ -40,11 +43,13 @@ def _paths(value: object) -> Iterator[Path]:
         elif isinstance(item, list):
             pending.extend((key, entry) for entry in reversed(item))
         elif isinstance(item, str) and "\0" not in item:
-            if item.startswith("/") and "path" in key.lower():
-                yield Path(item)
+            path = Path(item)
+            if (item.startswith("/") or platform.WINDOWS and path.is_absolute()) and "path" in key.lower():
+                yield path
             else:
-                for match in _PATH.finditer(item):
-                    yield Path(next(part for part in match.groups() if part is not None))
+                for pattern in (_PATH, _WINDOWS_PATH) if platform.WINDOWS else (_PATH,):
+                    for match in pattern.finditer(item):
+                        yield Path(next(part for part in match.groups() if part is not None))
 
 
 def outside_access(log: Path, workdir: Path, experiment: Path) -> list[str]:

@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import stat
-import subprocess
 import zipfile
 from collections import Counter
 from collections.abc import Iterator, Sequence
@@ -18,7 +16,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any, BinaryIO
 from zlib import error as ZlibError
 
-from ases import __version__, config
+from ases import __version__, config, platform
 
 from . import logs
 from .paths import PathTree, absolute, discover, owner, referenced_tasks, result_name, safe_parts, source_allowed
@@ -73,10 +71,7 @@ class _Writer:
 def _regular_file(path: Path) -> Iterator[BinaryIO]:
     if not source_allowed(path):
         raise ValueError("Expected a regular file outside private directories")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("Expected a regular file")
+    with platform.open_regular(path) as stream:
         yield stream
 
 
@@ -179,8 +174,8 @@ def _count(counts: dict[str, dict[str, int]], name: str, lines: int) -> None:
 
 def _commit() -> str | None:
     try:
-        revision = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=config.REPO_ROOT,
-                                  capture_output=True, text=True).stdout.strip()
+        revision = platform.run_git("rev-parse", "--verify", "HEAD", cwd=config.REPO_ROOT,
+                                    capture_output=True, encoding="utf-8", errors="replace").stdout.strip()
     except OSError:
         return None
     return revision if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) else None
@@ -198,8 +193,9 @@ def _zip_files(out: Path, files: dict[str, Path]) -> None:
                         _copy(source, destination)
                 _limits(archive.infolist())
             file.close()
-            temporary.replace(out)
+            platform.atomic_replace(temporary, out)
         finally:
+            file.close()
             temporary.unlink(missing_ok=True)
 
 
@@ -324,14 +320,18 @@ def import_results(archive_path: Path, into: Path) -> Path:
                 staged = Path(temp)
                 _extract(archive, inventory, manifest, staged)
                 (staged / _MANIFEST).write_bytes(manifest_bytes)
-                # Claim the name before publishing the verified tree, including during concurrent imports.
-                destination.mkdir(mode=0o700)
-                try:
-                    staged.replace(destination)
-                except BaseException:
-                    with suppress(OSError):
-                        destination.rmdir()
-                    raise
+                if platform.WINDOWS:
+                    # Windows rename fails atomically if another import already claimed the destination.
+                    staged.rename(destination)
+                else:
+                    # Claim the name before publishing the verified tree, including during concurrent imports.
+                    destination.mkdir(mode=0o700)
+                    try:
+                        platform.atomic_replace(staged, destination)
+                    except BaseException:
+                        with suppress(OSError):
+                            destination.rmdir()
+                        raise
     except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, RuntimeError, EOFError, ZlibError) as exc:
         raise ValueError("Invalid result ZIP archive") from exc
     return into

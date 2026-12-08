@@ -1,11 +1,11 @@
 import ast
 import json
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from ases.agents.isolation import run_test_process
 from ases.bench.synth.generator import RepoMeta, generate
 
 
@@ -28,14 +28,14 @@ def test_generation_is_deterministic(small_repo: tuple[Path, RepoMeta], tmp_path
     second = tmp_path / "another_repo"
     assert generate(1001, 8000, second) == meta
     assert _tree(first) == _tree(second)
-    assert json.loads((first / ".synth_meta.json").read_text()) == meta.to_dict()
+    assert json.loads((first / ".synth_meta.json").read_text(encoding="utf-8")) == meta.to_dict()
 
 
 @pytest.mark.parametrize("target", (8000, 42000))
 def test_generated_source_size(target: int, tmp_path: Path) -> None:
     meta = generate(1001, target, tmp_path)
     estimated = {
-        path.relative_to(tmp_path).as_posix(): int(len(path.read_text()) / 3.2)
+        path.relative_to(tmp_path).as_posix(): int(len(path.read_text(encoding="utf-8")) / 3.2)
         for path in tmp_path.rglob("*.py")
     }
     assert meta.files == estimated
@@ -54,7 +54,7 @@ def test_chains_and_distractors(small_repo: tuple[Path, RepoMeta]) -> None:
     rates = set()
     functions: dict[str, set[str]] = {}
     for module in domain_modules:
-        tree = ast.parse((repo / "shop" / f"{module}.py").read_text())
+        tree = ast.parse((repo / "shop" / f"{module}.py").read_text(encoding="utf-8"))
         functions[module] = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
         for node in tree.body:
             if isinstance(node, ast.Assign) and any(
@@ -78,7 +78,7 @@ def test_chains_and_distractors(small_repo: tuple[Path, RepoMeta]) -> None:
 
 def test_generated_package_imports_and_visible_tests_pass(small_repo: tuple[Path, RepoMeta]) -> None:
     repo, _ = small_repo
-    imports = subprocess.run(
+    imports = run_test_process(
         [sys.executable, "-B", "-c", """
 import importlib
 import pkgutil
@@ -87,12 +87,12 @@ import shop
 for module in pkgutil.iter_modules(shop.__path__):
     importlib.import_module(f"shop.{module.name}")
 """],
-        cwd=repo, env={}, text=True, capture_output=True, timeout=10,
+        cwd=repo, env={}, text=True, capture_output=True, timeout=10, encoding="utf-8",
     )
     assert imports.returncode == 0, imports.stderr
-    visible = subprocess.run(
+    visible = run_test_process(
         [sys.executable, "-B", "-m", "pytest", "-q"], cwd=repo,
         env={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-        text=True, capture_output=True, timeout=10,
+        text=True, capture_output=True, timeout=10, encoding="utf-8",
     )
     assert visible.returncode == 0, visible.stdout + visible.stderr

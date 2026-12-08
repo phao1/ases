@@ -32,7 +32,7 @@ def _run(root, client, *, task=None, techniques=None, max_calls=None, idx=None, 
     for call in client.calls:
         assert sum(tokens.estimate(msg["content"]) for msg in call["messages"]) + call["max_tokens"] <= call["window"]
     board = root / ".ases/board/review.json"
-    return out, json.loads(board.read_text())["entries"] if board.is_file() else [], read_events(recorder.path)
+    return out, json.loads(board.read_text(encoding="utf-8"))["entries"] if board.is_file() else [], read_events(recorder.path)
 
 
 def _steps(value=None, **args):
@@ -46,7 +46,7 @@ def _steps(value=None, **args):
     ("undecidable", "", 2), ("X", "Violates the rule", 2), ("Y", "return 110", 2),
 ])
 def test_adjudication_decisions_and_proof_validation(tmp_path, verdict, quote, attempts):
-    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n")
+    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n", encoding="utf-8", newline="\n")
     steps = _steps()
     blinded = []
 
@@ -82,8 +82,8 @@ def test_adjudication_decisions_and_proof_validation(tmp_path, verdict, quote, a
 
 def test_blinding_is_repeatable_with_different_experts_and_confidence(tmp_path):
     files = ("rule.py", "summary.py")
-    (tmp_path / files[0]).write_text("def amount():\n    return 11\n")
-    (tmp_path / files[1]).write_text("SUMMARY = 'it complies'\n")
+    (tmp_path / files[0]).write_text("def amount():\n    return 11\n", encoding="utf-8", newline="\n")
+    (tmp_path / files[1]).write_text("SUMMARY = 'it complies'\n", encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="review", window=6000)
     idx.regions = [Region(f"r{i}", [file], 30) for i, file in enumerate(files)]
     prompts = []
@@ -112,7 +112,7 @@ def test_blinding_is_repeatable_with_different_experts_and_confidence(tmp_path):
 
 @pytest.mark.parametrize("max_calls", [3, 4, 10])
 def test_cap_and_gateway_denial_leave_conflict_undecided(tmp_path, max_calls):
-    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n")
+    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n", encoding="utf-8", newline="\n")
     steps = _steps()
 
     def respond(messages):
@@ -131,7 +131,7 @@ def test_cap_and_gateway_denial_leave_conflict_undecided(tmp_path, max_calls):
 
 @pytest.mark.parametrize("decision", ["resolved", "undecidable"])
 def test_cited_numeric_conflict_forces_a_direct_source_read(tmp_path, decision):
-    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n")
+    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n", encoding="utf-8", newline="\n")
     steps = _steps(7, evidence=["rule.py:2"], derivation="Use the disputed amount.")
 
     def respond(messages):
@@ -156,7 +156,7 @@ def test_cited_numeric_conflict_forces_a_direct_source_read(tmp_path, decision):
 
 
 def test_large_conflict_reads_bounded_source_blocks_before_adjudication(tmp_path):
-    (tmp_path / "rule.py").write_text("# other text\n" * 2100 + "def amount():\n    return 11\n")
+    (tmp_path / "rule.py").write_text("# other text\n" * 2100 + "def amount():\n    return 11\n", encoding="utf-8", newline="\n")
     steps = iter([_note("Violates the rule", "positive", "rule.py"),
                   _note("Complies with the rule", "negative", "sym:rule.amount"), _act("answer", value=[RULE])])
 
@@ -180,7 +180,7 @@ def test_large_conflict_reads_bounded_source_blocks_before_adjudication(tmp_path
 @pytest.mark.parametrize("kind", ["T6", "T7", "R6"])
 def test_verification_checks_least_certain_first_and_keeps_unchecked_items(tmp_path, kind):
     file = tmp_path / "rule.py"
-    file.write_text("def high():\n    return 11\n\ndef medium():\n    return 7\n\ndef low():\n    return 10\n")
+    file.write_text("def high():\n    return 11\n\ndef medium():\n    return 7\n\ndef low():\n    return 10\n", encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="review", window=6000)
     high, medium, low = "rule.high", "rule.medium", "rule.low"
     claims = [Claim(name, "Might violate", [f"sym:{item}"], name, "read", item, "positive")
@@ -216,7 +216,7 @@ def test_verification_checks_least_certain_first_and_keeps_unchecked_items(tmp_p
     ("knowledge", "v2", 13, True),
 ])
 def test_auto_resolution_is_frozen_outside_eligible_runs(tmp_path, profile, protocol, regions, enabled):
-    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n")
+    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n", encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="review", window=6000, profile=profile)
     idx.regions.extend(Region(f"r{i}", [], 0) for i in range(1, regions))
     steps = _steps()
@@ -235,7 +235,7 @@ def test_auto_resolution_is_frozen_outside_eligible_runs(tmp_path, profile, prot
 
 
 def test_unrelated_conflicts_are_left_on_the_board(tmp_path):
-    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n\ndef other():\n    return 7\n")
+    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n\ndef other():\n    return 7\n", encoding="utf-8", newline="\n")
     client = FakeClient([_note("Violates the rule", "positive", "rule.py:L2-2"),
                          _note("Complies with the rule", "negative", "sym:rule.amount"),
                          _act("answer", value=["rule.other"])])
@@ -246,7 +246,7 @@ def test_unrelated_conflicts_are_left_on_the_board(tmp_path):
 
 
 def test_eligible_auto_run_with_already_verified_answer_keeps_legacy_result(tmp_path):
-    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n")
+    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n", encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="review", window=6000, profile="knowledge")
     idx.regions.extend(Region(f"r{i}", [], 0) for i in range(1, 13))
     client = FakeClient([_note("Violates the rule", "positive", "rule.py:L2-2"),
@@ -260,7 +260,7 @@ def test_eligible_auto_run_with_already_verified_answer_keeps_legacy_result(tmp_
 
 
 def test_t7_verifies_an_unposted_configuration_key(tmp_path):
-    (tmp_path / "settings.toml").write_text("[test]\nlimit = 3\n")
+    (tmp_path / "settings.toml").write_text("[test]\nlimit = 3\n", encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="review", window=6000, profile="knowledge")
     key = "key:settings.toml#test.limit"
     task = Task("audit", "T7", 0, 0, "The test limit must be 7. List the invalid keys.")
@@ -280,7 +280,7 @@ def test_t7_verifies_an_unposted_configuration_key(tmp_path):
 
 
 def test_explicit_resolve_is_inert_on_protocol_v1(tmp_path):
-    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n")
+    (tmp_path / "rule.py").write_text("def amount():\n    return 11\n", encoding="utf-8", newline="\n")
     first, second = (FakeClient([_act("answer", value=[RULE])]) for _ in range(2))
     baseline, _, _ = _run(tmp_path, first, techniques=Techniques(protocol="v1", verify="on"))
     selected, board, _ = _run(tmp_path, second, techniques=Techniques(protocol="v1", resolve="on", verify="on"))
@@ -333,7 +333,7 @@ def test_log_range_conflict_uses_overlapping_aliases_and_checks_only_delivered_q
 @pytest.mark.parametrize("source", ["raw", "summary"])
 def test_conflict_citations_distinguish_log_summary_offsets_from_raw_offsets(tmp_path, source):
     (tmp_path / "service.log").write_text("WARN id=job-01 settlement stalled " + "extra " * 70 +
-                                         "\nINFO dispatch succeeded\n")
+                                         "\nINFO dispatch succeeded\n", encoding="utf-8", newline="\n")
     summary = "log:service.log#summary"
     quote = "<level> id=<id> settlement stalled"
     evidence = "log:service.log#L1-L1" if source == "raw" else "log:service.log#template/2"
@@ -384,7 +384,7 @@ _STRUCTURED_EVIDENCE = {
 ])
 def test_adjudication_reads_structured_declarations_and_their_physical_aliases(tmp_path, address, lines):
     for name, text in _STRUCTURED_FILES.items():
-        (tmp_path / name).write_text(text)
+        (tmp_path / name).write_text(text, encoding="utf-8", newline="\n")
     quote = _STRUCTURED_EVIDENCE[address]
     task = Task("audit", "T7", 0, 0, "List the declarations that violate the rule.")
     steps = iter([_note("Violates the rule", "positive", address, address),
@@ -408,7 +408,7 @@ def test_adjudication_reads_structured_declarations_and_their_physical_aliases(t
 
 def test_item_verification_uses_canonical_structured_addresses_without_prior_claims(tmp_path):
     for name, text in _STRUCTURED_FILES.items():
-        (tmp_path / name).write_text(text)
+        (tmp_path / name).write_text(text, encoding="utf-8", newline="\n")
     task = Task("audit", "T7", 0, 0, "List the items that violate the rule.")
     items = list(_STRUCTURED_EVIDENCE)
 

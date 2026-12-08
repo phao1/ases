@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import re
 import secrets
-import shutil
-import subprocess
 from collections import Counter
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -19,6 +17,7 @@ from ases.agents.kernels import KernelSelection
 from ases.core.techniques import Techniques
 from ases.gateway.chat import estimate_prompt
 from ases.models import ModelProfile
+from ases.platform import atomic_replace, rmtree, run_git
 
 from .protocol import Protocol, _field, _number, exp_dir, parse_protocol
 from .report import write_markdown
@@ -58,7 +57,7 @@ class SourceRevision:
 
 
 def _git(*args: str) -> str | None:
-    result = subprocess.run(["git", *args], cwd=config.REPO_ROOT, capture_output=True, text=True)
+    result = run_git(*args, cwd=config.REPO_ROOT, capture_output=True, encoding="utf-8", errors="replace")
     return result.stdout.strip() if result.returncode == 0 else None
 
 
@@ -234,7 +233,7 @@ def _check_b0(tasks: list[Task], workdir: Path, profile: ModelProfile, small: in
             raise ValueError(f"B0 prompt for {task.id} does not fit the estimated window gap "
                              "(adjust --small, --big or --repo-tokens)")
         finally:
-            shutil.rmtree(workdir)
+            rmtree(workdir)
 
 
 def freeze(root: Path, *, source: SourceRevision, profile: ModelProfile, kernel: KernelSelection, isolation: str,
@@ -258,7 +257,7 @@ def freeze(root: Path, *, source: SourceRevision, profile: ModelProfile, kernel:
             task_path = staging / task_files[str(seed)]
             write_jsonl(task_path, tasks)
             hashes[str(seed)] = sha256(task_path.read_bytes()).hexdigest()
-            shutil.rmtree(work)
+            rmtree(work)
 
         data = {
             "schema_version": 2, "name": "ecc-v2", "code_commit": source.commit, "src_tree": source.tree,
@@ -282,6 +281,6 @@ def freeze(root: Path, *, source: SourceRevision, profile: ModelProfile, kernel:
         verify_source(source.tree)
         for seed in seeds:
             exp_dir(staging, seed).rename(exp_dir(root, seed))
-        (staging / "protocol.sha256").replace(root / "protocol.sha256")
+        atomic_replace(staging / "protocol.sha256", root / "protocol.sha256")
         (staging / path.name).rename(path)
     return load_frozen(root)

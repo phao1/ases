@@ -9,11 +9,13 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
+from typing import Any
 
-from ases import config
+from ases import config, platform
 
 ISOLATIONS = ("auto", "bwrap", "none")
+WINDOWS_BWRAP_ERROR = "bwrap isolation is unavailable on native Windows. Use --isolation none or auto."
 WORK = Path("/work")
 HOME = Path("/agent")
 _SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
@@ -77,7 +79,7 @@ class Isolation:
 
     def environment(self, home: Path, *, bin_dirs: Sequence[Path] = ()) -> dict[str, str]:
         visible = HOME if self.bwrap else home
-        path = (_SYSTEM_PATH if self.bwrap else os.environ.get("PATH", os.defpath))
+        path = _SYSTEM_PATH if self.bwrap else platform.host_path()
         tool_dirs = [*bin_dirs, *(directory / "bin" for directory in self.read_only)]
         env = {"PATH": os.pathsep.join([*map(str, tool_dirs), path]), "HOME": str(visible),
                "SHELL": "/bin/sh", "LANG": "C.UTF-8", "TERM": "dumb",
@@ -89,6 +91,9 @@ class Isolation:
             env[name] = str(visible / field)
         if not self.bwrap:
             (home / "tmp").mkdir(mode=0o700, exist_ok=True)
+        if platform.WINDOWS:
+            env.update(platform.windows_environment(home))
+            env["SHELL"] = env["COMSPEC"]
         for name in ("JAVA_HOME", "MAVEN_HOME", "M2_HOME"):
             if value := os.environ.get(name):
                 if not self.bwrap:
@@ -111,7 +116,7 @@ def resolve_isolation(requested: str | None = None, *, warn: bool = True) -> Iso
     choice = isolation_choice(requested)
     if choice == "none":
         return Isolation()
-    binary = shutil.which("bwrap") if sys.platform == "linux" else None
+    binary = shutil.which("bwrap") if not platform.WINDOWS and sys.platform == "linux" else None
     if binary is not None:
         paths = tuple(dict.fromkeys(Path(value).expanduser().resolve()
                                     for value in os.environ.get("ASES_SANDBOX_RO", "").split(os.pathsep) if value))
@@ -130,6 +135,8 @@ def resolve_isolation(requested: str | None = None, *, warn: bool = True) -> Iso
         except (OSError, subprocess.TimeoutExpired):
             pass
     if choice == "bwrap":
+        if platform.WINDOWS:
+            raise ValueError(WINDOWS_BWRAP_ERROR)
         raise ValueError("bwrap isolation is unavailable. Install bubblewrap and enable unprivileged user namespaces.")
     if warn:
         print(_WARNING, file=sys.stderr)
@@ -137,12 +144,13 @@ def resolve_isolation(requested: str | None = None, *, warn: bool = True) -> Iso
 
 
 def work_base() -> Path:
-    default = Path.home() / ".cache" / "ases" / "work"
+    default = Path(gettempdir()) / "ases" if platform.WINDOWS else Path.home() / ".cache" / "ases" / "work"
     return Path(os.environ.get("ASES_WORK_DIR", default)).expanduser().resolve()
 
 
 def work_root(experiment: Path) -> Path:
-    digest = hashlib.sha256(os.fsencode(experiment.resolve())).hexdigest()[:20]
+    identity = os.path.normcase(str(experiment.resolve())) if platform.WINDOWS else experiment.resolve()
+    digest = hashlib.sha256(os.fsencode(identity)).hexdigest()[:12 if platform.WINDOWS else 20]
     root = (work_base() / digest).resolve()
     if any(root.is_relative_to(path.resolve()) for path in (config.REPO_ROOT, experiment)):
         raise ValueError("ASES_WORK_DIR must put local workdirs outside the ASES repo and experiment directory")
@@ -161,6 +169,12 @@ def python_mounts(*, include_venv: bool = False) -> tuple[Mount, ...]:
 @contextmanager
 def test_launch(command: list[str] | str, workdir: Path, env: dict[str, str],
                 isolation: Isolation | None) -> Iterator[tuple[list[str] | str, dict[str, str]]]:
+    if platform.WINDOWS:
+        with TemporaryDirectory(prefix="at-") as directory:
+            home = Path(env.get("HOME", directory))
+            path = os.pathsep.join((str(Path(sys.executable).parent), platform.host_path()))
+            yield command, {**env, **platform.windows_environment(home), "PATH": path}
+        return
     if isolation is None or isolation.bwrap is None:
         yield command, env
         return
@@ -172,3 +186,10 @@ def test_launch(command: list[str] | str, workdir: Path, env: dict[str, str],
             child_env["PYTHONPYCACHEPREFIX"] = "/tmp/pycache"
         argv = ["/bin/sh", "-c", command] if isinstance(command, str) else command
         yield isolation.command(argv, workdir, home, mounts=python_mounts(include_venv=True)), child_env
+
+
+def run_test_process(command: list[str], cwd: Path, *, env: dict[str, str] | None = None,
+                     isolation: Isolation | None = None, **options: Any) -> subprocess.CompletedProcess:
+    with test_launch(command, cwd, env or {}, isolation) as (argv, child_env):
+        assert isinstance(argv, list)
+        return platform.run_process(argv, cwd=cwd, env=child_env, **options)

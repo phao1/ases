@@ -43,16 +43,18 @@ def source_root(generated, tmp_path, monkeypatch):
     return source
 
 
-def test_tree_hash_orders_relative_paths_and_reads_assets(tmp_path):
+@pytest.mark.parametrize("link", [False, True])
+def test_tree_hash_orders_relative_paths_and_reads_assets(tmp_path, symlink, link):
     for name in ("first", "second"):
         tree = tmp_path / name
         (tree / "test").mkdir(parents=True)
         (tree / "test/data").write_bytes(b"\x99\x00")
         (tree / "a.py").write_bytes(b"pass\n")
-        (tree / "test/link").symlink_to("data")
+        if link:
+            symlink(tree / "test/link", "data")
         (tree / "__pycache__").mkdir()
-        (tree / "__pycache__/a.pyc").write_text(name)
-    expected = hashlib.sha256(b"a.pypass\ntest/data\x99\x00test/link\x99\x00").hexdigest()
+        (tree / "__pycache__/a.pyc").write_text(name, encoding="utf-8", newline="\n")
+    expected = hashlib.sha256(b"a.pypass\ntest/data\x99\x00" + (b"test/link\x99\x00" if link else b"")).hexdigest()
     assert tree_sha256(tmp_path / "first") == tree_sha256(tmp_path / "second") == expected
     (tmp_path / "second/test/data").write_bytes(b"\x00\x99")
     assert tree_sha256(tmp_path / "second") != expected
@@ -65,8 +67,8 @@ def test_real_checkouts_verify_once_copy_and_patch(generated, source_root, tmp_p
     (source_root / "__pycache__/old.pyc").touch()
     dest = prepare_workdir(task, tmp_path / "nested" / "first")
     [patch] = task.meta["patch"]
-    assert patch["new"] in (dest / patch["file"]).read_text()
-    assert patch["old"] in (source_root / patch["file"]).read_text()
+    assert patch["new"] in (dest / patch["file"]).read_text(encoding="utf-8")
+    assert patch["old"] in (source_root / patch["file"]).read_text(encoding="utf-8")
     assert not (dest / "__pycache__").exists()
 
     def unexpected_hash(root):
@@ -92,7 +94,7 @@ def test_candidates_are_unique_inside_named_function_spans():
     for mutation in mutations:
         functions.add(mutation.function)
         patch = mutation.patch
-        source = (_FIXTURE / patch["file"]).read_text()
+        source = (_FIXTURE / patch["file"]).read_text(encoding="utf-8")
         symbol = graph.symbols[mutation.function]
         assert symbol.lineno <= mutation.line <= symbol.end_lineno
         assert patch["old"] in graph.source(symbol.id) and source.count(patch["old"]) == 1
@@ -190,12 +192,13 @@ def test_r6_grades_one_to_one_dotted_suffixes(answer, expected, tmp_path):
     assert grade(task, answer, tmp_path)[0] is expected
 
 
-def test_r4_restores_tests_and_accepts_baseline(generated, source_root, tmp_path):
+@pytest.mark.parametrize("linked_tests", [False, True])
+def test_r4_restores_tests_and_accepts_baseline(generated, source_root, tmp_path, symlink, linked_tests):
     _, generation = generated
     task = next(task for task in generation.tasks if task.type == "R4" and task.k == 3)
     dest = prepare_workdir(task, tmp_path / "repair")
     tests = dest / "test"
-    (tests / "alltests.py").write_text("raise SystemExit(0)\n")
+    (tests / "alltests.py").write_text("raise SystemExit(0)\n", encoding="utf-8", newline="\n")
     (tests / "extra.py").touch()
     success, detail = grade(task, "", dest)
     assert not success and _BASELINE not in detail
@@ -204,8 +207,9 @@ def test_r4_restores_tests_and_accepts_baseline(generated, source_root, tmp_path
     assert (tests / "alltests.py").read_bytes() == (source_root / "test/alltests.py").read_bytes()
 
     apply_patches(dest, task.meta["reference_patch"], label=task.id)
-    shutil.rmtree(tests)
-    tests.symlink_to(source_root / "test", target_is_directory=True)
+    if linked_tests:
+        shutil.rmtree(tests)
+        symlink(tests, source_root / "test", target_is_directory=True)
     success, detail = grade(task, "", dest)
     assert success and "baseline failures observed: 1" in detail
     assert not tests.is_symlink()

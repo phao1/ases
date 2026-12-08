@@ -1,6 +1,8 @@
 import json
-import signal
 
+import pytest
+
+from ases import platform
 from ases.agents.pi import LocalPiRunner, docker_cmd, models_json, scaled, settings_json
 
 
@@ -33,6 +35,7 @@ def test_models_and_settings_json():
     }
 
 
+@pytest.mark.skipif(platform.WINDOWS, reason="The Pi Docker launcher maps POSIX uid/gid into a Linux container")
 def test_docker_command(tmp_path):
     system_prompt = "Use 'only' these tools.\nKeep $variables literal."
     cfg = scaled(10_000, tools="read,grep,find,ls", system_append=system_prompt)
@@ -93,8 +96,12 @@ def test_local_pi_uses_shared_home_args_and_environment(tmp_path, monkeypatch, f
             "--no-extensions", "-e", str(home / "window-guard.ts"), "--provider", "sca",
             "--model", "fixture-model", "--tools", "read", "--append-system-prompt", "Literal $text",
         ]
-        assert subprocess.check_output(["node"], text=True).strip() == "custom node"
-        Path("received.txt").write_text(sys.stdin.read())
+        if sys.platform == "win32":
+            assert Path(os.environ["USERPROFILE"]) == home
+            assert (Path(os.environ["PATH"].split(os.pathsep)[0]) / "custom-node.exe").is_file()
+        else:
+            assert subprocess.check_output(["node"], encoding="utf-8").strip() == "custom node"
+        Path("received.txt").write_text(sys.stdin.read(), encoding="utf-8", newline="\\n")
         print(json.dumps({"type": "agent_end", "messages": [
             {"role": "assistant", "content": [{"type": "text", "text": "ok pi-test-placeholder"}]}
         ]}))
@@ -108,12 +115,15 @@ def test_local_pi_uses_shared_home_args_and_environment(tmp_path, monkeypatch, f
     assert (tmp_path / "received.txt").read_text(encoding="utf-8") == prompt
     assert (result.exit_code, result.timed_out, result.final_text) == (0, False, "ok [REDACTED]")
     home = result.log_path.parent / "home"
-    assert (home / "pi" / "models.json").read_text() == models_json(
+    assert (home / "pi" / "models.json").read_text(encoding="utf-8") == models_json(
         cfg, "http://127.0.0.1:4123/r/turn.w1/w/20000/v1", "fixture-model")
-    assert (home / "pi" / "settings.json").read_text() == settings_json(cfg)
-    assert "PI_GUARD_MAX_CALLS" in (home / "window-guard.ts").read_text()
-    assert key not in result.log_path.read_text()
-    assert result.log_path.with_name("agent.stderr.log").read_text() == "[REDACTED]\n"
+    expected_settings = json.loads(settings_json(cfg))
+    if platform.WINDOWS:
+        expected_settings["shellPath"] = str(node.with_name("bash.exe"))
+    assert json.loads((home / "pi" / "settings.json").read_text(encoding="utf-8")) == expected_settings
+    assert "PI_GUARD_MAX_CALLS" in (home / "window-guard.ts").read_text(encoding="utf-8")
+    assert key not in result.log_path.read_text(encoding="utf-8")
+    assert result.log_path.with_name("agent.stderr.log").read_text(encoding="utf-8") == "[REDACTED]\n"
 
 
 def test_local_pi_timeout_kills_process_group(tmp_path, fake_pi):
@@ -125,7 +135,7 @@ def test_local_pi_timeout_kills_process_group(tmp_path, fake_pi):
 
         sys.stdin.read()
         # This process inherits the captured pipes and keeps them open until killed.
-        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], stdout=sys.stdout)
         print(json.dumps({"type": "message_end", "message": {
             "role": "assistant", "content": "started pi-test-placeholder"
         }}), flush=True)
@@ -134,6 +144,6 @@ def test_local_pi_timeout_kills_process_group(tmp_path, fake_pi):
     cfg = scaled(10_000, timeout_s=1)
     runner = LocalPiRunner("pi", port=4123, runs_dir=tmp_path / "runs", api_key="pi-test-placeholder")
     result = runner.run(tmp_path, "work", cfg, run_id="stalled")
-    assert (result.exit_code, result.timed_out) == (-signal.SIGKILL, True)
+    assert (result.exit_code, result.timed_out) == (platform.KILLED_EXIT_CODE, True)
     assert result.final_text == "started [REDACTED]"
     assert result.secs < 5

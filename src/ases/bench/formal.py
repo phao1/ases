@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from statistics import fmean, median
 
 from ases import config
 from ases.ledger import Ledger
+from ases.platform import run_git
 
 from .protocol import Comparison, Protocol, exp_dir
 from .report import (
@@ -189,8 +189,7 @@ def git_same_src(frozen: str, commit: str) -> bool:
     """True when ``src/`` is byte-identical at both commits (later docs/protocol commits are fine)."""
     if frozen == commit:
         return True
-    result = subprocess.run(["git", "diff", "--quiet", frozen, commit, "--", "src"],
-                            cwd=config.REPO_ROOT, capture_output=True)
+    result = run_git("diff", "--quiet", frozen, commit, "--", "src", cwd=config.REPO_ROOT, capture_output=True)
     return result.returncode == 0
 
 

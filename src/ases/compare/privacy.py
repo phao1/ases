@@ -4,10 +4,11 @@ import re
 from collections.abc import Iterable
 from pathlib import Path
 
+from ases import platform
 from ases.privacy import SecretRedactor
 
-_HOME_PATH = re.compile(r"""(?<![\w.-])(?:/(?:home|Users|root)(?=/|\b)|~/|[A-Z]:\\Users\\)[^\s<>\"'`]*""", re.I)
-_ENV_PATH = re.compile(r"""[^\s<>\"'`]*\B\.env(?:\.[\w.-]+)?(?=$|[\s<>\"'`/:,)\]])""")
+_HOME_PATH = re.compile(r"""(?<![\w.-])(?:/(?:home|Users|root)(?=/|\b)|~/|[A-Z]:[\\/]Users[\\/])[^\s<>\"'`]*""", re.I)
+_ENV_PATH = re.compile(r"""[^\s<>\"'`]*\B\.env(?:\.[\w.-]+)?(?=$|[\s<>\"'`\\/:,)\]])""", re.I)
 _CREDENTIAL = re.compile(r"\b(?:sk-[\w-]{6,}|Bearer[ \t]+[\w./+=-]+)", re.I)
 _CONTAINER_PATH = re.compile(r"(?<![\w./-])/work(?=/|\b)/?")
 
@@ -19,7 +20,12 @@ class Redactor(SecretRedactor):
         paths = []
         for path, replacement in ((job_dir, ""), (source, "pristine/")):
             if path is not None and path != Path(path.anchor):
-                paths.append((re.compile(re.escape(str(path)) + r"(?:/|(?=$|[^\w./-]))"), replacement))
+                if platform.WINDOWS:
+                    prefix = r"[\\/]".join(map(re.escape, path.as_posix().split("/")))
+                    pattern = re.compile(prefix + r"(?:[\\/]|(?=$|[^\w.\\/-]))", re.I)
+                else:
+                    pattern = re.compile(re.escape(str(path)) + r"(?:/|(?=$|[^\w./-]))")
+                paths.append((pattern, replacement))
         self.paths = paths
 
     def text(self, value: str) -> str:

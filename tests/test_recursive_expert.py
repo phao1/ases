@@ -43,8 +43,8 @@ def _window(client):
 def _repo(root):
     files = [f"part{i}.py" for i in range(6)]
     for file in files:
-        (root / file).write_text("# unrelated\n" * 700 + "def amount():\n    return 0\n")
-    (root / files[-1]).write_text("# unrelated\n" * 700 + "def amount():\n    return 7913\n")
+        (root / file).write_text("# unrelated\n" * 700 + "def amount():\n    return 0\n", encoding="utf-8", newline="\n")
+    (root / files[-1]).write_text("# unrelated\n" * 700 + "def amount():\n    return 7913\n", encoding="utf-8", newline="\n")
     return files
 
 
@@ -88,7 +88,7 @@ def test_recursive_on_finds_the_last_of_five_windows_and_merges_only_findings(tm
 
 def test_cap_includes_parent_turns_and_preserves_unread_ranges(tmp_path):
     path = tmp_path / "huge.py"
-    path.write_text("def first():\n    return 1\n" + "# unrelated\n" * 3500 + "def last():\n    return 7913\n")
+    path.write_text("def first():\n    return 1\n" + "# unrelated\n" * 3500 + "def last():\n    return 7913\n", encoding="utf-8", newline="\n")
     idx = _index(tmp_path, [path.name])
 
     def respond(messages):
@@ -106,7 +106,7 @@ def test_cap_includes_parent_turns_and_preserves_unread_ranges(tmp_path):
                                    run_id="split", window=WINDOW, max_calls=4,
                                    techniques=Techniques(protocol="v2", recursive="on"))
     assert result.answer == 1 and len(client.calls) == 4
-    board = json.loads((tmp_path / ".ases/board/split.json").read_text())
+    board = json.loads((tmp_path / ".ases/board/split.json").read_text(encoding="utf-8"))
     [seen, unseen] = board["coverage"]
     last_seen = int(seen["address"].rsplit("-", 1)[-1])
     assert unseen == {"kind": "unseen", "author": "expert:r0", "address": f"huge.py:L{last_seen+1}-3504",
@@ -118,7 +118,7 @@ def test_huge_file_splits_at_functions_and_reads_leaves_in_parallel(tmp_path, mo
     monkeypatch.setenv("ASES_SWEEP_CONCURRENCY", "2")
     path = tmp_path / "huge.py"
     body = '    # explanatory comment\n' * 390
-    path.write_text("".join(f"def fn{i}():\n{body}    return {i}\n" for i in range(4)))
+    path.write_text("".join(f"def fn{i}():\n{body}    return {i}\n" for i in range(4)), encoding="utf-8", newline="\n")
     barrier = Barrier(2, timeout=5)
 
     def respond(messages):
@@ -146,7 +146,7 @@ def test_huge_file_splits_at_functions_and_reads_leaves_in_parallel(tmp_path, mo
 def test_depth_and_fanout_bound_long_single_line_and_report_exact_gap(tmp_path):
     root = tmp_path
     path = root / "long.py"
-    path.write_text("# " + "a" * 300_000)
+    path.write_text("# " + "a" * 300_000, encoding="utf-8", newline="\n")
     window = 1_010
     idx = _index(root, [path.name], window=window)
     plan = plan_split(idx, root, idx.regions[0], QUESTION, run_id="split", window=window,
@@ -221,7 +221,7 @@ def test_large_sources_keep_java_methods_and_document_sections_together(tmp_path
     filler = ("        // filler\n" if java else "Additional prose.\n") * 750
     tail = "        return 7913;\n    }\n}\n" if java else "The value is 7913.\n"
     before_last = first + filler + ("        return 1;\n    }\n" if java else "")
-    (tmp_path / name).write_text(before_last + last + tail)
+    (tmp_path / name).write_text(before_last + last + tail, encoding="utf-8", newline="\n")
     idx = _index(tmp_path, [name], profile="knowledge")
 
     def respond(messages):
@@ -266,7 +266,7 @@ def test_recursive_auto_only_changes_unseen_source_on_eligible_runs(tmp_path, pr
 def test_recursive_log_splits_only_the_summary_and_attests_template_coverage(tmp_path, max_calls):
     path = tmp_path / "settlement.log"
     path.write_text("".join(f"INFO id=raw-record-{letter} event_{letter} {'detail ' * 23}\n"
-                            for letter in ascii_letters[:32]) * 30)
+                            for letter in ascii_letters[:32]) * 30, encoding="utf-8", newline="\n")
     idx = _index(tmp_path, [path.name], profile="knowledge", window=3200)
     summary = "log:settlement.log#summary"
     template = "log:settlement.log#template/1"

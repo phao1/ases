@@ -101,7 +101,7 @@ class HandoffRecorder:
         self._enabled = True
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("", encoding="utf-8")
+            path.write_text("", encoding="utf-8", newline="\n")
         except OSError:
             self._disable()
 
@@ -145,7 +145,7 @@ class HandoffRecorder:
         with self._lock:
             if self._enabled:
                 try:
-                    with self.path.open("a", encoding="utf-8") as stream:
+                    with self.path.open("a", encoding="utf-8", newline="\n") as stream:
                         stream.write(line)
                 except OSError:
                     self._disable()

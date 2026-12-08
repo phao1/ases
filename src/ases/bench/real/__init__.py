@@ -10,8 +10,12 @@ from pathlib import Path
 from threading import Lock
 
 TEST_DIR = "test"
-_IGNORE = shutil.ignore_patterns("__pycache__", ".env", ".env.*")
 _VERIFY_LOCK = Lock()
+
+
+def _ignore(directory: str, names: list[str]) -> set[str]:
+    return {name for name in names if name.casefold() in {"__pycache__", ".env"}
+            or name.casefold().startswith(".env.") or (Path(directory) / name).is_junction()}
 
 
 @dataclass(frozen=True)
@@ -49,8 +53,8 @@ def tree_sha256(root: Path, *, allow_directory_links: bool = False) -> str:
         raise ValueError(f"Real repository source tree is missing: {root}")
     paths: set[str] = set()
     for directory, dirs, files in root.walk(on_error=_raise):
-        ignored = _IGNORE(str(directory), dirs + files)
-        if ignored - {"__pycache__"}:
+        ignored = _ignore(str(directory), dirs + files)
+        if any(name.casefold() == ".env" or name.casefold().startswith(".env.") for name in ignored):
             raise ValueError("Real repository source tree contains an environment file")
         dirs[:] = [name for name in dirs if name not in ignored]
         paths.update((directory / name).relative_to(root).as_posix()
@@ -62,13 +66,13 @@ def tree_sha256(root: Path, *, allow_directory_links: bool = False) -> str:
         if path.is_symlink():
             link = path.readlink()
             target = path.resolve()
-            if link.is_absolute() or not target.is_relative_to(root):
+            if link.anchor or not target.is_relative_to(root):
                 raise ValueError(f"Real repository link must point to an included file: {relative}")
             if target.relative_to(root).as_posix() not in paths:
                 if allow_directory_links:
                     digest.update(relative.encode("utf-8"))
                     digest.update(b"\0symlink\0")
-                    digest.update(os.fsencode(link))
+                    digest.update(os.fsencode(link.as_posix()))
                     continue
                 raise ValueError(f"Real repository link must point to an included file: {relative}")
         if not path.is_file():
@@ -99,7 +103,7 @@ def verified_source(repo: dict) -> Path:
 
 
 def copy_tree(source: Path, dest: Path) -> None:
-    shutil.copytree(source, dest, symlinks=True, ignore=_IGNORE)
+    shutil.copytree(source, dest, symlinks=True, ignore=_ignore)
 
 
 def python_files(root: Path, package: str) -> list[Path]:

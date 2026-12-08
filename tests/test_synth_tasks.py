@@ -10,6 +10,7 @@ from random import Random
 
 import pytest
 
+from ases.agents.isolation import run_test_process
 from ases.bench.grade import grade
 from ases.bench.schema import Task, read_tasks, write_jsonl
 from ases.bench.synth._filler import _AUDIT_MUTATIONS, _TEMPLATES, FillerBlock
@@ -42,16 +43,16 @@ def dev_suite(
 def _apply_reference(task: Task, repo: Path) -> None:
     for patch in task.meta["reference_patch"]:
         path = repo / patch["file"]
-        source = path.read_text()
+        source = path.read_text(encoding="utf-8")
         assert source.count(patch["old"]) == 1
-        path.write_text(source.replace(patch["old"], patch["new"], 1))
+        path.write_text(source.replace(patch["old"], patch["new"], 1), encoding="utf-8", newline="\n")
 
 
 def _visible_tests(repo: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    return run_test_process(
         [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
         cwd=repo, env={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-        text=True, capture_output=True, timeout=10,
+        text=True, capture_output=True, timeout=10, encoding="utf-8",
     )
 
 
@@ -132,7 +133,7 @@ def test_audit_patches_are_spread_and_preserve_visible_tests(
     task = tasks[24 + index]
     repo = prepare_workdir(task, work / task.id)
     cached = work / "repos" / f"{task.repo_seed}-{task.repo_tokens}"
-    manifest = json.loads((cached / ".synth_meta.json").read_text())
+    manifest = json.loads((cached / ".synth_meta.json").read_text(encoding="utf-8"))
     excluded = {helper["target"] for helper in manifest["filler_tests"]}
     excluded.update(chain["entry"] for chain in manifest["chains"])
     excluded.update(step for chain in manifest["chains"] for step in chain["steps"])
@@ -142,9 +143,9 @@ def test_audit_patches_are_spread_and_preserve_visible_tests(
     modules = []
     for patch in task.meta["patch"]:
         file = patch["file"]
-        original = (cached / file).read_text()
+        original = (cached / file).read_text(encoding="utf-8")
         assert original.count(patch["old"]) == 1
-        assert (repo / file).read_text() == original.replace(patch["old"], patch["new"], 1)
+        assert (repo / file).read_text(encoding="utf-8") == original.replace(patch["old"], patch["new"], 1)
         old_lines, new_lines = patch["old"].splitlines(), patch["new"].splitlines()
         assert sum(old != new for old, new in zip(old_lines, new_lines, strict=True)) == 1
         [definition] = ast.parse(patch["old"]).body
@@ -161,7 +162,7 @@ def test_audit_patches_are_spread_and_preserve_visible_tests(
     for band, position in enumerate(indices):
         assert band * len(domain_modules) // task.k <= position < (band + 1) * len(domain_modules) // task.k
 
-    result = subprocess.run(
+    result = run_test_process(
         [sys.executable, "-B", "-c", """
 import importlib
 import pkgutil
@@ -174,7 +175,7 @@ for module in pkgutil.iter_modules(shop.__path__):
 raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", "tests/test_visible.py"]))
 """],
         cwd=repo, env={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-        text=True, capture_output=True, timeout=10,
+        text=True, capture_output=True, timeout=10, encoding="utf-8",
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -191,7 +192,7 @@ def test_t2_answers_match_independent_execution(suite: tuple[Path, list[Task]]) 
         ctx_fields = ", ".join(f"{name}={value!r}" for name, value in inputs["ctx"].items())
         assert f"`shop.{entry}(amount={inputs['amount']}, ctx=Context({ctx_fields}))`" in task.prompt
         calls.append([entry, inputs])
-    execution = subprocess.run(
+    execution = run_test_process(
         [sys.executable, "-B", "-c", """
 import json
 import sys
@@ -206,7 +207,7 @@ for entry, inputs in json.load(sys.stdin):
     assert ctx.tier == "gold" or ctx.region in EU_REGIONS
     print(getattr(import_module(f"shop.{module}"), name)(amount=inputs["amount"], ctx=ctx))
 """],
-        cwd=repo, env={}, input=json.dumps(calls), text=True, capture_output=True, timeout=10,
+        cwd=repo, env={}, input=json.dumps(calls), text=True, capture_output=True, timeout=10, encoding="utf-8",
     )
     assert execution.returncode == 0, execution.stderr
     assert [int(answer) for answer in execution.stdout.splitlines()] == [task.answer for task in questions]
@@ -222,8 +223,8 @@ def test_bug_fails_visible_and_reference_passes_all(suite: tuple[Path, list[Task
     old_lines, new_lines = patch["old"].splitlines(), patch["new"].splitlines()
     assert sum(old != new for old, new in zip(old_lines, new_lines, strict=True)) == 1
     cached = work / "repos" / f"{_SEED}-{_TOKENS}" / patch["file"]
-    old_source = cached.read_text()
-    assert (repo / patch["file"]).read_text() == old_source.replace(patch["old"], patch["new"], 1)
+    old_source = cached.read_text(encoding="utf-8")
+    assert (repo / patch["file"]).read_text(encoding="utf-8") == old_source.replace(patch["old"], patch["new"], 1)
 
     visible = _visible_tests(repo)
     assert visible.returncode == 1, visible.stdout + visible.stderr
@@ -233,7 +234,7 @@ def test_bug_fails_visible_and_reference_passes_all(suite: tuple[Path, list[Task
     success, detail = grade(task, "", repo)
     assert success, detail
     assert not (repo / "tests" / "_hidden").exists()
-    assert (repo / patch["file"]).read_text() == cached.read_text() == old_source
+    assert (repo / patch["file"]).read_text(encoding="utf-8") == cached.read_text(encoding="utf-8") == old_source
 
 
 @pytest.mark.parametrize("index", range(4))

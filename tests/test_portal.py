@@ -27,13 +27,13 @@ SVG = "{http://www.w3.org/2000/svg}"
 
 def write_json(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+    path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8", newline="\n")
 
 
 def run_portal(root, *args):
     result = subprocess.run([sys.executable, str(REPO / "scripts/build_portal.py"),
                              "--root", str(root), "--now", NOW, *args],
-                            cwd=REPO, capture_output=True, text=True, check=True)
+                            cwd=REPO, capture_output=True, text=True, check=True, encoding="utf-8")
     return Path(result.stdout.strip())
 
 
@@ -110,7 +110,7 @@ def synthetic(portal_status):
         "[2026-12-01 22:00:00] waiting: 旧状态\n"
         f'[2026-12-02 12:15:00] waiting: available=True balance="CNY {BALANCE_MARKER}" '
         f"funded=False peak=True {KEY_MARKER} {EMAIL_MARKER} {HOME_MARKER}\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     (root / "docs/results").mkdir()
     (root / "docs/results/R2-report.md").touch()
@@ -522,7 +522,7 @@ def test_static_portal_includes_latest_finished_launched_jobs(portal_status, mon
     write_launched_report(portal_jobs, 22, status="running")
     invalid = portal_jobs / "invalid" / "report.json"
     invalid.parent.mkdir()
-    invalid.write_text("[incomplete JSON", encoding="utf-8")
+    invalid.write_text("[incomplete JSON", encoding="utf-8", newline="\n")
 
     document = run_portal(root).read_text(encoding="utf-8")
     block = payload(document)
@@ -706,10 +706,11 @@ def test_replay_classifies_calls_and_uses_original_attempt_for_old_version(porta
     assert runs["B0"]["replay"] == [[0, "b", 200, None, 250, 13_000_000]]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="The legacy report rebuild command is a POSIX shell script")
 def test_rebuild_reports_bash_syntax():
     script = REPO / "scripts/rebuild_reports.sh"
     subprocess.run(["bash", "-n", str(script)], check=True, cwd=REPO)
-    assert script.read_text().splitlines()[-1] == "$PY scripts/build_portal.py"
+    assert script.read_text(encoding="utf-8").splitlines()[-1] == "$PY scripts/build_portal.py"
 
 
 def test_replay_drops_zero_cost_upstream_failures():
@@ -740,11 +741,11 @@ def test_fidelity_funnels_aggregate_public_audit_runs(tmp_path):
         "C-a": run("C", "a", 3), "B-a": run("B", "a", 1, never_visible=2),
         "B-b": run("B", "b", 3), "Cv1-a": run("Cv1", "a", 0, unknown=3),
         "C-secret": run("C", "formal", 0, never_visible=3),
-    }}))
+    }}), encoding="utf-8", newline="\n")
     tasks = [Task(id=name, type="T6", repo_seed=1, repo_tokens=1, prompt="") for name in ("a", "b")]
     funnels = build_portal.fidelity_funnels(exp, tmp_path, tasks, ["C", "B", "Cv1"])
     assert [(f.group, f.items, f.counts["final"], f.counts["never_visible"], f.runs) for f in funnels] == [
         ("C", 3, 3, 0, 1), ("B", 6, 4, 2, 2)]
-    glossary = json.loads((REPO / "docs/portal/glossary.json").read_text())
+    glossary = json.loads((REPO / "docs/portal/glossary.json").read_text(encoding="utf-8"))
     assert build_portal.funnel_takeaway(funnels, glossary) == "ASES 3 项全部写进答案；单 Agent · 大窗口 有 2 项没看到。"
     assert build_portal.fidelity_funnels(tmp_path / "runs" / "missing", tmp_path, tasks, ["C"]) == ()

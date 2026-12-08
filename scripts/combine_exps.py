@@ -15,7 +15,7 @@ for spec in sys.argv[2:]:
     src, groups = spec.split(":", 1)
     src = Path(src)
     names = dict((g.split("=") + [g])[:2] for g in groups.split(","))
-    meta = json.loads((src / "exp.json").read_text())
+    meta = json.loads((src / "exp.json").read_text(encoding="utf-8"))
     if manifest is None:
         manifest = meta
     elif meta["tasks_sha256"] != manifest["tasks_sha256"]:
@@ -42,7 +42,7 @@ for spec in sys.argv[2:]:
             entry["run_id"] = names[group] + entry["run_id"][len(group):]
             ledger.append(entry)
 manifest["combined_from"] = sys.argv[2:]
-(out / "exp.json").write_text(json.dumps(manifest, indent=2) + "\n")
-(out / "results.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results))
-(out / "ledger.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ledger))
+(out / "exp.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+(out / "results.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results), encoding="utf-8", newline="\n")
+(out / "ledger.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ledger), encoding="utf-8", newline="\n")
 print(f"{len(results)} results, {len(ledger)} ledger entries -> {out}")

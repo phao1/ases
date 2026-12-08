@@ -1,7 +1,6 @@
 """Run a standalone ASES turn and stream its JSONL events."""
 
 import argparse
-import fcntl
 import json
 import math
 import os
@@ -17,7 +16,7 @@ from tempfile import TemporaryDirectory
 from typing import TextIO
 from uuid import uuid4
 
-from ases import config, tokens
+from ases import config, platform, tokens
 from ases.agents.pi import LocalPiRunner
 from ases.bench.runners import infra_error
 from ases.bench.schema import Task
@@ -31,6 +30,7 @@ from ases.knowledge import PROFILES
 from ases.ledger import Ledger
 from ases.model_options import add_model_args, profile_from_args
 from ases.models import ModelProfile
+from ases.paths import windows_filename
 from ases.privacy import SecretRedactor
 from ases.repository import excluded
 
@@ -114,8 +114,9 @@ def _load_session(path: Path, *, resume: bool) -> list[Turn]:
 def _save_session(path: Path, turns: list[Turn]) -> None:
     with TemporaryDirectory(dir=path.parent) as temp:
         staged = Path(temp) / "session.json"
-        staged.write_text(json.dumps({"turns": [asdict(turn) for turn in turns]}) + "\n", encoding="utf-8")
-        staged.replace(path)
+        staged.write_text(json.dumps({"turns": [asdict(turn) for turn in turns]}) + "\n",
+                          encoding="utf-8", newline="\n")
+        platform.atomic_replace(staged, path)
 
 
 def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path, *,
@@ -171,7 +172,8 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
     emit({"type": "session_started", "session_id": session_id})
     summary: dict = {}
     try:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", session_id):
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", session_id)
+                or platform.WINDOWS and not windows_filename(f"{session_id}.json")):
             raise ValueError("Invalid session ID")
         try:
             profile.check_window("C", args.window)
@@ -188,8 +190,8 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
         prompt = redact.text(_read_prompt(args, profile))
         session = state_dir / "sessions" / f"{session_id}.json"
         session.parent.mkdir(parents=True, exist_ok=True)
-        with session.with_suffix(".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with session.with_suffix(".lock").open("a+b") as lock:
+            platform.lock_file(lock)
             turns = _load_session(session, resume=args.session_id is not None)
             qa = args.mode == "qa"
             task = Task(session_id, "T2" if qa else "T3", repo_seed=0, repo_tokens=0,
@@ -253,7 +255,7 @@ def _run(args: argparse.Namespace) -> int:
             if args.events != "-":
                 path = Path(args.events)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                stream = stack.enter_context(path.open("w", encoding="utf-8"))
+                stream = stack.enter_context(path.open("w", encoding="utf-8", newline="\n"))
             return _turn(args, key, stream, profile, redact)
     except OSError as exc:
         print(redact.text(f"ases solve: {exc}"), file=sys.stderr)

@@ -29,7 +29,7 @@ _USAGE = {"prompt_tokens": 70, "completion_tokens": 8}
 
 def _config(path, url, **overrides):
     data = {"base_url": url, "model": _MODEL, "context_window": 30_000, "free": True, "max_retries": 0, **overrides}
-    path.write_text(json.dumps({"default": "work", "profiles": {"work": data, "other": data}}), encoding="utf-8")
+    path.write_text(json.dumps({"default": "work", "profiles": {"work": data, "other": data}}), encoding="utf-8", newline="\n")
     return path
 
 
@@ -148,18 +148,18 @@ def test_run_free_profile_windows_index_manifest_resume_and_redaction(tmp_path, 
         [row] = read_results(exp / "results.jsonl")
         assert row.success and row.cost_usd == 0 and row.n_calls == 1 and row.meta["window"] == 9000
         assert row.meta["index_profile"] == "knowledge" and row.meta["estimated_usage_calls"] == 1
-        manifest = json.loads((exp / "exp.json").read_text())
+        manifest = json.loads((exp / "exp.json").read_text(encoding="utf-8"))
         assert (manifest["model"], manifest["model_profile"], manifest["context_window"]) == (_MODEL, "work", 30_000)
         assert (manifest["small_window"], manifest["big_window"], manifest["index_profile"]) == (9000, 24000, "knowledge")
-        assert "calls used token estimates" in (exp / "report.md").read_text()
+        assert "calls used token estimates" in (exp / "report.md").read_text(encoding="utf-8")
         with pytest.raises(SystemExit, match="2"):
             cli.main([*args, "--model-profile", "other"])
         output = capsys.readouterr()
         assert "different model_profile" in output.err
 
-        data = json.loads(models.read_text())
+        data = json.loads(models.read_text(encoding="utf-8"))
         data["profiles"]["work"]["model"] = "different/model"
-        models.write_text(json.dumps(data))
+        models.write_text(json.dumps(data), encoding="utf-8", newline="\n")
         with pytest.raises(SystemExit, match="2"):
             cli.main(args)
         assert "different model" in capsys.readouterr().err
@@ -167,7 +167,7 @@ def test_run_free_profile_windows_index_manifest_resume_and_redaction(tmp_path, 
 
     contents = output.out + output.err
     for name in ("exp.json", "results.jsonl", "ledger.jsonl", "report.md", f"handoffs/{row.run_id}.jsonl"):
-        contents += (exp / name).read_text()
+        contents += (exp / name).read_text(encoding="utf-8")
     assert all(secret not in contents for secret in (_KEY, _HEADER))
 
 
@@ -192,7 +192,7 @@ def test_ablate_free_profile_keeps_budget_and_checks_resume(tmp_path, monkeypatc
         assert cli.main(args) == 0
         for arm in ("full", "no-verify"):
             directory = exp / arm
-            manifest = json.loads((directory / "exp.json").read_text())
+            manifest = json.loads((directory / "exp.json").read_text(encoding="utf-8"))
             assert manifest["model"] == _MODEL and manifest["model_profile"] == "work"
             assert manifest["context_window"] == 30_000 and manifest["budget"] == budget
             assert (manifest["small_window"], manifest["big_window"]) == (9000, 24000)
@@ -200,7 +200,7 @@ def test_ablate_free_profile_keeps_budget_and_checks_resume(tmp_path, monkeypatc
             [row] = read_results(directory / "results.jsonl")
             assert row.success and row.cost_usd == 0 and row.n_calls == 1 and row.meta["window"] == 9000
             assert row.meta["techniques"]["verify"] == ("on" if arm == "full" else "off")
-        report = json.loads((exp / "ablation.json").read_text())
+        report = json.loads((exp / "ablation.json").read_text(encoding="utf-8"))
         assert report["budget_per_arm_usd"] is None
         assert cli.main(args) == 0
         for option, value, error in [
@@ -219,10 +219,10 @@ def test_compare_job_snapshot_and_portal_responses_exclude_profile_secrets(
 ):
     source, job = tmp_path / "repo", tmp_path / "job"
     source.mkdir()
-    (source / "rules.py").write_text("VALUE = 7\n")
-    (source / "models.local.json").write_text("fixture local configuration")
-    (source / "fixture.key").write_text(_KEY + "\n")
-    (source / "fixture-ca.pem").write_text("fixture local certificate")
+    (source / "rules.py").write_text("VALUE = 7\n", encoding="utf-8", newline="\n")
+    (source / "models.local.json").write_text("fixture local configuration", encoding="utf-8", newline="\n")
+    (source / "fixture.key").write_text(_KEY + "\n", encoding="utf-8", newline="\n")
+    (source / "fixture-ca.pem").write_text("fixture local certificate", encoding="utf-8", newline="\n")
     monkeypatch.setenv("ASES_TEST_ENDPOINT_HEADER", _HEADER)
 
     def respond(request):
@@ -266,12 +266,12 @@ def test_compare_job_snapshot_and_portal_responses_exclude_profile_secrets(
 
     for directory in (job, tmp_path / "jobs" / queued["id"]):
         assert {path.name for path in (directory / "pristine").iterdir()} == {"rules.py"}
-        state = json.loads((directory / "job.json").read_text())
+        state = json.loads((directory / "job.json").read_text(encoding="utf-8"))
         spec = state["spec"]
         assert (spec["model"], spec["model_profile"], spec["context_window"]) == (_MODEL, "work", 30_000)
         assert state["status"] == "completed" and state["error"] == ""
         for name in ("job.json", "results.jsonl", "report.json", "report.md", "events.jsonl", "ledger.jsonl"):
-            seen.append((directory / name).read_text())
+            seen.append((directory / name).read_text(encoding="utf-8"))
     output = capsys.readouterr()
     assert all(secret not in json.dumps(seen) + output.out + output.err
                for secret in (_KEY, _HEADER))
@@ -279,7 +279,7 @@ def test_compare_job_snapshot_and_portal_responses_exclude_profile_secrets(
 
 @pytest.mark.parametrize("truncated", [False, True])
 def test_solve_free_keyless_profile_and_reply_cutoff(tmp_path, http_upstream, capsys, truncated):
-    (tmp_path / "rules.py").write_text("VALUE = 7\n")
+    (tmp_path / "rules.py").write_text("VALUE = 7\n", encoding="utf-8", newline="\n")
     response = (_reply("<think>Notes", finish_reason="length", reasoning_content="Thinking") if truncated
                 else _reply('<think>Consider the repo</think>{"action":"answer","value":7}'))
     with http_upstream(lambda _: response) as (url, calls):
@@ -307,7 +307,7 @@ def test_bench_reports_output_limit_instead_of_grading_empty_answer(tmp_path, ht
     row, = read_results(exp / "results.jsonl")
     assert row.success is False and "raise max_output or disable thinking" in row.error
     assert "grade_detail" not in row.meta
-    report = (exp / "report.md").read_text()
+    report = (exp / "report.md").read_text(encoding="utf-8")
     assert "Truncated replies" in report and row.run_id in report and "disable thinking" in report
 
 
@@ -373,7 +373,7 @@ def test_pi_profile_model_window_output_and_privacy(tmp_path, monkeypatch, fake_
     with pytest.raises(ReplyTruncated, match="raise max_output or disable thinking"):
         runner.run(tmp_path, "Read code.", scaled(8000), run_id="A-test-r0")
     stderr, = (tmp_path / "state").glob("pi-*/agent.stderr.log")
-    assert stderr.read_text() == "[REDACTED] [REDACTED] [REDACTED]\n"
+    assert stderr.read_text(encoding="utf-8") == "[REDACTED] [REDACTED] [REDACTED]\n"
     for pi_runner in (runner, PiRunner(runs_dir=tmp_path / "unused-docker", profile=profile)):
         with pytest.raises(ValueError, match="A window 11000.*10000"):
             pi_runner.run(tmp_path, "Read code.", scaled(11_000), run_id="A-test-r0")

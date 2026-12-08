@@ -79,7 +79,7 @@ def _ask(region: str = "r1") -> dict:
 
 
 def eviction(root: Path, protocol: ProtocolVersion) -> StoryRun:
-    (root / "rules.py").write_text("def amount():\n    return 47\n", encoding="utf-8")
+    (root / "rules.py").write_text("def amount():\n    return 47\n", encoding="utf-8", newline="\n")
     fact = "Recorded regional amount is 47"
 
     def answer(user: str) -> dict:
@@ -92,7 +92,7 @@ def eviction(root: Path, protocol: ProtocolVersion) -> StoryRun:
 
 
 def edited_claim(root: Path, protocol: ProtocolVersion) -> StoryRun:
-    (root / "rules.py").write_text("def quota():\n    return 7\n", encoding="utf-8")
+    (root / "rules.py").write_text("def quota():\n    return 7\n", encoding="utf-8", newline="\n")
     read = _act("read_symbol", symbol="rules.quota")
     verify = _act("board", op="verify", id="c000001", reason="The quota is stated in the original source.")
 
@@ -117,8 +117,8 @@ def edited_claim(root: Path, protocol: ProtocolVersion) -> StoryRun:
 
 
 def conflicting_experts(root: Path, protocol: ProtocolVersion) -> StoryRun:
-    (root / "rule.py").write_text("def check():\n    return False\n", encoding="utf-8")
-    (root / "summary.py").write_text("SUMMARY = 'check always returns True'\n", encoding="utf-8")
+    (root / "rule.py").write_text("def check():\n    return False\n", encoding="utf-8", newline="\n")
+    (root / "summary.py").write_text("SUMMARY = 'check always returns True'\n", encoding="utf-8", newline="\n")
 
     def experts(user: str, v2: bool) -> str:
         if "SUMMARY =" in user:
@@ -142,8 +142,8 @@ def conflicting_experts(root: Path, protocol: ProtocolVersion) -> StoryRun:
 
 
 def unseen_file(root: Path, protocol: ProtocolVersion) -> StoryRun:
-    (root / "visible.py").write_text("DEFAULT = 0\n", encoding="utf-8")
-    (root / "overlooked.py").write_text("def amount():\n    return 89\n# " + "x" * 32_500, encoding="utf-8")
+    (root / "visible.py").write_text("DEFAULT = 0\n", encoding="utf-8", newline="\n")
+    (root / "overlooked.py").write_text("def amount():\n    return 89\n# " + "x" * 32_500, encoding="utf-8", newline="\n")
 
     def experts(user: str, v2: bool) -> str:
         assert "return 89" not in user
@@ -163,8 +163,8 @@ def unseen_file(root: Path, protocol: ProtocolVersion) -> StoryRun:
 
 
 def outside_request(root: Path, protocol: ProtocolVersion) -> StoryRun:
-    (root / "local.py").write_text("from dependency import price\n", encoding="utf-8")
-    (root / "dependency.py").write_text("def price():\n    return 67\n", encoding="utf-8")
+    (root / "local.py").write_text("from dependency import price\n", encoding="utf-8", newline="\n")
+    (root / "dependency.py").write_text("def price():\n    return 67\n", encoding="utf-8", newline="\n")
 
     def experts(user: str, v2: bool) -> str:
         if "return 67" in user:
@@ -180,7 +180,7 @@ def outside_request(root: Path, protocol: ProtocolVersion) -> StoryRun:
 
 def recursive_split(root: Path, protocol: ProtocolVersion) -> StoryRun:
     path = root / "amount.py"
-    path.write_text("# unrelated\n" * 2200 + "def amount():\n    return 89\n", encoding="utf-8")
+    path.write_text("# unrelated\n" * 2200 + "def amount():\n    return 89\n", encoding="utf-8", newline="\n")
 
     def expert(user: str, v2: bool) -> str:
         if "return 89" in user:
@@ -194,7 +194,7 @@ def recursive_split(root: Path, protocol: ProtocolVersion) -> StoryRun:
 
 
 def automatic_review(root: Path, protocol: ProtocolVersion) -> StoryRun:
-    (root / "rules.py").write_text("def amount():\n    return 11\n\ndef default():\n    return 7\n", encoding="utf-8")
+    (root / "rules.py").write_text("def amount():\n    return 11\n\ndef default():\n    return 7\n", encoding="utf-8", newline="\n")
 
     def review(system: str, user: str) -> str:
         if system.startswith("Independently adjudicate"):

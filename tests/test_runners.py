@@ -54,7 +54,7 @@ def test_pi_groups_grade_and_account(ctx, tasks, kind):
                 assert prompt.endswith("one-paragraph summary of the change.")
                 for patch in edit.meta["reference_patch"]:
                     path = workdir / patch["file"]
-                    path.write_text(path.read_text().replace(patch["old"], patch["new"]))
+                    path.write_text(path.read_text(encoding="utf-8").replace(patch["old"], patch["new"]), encoding="utf-8", newline="\n")
                 answer = "Restored helper."
             ctx.ledger.record(dict(run_id=run_id, prompt_tokens=20123, rejected=True, cost_usd=.1))
             ctx.ledger.record(dict(run_id=run_id, prompt_tokens=512, status=200, cost_usd=.2))
@@ -115,10 +115,10 @@ def test_b0_leaves_omitted_paths_out_of_the_prompt(ctx, kind):
     shop = workdir / "shop"
     hidden = shop / "omitted"
     hidden.mkdir(parents=True)
-    (shop / "main.py").write_text("EXAMPLE = 1\n")
-    (hidden / "nested.py").write_text("EXAMPLE = 2\n")
+    (shop / "main.py").write_text("EXAMPLE = 1\n", encoding="utf-8", newline="\n")
+    (hidden / "nested.py").write_text("EXAMPLE = 2\n", encoding="utf-8", newline="\n")
     single = shop / "skip.py"
-    single.write_text("EXAMPLE = 3\n")
+    single.write_text("EXAMPLE = 3\n", encoding="utf-8", newline="\n")
     ctx.omit_paths = (single, hidden)
     ctx.llm = FakeClient(["ANSWER=1"])
     task = Task("paths", kind, 0, 0, "Read the available source.")

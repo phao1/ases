@@ -7,23 +7,13 @@ from typing import Unpack
 from ases import tokens
 from ases.core.grep import DEFAULT_TOKENS, GrepOptions, search
 from ases.java_source import read_java
-from ases.repository import excluded, repo_files
+from ases.repository import repo_files, repo_path
 
 QA_FILE_TOOLS = """\
 - list_files {"prefix": "src/", "page": 1} -> file paths under a prefix (both arguments optional)
 - read_file {"file": "relative/path", "start_line": 1, "end_line": 80} -> text with line numbers
 Use these tools for source, documentation, and configuration outside the Python symbol map.
 """
-
-
-def repo_path(root: Path, name: str) -> Path | None:
-    relative = Path(name)
-    if not relative.parts or relative.is_absolute() or any(part == ".." or excluded(part) for part in relative.parts):
-        return None
-    path = (root / relative).resolve()
-    if path.is_relative_to(root) and not any(excluded(part) for part in path.relative_to(root).parts):
-        return path
-    return None
 
 
 def list_paths(root: Path, prefix: str = "", page: int = 1) -> str:

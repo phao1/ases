@@ -38,7 +38,7 @@ def runtime(tmp_path, monkeypatch):
     checkout = tmp_path / "checkout"
     source = checkout / "src" / "fixture.py"
     source.parent.mkdir(parents=True)
-    source.write_text("VALUE = 1\n", encoding="utf-8")
+    source.write_text("VALUE = 1\n", encoding="utf-8", newline="\n")
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
     _commit(checkout, "src")
     monkeypatch.setattr(config, "REPO_ROOT", checkout)
@@ -48,7 +48,7 @@ def runtime(tmp_path, monkeypatch):
                "label": "Private model label", "extra_headers": {"X-Mode": "fixture-header"}}
 
     def save_profile(*, name=PROFILE, **changes):
-        models.write_text(json.dumps({"profiles": {name: profile | changes}}), encoding="utf-8")
+        models.write_text(json.dumps({"profiles": {name: profile | changes}}), encoding="utf-8", newline="\n")
 
     save_profile()
     monkeypatch.setenv("ASES_MODELS_FILE", str(models))
@@ -81,7 +81,7 @@ def test_freeze_default_mix_explicit_techniques_public_fields_and_pilot(tmp_path
         for group, calls in {"C": 3, "B": 5, "B0": 1, "C1": 2}.items() for rep in range(2)
     ])
     ablation = tmp_path / "ablation.md"
-    ablation.write_text("Baseline experiment\n", encoding="utf-8")
+    ablation.write_text("Baseline experiment\n", encoding="utf-8", newline="\n")
     root = tmp_path / "formal"
     frozen = _freeze(root, monkeypatch, "--pilot", str(pilot), "--ablation-report", str(ablation),
                      "--tech", "index=knowledge,protocol=v2,consult=on,sweep=on,verify=off", default_windows=True)
@@ -159,7 +159,7 @@ def test_check_and_run_refuse_mutations_before_starting_gateway(tmp_path, runtim
     protocol_path = root / "protocol.json"
     original = protocol_path.read_bytes()
     data = json.loads(original) | {"accept_estimated": True}
-    protocol_path.write_text(json.dumps(data), encoding="utf-8")
+    protocol_path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
     refuses("report", "Frozen protocol SHA-256 mismatch")
 
     digest_path = root / "protocol.sha256"
@@ -173,14 +173,14 @@ def test_check_and_run_refuse_mutations_before_starting_gateway(tmp_path, runtim
                 switches[name] = value
             raw = json.dumps(data).encode("utf-8")
             protocol_path.write_bytes(raw)
-            digest_path.write_text(sha256(raw).hexdigest() + "\n", encoding="ascii")
+            digest_path.write_text(sha256(raw).hexdigest() + "\n", encoding="ascii", newline="\n")
             refuses("check", "All formal techniques must be resolved")
     protocol_path.write_bytes(original)
-    digest_path.write_text(sha256(original).hexdigest() + "\n", encoding="ascii")
-    (runtime.checkout / "notes.md").write_text("New docs-only commit\n", encoding="utf-8")
+    digest_path.write_text(sha256(original).hexdigest() + "\n", encoding="ascii", newline="\n")
+    (runtime.checkout / "notes.md").write_text("New docs-only commit\n", encoding="utf-8", newline="\n")
     _commit(runtime.checkout, "notes.md")
     assert _command("check", root) == 0
-    runtime.source.write_text("VALUE = 2\n", encoding="utf-8")
+    runtime.source.write_text("VALUE = 2\n", encoding="utf-8", newline="\n")
     refuses("check", "src/ has uncommitted changes")
     _commit(runtime.checkout, "src")
     refuses("run", "src/ tree differs from the frozen source tree")
@@ -311,7 +311,7 @@ def test_fake_formal_runs_all_families_and_retries_only_infra(tmp_path, runtime,
     assert next(row for row in read_results(first) if row.run_id == retry[1]).error == "infra: upstream 429"
     with first.open("ab") as stream:
         stream.write(b'{"run_id":')
-    (runtime.checkout / "notes.md").write_text("Notes before resuming\n", encoding="utf-8")
+    (runtime.checkout / "notes.md").write_text("Notes before resuming\n", encoding="utf-8", newline="\n")
     _commit(runtime.checkout, "notes.md")
     assert _command("run", root) == 0
     assert [client.seed for client in gateways.values()] == list(SEEDS) * 2

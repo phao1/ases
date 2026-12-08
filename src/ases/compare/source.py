@@ -9,15 +9,17 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
-from ases import config
+from ases import config, platform
 from ases.models import LOCAL_MODELS
+from ases.paths import windows_filename
 from ases.repository import SourceScan, copy_snapshot, excluded, scan_sources, tree_sha256
 
 
 def git_env() -> dict[str, str]:
-    env = {"PATH": os.environ.get("PATH", os.defpath), "GIT_TERMINAL_PROMPT": "0",
+    env = {"PATH": platform.host_path(), "GIT_TERMINAL_PROMPT": "0",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
     if sock := os.environ.get("SSH_AUTH_SOCK"):
         env["SSH_AUTH_SOCK"] = sock
@@ -27,8 +29,8 @@ def git_env() -> dict[str, str]:
 @cache
 def _primary_root(root: Path) -> Path:
     try:
-        result = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                cwd=root, env=git_env(), check=True, capture_output=True, text=True, timeout=5)
+        result = platform.run_git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=root,
+                                  env=git_env(), check=True, capture_output=True, encoding="utf-8", timeout=5)
         return Path(result.stdout.strip()).resolve().parent
     except (OSError, subprocess.SubprocessError):
         return root
@@ -65,7 +67,7 @@ class RepoSource:
             url = urlsplit(repo)
             if url.netloc not in {"", "localhost"} or url.query or url.fragment or not url.path.startswith("/"):
                 raise ValueError("A file Git URL must name a local bare repository or checkout")
-            path = _local_path(unquote(url.path))
+            path = _local_path(url2pathname(url.path))
             return cls(path, path.as_uri(), ref)
         if "://" in repo:
             url = urlsplit(repo)
@@ -90,7 +92,7 @@ class RepoSource:
         raw = self.local.name if self.local is not None else urlsplit(self.url or "").path.rstrip("/")
         name = re.sub(r"\.git$", "", raw.rsplit("/", 1)[-1])
         name = re.sub(r"\W", "_", name)
-        return name if name.isidentifier() else "repo"
+        return name if name.isidentifier() and (not platform.WINDOWS or windows_filename(name)) else "repo"
 
     @contextmanager
     def _checkout(self, temp_parent: Path | None = None) -> Iterator[Path]:
@@ -107,7 +109,7 @@ class RepoSource:
                     revision = "FETCH_HEAD"
                 # Keep excluded paths out of the checkout itself, including tracked environment files.
                 _git("-C", str(clone), "sparse-checkout", "set", "--no-cone", "--stdin",
-                     stdin=("/*\n!**/.env\n!**/.env.*\n!**/node_modules\n!**/.venv\n"
+                     stdin=("/*\n!**/.[Ee][Nn][Vv]\n!**/.[Ee][Nn][Vv].*\n!**/node_modules\n!**/.venv\n"
                             f"!**/__pycache__\n!**/.pytest_cache\n!**/{LOCAL_MODELS}\n"))
                 _git("-C", str(clone), "checkout", "--detach", revision)
                 yield clone
@@ -124,8 +126,8 @@ class RepoSource:
 
 def _git(*args: str, stdin: str | None = None) -> None:
     try:
-        result = subprocess.run(["git", "-c", f"core.hooksPath={os.devnull}", *args], env=git_env(),
-                                input=stdin, capture_output=True, text=True, errors="replace", timeout=120)
+        result = platform.run_git("-c", f"core.hooksPath={os.devnull}", *args, env=git_env(),
+                                  input=stdin, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     except FileNotFoundError:
         raise ValueError("Git is required to clone the repository") from None
     except subprocess.TimeoutExpired:

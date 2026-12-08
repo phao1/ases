@@ -1,6 +1,5 @@
 import ast
 import json
-import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -8,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from ases import cli, tokens
+from ases.agents.isolation import run_test_process
 from ases.bench.schema import read_tasks, write_jsonl
 from ases.bench.synth.embed import embed_tasks, embedded_repo
 from ases.bench.synth.tasks import make_tasks, prepare_workdir
@@ -65,9 +65,9 @@ def test_gen_embed_reproducible_and_keeps_base_tasks(tmp_path: Path) -> None:
     for patch in audit.meta["patch"]:
         source = tree[patch["file"]].decode()
         assert sum(data.count(patch["old"].encode()) for data in tree.values()) == 1
-        assert (repo / patch["file"]).read_text() == source.replace(patch["old"], patch["new"], 1)
+        assert (repo / patch["file"]).read_text(encoding="utf-8") == source.replace(patch["old"], patch["new"], 1)
     assert all((repo / path).read_bytes() == source for path, source in filler.items())
-    check = subprocess.run([sys.executable, "-B", "-c", """
+    check = run_test_process([sys.executable, "-B", "-c", """
 import importlib
 import pkgutil
 
@@ -78,7 +78,7 @@ for module in pkgutil.walk_packages(shop.__path__, shop.__name__ + "."):
     importlib.import_module(module.name)
 raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", "tests/test_visible.py"]))
 """], cwd=repo, env={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-                           capture_output=True, text=True, timeout=15)
+                           capture_output=True, text=True, timeout=15, encoding="utf-8")
     assert check.returncode == 0, check.stdout + check.stderr
 
     ambiguous = replace(audit, embedding=None, repo_tokens=base, meta={

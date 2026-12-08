@@ -1,11 +1,12 @@
 """Append-only JSONL accounting for gateway calls."""
 
-import fcntl
 import json
 from hashlib import sha256
 from math import fsum
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from ases.platform import atomic_replace, lock_file
 
 
 class Ledger:
@@ -24,8 +25,8 @@ class Ledger:
         path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=path.parent) as temp:
             staged = Path(temp) / "caps"
-            staged.write_text(json.dumps(caps, allow_nan=False), encoding="ascii")
-            staged.replace(path)
+            staged.write_text(json.dumps(caps, allow_nan=False), encoding="ascii", newline="\n")
+            atomic_replace(staged, path)
 
     def run_caps(self, run_id: str) -> tuple[int, float] | None:
         try:
@@ -43,8 +44,8 @@ class Ledger:
         path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=path.parent) as temp:
             staged = Path(temp) / "attempt"
-            staged.write_text(json.dumps(ts, allow_nan=False), encoding="ascii")
-            staged.replace(path)
+            staged.write_text(json.dumps(ts, allow_nan=False), encoding="ascii", newline="\n")
+            atomic_replace(staged, path)
 
     def attempt_start(self, run_id: str) -> float:
         try:
@@ -55,8 +56,8 @@ class Ledger:
     def record(self, entry: dict) -> None:
         line = json.dumps(entry, allow_nan=False) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as file:
-            fcntl.flock(file, fcntl.LOCK_EX)
+        with self.path.open("a", encoding="utf-8", newline="\n") as file:
+            lock_file(file)
             file.write(line)
             # Closing the file flushes the line before releasing the lock.
 
@@ -70,7 +71,7 @@ class Ledger:
         except FileNotFoundError:
             return []
         with file:
-            fcntl.flock(file, fcntl.LOCK_SH)
+            lock_file(file, shared=True)
             entries = [json.loads(line) for line in file if line.strip()]
         if since:
             entries = [entry for entry in entries if entry.get("ts", since) >= since]  # no ts: keep

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ases import __version__, cli, result_archive
+from ases import __version__, cli, platform, result_archive
 from ases.result_archive.privacy import Redactions
 from ases.bench.schema import RunResult, Task, read_results, read_tasks, write_jsonl
 from ases.result_archive import privacy
@@ -27,7 +27,7 @@ def key_environment(monkeypatch):
 
 def json_file(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data), encoding="utf-8")
+    path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
 
 
 def read_json(path):
@@ -76,24 +76,17 @@ def experiment(tmp_path, monkeypatch):
         "runs": {"C-task-01-r0": {"task_id": "task-01", "truth_items": 1, "items": ["PROPRIETARY_TRUTH"],
                                  "funnel": {"s1": 1, "s2": 1, "s3": 1, "s4": 1}}},
     })
-    (exp / "report.md").write_text("Original report\nPROPRIETARY_SUMMARY_PROSE\n", encoding="utf-8")
+    (exp / "report.md").write_text("Original report\nPROPRIETARY_SUMMARY_PROSE\n", encoding="utf-8", newline="\n")
     return exp, tasks
 
 
-def test_deterministic_archive_and_portable_report(experiment, tmp_path, capsys):
+def test_deterministic_archive_and_portable_report(experiment, capsys):
     exp, tasks = experiment
     for folder in ("work", "workdirs", "pristine", "repo-snapshots", "cache", "models", ".env"):
         (exp / folder).mkdir()
         (exp / folder / "results.jsonl").touch()
     for name in ("models.json", "model.gguf", "report.safetensors", "debug.log"):
         (exp / name).touch()
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "exp.json").touch()
-    (exp / "report.txt").symlink_to(elsewhere / "exp.json")
-    (exp / "report.broken").symlink_to(elsewhere / "missing")
-    (Path("runs") / "linked").symlink_to(elsewhere, target_is_directory=True)
-    os.mkfifo(exp / "report.fifo")
     with tarfile.open(exp / "pi-logs.tgz", "w:gz") as archive:
         add_log(archive, "agent.log", b"log line")
 
@@ -123,15 +116,38 @@ def test_deterministic_archive_and_portable_report(experiment, tmp_path, capsys)
     assert cli.main(["import", "first.zip"]) == 0
     imported = Path("runs/imported/first/team/experiment")
     assert read_json(imported / "exp.json")["tasks"] == "tasks.jsonl"
-    assert (imported / "report.md").read_text().startswith("Original report")
+    assert (imported / "report.md").read_text(encoding="utf-8").startswith("Original report")
     assert cli.main(["report", "--exp", str(imported)]) == 0
-    assert "| C | T2 | 1 | 100.0%" in (imported / "report.md").read_text()
+    assert "| C | T2 | 1 | 100.0%" in (imported / "report.md").read_text(encoding="utf-8")
     assert cli.main(["import", "first.zip", "--into", "backup"]) == 0
     before = (Path("backup") / "manifest.json").read_bytes()
     with pytest.raises(SystemExit, match="2"):
         cli.main(["import", "first.zip", "--into", "backup"])
     assert "already exists" in capsys.readouterr().err
     assert (Path("backup") / "manifest.json").read_bytes() == before
+
+
+def test_export_skips_file_and_directory_links(experiment, tmp_path, symlink):
+    exp, _ = experiment
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "exp.json").touch()
+    symlink(exp / "report.txt", elsewhere / "exp.json")
+    symlink(exp / "report.broken", elsewhere / "missing")
+    symlink(Path("runs") / "linked", elsewhere, target_is_directory=True)
+    assert cli.main(["export", "--out", "result.zip"]) == 0
+    with zipfile.ZipFile("result.zip") as archive:
+        assert not any(name.endswith(("report.txt", "report.broken")) or name.startswith("linked/")
+                       for name in archive.namelist())
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires a POSIX FIFO")
+def test_export_skips_fifos(experiment):
+    exp, _ = experiment
+    os.mkfifo(exp / "report.fifo")
+    assert cli.main(["export", "--out", "result.zip"]) == 0
+    with zipfile.ZipFile("result.zip") as archive:
+        assert not any(name.endswith("report.fifo") for name in archive.namelist())
 
 
 def test_redacts_secrets_and_machine_identifiers_in_text_json_and_logs(tmp_path, monkeypatch, key_environment, capsys):
@@ -164,7 +180,7 @@ def test_redacts_secrets_and_machine_identifiers_in_text_json_and_logs(tmp_path,
     json_file(exp / "exp.json", {"api_key_env": "ASES_TRANSFER_FIXTURE"})
     json_file(job / "job.json", {"id": job_id, "api_key": fake["key_field"], "hostname": fake["barehost"]})
     write_jsonl(exp / "results.jsonl", [{"text": messages, "public": public, fake["sk"]: fake["assignment"]}])
-    (exp / "report.md").write_text(messages + "\n", encoding="utf-8")
+    (exp / "report.md").write_text(messages + "\n", encoding="utf-8", newline="\n")
     with tarfile.open(exp / "pi-logs.tgz", "w:gz") as archive:
         add_log(archive, f"pi/{fake['hostname']}/agent.log", json.dumps({"detail": messages}).encode())
         add_log(archive, "pi/home/pi/models.json", b"local-model-file")
@@ -240,7 +256,7 @@ def test_summary_preserves_outcomes_and_series(experiment):
         "run_id": "C-task-01-r0", "ts": 1.0, "step": 1, "kind": "claim",
     }
     assert cli.main(["report", "--exp", str(restored)]) == 0
-    assert "| C | T2 | 1 | 100.0%" in (restored / "report.md").read_text()
+    assert "| C | T2 | 1 | 100.0%" in (restored / "report.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(("name", "error"), [
@@ -257,6 +273,8 @@ def test_summary_preserves_outcomes_and_series(experiment):
     ("handoffs/extra/more.jsonl", "Unexpected file name"),
 ])
 def test_import_refuses_unsafe_members(tmp_path, name, error):
+    if platform.WINDOWS and "\\" in name:
+        pytest.skip("zipfile turns backslashes into slashes on Windows")
     bundle, destination = tmp_path / "invalid.zip", tmp_path / "restored"
     with zipfile.ZipFile(bundle, "w") as archive:
         archive.writestr("manifest.json", b"{}")

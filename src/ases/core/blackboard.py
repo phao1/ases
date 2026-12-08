@@ -22,6 +22,7 @@ from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
 from ases.knowledge.logs import LogRange
 from ases.knowledge.spans import SourceReader, covers
+from ases.platform import atomic_replace
 
 Status = Literal["proposed", "verified", "refuted", "stale", "conflict"]
 _ACTIVE = ("conflict", "verified", "proposed")
@@ -338,5 +339,6 @@ class Blackboard:
         with TemporaryDirectory(dir=path.parent) as temp:
             staged = Path(temp) / path.name
             staged.write_text(json.dumps({"protocol": "v2", "run_id": run_id, "entries": entries,
-                                          "coverage": coverage}, separators=(",", ":")) + "\n", encoding="utf-8")
-            staged.replace(path)
+                                          "coverage": coverage}, separators=(",", ":")) + "\n",
+                              encoding="utf-8", newline="\n")
+            atomic_replace(staged, path)
