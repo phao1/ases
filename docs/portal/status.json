@@ -2,7 +2,7 @@
   "_comment": "Hand-maintained by the architect (Claude). Numbers measured elsewhere are rebuilt from runs/ by scripts/build_portal.py.",
   "goal": "目标：只用小窗口的多个 Agent 分工合作，做到大窗口单 Agent 能做的事。已在两轮实验（100K 对 200K、200K 对 1M）中得到样本内的正面结果；正式验收和 10M、100M 规模还在后面。",
   "budget_usd": 10.0,
-  "tests_passing": 566,
+  "tests_passing": 656,
   "ratios": [
     {
       "id": "R1",
@@ -105,9 +105,9 @@
       "note": "换成公司内部的免费模型后重跑；旧模型的数字不能直接比"
     },
     {
-      "item": "1M 规模的修改题",
-      "state": "todo",
-      "note": "Codex 30 正在做"
+      "item": "1M 规模的修改题（24 题）",
+      "state": "done",
+      "note": "题目已出好并逐题验证；在公司模型上跑"
     },
     {
       "item": "与 SCA 集成",
@@ -138,13 +138,15 @@
     },
     {
       "item": "在门户里下发评测任务（Codex 24）",
-      "state": "todo",
-      "note": "正在合并"
+      "state": "done"
     },
     {
       "item": "大块继续拆、结论冲突时复核（Codex 29）",
-      "state": "todo",
-      "note": "正在做"
+      "state": "done"
+    },
+    {
+      "item": "能读接口定义、数据库表和日志，按问题重新分块（Codex 30）",
+      "state": "done"
     },
     {
       "item": "Java 128 题",
@@ -287,6 +289,26 @@
       "id": "28",
       "title": "自动测试、结果导出导入",
       "state": "merged"
+    },
+    {
+      "id": "24",
+      "title": "门户：下发评测任务",
+      "state": "merged"
+    },
+    {
+      "id": "29",
+      "title": "大块继续拆、结论冲突复核",
+      "state": "merged"
+    },
+    {
+      "id": "30",
+      "title": "更多资料类型、按问题分块、大仓库改代码题",
+      "state": "merged"
+    },
+    {
+      "id": "31",
+      "title": "新版正式验收",
+      "state": "running"
     }
   ],
   "scale_smoke": [
