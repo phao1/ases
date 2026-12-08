@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 
 from ases import tokens
 from ases.bench.fidelity import classify_loss
-from ases.bench.fidelity_code import CodeItems
+from ases.bench.fidelity_code import CodeItems, trace_grep_addresses
 from ases.bench.fidelity_pi import archive_transcripts, directory_transcripts, match_transcript
 from ases.bench.report import latest_results
 from ases.bench.schema import RunResult, Task, read_tasks
@@ -143,8 +143,11 @@ def _recorded_steps(row: RunResult, index: orchestrator.Index, owners: dict[str,
                 data.update(address=excerpt(f"sym:{name}", 170), unresolved=True)
         elif action == "grep":
             pattern = str(args.get("pattern", ""))
-            result = tools.grep(index.graph.root, pattern, max_hits=25)
-            data.update(_locations(source_addresses(action, result), owners))
+            knowledge = row.meta.get("index_profile") == "knowledge"
+            budgets = orchestrator.Budgets.for_window(window) if (window := row.meta.get("window")) else index.budgets
+            addresses = trace_grep_addresses(index.graph.root, args, budgets, tools_version=row.meta.get("tools_version"),
+                                             all_sources=knowledge, skip_logs=knowledge)
+            data.update(_locations(addresses, owners))
             data.update(detail=excerpt(pattern, 150), techniques=["address"])
         elif action == "calc":
             data.update(detail=tools.calc(str(args.get("expr", args.get("expression", "")))), techniques=["address"])

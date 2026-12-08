@@ -177,12 +177,17 @@ class OrchestratorHandoff:
             body = text[len(obs.heading):]
             if obs.source is None:
                 addresses = source_addresses(obs.action, body)
+            elif obs.source.grep is not None:
+                hits = obs.source.grep.delivered(body, obs.delivered)
+                if hits:
+                    obs.delivered = hits[-1][0]
+                addresses = tuple(Address(hit.path, hit.number, hit.number) for _, hit in hits)
             else:
                 shown, spans = obs.source.delivered_spans(body, obs.delivered)
                 obs.delivered = max(shown, obs.delivered)
                 addresses = obs.source.addresses(merge_spans(spans))
-            new = tuple(address for address in addresses
-                        if not any(previous.contains(address) for previous in obs.loaded))
+            new = tuple(address for address in addresses if address not in obs.loaded and (
+                obs.action == "grep" or not any(previous.contains(address) for previous in obs.loaded)))
             if new:
                 self.recorder.record("load", step=step, ts=ts, src=f"tool:{obs.action}",
                                      dst="orchestrator", addresses=new)

@@ -10,9 +10,11 @@ from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Unpack
 
 from ases import tokens
 from ases.agents.isolation import Isolation, test_launch
+from ases.core.grep import DEFAULT_TOKENS, GrepOptions, search
 from ases.index.codegraph import CodeGraph, Symbol
 from ases.java_source import JavaPaths, is_java_config, read_java
 from ases.repository import repo_files
@@ -44,7 +46,13 @@ def read_symbol(graph: CodeGraph, sym_id: str, max_tokens: int = 1500, *, source
     return tokens.truncate_to("\n".join(parts), max_tokens)
 
 
-def grep(root: Path, pattern: str, max_hits: int = 30, glob: str | None = None) -> str:
+def grep(root: Path, pattern: str | None = None, *, max_tokens: int = DEFAULT_TOKENS,
+         omit: tuple[Path, ...] = (), **args: Unpack[GrepOptions]) -> str:
+    return search(root, {"pattern": pattern, **args}, omit=omit, max_tokens=max_tokens).text
+
+
+def legacy_grep(root: Path, pattern: str) -> str:
+    """Preserve the code grep used by unversioned orchestrator traces."""
     try:
         regex = re.compile(pattern)
     except re.error as exc:
@@ -53,15 +61,14 @@ def grep(root: Path, pattern: str, max_hits: int = 30, glob: str | None = None) 
     total = 0
     java = JavaPaths(root)
     java_configs = False
-    paths = list(root.rglob(glob or "*.py"))
-    if glob is None:
-        java_files = [path for path in root.rglob("*.java") if not path.is_symlink() and path.is_file()
-                      and java.allowed(path.relative_to(root), include_tests=True)]
-        if java_files:
-            java_configs = True
-            paths.extend(java_files)
-            paths.extend(root / path for path in repo_files(root) if is_java_config(path)
-                         and java.allowed(path, include_tests=True))
+    paths = list(root.rglob("*.py"))
+    java_files = [path for path in root.rglob("*.java") if not path.is_symlink() and path.is_file()
+                  and java.allowed(path.relative_to(root), include_tests=True)]
+    if java_files:
+        java_configs = True
+        paths.extend(java_files)
+        paths.extend(root / path for path in repo_files(root) if is_java_config(path)
+                     and java.allowed(path, include_tests=True))
     for path in sorted(paths):
         rel = path.relative_to(root)
         if any(part.startswith(".") for part in rel.parts) or path.is_symlink() or not path.is_file():
@@ -73,7 +80,7 @@ def grep(root: Path, pattern: str, max_hits: int = 30, glob: str | None = None) 
         for number, line in enumerate(lines, 1):
             if regex.search(line.removesuffix("\n")):
                 total += 1
-                if len(hits) < max_hits:
+                if len(hits) < 25:
                     hits.append(f"{rel}:{number}: {line.strip()[:160]}")
     if total > len(hits):
         hits.append(f"({total - len(hits)} more hits)")

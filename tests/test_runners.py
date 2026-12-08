@@ -150,6 +150,7 @@ def test_c_solver_receives_public_task_and_small_window(ctx, tasks, monkeypatch)
     monkeypatch.setitem(sys.modules, module.__name__, module)
     row = run_one("C", task, ctx)
     assert row.success and row.meta["steps"] == 3
+    assert row.meta["tools_version"] == 2
     ctx.ledger.record(dict(run_id=f"C-{task.id}-r1", status=429, budget_exhausted=True))
     broken = run_one("C", task, ctx, rep=1)
     assert not broken.success and broken.error == "budget exhausted"

@@ -1,13 +1,13 @@
 """Read-only file tools for user repositories, including non-Python projects."""
 
-import re
 from io import StringIO
 from pathlib import Path
+from typing import Unpack
 
 from ases import tokens
+from ases.core.grep import DEFAULT_TOKENS, GrepOptions, search
 from ases.java_source import read_java
-from ases.knowledge.logs import is_log
-from ases.repository import excluded, repo_files, source_documents
+from ases.repository import excluded, repo_files
 
 QA_FILE_TOOLS = """\
 - list_files {"prefix": "src/", "page": 1} -> file paths under a prefix (both arguments optional)
@@ -54,21 +54,7 @@ def read_file(root: Path, name: str, start: int, end: int, limit: int) -> str:
     return tokens.truncate_to(f"# {name}\n" + "\n".join(lines), limit)
 
 
-def grep(root: Path, pattern: str, *, omit: tuple[Path, ...] = (), skip_logs: bool = False) -> str:
-    try:
-        regex = re.compile(pattern)
-    except re.error as exc:
-        return f"Invalid regular expression: {exc}"
-    hits = []
-    if skip_logs:
-        omit = (*omit, *(root / path for path in repo_files(root, omit=omit) if is_log(path)))
-    for path, text in source_documents(root, for_grep=True, omit=omit):
-        if text is None:
-            continue
-        lines = StringIO(text) if path.suffix == ".java" else text.splitlines()
-        for number, line in enumerate(lines, 1):
-            if regex.search(line.removesuffix("\n")[:4000]):
-                hits.append(f"{path}:{number}: {line.strip()[:160]}")
-                if len(hits) == 25:
-                    return "\n".join([*hits, "(first 25 matches)"])
-    return "\n".join(hits) or "No matches."
+def grep(root: Path, pattern: str | None = None, *, omit: tuple[Path, ...] = (), skip_logs: bool = False,
+         max_tokens: int = DEFAULT_TOKENS, **args: Unpack[GrepOptions]) -> str:
+    return search(root, {"pattern": pattern, **args}, all_sources=True,
+                  omit=omit, skip_logs=skip_logs, max_tokens=max_tokens).text

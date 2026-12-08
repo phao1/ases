@@ -80,7 +80,12 @@ def _ecc_prompt_messages(tmp_path: Path, **options) -> bytes:
 def test_ecc_qa_prompts_are_byte_identical(tmp_path: Path, options: dict):
     # Captured at fa7431d before the scale changes.
     fixture = Path(__file__).with_name("fixtures") / "ecc-v1-42k-qa-messages.json.gz"
-    assert _ecc_prompt_messages(tmp_path, **options) == gzip.decompress(fixture.read_bytes())
+    old_grep = '- grep {"pattern": "<python regex>"}           -> matching lines file:line'
+    previous = json.dumps(old_grep)[1:-1].encode()
+    current = json.dumps(orch.GREP_TOOL)[1:-1].encode()
+    messages = _ecc_prompt_messages(tmp_path, **options)
+    assert messages.count(current) == 6
+    assert messages.replace(current, previous) == gzip.decompress(fixture.read_bytes())
 
 
 def test_qa_flow_traces_and_answers(repo: Path):
