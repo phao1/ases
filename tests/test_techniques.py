@@ -1,13 +1,12 @@
 import json
 from contextlib import nullcontext
-from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
 
-from ases import cli
+from ases import cli, cli_solve
 from ases.bench import cli_run
-from ases.bench.runners import RunContext, run_agent, run_many
+from ases.bench.runners import RunContext, _completed, run_agent, run_many
 from ases.bench.schema import RunResult, Task, read_results, write_jsonl
 from ases.bench.synthdocs import make_tasks
 from ases.compare import CompareSpec, ComparisonJob, CompareRuntime, engine
@@ -27,17 +26,72 @@ def test_techniques_reject_invalid_or_incompatible_choices():
     with pytest.raises(ValueError, match="consult=on requires protocol=v2"):
         Techniques(protocol="v1", consult="on")
     with pytest.raises(ValueError, match="global_view=on requires index=knowledge"):
-        Techniques(global_view="on").resolve(multi_agent=True, qa=True)
+        Techniques(global_view="on").for_run(multi_agent=True, qa=True)
     with pytest.raises(ValueError, match="consult=on requires helper agents"):
-        Techniques(protocol="v2", consult="on").resolve(multi_agent=False, qa=True)
+        Techniques(protocol="v2", consult="on").for_run(multi_agent=False, qa=True)
     with pytest.raises(ValueError, match="sweep=on requires a QA task"):
-        Techniques(sweep="on").resolve(multi_agent=True, qa=False)
+        Techniques(sweep="on").for_run(multi_agent=True, qa=False)
     with pytest.raises(ValueError, match="Unknown technique"):
         Techniques.from_flags(["unknown=off"])
     with pytest.raises(ValueError, match="Conflicting --tech values"):
         Techniques.from_flags(["sweep=on", "index=knowledge,sweep=off"])
     with pytest.raises(ValueError, match="Conflicting values for index"):
         Techniques(index="code").with_aliases(index_profile="knowledge")
+    with pytest.raises(ValueError, match="recursive must be one of"):
+        Techniques.from_flags(["recursive=invalid"])
+    assert Techniques.from_flags(["recursive=on,resolve=off"]).to_dict() == {
+        **Techniques().to_dict(), "recursive": "on", "resolve": "off",
+    }
+
+
+def test_solve_accepts_the_new_technique_flags(tmp_path, monkeypatch):
+    selected = []
+    monkeypatch.setattr(cli_solve, "_turn", lambda args, *_: selected.append(args.techniques) or 0)
+    assert cli.main(["solve", "--workdir", str(tmp_path), "--mode", "qa", "--prompt", "Read.",
+                     "--protocol", "v2", "--tech", "index=knowledge,recursive=on,resolve=on",
+                     "--api-key-env", "ASES_TEST_UNUSED", "--upstream-base-url", "http://127.0.0.1:1/v1"]) == 0
+    assert selected == [Techniques(index="knowledge", protocol="v2", recursive="on", resolve="on")]
+
+
+def test_solve_split_alias_combines_with_recursive_and_resolve(tmp_path, monkeypatch):
+    selected = []
+    monkeypatch.setattr(cli_solve, "_turn", lambda args, *_: selected.append(args.techniques) or 0)
+    common = ["solve", "--workdir", str(tmp_path), "--mode", "qa", "--prompt", "Read.", "--split", "question",
+              "--protocol", "v2", "--api-key-env", "ASES_TEST_UNUSED", "--upstream-base-url", "http://127.0.0.1:1/v1"]
+    assert cli.main([*common, "--tech", "index=knowledge,recursive=on,resolve=on"]) == 0
+    assert selected == [Techniques(index="knowledge", protocol="v2", recursive="on", resolve="on", split="question")]
+    assert Techniques.parse(selected[0].to_dict()) == selected[0]
+    with pytest.raises(SystemExit, match="2"):
+        cli.main([*common, "--tech", "split=static"])
+
+
+def test_all_auto_result_rows_keep_legacy_bytes_and_resume(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "pricing.py").write_text("def amount():\n    return 5\n")
+    task = Task("amount", "T2", 0, 0, "What is the amount?")
+    ctx = RunContext(tmp_path, Ledger(tmp_path / "ledger.jsonl"), FakeClient([_action("answer", value=5)]), None)
+    row = RunResult(task.id, "C", "C-amount-r0", True)
+    run_agent(ctx, task, root, row)
+    results = tmp_path / "results.jsonl"
+    write_jsonl(results, [row])
+    encoded = results.read_bytes()
+
+    legacy = json.loads(encoded)
+    legacy["meta"]["techniques"] = {"index": "code", "protocol": "v1", "consult": "off", "sweep": "off",
+                                    "verify": "on", "global_view": "off"}
+    write_jsonl(results, [legacy])
+    assert results.read_bytes() == encoded
+    for split in ("auto", "static"):
+        selection = Techniques(split=split)
+        for saved in ({}, {"techniques": {}}, {"techniques": {"split": "auto"}}):
+            assert cli_run._same_techniques(saved, selection, [row.group], [task])
+        with results.open("rb+") as stream:
+            assert _completed(stream, selection, {task.id: task}, [row.group]) == {row.run_id}
+    for selection in (Techniques(split="question"), Techniques(recursive="on"), Techniques(resolve="off")):
+        with results.open("rb+") as stream, pytest.raises(ValueError, match="different techniques"):
+            _completed(stream, selection, {task.id: task}, [row.group])
+    assert results.read_bytes() == encoded and len(ctx.llm.calls) == 1
 
 
 def test_small_sweep_runs_without_consult_tree_or_verification(tmp_path):
@@ -61,7 +115,7 @@ def test_small_sweep_runs_without_consult_tree_or_verification(tmp_path):
     outcome = orchestrator.solve(task, root, llm=llm, pi=None, run_id="run", window=10_000,
                                  index=idx, techniques=selected, state_dir=tmp_path)
     assert outcome.answer == ["checkout.quote"]
-    assert outcome.meta["techniques"] == {**asdict(selected), "index": "knowledge"}
+    assert outcome.meta["techniques"] == {**selected.to_dict(), "index": "knowledge"}
     assert outcome.meta["unverified_items"] == ["checkout.quote"]
     board = json.loads((tmp_path / "board/run.json").read_text())
     assert (board["entries"][0]["status"], board["entries"][0]["item"]) == ("proposed", "checkout.quote")
@@ -100,7 +154,7 @@ def test_code_index_for_synthdocs_keeps_direct_source_access(tmp_path):
     row = RunResult(task.id, "C1", "C1-mixed-r0", None)
     run_agent(ctx, task, root, row)
     assert not row.error and row.answer_text.endswith("ANSWER=3")
-    assert row.meta["techniques"] == asdict(Techniques("code", "v1", "off", "off", "off", "off"))
+    assert row.meta["techniques"] == Techniques("code", "v1", "off", "off", "off", "off").to_dict()
     assert "- read_file {" in llm.calls[0]["messages"][0]["content"]
     assert "Contract says three." in llm.calls[-1]["messages"][1]["content"]
 
@@ -115,7 +169,7 @@ def test_run_flags_aliases_and_resume_use_canonical_settings(tmp_path, monkeypat
               "--tech", "consult=off,verify=off", "--tech", "global_view=off"]
     assert cli.main([*common, "--protocol", "v1", "--index-profile", "knowledge"]) == 0
     saved = json.loads((exp / "exp.json").read_text())["techniques"]
-    assert saved == asdict(Techniques("knowledge", "v1", "off", "auto", "off", "off"))
+    assert saved == Techniques("knowledge", "v1", "off", "auto", "off", "off").to_dict()
     [row] = read_results(exp / "results.jsonl")
     assert row.success and row.meta["techniques"] == {**saved, "sweep": "off"}
     assert cli.main([*common, "--tech", "protocol=v1,index=knowledge"]) == 0
@@ -147,7 +201,7 @@ def test_compare_uses_techniques_object_with_java_knowledge_index(tmp_path, monk
     assert job.run()["status"] == "completed"
     [row] = read_results(job.path / "results.jsonl")
     assert row.answer_text == "Five."
-    assert row.meta["techniques"] == asdict(Techniques("knowledge", protocol, "off", "off", "off", "off"))
+    assert row.meta["techniques"] == Techniques("knowledge", protocol, "off", "off", "off", "off").to_dict()
     system, user = [msg["content"] for msg in llm.calls[0]["messages"]]
     assert "Java source" in system and "- expand {" not in system and "- consult {" not in system
     assert "notes.md" in user and "Knowledge map" not in user

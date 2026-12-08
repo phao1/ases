@@ -13,7 +13,7 @@ from ases.index import codegraph
 
 from .address import Address
 from .headings import Span
-from .logs import LogRange
+from .logs import LogChunk, LogRange
 from .sources import read_index_source, source_paths
 from .spans import ReadableSource, SourceFile, SourceReader, SourceSpan
 
@@ -61,14 +61,28 @@ def numbered_rows(source: SourceSpan, budget: int) -> Iterator[tuple[str, Span |
 _PageRow = tuple[str, Span | None, int]
 
 
-def _log_rows(source: LogRange, budget: int) -> Iterator[_PageRow]:
+def numbered_log_rows(source: LogRange, budget: int) -> Iterator[tuple[str, LogChunk | None]]:
+    """Yield bounded rows and their exact fragments from a streaming log range."""
     width = max(1, ceil(budget * max(tokens.CHARS_PER_TOKEN, 1.2)))
     for chunk in source.chunks():
         stop = chunk.start + len(chunk.text)
         content = chunk.text.removesuffix("\n").removesuffix("\r")
         for row, span in _row_fragments(chunk.line, content, chunk.start, stop, budget, width):
-            line = chunk.line if chunk.first and chunk.last and span == (chunk.start, stop) else 0
-            yield row, span, line
+            fragment = None
+            if span is not None:
+                start, end = span
+                fragment = LogChunk(chunk.line, start, chunk.text[start - chunk.start:end - chunk.start],
+                                    chunk.first and start == chunk.start, chunk.last and end == stop)
+            yield row, fragment
+
+
+def _log_rows(source: LogRange, budget: int) -> Iterator[_PageRow]:
+    for row, fragment in numbered_log_rows(source, budget):
+        if fragment is None:
+            yield row, None, 0
+        else:
+            line = fragment.line if fragment.first and fragment.last else 0
+            yield row, (fragment.start, fragment.start + len(fragment.text)), line
 
 
 def _page(rows_for_budget: Callable[[int], Iterator[_PageRow]], header: str, page: int, limit: int,

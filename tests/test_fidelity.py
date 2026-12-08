@@ -179,6 +179,9 @@ def test_fidelity_reports_v1_and_v2_losses_and_uses_the_v2_answer_gate(tmp_path)
         recorder = HandoffRecorder(origin / "handoffs" / f"{run_id}.jsonl", run_id)
         result = orchestrator.solve_qa(task, checkout, idx, llm=llm, run_id=run_id, window=10_000,
                                        protocol=protocol, state_dir=origin, recorder=recorder)
+        if protocol == "v2":
+            result.meta.update(conflicts={"found": 1, "resolved": 0, "undecided": 1},
+                               verification={"checked": 0, "kept": 1, "dropped": 1, "unverified": 1})
         rows.append(RunResult(task.id, "C", run_id, False, result.answer_text,
                               meta={**result.meta, "source_exp": str(origin)}))
     write_jsonl(tmp_path / "results.jsonl", rows)
@@ -189,9 +192,13 @@ def test_fidelity_reports_v1_and_v2_losses_and_uses_the_v2_answer_gate(tmp_path)
     assert one["protocol"] == "v1" and one["funnel"] == {"s1": 2, "s2": 2, "s3": 0, "s4": 0}
     assert two["protocol"] == "v2" and two["funnel"] == {"s1": 2, "s2": 2, "s3": 2, "s4": 1}
     assert two["unverified_items"] == ["audit.one"]
+    assert "conflicts" not in one and "verification" not in one
+    assert two["conflicts"] == {"found": 1, "resolved": 0, "undecided": 1}
+    assert report["groups"]["C"]["verification"] == {"checked": 0, "kept": 1, "dropped": 1, "unverified": 1}
     assert report["by_protocol"]["v1"]["losses"]["handoff_loss"] == 2
     assert report["by_protocol"]["v2"]["groups"]["C"]["losses"]["retained_not_final"] == 1
     assert "| v2 | C | T6 |" in (tmp_path / "fidelity.md").read_text()
+    assert "| C | 1 / 0 / 1 | 0 / 1 / 1 / 1 |" in (tmp_path / "fidelity.md").read_text()
 
 
 def _assistant(text):

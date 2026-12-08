@@ -5,7 +5,14 @@ from bisect import bisect_left, bisect_right
 from ases.core.handoff import Address as LogAddress
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
+from ases.knowledge.logs import is_log
 from ases.knowledge.spans import SourceFile, covers
+
+
+def region_source_address(path: str, *, extended: bool) -> Address:
+    if extended and is_log(path):
+        return Address("log", path, ("summary",))
+    return Address("file", path)
 
 
 def log_address(value: str) -> LogAddress:

@@ -173,9 +173,9 @@ def _rlm_sources(task: Task, workdir: Path) -> tuple[dict[str, str], list[str]]:
 
 def run_techniques(selection: Techniques, group: str, task: Task, regions: int = 0) -> Techniques:
     if group not in CORE_GROUPS:
-        return Techniques().resolve(multi_agent=False, qa=task.type in QA_TYPES)
+        return Techniques().for_run(multi_agent=False, qa=task.type in QA_TYPES)
     synthdocs = task.type in SYNTHDOCS_TYPES
-    return selection.resolve(default_index="knowledge" if synthdocs else "code",
+    return selection.for_run(default_index="knowledge" if synthdocs else "code",
                              default_protocol="v2" if synthdocs else "v1", multi_agent=group == "C",
                              qa=task.type in QA_TYPES, regions=regions)
 
@@ -189,7 +189,7 @@ def validate_techniques(selection: Techniques, groups: Collection[str], tasks: C
 def _run_metadata(ctx: RunContext, group: str, task: Task) -> dict:
     techniques = run_techniques(ctx.techniques, group, task)
     version = techniques.protocol if group in CORE_GROUPS else ctx.techniques.protocol
-    return {"protocol": "v1" if version == "auto" else version, "techniques": asdict(techniques), **ctx.kernel_meta()}
+    return {"protocol": "v1" if version == "auto" else version, "techniques": techniques.to_dict(), **ctx.kernel_meta()}
 
 
 def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
@@ -282,9 +282,10 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
 
         def set_run_caps(regions: int) -> None:
             result.meta["regions"] = regions
-            result.meta["techniques"] = asdict(run_techniques(ctx.techniques, group, task, regions))
+            result.meta["techniques"] = run_techniques(ctx.techniques, group, task, regions).to_dict()
             caps = None
-            if synthdocs or selection["sweep"] == "on" or regions > config.SWEEP_MIN_REGIONS:
+            if (synthdocs or selection["sweep"] == "on" or regions > config.SWEEP_MIN_REGIONS
+                    or group == "C" and selection.get("recursive") == "on"):
                 calls, usd = config.Budget().c_task_caps(regions)
                 caps = calls, usd
                 result.meta.update(max_llm_calls=calls, max_cost_usd=usd)

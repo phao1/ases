@@ -327,7 +327,7 @@ def test_batch_cancel_then_resume_after_portal_restart(serve_portal, batch_setup
         if row.group == "C":
             assert row.meta["techniques"]["protocol"] == "v2"
             assert row.meta["techniques"]["verify"] == "off"
-    assert json.loads((exp / "exp.json").read_text())["techniques"] == final["spec"]["techniques"]
+    assert Techniques.parse(json.loads((exp / "exp.json").read_text())["techniques"]) == Techniques(protocol="v2", verify="off")
     state = json.loads((exp / "job.json").read_text())
     state["status"] = "running"  # The worker died between the last result and publishing the report.
     (exp / "job.json").write_text(json.dumps(state))
@@ -420,6 +420,7 @@ def test_options_budget_and_model_diagnostics(serve_portal, batch_setup, repo):
             "protocol": ("交流方式", {"auto": "自动", "v1": "各写各的", "v2": "共享白板"}),
             "consult": ("互相提问", toggle), "sweep": ("逐块通读", toggle),
             "verify": ("交卷前核对", toggle), "global_view": ("先看全貌", toggle),
+            "recursive": ("大块继续拆", toggle), "resolve": ("说法不一时复核", toggle),
             "split": ("分块方式", {"auto": "自动", "static": "固定分块", "question": "按问题分"}),
         }
         assert all(item["explain"] for item in options["techniques"])

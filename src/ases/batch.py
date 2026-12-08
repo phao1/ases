@@ -293,7 +293,7 @@ class BatchJob:
                 "git_commit": revision, "model_profile": profile.name, "context_window": profile.context_window,
                 "model": profile.model, "kernel": kernel.name, "kernel_version": kernel.version,
                 "isolation": isolation.mode, "pi_image": kernel.image_id,
-                "techniques": asdict(spec.techniques),
+                "techniques": spec.techniques.to_dict(),
             }))
             job = cls(path, runtime, kernel, isolation, lease, glossary, state, spec, tasks)
             job._save()

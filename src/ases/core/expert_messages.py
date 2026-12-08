@@ -9,13 +9,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ases import tokens
-from ases.core.context_sources import log_address, source_addresses
+from ases.core.context_sources import log_address, region_source_address, source_addresses
 from ases.core.handoff import Address as LogAddress, HandoffRecorder
 from ases.core.messages import Claim, ContextMessage, Coverage
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
-from ases.knowledge.logs import LogRange, is_log
+from ases.knowledge.logs import LogRange
 from ases.knowledge.resolve import page_source
 from ases.knowledge.spans import SourceReader, SourceSpan, covers, merge_spans
 
@@ -59,15 +59,21 @@ def _combine(first: list[Claim], second: list[Claim]) -> list[Claim]:
     return claims
 
 
-def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMClient, run_id: str,
-        window: int, output: int, request_limit: int, for_sweep: bool, recorder: HandoffRecorder | None,
-        step: int) -> ContextMessage:
+def expert_system(idx: Index, for_sweep: bool) -> str:
     system = SYSTEM + ("\nThis is a sweep. Report each concrete finding separately." if for_sweep else "")
     view = idx.knowledge
     if view is not None and view.graph.kinds:
         system += STRUCTURED_ADDRESSES
     if idx.graph.java_packages:
         system = system.replace("pkg/file.py", "pkg/Type.java").replace("pkg.file.func", "pkg.Type.method")
+    return system
+
+
+def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMClient, run_id: str,
+        window: int, output: int, request_limit: int, for_sweep: bool, recorder: HandoffRecorder | None,
+        step: int) -> ContextMessage:
+    system = expert_system(idx, for_sweep)
+    view = idx.knowledge
     room = window - output - 300 - tokens.estimate(system)
     question_text = f"\n\n# Question\n{question}"
     remaining = room - tokens.estimate(question_text)
@@ -75,8 +81,7 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
         raise ContextOverflow("question too large for the window")
     reader = SourceReader(workdir, idx.graph, omit=view.omit if view is not None else (),
                           large_python=view is None, strict_lines=True, extended=view is not None)
-    region_addresses = [str(Address("log", path, ("summary",)) if view is not None and is_log(path)
-                            else Address("file", path)) for path in region.files]
+    region_addresses = [str(region_source_address(path, extended=view is not None)) for path in region.files]
     loaded: dict[str, tuple[LogAddress, ...]] = {}
     coverage: dict[str, tuple[Span, ...]] = defaultdict(tuple)
     delivered: dict[str, None] = {}

@@ -73,9 +73,9 @@ class CompareSpec:
         object.__setattr__(self, "groups", tuple(dict.fromkeys(groups)))
         techniques = Techniques.parse(self.techniques).with_aliases(index_profile=self.index_profile,
                                                                   protocol=self.protocol)
-        resolved = techniques.resolve(multi_agent=True, qa=self.mode == "qa")
+        resolved = techniques.for_run(multi_agent=True, qa=self.mode == "qa")
         if "C1" in self.groups:
-            techniques.resolve(multi_agent=False, qa=self.mode == "qa")
+            techniques.for_run(multi_agent=False, qa=self.mode == "qa")
         object.__setattr__(self, "techniques", techniques)
         object.__setattr__(self, "index_profile", resolved.index)
         object.__setattr__(self, "protocol", resolved.protocol)
