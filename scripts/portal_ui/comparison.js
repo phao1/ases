@@ -3,7 +3,7 @@ const runStatus = {
   ungraded: ['·', '没有自动判分（未给测试命令）'],
   error: ['!', '运行失败'], queued: ['·', '排队中'], running: ['…', '运行中'], completed: ['✓', '已完成'],
   failed: ['!', '运行失败'], cancelling: ['…', '正在取消'], cancelled: ['·', '已取消'],
-  budget_exhausted: ['!', '费用达到上限'],
+  budget_exhausted: ['!', '费用达到上限'], interrupted: ['!', '已中断'],
 };
 const actions = {
   map: '看仓库地图', ask_region: '请区域专家阅读', read_symbol: '按名字读函数', grep: '全文搜索',
@@ -26,20 +26,20 @@ function testResult(test) {
   return (test.success ?? (test.exit_code === 0)) ? '测试通过' : '测试未通过';
 }
 
-function reportDetails(report) {
+function reportDetails(report, free = false) {
   const detail = document.createDocumentFragment();
   if (report.baseline) {
     detail.append(disclosure('改动前的仓库 · ' + testResult(report.baseline), report.baseline.output, 'card case-disclosure'));
   }
   const {cost_c_over_b: cost, seconds_c_over_b: time} = report.ratios;
   const comparison = `${groupName('C')} 相对 ${groupName('B')}`;
-  const ratios = [cost != null && `费用为 ${cost.toFixed(2)} 倍`,
+  const ratios = [!free && cost != null && `费用为 ${cost.toFixed(2)} 倍`,
                   time != null && `耗时为 ${time.toFixed(2)} 倍`].filter(Boolean);
   if (ratios.length) detail.append(element('p', comparison + '，' + ratios.join('，') + '。', 'note'));
   return detail;
 }
 
-function runCard(run, round, {collapseAnswer = false, liveChart = false} = {}) {
+function runCard(run, round, {collapseAnswer = false, liveChart = false, free = false} = {}) {
   const row = element('article', undefined, 'card group-card');
   row.dataset.group = run.group;
   const head = element('div', undefined, 'group-head');
@@ -58,7 +58,7 @@ function runCard(run, round, {collapseAnswer = false, liveChart = false} = {}) {
   if (run.error) row.append(disclosure('查看运行错误', run.error));
   const stats = element('dl', undefined, 'run-stats');
   for (const [label, value] of [
-    ['调用次数', number.format(run.calls)], ['费用', money(run.usd)],
+    ['调用次数', number.format(run.calls)], ...(!free ? [['费用', money(run.usd)]] : []),
     ['耗时', decimals(run.seconds) + ' 秒'],
   ]) {
     const field = element('div');

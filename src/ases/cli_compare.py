@@ -44,7 +44,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     add_model_args(compare)
     add_kernel_args(compare)
     compare.set_defaults(handler=_compare)
-    portal = subparsers.add_parser("portal", help="serve the live comparison portal")
+    portal = subparsers.add_parser("portal", help="serve the local task portal")
     commands = portal.add_subparsers(dest="portal_command", required=True)
     serve = commands.add_parser("serve", help="serve the portal and comparison API")
     serve.add_argument("--host", default="127.0.0.1")
@@ -103,7 +103,7 @@ def _serve(args: argparse.Namespace) -> int:
     runtime = replace(_runtime(args.env_file, profile_from_args(args)), kernel=args.kernel, isolation=args.isolation,
                       sandbox_tests=args.sandbox_tests)
     with make_server(args.host, args.port, jobs_dir=args.jobs_dir, max_usd=args.max_usd,
-                     allow_remote=args.allow_remote, runtime=runtime) as server:
+                     allow_remote=args.allow_remote, runtime=runtime, models_file=args.models_file) as server:
         host = f"[{args.host}]" if ":" in args.host else args.host
         print(f"ASES portal at http://{host}:{server.server_port}", flush=True)
         server.serve_forever()

@@ -35,6 +35,7 @@ class CompareSpec:
     kernel: str | None = None
     isolation: str | None = None
     sandbox_tests: bool = False
+    model_profile: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("repo", "prompt", "ref", "test_command", "answer_format"):
@@ -53,6 +54,10 @@ class CompareSpec:
             raise ValueError("isolation must be auto, bwrap or none")
         if type(self.sandbox_tests) is not bool:
             raise ValueError("sandbox_tests must be a boolean")
+        if self.model_profile is not None and (
+            not isinstance(self.model_profile, str) or not self.model_profile.strip() or "\0" in self.model_profile
+        ):
+            raise ValueError("请选择已配置的模型。")
         if isinstance(self.groups, str):
             groups = [group.strip() for group in self.groups.split(",") if group.strip()]
         elif isinstance(self.groups, (tuple, list)):

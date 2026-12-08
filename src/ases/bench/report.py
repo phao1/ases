@@ -37,6 +37,7 @@ def bootstrap_interval(strata: Sequence[Sequence[float]], seed: int, n_boot: int
 
 
 MIN_PAIRS = 10  # below this a comparison is reported as a pilot, never as an ECC verdict
+DEFAULT_EPSILON = 0.03
 COMPARISONS = (("C", "B"), ("C", "B0"), ("C", "A"), ("B", "A"), ("C", "C1"),
                ("C1", "B"), ("C1", "A"), ("C", "R"))
 
@@ -78,12 +79,60 @@ def _verdict(first: str, second: str, n: int, lo: float, hi: float, eps: float,
     return verdict
 
 
-def _comparison_lines(tasks: list[Task], results: list[RunResult], eps: float,
-                      seed: int, n_boot: int) -> list[str]:
+@dataclass(frozen=True)
+class PairedComparison:
+    scope: str
+    first: str
+    second: str
+    pairs: int
+    rate_first: float
+    rate_second: float
+    both: int
+    neither: int
+    first_only: int
+    second_only: int
+    delta: float
+    interval: tuple[float, float]
+    sign_p: float
+
+    def verdict(self, eps: float) -> str:
+        return comparison_verdict(self.pairs, MIN_PAIRS, *self.interval, eps, self.rate_first, self.rate_second)
+
+
+def paired_comparisons(tasks: list[Task], results: list[RunResult], *, seed: int = 0, n_boot: int = 2000,
+                       scopes: Sequence[str] | None = None,
+                       comparisons: Sequence[tuple[str, str]] = COMPARISONS) -> Iterable[PairedComparison]:
+    """Compare matched tasks using their mean success over repetitions."""
     scores: dict[str, dict[str, list[bool]]] = defaultdict(lambda: defaultdict(list))
     for row in results:
         if row.success is not None:
             scores[row.group][row.task_id].append(row.success)
+    if scopes is None:
+        scopes = [*sorted({t.type for t in tasks}), "Overall"]
+    for scope in scopes:
+        for first, second in comparisons:
+            if second in QA_ONLY_GROUPS and scope != "Overall" and scope not in QA_TYPES:
+                continue
+            common = sorted(t.id for t in tasks
+                            if (scope == "Overall" or t.type == scope)
+                            and (second not in QA_ONLY_GROUPS or t.type in QA_TYPES)
+                            and t.id in scores[first] and t.id in scores[second])
+            if not common:
+                continue
+            a = [fmean(scores[first][key]) for key in common]
+            b = [fmean(scores[second][key]) for key in common]
+            deltas = [x - y for x, y in zip(a, b)]
+            only_a = sum(x >= 0.5 > y for x, y in zip(a, b))
+            only_b = sum(y >= 0.5 > x for x, y in zip(a, b))
+            yield PairedComparison(
+                scope, first, second, len(common), fmean(a), fmean(b),
+                sum(x >= 0.5 and y >= 0.5 for x, y in zip(a, b)), sum(x < 0.5 and y < 0.5 for x, y in zip(a, b)),
+                only_a, only_b, fmean(deltas), bootstrap_interval([deltas], seed, n_boot), _sign_test(only_a, only_b),
+            )
+
+
+def _comparison_lines(tasks: list[Task], results: list[RunResult], eps: float,
+                      seed: int, n_boot: int) -> list[str]:
     lines = [
         "## Paired comparisons", "",
         f"Each task contributes its mean over repetitions. The paired bootstrap uses {n_boot} "
@@ -96,31 +145,15 @@ def _comparison_lines(tasks: list[Task], results: list[RunResult], eps: float,
         "| Δ (pp) | 95% CI (pp) | Sign p | Verdict |",
         "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |",
     ]
-    for scope in [*sorted({t.type for t in tasks}), "Overall"]:
-        for first, second in COMPARISONS:
-            if second in QA_ONLY_GROUPS and scope != "Overall" and scope not in QA_TYPES:
-                continue
-            common = sorted(t.id for t in tasks
-                            if (scope == "Overall" or t.type == scope)
-                            and (second not in QA_ONLY_GROUPS or t.type in QA_TYPES)
-                            and t.id in scores[first] and t.id in scores[second])
-            if not common:
-                continue
-            comparison = f"{first} vs {second}"
-            a = [fmean(scores[first][key]) for key in common]
-            b = [fmean(scores[second][key]) for key in common]
-            deltas = [x - y for x, y in zip(a, b)]
-            lo, hi = bootstrap_interval([deltas], seed, n_boot)
-            both = sum(x >= 0.5 and y >= 0.5 for x, y in zip(a, b))
-            neither = sum(x < 0.5 and y < 0.5 for x, y in zip(a, b))
-            only_a = sum(x >= 0.5 > y for x, y in zip(a, b))
-            only_b = sum(y >= 0.5 > x for x, y in zip(a, b))
-            verdict = _verdict(first, second, len(common), lo, hi, eps, fmean(a), fmean(b))
-            lines.append(
-                f"| {scope} | {comparison} | {len(common)} | {fmean(a):.0%} / {fmean(b):.0%} "
-                f"| {both} | {neither} | {only_a} | {only_b} | {100*fmean(deltas):+.1f} "
-                f"| [{100*lo:+.1f}, {100*hi:+.1f}] | {_sign_test(only_a, only_b):.2f} | {verdict} |")
-    if scores.get("R"):
+    for pair in paired_comparisons(tasks, results, seed=seed, n_boot=n_boot):
+        lo, hi = pair.interval
+        verdict = _verdict(pair.first, pair.second, pair.pairs, lo, hi, eps, pair.rate_first, pair.rate_second)
+        lines.append(
+            f"| {pair.scope} | {pair.first} vs {pair.second} | {pair.pairs} | "
+            f"{pair.rate_first:.0%} / {pair.rate_second:.0%} | {pair.both} | {pair.neither} | "
+            f"{pair.first_only} | {pair.second_only} | {100*pair.delta:+.1f} "
+            f"| [{100*lo:+.1f}, {100*hi:+.1f}] | {pair.sign_p:.2f} | {verdict} |")
+    if any(row.group == "R" and row.success is not None for row in results):
         lines.extend(["", "C vs R is a secondary comparison on QA tasks."])
     return lines
 
@@ -222,7 +255,7 @@ def _cost_lines(results: list[RunResult]) -> list[str]:
     return lines
 
 
-def build_report(tasks: list[Task], results: list[RunResult], *, eps: float = 0.03,
+def build_report(tasks: list[Task], results: list[RunResult], *, eps: float = DEFAULT_EPSILON,
                  seed: int = 0, n_boot: int = 2000, ledger: Ledger | None = None,
                  small_window: int = config.SMALL_WINDOW, big_window: int = config.BIG_WINDOW) -> str:
     if n_boot < 1 or eps < 0:

@@ -26,8 +26,9 @@ def serve_portal(loopback_http, monkeypatch, tmp_path):
         monkeypatch.setattr(portal, "PortalServer", InProcessPortal)
 
     @contextmanager
-    def serve(runtime=None):
-        with portal.make_server(port=0, jobs_dir=tmp_path / "jobs", runtime=runtime or CompareRuntime()) as server:
+    def serve(runtime=None, **kwargs):
+        with portal.make_server(port=0, jobs_dir=tmp_path / "jobs", runtime=runtime or CompareRuntime(),
+                                **kwargs) as server:
             assert server.server_address[0] == "127.0.0.1"
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01})
             thread.start()
@@ -43,8 +44,11 @@ def serve_portal(loopback_http, monkeypatch, tmp_path):
                 try:
                     conn.request(method, path, body=data, headers=headers)
                     response = conn.getresponse()
-                    raw = response.read().decode()
-                    if response.getheader("Content-Type", "").startswith("application/json"):
+                    mime = response.getheader("Content-Type", "")
+                    raw = response.read()
+                    if not mime.startswith("application/zip"):
+                        raw = raw.decode()
+                    if mime.startswith("application/json"):
                         raw = json.loads(raw)
                     return response.status, raw
                 finally:
