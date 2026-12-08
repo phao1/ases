@@ -69,7 +69,7 @@ def test_solve_v2_completes_with_board_and_gate_metadata(tmp_path, monkeypatch, 
     llm = FakeClient(replies=['{"action":"answer","value":["rules.one"]}'])
     _fake_gateway(monkeypatch, cli_solve, llm)
     assert cli.main(["solve", "--workdir", str(tmp_path), "--mode", "qa", "--prompt", "List the rules.",
-                     "--api-key-env", "ASES_PROTOCOL_TEST_KEY", "--upstream-base-url", "unused",
+                     "--api-key-env", "ASES_PROTOCOL_TEST_KEY", "--upstream-base-url", "http://127.0.0.1:1/v1",
                      "--protocol", "v2"]) == 0
     event = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert event["type"] == "turn_completed"
@@ -84,7 +84,7 @@ def test_compare_v2_passes_protocol_to_the_job_and_results(tmp_path, monkeypatch
     (root / "rules.py").write_text("def one():\n    return 1\n")
     llm = FakeClient(replies=['{"action":"answer","value":"- rules.one"}'])
     _fake_gateway(monkeypatch, engine, llm)
-    monkeypatch.setattr(cli_compare, "_runtime", lambda _: CompareRuntime(api_key="test-placeholder"))
+    monkeypatch.setattr(cli_compare, "_runtime", lambda *_: CompareRuntime(api_key="test-placeholder"))
     assert cli.main(["compare", "--repo", str(root), "--prompt", "List the rules.", "--mode", "qa",
                      "--groups", "C", "--budget-usd", "1", "--confirm-cost", "--protocol", "v2",
                      "--job-dir", str(job)]) == 0

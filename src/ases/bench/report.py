@@ -13,6 +13,7 @@ from statistics import fmean
 from tempfile import NamedTemporaryFile
 
 from ases import config
+from ases.gateway.chat import REPLY_TRUNCATED_HINT
 from ases.ledger import Ledger
 
 from .schema import QA_ONLY_GROUPS, QA_TYPES, RunResult, Task, read_results, read_tasks
@@ -192,11 +193,16 @@ def _window_lines(results: list[RunResult], small: int, big: int) -> list[str]:
         shown = str(usage.maximum) if usage.maximum is not None else "—"
         if usage.unmetered_calls:
             status += " (unmetered calls present: compliance unproven)"
+        if estimated := sum(row.meta.get("estimated_usage_calls", 0) for row in rows):
+            status += f" ({estimated} calls used token estimates)"
         lines.append(f"| {group} | {window} | {shown} | {usage.unmetered_calls} | {status} |")
     prompt_range, crosses = cross_window(results, small, big)
     if prompt_range:
         lo, hi = prompt_range
-        lines += ["", f"Whole-repo input actually sent to B0: {lo}–{hi} tokens. "
+        label = ("Whole-repo input sent to B0 (includes estimates)"
+                 if any(row.group == "B0" and row.meta.get("estimated_usage_calls") for row in results)
+                 else "Whole-repo input actually sent to B0")
+        lines += ["", f"{label}: {lo}–{hi} tokens. "
                   f"Cross-window condition {small} < input ≤ {big}: "
                   + ("satisfied." if crosses else "**VIOLATED** — this sample does not test the window gap.")]
     return lines
@@ -250,6 +256,10 @@ def build_report(tasks: list[Task], results: list[RunResult], *, eps: float = 0.
               *_cost_lines(results)]
     if ledger is not None:
         lines.append(f"Total recorded in the ledger: ${ledger.total_cost():.6f}.")
+    if cut_off := [row.run_id for row in results if REPLY_TRUNCATED_HINT in row.error]:
+        lines += ["", "## Truncated replies", "",
+                  "These calls reached the output limit before returning an answer. Raise `max_output` or disable thinking.",
+                  "", *(f"- `{run_id}`" for run_id in cut_off)]
     return "\n".join(lines) + "\n"
 
 

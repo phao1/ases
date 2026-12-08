@@ -99,6 +99,7 @@ def summarize(entries: list[dict]) -> dict:
         field: sum(entry.get(field, 0) for entry in entries)
         for field in ("prompt_tokens", "completion_tokens", "cache_hit", "cache_miss")
     }
+    estimated = sum(bool(entry.get("usage_estimated")) for entry in entries)
     return {
         "n_calls": len(entries),
         "rejected": sum(bool(entry.get("rejected")) for entry in entries),
@@ -107,6 +108,7 @@ def summarize(entries: list[dict]) -> dict:
         "max_delivered_tokens": max((entry.get("prompt_tokens", 0) + entry.get("completion_tokens", 0)
                                      for entry in delivered), default=0),
         "unmetered": sum(bool(entry.get("unmetered")) for entry in entries),
+        **({"usage_estimated": estimated} if estimated else {}),
         **counts,
         "cost_usd": fsum(entry.get("cost_usd", 0) for entry in entries),
         "secs": fsum(entry.get("secs", 0) for entry in entries),

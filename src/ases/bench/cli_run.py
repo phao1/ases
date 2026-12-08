@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -14,13 +13,17 @@ from typing import get_args
 from ases import config
 from ases.agents.pi import PiRunner
 from ases.agents.rlm import DockerRepl, configured_runner
-from ases.bench.report import write_report
+from ases.bench.report import group_window, write_report
 from ases.bench.runners import GROUPS, RunContext, run_many
 from ases.bench.schema import TaskType, read_tasks
 from ases.core.messages import PROTOCOLS
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
+from ases.knowledge import PROFILES
 from ases.ledger import Ledger
+from ases.model_options import add_model_args, profile_from_args, read_key
+from ases.models import ModelProfile
+from ases.privacy import SecretRedactor
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -28,6 +31,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     run.add_argument("--tasks", type=Path, default=Path("bench/data/s0/dev.jsonl"))
     run.add_argument("--groups", default="A,B,B0,C")
     run.add_argument("--protocol", choices=PROTOCOLS, default="v1")
+    run.add_argument("--index-profile", choices=PROFILES, default="code")
+    run.add_argument("--small-window", type=int, default=config.SMALL_WINDOW)
+    run.add_argument("--big-window", type=int, default=config.BIG_WINDOW)
+    add_model_args(run)
     run.add_argument("--exp", type=Path, required=True)
     run.add_argument("--reps", type=int, default=1)
     run.add_argument("--concurrency", type=int, default=2)
@@ -70,13 +77,25 @@ def _csv(text: str) -> list[str]:
 
 
 def _run(args: argparse.Namespace) -> int:
-    from ases.cli import _key_from_file
-
+    profile = profile_from_args(args)
     groups = _csv(args.groups)
     if not groups or set(groups).difference(GROUPS):
         raise ValueError(f"groups must be selected from {','.join(GROUPS)}")
-    if min(args.reps, args.concurrency) < 1 or args.budget < 0 or (args.limit is not None and args.limit < 1):
+    if (min(args.reps, args.concurrency) < 1 or not args.budget >= 0
+            or args.limit is not None and args.limit < 1):
         raise ValueError("reps, concurrency and limit must be positive and budget nonnegative")
+    for group in groups:
+        profile.check_window(group, group_window(group, args.small_window, args.big_window))
+    key = read_key(profile, args.env_file if args.proxy_port is None else None)
+    redact = SecretRedactor(key, base_url=profile.base_url, header_values=profile.headers().values())
+    try:
+        return _run_experiment(args, groups, profile, key, redact)
+    except (OSError, ValueError) as exc:
+        raise ValueError(redact.text(str(exc))) from None
+
+
+def _run_experiment(args: argparse.Namespace, groups: list[str], profile: ModelProfile,
+                    key: str | None, redact: SecretRedactor) -> int:
     tasks = read_tasks(args.tasks)
     if args.only_ids:
         ids = set(_csv(args.only_ids))
@@ -97,51 +116,60 @@ def _run(args: argparse.Namespace) -> int:
     meta_path = exp / "exp.json"
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=config.REPO_ROOT,
                               capture_output=True, text=True).stdout.strip()
-    settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k != "handler"}
+    private = {"handler", "models_file", "upstream_base_url", "api_key_env", "env_file"}
+    settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k not in private}
     if args.protocol == "v1":
         del settings["protocol"]
     settings.update(tasks=str(args.tasks.resolve()), tasks_sha256=hashlib.sha256(args.tasks.read_bytes()).hexdigest(),
-                    git_commit=revision, small_window=config.SMALL_WINDOW, big_window=config.BIG_WINDOW,
-                    model=config.MODEL)
+                    git_commit=revision, model=profile.model, model_profile=profile.name,
+                    context_window=profile.context_window)
+    settings = {name: redact.json(value) for name, value in settings.items()}
+    previous = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    if previous:
+        if args.protocol != previous.get("protocol", "v1"):
+            raise ValueError("Cannot resume this experiment with a different protocol")
+        previous.setdefault("model_profile", "deepseek-flash")
+        previous.setdefault("index_profile", "code")
+        keys = ["tasks_sha256", "small_window", "big_window", "model", "model_profile",
+                "context_window", "index_profile"]
+        if not args.allow_code_change:
+            keys.append("git_commit")
+        for key_name in keys:
+            if key_name in previous and settings[key_name] != previous[key_name]:
+                raise ValueError(f"Cannot resume this experiment with a different {key_name}")
+    if args.proxy_port is None and profile.needs_key and not key:
+        print(f"{profile.api_key_env or 'A key file'} is required to start the proxy.", file=sys.stderr)
+        return 2
     if set(groups) - {"R"}:
         try:
-            settings["pi_image"] = _image_id(config.PI_IMAGE)
+            settings["pi_image"] = redact.text(_image_id(config.PI_IMAGE))
         except FileNotFoundError:
             if "R" not in groups:
                 raise
             settings["pi_image"] = "unknown"
+        if "pi_image" in previous and settings["pi_image"] != previous["pi_image"]:
+            raise ValueError("Cannot resume this experiment with a different pi_image")
     rlm = configured_runner(local=args.rlm_local, batch=args.rlm_batch) if "R" in groups else None
     if rlm is not None and isinstance(rlm.repl, DockerRepl):
-        settings["rlm_image"] = rlm.repl.image
-    if meta_path.exists():
-        previous = json.loads(meta_path.read_text())
-        if args.protocol != previous.get("protocol", "v1"):
-            raise ValueError("Cannot resume this experiment with a different protocol")
-        keys = ["tasks_sha256", "small_window", "big_window", "model", "pi_image"]
-        if not args.allow_code_change:
-            keys.append("git_commit")
-        for k in keys:
-            if k in previous and k in settings and settings[k] != previous[k]:
-                raise ValueError(f"Cannot resume this experiment with a different {k}")
+        settings["rlm_image"] = redact.text(rlm.repl.image)
     with ExitStack() as stack:
         port = args.proxy_port
+        cancelled = threading.Event() if not profile.builtin or "R" in groups else None
         if port is None:
-            key = _key_from_file(args.env_file) or os.environ.get("DEEPSEEK_API_KEY")
-            if not key:
-                print("DEEPSEEK_API_KEY is required to start the proxy.", file=sys.stderr)
-                return 2
-            server = stack.enter_context(make_server(0, key, ledger, args.budget))
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            server = stack.enter_context(make_server(0, key, ledger, args.budget, profile=profile, cancelled=cancelled))
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             stack.callback(thread.join)
             stack.callback(server.shutdown)
             port = server.server_port
         meta_path.write_text(json.dumps(settings, indent=2) + "\n")
-        ctx = RunContext(exp, ledger, ProxyClient(port=port), PiRunner(port=port, runs_dir=exp / "pi"),
-                         small_window=config.SMALL_WINDOW, big_window=config.BIG_WINDOW, port=port,
+        llm = ProxyClient(port=port, model=profile.model, timeout_s=profile.client_timeout_s)
+        pi = PiRunner(port=port, runs_dir=exp / "pi", profile=profile, redact=redact, cancelled=cancelled)
+        ctx = RunContext(exp, ledger, llm, pi, small_window=args.small_window, big_window=args.big_window, port=port,
                          git_commit=revision + ("+dirty" if _dirty() else ""), rlm=rlm,
-                         record_handoffs=True, protocol=args.protocol)
+                         record_handoffs=True, protocol=args.protocol, index_profile=args.index_profile,
+                         cancelled=cancelled, profile=profile, redact=redact)
         run_many(groups, tasks, ctx, reps=args.reps, concurrency=args.concurrency,
                  budget_usd=args.budget, results_path=exp / "results.jsonl", keep_workdirs=args.keep_workdirs)
-    print(write_report(exp))
+    print(redact.text(str(write_report(exp))))
     return 0

@@ -7,7 +7,6 @@ the parsed namespace and returns an exit code or None for success.
 
 import argparse
 import json
-import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -15,6 +14,7 @@ from pathlib import Path
 from ases import config
 from ases.gateway.proxy import serve
 from ases.ledger import Ledger
+from ases.model_options import add_model_args, profile_from_args, read_key
 
 _AddArgs = Callable[[argparse.ArgumentParser], None]
 _Handler = Callable[[argparse.Namespace], int | None]
@@ -35,33 +35,16 @@ def _proxy_args(parser: argparse.ArgumentParser) -> None:
     _ledger_arg(parser)
     parser.add_argument("--budget", type=float, default=config.Budget().total_usd, metavar="USD")
     parser.add_argument("--think", action="store_true", help="Allow model thinking")
-
-
-def _key_from_file(path: Path) -> str | None:
-    key = None
-    try:
-        with path.open(encoding="utf-8") as file:
-            for line in file:
-                name, sep, value = line.partition("=")
-                if sep and name.strip() == "DEEPSEEK_API_KEY":
-                    key = value.strip()
-                    if len(key) >= 2 and key[0] in ('"', "'") and key[0] == key[-1]:
-                        key = key[1:-1]
-    except FileNotFoundError:
-        pass
-    return key
+    add_model_args(parser)
 
 
 def _proxy(args: argparse.Namespace) -> int:
-    try:
-        key = _key_from_file(args.env_file) or os.environ.get("DEEPSEEK_API_KEY")
-    except (OSError, UnicodeError):
-        print("Unable to read the proxy environment file.", file=sys.stderr)
+    profile = profile_from_args(args)
+    key = read_key(profile, args.env_file)
+    if profile.needs_key and not key:
+        print(f"{profile.api_key_env or 'A key file'} is required to start the proxy.", file=sys.stderr)
         return 2
-    if not key:
-        print("DEEPSEEK_API_KEY is required to start the proxy.", file=sys.stderr)
-        return 2
-    serve(args.port, key, Ledger(args.ledger), args.budget, no_think=not args.think)
+    serve(args.port, key, Ledger(args.ledger), args.budget, no_think=not args.think, profile=profile)
     return 0
 
 
@@ -104,13 +87,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         subparser = subparsers.add_parser(name, help=help_text)
         add_args(subparser)
         subparser.set_defaults(handler=handler)
-    from ases import cli_compare, cli_solve
+    from ases import cli_compare, cli_models, cli_solve
     from ases.bench import cli_bench, cli_run, fidelity
     cli_bench.register(subparsers)
     cli_run.register(subparsers)
     fidelity.register(subparsers)
     cli_solve.register(subparsers)
     cli_compare.register(subparsers)
+    cli_models.register(subparsers)
     args = parser.parse_args(argv)
     try:
         return args.handler(args) or 0

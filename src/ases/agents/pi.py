@@ -8,13 +8,16 @@ import signal
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 from typing import Any
 
 from ases import config
-from ases.gateway.client import gateway_base_url
+from ases.gateway.chat import strip_thinking
+from ases.gateway.client import ReplyTruncated, gateway_base_url
+from ases.models import ModelProfile
+from ases.privacy import SecretRedactor
 
 _PROMPT_ENV = "ASES_PI_PROMPT"
 
@@ -152,6 +155,7 @@ def _container_state(container: str, env: dict[str, str] | None = None) -> dict:
 
 def _final_text(log_path: Path) -> str:
     final_text = ""
+    finish_reason = None
     with log_path.open(encoding="utf-8", errors="replace") as log:
         for line in log:
             try:
@@ -169,6 +173,7 @@ def _final_text(log_path: Path) -> str:
             for message in messages:
                 if not isinstance(message, dict) or message.get("role") != "assistant":
                     continue
+                finish_reason = message.get("stopReason", message.get("finish_reason"))
                 content = message.get("content")
                 if isinstance(content, str):
                     final_text = content
@@ -180,18 +185,32 @@ def _final_text(log_path: Path) -> str:
                     )
                 else:
                     final_text = ""
-    return final_text
+    text = strip_thinking(final_text)
+    if not text.strip() and finish_reason == "length":
+        raise ReplyTruncated()
+    return text
+
+
+def _profile_config(cfg: PiConfig, profile: ModelProfile | None, run_id: str) -> PiConfig:
+    if profile is None:
+        return cfg
+    profile.check_window(run_id.split("-", 1)[0], cfg.window)
+    output = min(cfg.window, max(profile.min_output, profile.max_output or cfg.max_output))
+    return replace(cfg, max_output=output) if output != cfg.max_output else cfg
 
 
 class PiRunner:
     """Store each invocation's Pi home and log in a dedicated run directory."""
 
     def __init__(self, port: int | None = None, *, runs_dir: Path | None = None,
-                 image: str | None = None, cancelled: Event | None = None) -> None:
+                 image: str | None = None, cancelled: Event | None = None,
+                 profile: ModelProfile | None = None, redact: SecretRedactor | None = None) -> None:
         self.port = port
         self.runs_dir = config.RUNS_DIR if runs_dir is None else runs_dir
         self.image = config.PI_IMAGE if image is None else image
         self.cancelled = cancelled
+        self.profile = profile
+        self.redact = redact or _pi_redactor(profile)
 
     def availability_error(self) -> str:
         if shutil.which("docker") is None:
@@ -208,7 +227,8 @@ class PiRunner:
         return ""
 
     def run(self, workdir: Path, prompt: str, cfg: PiConfig, *, run_id: str) -> AgentResult:
-        model = config.MODEL
+        model = self.profile.model if self.profile is not None else config.MODEL
+        cfg = _profile_config(cfg, self.profile, run_id)
         base_url = gateway_base_url(run_id, cfg.window, self.port).replace(
             "//127.0.0.1:", f"//{config.CONTAINER_GATEWAY_HOST}:", 1)
         home = _prepare_home(self.runs_dir, cfg, base_url, model)
@@ -223,7 +243,7 @@ class PiRunner:
         )
         started = time.monotonic()
         container = name
-        host_env = _docker_env() if name else None
+        host_env = _docker_env() if name or self.profile is not None else None
         timed_out = False
         deadline = started + cfg.timeout_s
         try:
@@ -248,9 +268,9 @@ class PiRunner:
         finally:
             if container:
                 try:
-                    with log_path.open("wb") as log:
-                        subprocess.run(["docker", "logs", container], stdout=log,
-                                       stderr=subprocess.STDOUT, check=False, env=host_env, timeout=10)
+                    logs = subprocess.run(["docker", "logs", container], stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, check=False, env=host_env, timeout=10)
+                    log_path.write_bytes(self.redact.bytes(logs.stdout))
                 finally:
                     subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False, env=host_env, timeout=10)
 
@@ -270,20 +290,26 @@ def _kill_group(process: subprocess.Popen) -> None:
         pass
 
 
+def _pi_redactor(profile: ModelProfile | None, key: str | None = None) -> SecretRedactor:
+    if profile is None:
+        return SecretRedactor(key)
+    return SecretRedactor(key or profile.read_key(), base_url=profile.base_url, header_values=profile.headers().values())
+
+
 class LocalPiRunner:
     """Run Pi inside the caller's sandbox with an isolated Pi home and environment."""
 
     def __init__(self, pi_bin: str, node_bin: str | None = None, *, runs_dir: Path, port: int,
-                 model: str | None = None, api_key: str | None = None, cancelled: Event | None = None) -> None:
+                 model: str | None = None, api_key: str | None = None, cancelled: Event | None = None,
+                 profile: ModelProfile | None = None, redact: SecretRedactor | None = None) -> None:
         self.pi_bin = pi_bin
         self.node_bin = node_bin
         self.runs_dir = runs_dir
         self.port = port
-        self.model = config.MODEL if model is None else model
+        self.model = profile.model if profile is not None else (config.MODEL if model is None else model)
         self.cancelled = cancelled
-        self._secrets = tuple(dict.fromkeys([
-            api_key.encode(), json.dumps(api_key)[1:-1].encode(),
-        ])) if api_key else ()
+        self.profile = profile
+        self.redact = redact or _pi_redactor(profile, api_key)
 
     def _path(self, home: Path) -> str:
         path = os.environ.get("PATH", os.defpath)
@@ -297,12 +323,8 @@ class LocalPiRunner:
         (bin_dir / "node").symlink_to(Path(node).absolute())
         return f"{bin_dir}{os.pathsep}{path}"
 
-    def _redact(self, output: bytes) -> bytes:
-        for secret in self._secrets:
-            output = output.replace(secret, b"[REDACTED]")
-        return output
-
     def run(self, workdir: Path, prompt: str, cfg: PiConfig, *, run_id: str) -> AgentResult:
+        cfg = _profile_config(cfg, self.profile, run_id)
         base_url = gateway_base_url(run_id, cfg.window, self.port)
         home = _prepare_home(self.runs_dir, cfg, base_url, self.model)
         log_path = home.parent / "agent.log"
@@ -317,7 +339,7 @@ class LocalPiRunner:
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               start_new_session=True) as process:
             deadline = start + cfg.timeout_s
-            pending = self._redact(prompt.encode())
+            pending = self.redact.bytes(prompt.encode())
             try:
                 while True:
                     remaining = deadline - time.monotonic()
@@ -336,9 +358,9 @@ class LocalPiRunner:
             except BaseException:
                 _kill_group(process)
                 raise
-        log_path.write_bytes(self._redact(stdout))
+        log_path.write_bytes(self.redact.bytes(stdout))
         if stderr:
-            log_path.with_name("agent.stderr.log").write_bytes(self._redact(stderr))
+            log_path.with_name("agent.stderr.log").write_bytes(self.redact.bytes(stderr))
         return AgentResult(_final_text(log_path), process.returncode, time.monotonic() - start,
                            log_path, timed_out)
 

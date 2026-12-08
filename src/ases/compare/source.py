@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
 from ases import config
+from ases.models import LOCAL_MODELS
 from ases.repository import SourceScan, copy_snapshot, excluded, scan_sources, tree_sha256
 
 
@@ -106,13 +107,14 @@ class RepoSource:
                     revision = "FETCH_HEAD"
                 # Keep excluded paths out of the checkout itself, including tracked environment files.
                 _git("-C", str(clone), "sparse-checkout", "set", "--no-cone", "--stdin",
-                     stdin="/*\n!**/.env\n!**/.env.*\n!**/node_modules\n!**/.venv\n!**/__pycache__\n!**/.pytest_cache\n")
+                     stdin=("/*\n!**/.env\n!**/.env.*\n!**/node_modules\n!**/.venv\n"
+                            f"!**/__pycache__\n!**/.pytest_cache\n!**/{LOCAL_MODELS}\n"))
                 _git("-C", str(clone), "checkout", "--detach", revision)
                 yield clone
 
-    def scan(self, prompt: str) -> SourceScan:
+    def scan(self, prompt: str, *, omit: tuple[Path, ...] = ()) -> SourceScan:
         with self._checkout() as source:
-            return scan_sources(source, prompt, omit=_protected_dirs())
+            return scan_sources(source, prompt, omit=(*_protected_dirs(), *omit))
 
     def stage(self, dest: Path, *, omit: tuple[Path, ...] = ()) -> str:
         with self._checkout(dest.parent) as source:

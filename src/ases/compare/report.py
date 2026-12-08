@@ -33,7 +33,7 @@ def group_view(group: str, state: str, window: int, entries: list[dict], *,
                row: RunResult | None = None, trace: Sequence[dict] = (), seconds: float = 0.0) -> dict:
     summary = summarize(entries)
     series = call_series(entries)
-    delivered = [used for _, used, state in series if state == "delivered" and used is not None]
+    delivered = [used for _, used, state in series if state in {"delivered", "unmetered"} and used is not None]
     maximum = max(delivered, default=None)
     compliant = None
     if maximum is not None:
@@ -48,6 +48,8 @@ def group_view(group: str, state: str, window: int, entries: list[dict], *,
         "max_delivered": maximum, "window_compliant": compliant,
         "series": series, "trace": steps, "trace_count": len(steps), "map_tokens": meta.get("map_tokens"),
     }
+    if estimated := summary.get("usage_estimated"):
+        view["estimated_usage_calls"] = estimated
     if row is not None:
         if state in {"completed", "failed"}:
             view["status"] = ("infra" if row.error.startswith("infra:") else "error" if row.error else
@@ -99,6 +101,8 @@ def outcome(run: dict) -> str:
 def window_status(run: dict) -> str:
     if run["window_compliant"] is False:
         return "超窗"
+    if run.get("estimated_usage_calls"):
+        return "含令牌估算，计量不完整"
     if run["unmetered"]:
         return "计量不完整"
     return "窗口内" if run["window_compliant"] else "无已计量交付"
@@ -207,7 +211,8 @@ def markdown(report: dict) -> str:
                 entry = run["call_series"][ordinal - 1]
                 usage = [str(entry.get(field, 0)) if used is not None else "—"
                          for field in ("prompt_tokens", "completion_tokens", "cache_hit")]
-                lines.append(f"| {ordinal} | {' | '.join(usage)} | {CALL_LABELS[state]} |")
+                label = CALL_LABELS[state] + "（令牌估算）" if entry.get("usage_estimated") else CALL_LABELS[state]
+                lines.append(f"| {ordinal} | {' | '.join(usage)} | {label} |")
             if len(run["series"]) < run["call_count"]:
                 lines.extend(["", "完整调用记录见 `report.json`。"])
     return "\n".join(lines) + "\n"

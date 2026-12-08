@@ -7,9 +7,10 @@ from pathlib import Path
 
 from ases import tokens
 from ases.bench.real import tree_sha256 as _tree_sha256
+from ases.models import LOCAL_MODELS
 
 MAX_SOURCE_BYTES = 200_000
-_EXCLUDED = {".git", "__pycache__", "node_modules", ".venv", ".pytest_cache"}
+_EXCLUDED = {".git", "__pycache__", "node_modules", ".venv", ".pytest_cache", LOCAL_MODELS}
 _SOURCE_EXTENSIONS = set("""
     .asm .astro .bash .c .cc .cfg .clj .cmake .conf .cpp .cs .css .csv .cxx .dart .el .erb .ex .exs
     .fs .go .gradle .graphql .groovy .h .hpp .hs .htm .html .ini .java .jinja .jl .js .json .jsonc
@@ -59,7 +60,8 @@ def repo_files(root: Path, *, omit: tuple[Path, ...] = ()) -> Iterator[Path]:
     paths = []
     for directory, dirs, files in root.walk():
         dirs[:] = [name for name in dirs if not excluded(name) and directory / name not in omit]
-        paths.extend((directory / name).relative_to(root) for name in files if not excluded(name))
+        paths.extend((directory / name).relative_to(root) for name in files
+                     if not excluded(name) and directory / name not in omit)
     yield from sorted(paths, key=Path.as_posix)
 
 

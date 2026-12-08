@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
 from ases import config
+from ases.gateway.chat import REPLY_TRUNCATED_HINT, budget_error, json_object, strip_thinking
 
 
 class ContextOverflow(RuntimeError):
@@ -24,6 +25,13 @@ class BudgetExhausted(RuntimeError):
 
 class LLMError(RuntimeError):
     pass
+
+
+class ReplyTruncated(LLMError):
+    """The completion used its output allowance before producing an answer."""
+
+    def __init__(self) -> None:
+        super().__init__(REPLY_TRUNCATED_HINT)
 
 
 @dataclass
@@ -50,6 +58,7 @@ class ProxyClient:
         self.model = model or config.MODEL
         self.port = port
         self.timeout_s = timeout_s
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def chat(self, messages: list[dict], *, run_id: str, window: int, max_tokens: int = 1500,
              json_mode: bool = False, temperature: float = 0.0) -> ChatResult:
@@ -57,23 +66,38 @@ class ProxyClient:
                       "temperature": temperature, "stream": False}
         if json_mode:
             body["response_format"] = {"type": "json_object"}
+        raw = json_object(self.request(body, run_id=run_id, window=window))
+        choices = raw.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise LLMError("Invalid chat completion response")
+        choice = choices[0]
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        text = strip_thinking(content) if isinstance(content, str) else ""
+        if not text.strip() and choice.get("finish_reason") == "length":
+            raise ReplyTruncated()
+        return ChatResult(text=text, usage=raw.get("usage") or {}, raw=raw)
+
+    def request(self, body: dict, *, run_id: str, window: int) -> bytes:
+        """Send a chat request through the gateway and return its JSON or SSE body."""
         url = gateway_base_url(run_id, window, self.port) + "/chat/completions"
-        req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+        req = urllib.request.Request(url, data=json.dumps({"model": self.model, **body}).encode(), method="POST",
                                      headers={"Content-Type": "application/json",
                                               "Authorization": "Bearer dummy"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                raw = json.loads(resp.read())
+            with self._opener.open(req, timeout=self.timeout_s) as resp:
+                return resp.read()
         except urllib.error.HTTPError as exc:
-            payload = exc.read().decode(errors="replace")
-            if exc.code == 400 and "context_length_exceeded" in payload:
-                raise ContextOverflow(payload) from exc
-            if exc.code == 429 and "budget" in payload:
-                raise BudgetExhausted(payload) from exc
-            raise LLMError(f"HTTP {exc.code}: {payload[:500]}") from exc
-        choice = (raw.get("choices") or [{}])[0]
-        text = (choice.get("message") or {}).get("content") or ""
-        return ChatResult(text=text, usage=raw.get("usage") or {}, raw=raw)
+            with exc:
+                data = exc.read()
+            payload = data.decode(errors="replace")
+            error = json_object(data).get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if exc.code == 400 and code == "context_length_exceeded":
+                raise ContextOverflow(payload) from None
+            if budget_error(exc.code, data):
+                raise BudgetExhausted(payload) from None
+            raise LLMError(f"HTTP {exc.code}: {payload[:500]}") from None
 
 
 Responder = Callable[[list[dict]], str]

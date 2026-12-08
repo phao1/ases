@@ -27,6 +27,9 @@ from ases.core.tools import TestRun
 from ases.gateway.client import BudgetExhausted, ProxyClient
 from ases.gateway.proxy import make_server
 from ases.ledger import Ledger, summarize
+from ases.model_options import read_key
+from ases.models import ModelProfile, builtin_profile, parse_base_url, select_profile
+from ases.privacy import SecretRedactor
 
 from .artifacts import DIFF_LIMIT, changes, run_test
 from .privacy import Redactor
@@ -41,13 +44,36 @@ PiFactory = Callable[[str, int, Path, Event], LocalPiRunner | PiRunner | None]
 @dataclass(frozen=True)
 class CompareRuntime:
     api_key: str | None = field(default=None, repr=False)
-    upstream_base_url: str | None = None
+    upstream_base_url: str | None = field(default=None, repr=False)
     pi_factory: PiFactory | None = None
     rlm: RLMRunner | None = None
+    profile: ModelProfile = field(default_factory=builtin_profile)
+    env_file: Path | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.upstream_base_url is not None:
+            parse_base_url(self.upstream_base_url)
+        if self.api_key is None and not self.profile.builtin:
+            object.__setattr__(self, "api_key", self.profile.read_key())
 
     @classmethod
-    def from_env(cls) -> CompareRuntime:
-        return cls(os.environ.get("DEEPSEEK_API_KEY"), os.environ.get("ASES_UPSTREAM_BASE_URL"))
+    def from_env(cls, profile: ModelProfile | None = None, *, env_file: Path | None = None) -> CompareRuntime:
+        profile = select_profile() if profile is None else profile
+        return cls(read_key(profile, env_file), profile=profile, env_file=env_file)
+
+    @property
+    def endpoint(self) -> str:
+        return self.upstream_base_url or self.profile.base_url
+
+    def redactor(self, *, job_dir: Path | None = None, source: Path | None = None) -> Redactor:
+        return Redactor(self.api_key, base_url=self.endpoint, header_values=self.profile.headers().values(),
+                        job_dir=job_dir, source=source)
+
+    def private_paths(self) -> tuple[Path, ...]:
+        paths = self.profile.private_paths()
+        if self.env_file is not None and self.profile.builtin and self.profile.api_key_env == "DEEPSEEK_API_KEY":
+            paths = (*paths, self.env_file.absolute(), self.env_file.resolve())
+        return paths
 
 
 def _task(spec: CompareSpec, task_id: str, *, repo: dict | None = None, size: int = 0) -> Task:
@@ -56,23 +82,33 @@ def _task(spec: CompareSpec, task_id: str, *, repo: dict | None = None, size: in
                 tools_mode="readonly" if qa else "full", meta={"answer_format": spec.answer_format}, repo=repo)
 
 
-def estimate(spec: CompareSpec) -> dict:
+def _check_windows(spec: CompareSpec, profile: ModelProfile) -> None:
+    for group in spec.groups:
+        profile.check_window(group, spec.window(group))
+
+
+def estimate(spec: CompareSpec, profile: ModelProfile | None = None, *,
+             omit: tuple[Path, ...] = ()) -> dict:
     """Estimate input size and rough group costs using repository text and configured prices."""
+    profile = select_profile() if profile is None else profile
+    _check_windows(spec, profile)
     source = RepoSource.parse(spec.repo, spec.ref)
     prompt = task_prompt(_task(spec, "estimate"))
-    scan = source.scan(prompt)
-    peak = config.is_peak()
+    scan = source.scan(prompt, omit=(*omit, *profile.private_paths()))
+    peak = profile.peak_pricing and config.is_peak()
     groups = []
     for group in spec.groups:
         window = spec.window(group)
         calls = {"C": 8, "C1": 8, "A": 5, "B": 5, "B0": 1, "R": 8}[group]
         output = user_b0_output(window) if group == "B0" else min(1500, window // 5)
+        output = profile.output_limit(output, window)
         input_tokens = scan.prompt_tokens if group == "B0" else min(window - output, scan.repo_tokens + tokens.estimate(prompt) + 1024)
-        cost = config.cost_usd(config.MODEL, 0, calls * input_tokens, calls * output, peak=peak)
+        cost = profile.cost_usd(0, calls * input_tokens, calls * output, peak=peak)
         groups.append({"group": group, "window": window, "estimated_calls": calls, "estimated_usd": cost,
                        "estimated_input_tokens": input_tokens,
                        "fits": input_tokens + output <= window if group == "B0" else None})
-    return {"repo_tokens": scan.repo_tokens, "model": config.MODEL, "peak": peak, "groups": groups,
+    return {"repo_tokens": scan.repo_tokens, "model": profile.model, "model_profile": profile.name,
+            "context_window": profile.context_window, "peak": peak, "groups": groups,
             "estimated_usd": sum(group["estimated_usd"] for group in groups), "budget_usd": spec.budget_usd}
 
 
@@ -95,8 +131,10 @@ class ComparisonJob:
         if not spec.prompt.strip():
             raise ValueError("A task prompt is required")
         self.spec = spec
-        self.source = RepoSource.parse(spec.repo, spec.ref)
         self.runtime = CompareRuntime.from_env() if runtime is None else runtime
+        profile = self.runtime.profile
+        _check_windows(spec, profile)
+        self.source = RepoSource.parse(spec.repo, spec.ref)
         self.id = job_id or uuid4().hex
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.id):
             raise ValueError("Invalid comparison job identifier")
@@ -108,8 +146,8 @@ class ComparisonJob:
         self.path.mkdir(parents=True, exist_ok=True, mode=0o700)
         if any(self.path.iterdir()):
             raise ValueError("Use an empty job directory")
-        self.omit = (self.path, *omit)
-        self.redact = Redactor(self.runtime.api_key, job_dir=self.path, source=self.source.local)
+        self.omit = (self.path, *omit, *self.runtime.private_paths())
+        self.redact = self.runtime.redactor(job_dir=self.path, source=self.source.local)
         self.pristine = self.path / "pristine"
         self.ledger = Ledger(self.path / "ledger.jsonl")
         self.cancelled, self.exhausted = Event(), Event()
@@ -121,7 +159,9 @@ class ComparisonJob:
             del fields["protocol"]
         self.state = {
             "id": self.id, "status": "queued", "created_at": time.time(), "started_at": None, "finished_at": None,
-            "spec": self.redact.json({**fields, "repo": "pristine", "source": self.source.label, "model": config.MODEL}),
+            "spec": self.redact.json({**fields, "repo": "pristine", "source": self.source.label,
+                                      "model": profile.model, "model_profile": profile.name,
+                                      "context_window": profile.context_window}),
             "groups": {group: {"status": "queued", "window": spec.window(group),
                                "run_id": f"{group}-{self.id}-r0", "started_at": None, "finished_at": None}
                        for group in spec.groups},
@@ -168,7 +208,7 @@ class ComparisonJob:
             return self.state["status"]
 
     def _budget_spent(self) -> bool:
-        return self.exhausted.is_set() or self.ledger.total_cost() >= self.spec.budget_usd
+        return self.exhausted.is_set() or self.runtime.profile.has_price and self.ledger.total_cost() >= self.spec.budget_usd
 
     def _new_row(self, group: str) -> RunResult:
         info = self.state["groups"][group]
@@ -187,7 +227,10 @@ class ComparisonJob:
             if pi is None and group in {"A", "B"}:
                 raise _PiUnavailable("infra: Docker Pi runner is unavailable")
             return pi
-        docker = PiRunner(port, runs_dir=state_dir, cancelled=self.cancelled)
+        profile = self.runtime.profile
+        redact = SecretRedactor(self.runtime.api_key, base_url=self.runtime.endpoint,
+                                header_values=profile.headers().values())
+        docker = PiRunner(port, runs_dir=state_dir, cancelled=self.cancelled, profile=profile, redact=redact)
         if group in {"A", "B"}:
             if error := docker.availability_error():
                 raise _PiUnavailable(error)
@@ -196,7 +239,7 @@ class ComparisonJob:
             return docker
         if pi := shutil.which("pi"):
             return LocalPiRunner(pi, port=port, runs_dir=state_dir,
-                                 api_key=self.runtime.api_key, cancelled=self.cancelled)
+                                 cancelled=self.cancelled, profile=profile, redact=redact)
         return None
 
     def _check(self, workdir: Path) -> TestRun:
@@ -241,10 +284,12 @@ class ComparisonJob:
                 self._activity(group, {"kind": "repl_start", "detail": "Starting the RLM REPL"})
             else:
                 self._activity(group, {"kind": "pi_start", "detail": "Starting Pi"})
-            ctx = RunContext(self.path, self.ledger, ProxyClient(port=port), pi,
+            profile = self.runtime.profile
+            llm = ProxyClient(port=port, model=profile.model, timeout_s=profile.client_timeout_s)
+            ctx = RunContext(self.path, self.ledger, llm, pi,
                              small_window=self.spec.small_window, big_window=self.spec.big_window, port=port,
                              rlm=self.runtime.rlm, cancelled=self.cancelled,
-                             index_profile=self.spec.index_profile, protocol=self.spec.protocol)
+                             index_profile=self.spec.index_profile, protocol=self.spec.protocol, profile=profile)
             run_agent(ctx, task, workdir, row, on_event=lambda event: self._activity(group, event),
                       run_check=self._check if self.spec.test_command else None, recorder=recorder)
         except _Cancelled:
@@ -285,7 +330,7 @@ class ComparisonJob:
             return row, "budget_exhausted"
         if group in {"C", "C1", "R"}:
             calls, usd = config.Budget().c_task_caps(row.meta.get("regions", 0))
-            if row.n_calls > calls or row.cost_usd > usd:
+            if row.n_calls > calls or self.runtime.profile.has_price and row.cost_usd > usd:
                 row.error = "Task budget exhausted"
                 return row, "budget_exhausted"
         row.error = infra_error(entries) or row.error
@@ -298,6 +343,8 @@ class ComparisonJob:
         row.max_prompt_tokens, row.rejected_calls = account["max_prompt_tokens"], account["rejected"]
         row.meta.update(call_series=entries, max_delivered_tokens=account["max_delivered_tokens"],
                         unmetered_calls=account["unmetered"])
+        if estimated := account.get("usage_estimated"):
+            row.meta["estimated_usage_calls"] = estimated
         return entries
 
     def _save_row(self, row: RunResult, status: str) -> None:
@@ -364,8 +411,9 @@ class ComparisonJob:
         try:
             if self._budget_spent():
                 status = "budget_exhausted"
-            elif not self.runtime.api_key:
-                status, error = "failed", "infra: DEEPSEEK_API_KEY is required to run a comparison"
+            elif self.runtime.profile.needs_key and not self.runtime.api_key:
+                auth = self.runtime.profile.api_key_env or "A key file"
+                status, error = "failed", f"infra: {auth} is required to run a comparison"
             else:
                 self._run()
                 if self._budget_spent():
@@ -402,7 +450,7 @@ class ComparisonJob:
         windows = {info["run_id"]: info["window"] for info in self.state["groups"].values()}
         with make_server(0, self.runtime.api_key, self.ledger, self.spec.budget_usd,
                          upstream_base_url=self.runtime.upstream_base_url, job_windows=windows,
-                         cancelled=self.cancelled, on_call=self._call) as server:
+                         cancelled=self.cancelled, on_call=self._call, profile=self.runtime.profile) as server:
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:

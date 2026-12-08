@@ -22,9 +22,11 @@ from ases.agents.rlm import RLMRunner
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import PROTOCOLS, ProtocolVersion
 from ases.core.tools import TestRun
-from ases.gateway.client import LLMClient
+from ases.gateway.client import LLMClient, ReplyTruncated
 from ases.knowledge import IndexProfile
 from ases.ledger import Ledger
+from ases.models import ModelProfile
+from ases.privacy import SecretRedactor
 from ases.repository import excluded, scan_sources, source_documents
 
 from .grade import grade
@@ -65,10 +67,16 @@ class RunContext:
     record_handoffs: bool = False
     index_profile: IndexProfile = "code"
     protocol: ProtocolVersion = "v1"
+    profile: ModelProfile | None = None
+    redact: SecretRedactor | None = None
 
     def __post_init__(self) -> None:
         if self.protocol not in PROTOCOLS:
             raise ValueError("protocol must be v1 or v2")
+
+    @property
+    def priced(self) -> bool:
+        return self.profile.has_price if self.profile is not None else config.MODEL in config.PRICING
 
 
 def _run_id(group: str, task: Task, rep: int) -> str:
@@ -147,6 +155,8 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
               recorder: HandoffRecorder | None = None) -> None:
     group, run_id = result.group, result.run_id
     window = ctx.big_window if group in {"B", "B0"} else ctx.small_window
+    if ctx.profile is not None:
+        ctx.profile.check_window(group, window)
     result.meta["window"] = window
     protocol = _run_protocol(ctx, group, task)
     result.meta["protocol"] = protocol
@@ -158,14 +168,20 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
         tools = "read,grep,find,ls" if task.tools_mode == "readonly" else None
         outcome = ctx.pi.run(workdir, prompt, scaled(window, tools=tools), run_id=run_id)
         result.answer_text = outcome.final_text
+        if not result.answer_text.strip():
+            entries = ctx.ledger.attempt_entries(run_id)
+            if entries and entries[-1].get("reply_truncated"):
+                raise ReplyTruncated()
         if ctx.record_handoffs:
             result.meta["pi_log_dir"] = outcome.log_path.parent.name
         if outcome.timed_out or outcome.exit_code:
             result.error = "Pi timed out" if outcome.timed_out else f"Pi exited {outcome.exit_code}"
     elif group == "B0":
-        max_tokens = B0_MAX_OUTPUT
-        if task.type == "U2" or synthdocs:
-            max_tokens = user_b0_output(window)
+        whole_repo = task.type == "U2" or synthdocs
+        max_tokens = user_b0_output(window) if whole_repo else B0_MAX_OUTPUT
+        if ctx.profile is not None and not ctx.profile.builtin:
+            max_tokens = ctx.profile.output_limit(user_b0_output(window), window)
+        if whole_repo:
             scan = scan_sources(workdir, prompt, limit=window - max_tokens)
             result.meta.update(skipped_files=scan.skipped_files, estimated_prompt_tokens=scan.prompt_tokens)
             content = scan.content
@@ -248,35 +264,39 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
     attempt = time.time()
     ctx.ledger.set_attempt_start(run_id, attempt)
     row = RunResult(task.id, group, run_id, False, meta={"protocol": _run_protocol(ctx, group, task)})
+    redact = ctx.redact.text if ctx.redact is not None else str
     recorder = None
     if ctx.record_handoffs:
         row.meta["attempt_start"] = attempt
         if group in {"C", "C1"}:
-            recorder = HandoffRecorder(ctx.exp_dir / "handoffs" / f"{run_id}.jsonl", run_id)
+            recorder = HandoffRecorder(ctx.exp_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact)
     try:
         # A previous interruption can leave a partially edited worktree.
         if workdir.is_symlink():
             raise ValueError("Run directory is a symlink")
         if workdir.exists():
             remove_workdir(workdir)
-        prepare_workdir(task, workdir)
+        if ctx.profile is not None and task.repo and task.repo.get("kind") == "path":
+            prepare_workdir(task, workdir, omit=ctx.profile.private_paths())
+        else:
+            prepare_workdir(task, workdir)
         run_agent(ctx, task, workdir, row, recorder=recorder)
         if not row.error:
             if group == "R" and task.type == "U2":
                 row.success = None
             else:
                 row.success, detail = grade(task, row.answer_text, workdir)
-                row.meta["grade_detail"] = detail[-500:]
+                row.meta["grade_detail"] = redact(detail)[-500:]
     except Exception as exc:
-        row.error = repr(exc)[:500]
+        row.error = redact(repr(exc))[:500]
     finally:
         if not ctx.keep_workdirs and workdir.is_dir() and not workdir.is_symlink():
             try:
                 remove_workdir(workdir)
             except OSError as exc:
                 # Preserve a completed grading decision even if the checkout needs manual cleanup.
-                row.meta["cleanup_error"] = repr(exc)[:500]
-                _LOG.warning("Could not clean run directory %s", workdir)
+                row.meta["cleanup_error"] = redact(repr(exc))[:500]
+                _LOG.warning("Could not clean run directory %s", redact(str(workdir)))
 
     # All helper calls are charged to the parent task.
     summary = ctx.ledger.summary(run_id, family=True, since=attempt)
@@ -294,19 +314,21 @@ def run_one(group: str, task: Task, ctx: RunContext, *, rep: int = 0) -> RunResu
         row.error = infra
     row.meta["max_delivered_tokens"] = summary["max_delivered_tokens"]
     row.meta["unmetered_calls"] = summary["unmetered"]
+    if estimated := summary.get("usage_estimated"):
+        row.meta["estimated_usage_calls"] = estimated
     row.meta["prompt_tokens_total"] = summary["prompt_tokens"]
     row.meta["cache_hit_total"] = summary["cache_hit"]
     if ctx.git_commit:
         row.meta["git_commit"] = ctx.git_commit
     if group in {"C", "C1", "R"}:
         limits = config.Budget()
-        if (row.cost_usd > row.meta.get("max_cost_usd", limits.per_c_run_usd)
+        if (ctx.priced and row.cost_usd > row.meta.get("max_cost_usd", limits.per_c_run_usd)
                 or row.n_calls > row.meta.get("max_llm_calls", limits.per_c_run_calls)
                 or any(entry.get("budget_exhausted") for entry in entries)):
             row.success = False
             row.error = "budget exhausted"
     row.secs = time.monotonic() - started
-    return row
+    return RunResult(**ctx.redact.json(asdict(row))) if ctx.redact is not None else row
 
 
 def _completed(stream: BinaryIO, protocols: Mapping[tuple[str, str], ProtocolVersion] | None = None) -> set[str]:
@@ -356,7 +378,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
         def execute(group: str, task: Task, rep: int) -> None:
             if ctx.cancelled is not None and ctx.cancelled.is_set():
                 return
-            if ctx.ledger.total_cost() >= budget_usd:
+            if ctx.priced and ctx.ledger.total_cost() >= budget_usd:
                 _LOG.warning("Experiment budget exhausted before %s-%s-r%s", group, task.id, rep)
                 return
             row = run_one(group, task, ctx, rep=rep)
@@ -376,7 +398,7 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
                     run_id = _run_id(group, task, rep)
                     if run_id in claimed or (group in QA_ONLY_GROUPS and task.type not in QA_TYPES):
                         continue
-                    if ctx.ledger.total_cost() >= budget_usd:
+                    if ctx.priced and ctx.ledger.total_cost() >= budget_usd:
                         _LOG.warning("Experiment budget exhausted; stopping scheduling")
                         break
                     pending.add(pool.submit(execute, group, task, rep))

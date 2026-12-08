@@ -52,7 +52,9 @@ def is_peak(ts: datetime | None = None) -> bool:
 
 
 def cost_usd(model: str, cache_hit: int, cache_miss: int, output: int, *, peak: bool) -> float:
-    price = PRICING.get(model, PRICING["deepseek-flash"])
+    price = PRICING.get(model)
+    if price is None:
+        return 0.0
     mult = price.peak_multiplier if peak else 1.0
     return mult * (cache_hit * price.cache_hit + cache_miss * price.cache_miss
                    + output * price.output) / 1_000_000
