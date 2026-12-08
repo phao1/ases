@@ -94,6 +94,7 @@ def _init(args: argparse.Namespace) -> None:
         raise ValueError("deepseek-flash 是内置配置名称。请选择其他名称。")
     profile = ModelProfile(name, base_url, model, window, api_key_env=key_env)
     values = {"base_url": profile.base_url, "model": profile.model, "context_window": profile.context_window}
+    values["min_output"] = min(8192, max(1, profile.context_window // 4))
     if profile.api_key_env:
         values["api_key_env"] = profile.api_key_env
     payload = json.dumps({"default": name, "profiles": {name: values}}, ensure_ascii=False, indent=2) + "\n"
@@ -156,6 +157,26 @@ def _long_context(profile: ModelProfile, llm: ProxyClient, ledger: Ledger, perce
                  reported_prompt_tokens=observed)
 
 
+_STATUS_HINTS = {
+    400: "服务不接受请求参数（400）。可用 drop_params 去掉它不支持的参数。",
+    401: "密钥不对或没填（401）。请检查 api_key_env 指向的环境变量。",
+    403: "没有权限（403）。请检查密钥能否使用这个模型。",
+    404: "地址或模型 ID 不对（404）。base_url 通常以 /v1 结尾。",
+    429: "被限流（429）。请稍后再试，或降低 max_concurrency。",
+    502: "连不上服务。请检查 base_url、网络和证书。",
+}
+
+
+def _failure(ledger: Ledger, run_id: str) -> str:
+    entries = ledger.entries(run_id)
+    status = entries[-1]["status"] if entries else 502
+    if entries and entries[-1].get("reply_truncated"):
+        return "回答被截断。请调大 min_output，或关闭思考。"
+    if 200 <= status < 300:
+        return "服务有响应，但没有返回可用的回答。"
+    return _STATUS_HINTS.get(status, f"服务返回状态码 {status}。")
+
+
 def _checks(profile: ModelProfile, llm: ProxyClient, ledger: Ledger, *, full: bool) -> list[Check]:
     window = profile.context_window
     output = min(2048, max(1, window // 20))  # Leave room for a reasoning model's thinking.
@@ -165,7 +186,7 @@ def _checks(profile: ModelProfile, llm: ProxyClient, ledger: Ledger, *, full: bo
                    for entry in ledger.entries("model-short"))
     checks = [
         Check("completion", "pass" if completion else "fail", "短回复可用。" if completion
-              else "短回复失败。请检查接口、密钥、模型 ID 和输出上限。", required=True),
+              else f"短回复失败。{_failure(ledger, 'model-short')}", required=True),
         Check("usage", "pass" if measured else "warning", "返回了输入和输出令牌用量。" if measured
               else "短回复缺少完整用量。请在服务端启用 usage，网关会估算缺失数据。"),
     ]
