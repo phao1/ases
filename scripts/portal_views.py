@@ -427,7 +427,7 @@ def batch_launch(glossary: dict) -> str:
       <option value="200000,1000000">200K 对 1M</option>
       <option value="custom">自定义</option>
     </select></label>
-    <p class="launch-wide" id="batch-window-hint"></p>
+    <p class="launch-wide note" id="batch-window-hint"></p>
     <label data-batch-custom hidden>小窗口（token）<input name="small_window" type="number" min="1" required disabled></label>
     <label data-batch-custom hidden>大窗口（token）<input name="big_window" type="number" min="1" required disabled></label>
   </div>
@@ -436,7 +436,7 @@ def batch_launch(glossary: dict) -> str:
     <div class="launch-fields">
       <label>同时运行几次<input name="concurrency" type="number" min="1" value="2" required></label>
       <label>每题跑几遍<input name="reps" type="number" min="1" value="1" required></label>
-      <p class="launch-wide" id="batch-machine"></p>
+      <p class="launch-wide note" id="batch-machine"></p>
       <fieldset class="launch-groups launch-wide"><legend>ASES 的做法开关</legend><div id="batch-techniques" class="launch-fields"></div></fieldset>
       <label>隔离<select name="isolation">
         <option value="auto">自动选择</option><option value="bwrap">使用系统隔离</option><option value="none">无隔离</option>

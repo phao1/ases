@@ -189,7 +189,7 @@ function mountLaunch() {
       return;
     }
     list.replaceChildren(...jobs.map(job => {
-      const item = button(undefined, () => choose(job.kind, job.id, false), 'launch-history-item');
+      const item = button(undefined, () => choose(job.kind, job.id, true), 'launch-history-item');
       item.setAttribute('aria-current', String(selected?.id === job.id));
       const date = new Date(job.created_at * 1000).toLocaleString('zh-CN');
       const kind = job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
@@ -200,7 +200,17 @@ function mountLaunch() {
   }
 
   function choose(kind, id, focus = false) {
-    if (selected?.id === id && selected.kind === kind) return;
+    const showHeading = () => {
+      if (!focus) return;
+      const heading = byId(kind === 'batch' ? 'batch-job-title' : 'launch-job-title');
+      heading.tabIndex = -1;
+      heading.focus({preventScroll: true});
+      heading.scrollIntoView({block: 'start'});
+    };
+    if (selected?.id === id && selected.kind === kind) {
+      showHeading();
+      return;
+    }
     selected = {kind, id};
     byId('launch-job').hidden = kind !== 'compare';
     byId('batch-job').hidden = kind !== 'batch';
@@ -212,11 +222,7 @@ function mountLaunch() {
       for (const name of ['launch-outcome', 'launch-cancel', 'launch-report-link']) byId(name).hidden = true;
       for (const name of ['launch-lanes', 'launch-trace', 'launch-cost']) byId(name).replaceChildren();
     }
-    if (focus) {
-      const heading = byId(kind === 'batch' ? 'batch-job-title' : 'launch-job-title');
-      heading.tabIndex = -1;
-      heading.focus();
-    }
+    showHeading();
     refresh();
   }
 

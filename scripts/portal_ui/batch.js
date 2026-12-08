@@ -163,7 +163,7 @@ function mountBatchForm(request, choose) {
       fields.confirm_cost.checked = false;
     }
     const {cpus, memory_bytes: bytes} = options.hints;
-    const memory = bytes ? `，内存约 ${decimals(bytes / 1024 ** 3, 1)} 吉字节` : '';
+    const memory = bytes ? `，内存约 ${decimals(bytes / 1024 ** 3, 1)} GB` : '';
     byId('batch-machine').textContent = `本机有 ${cpus} 个可用处理器核心${memory}，可以先同时跑 ${options.defaults.concurrency} 次。`;
     selectSuite(first || currentSuite()?.id !== previousSuite);
     if (!first && currentSuite()?.id === previousSuite) {
@@ -282,7 +282,7 @@ function mountBatchView(act) {
     byId('batch-job-status').textContent = runStatus[job.status][1];
     const choices = Object.entries(job.spec.techniques).filter(([, value]) => value !== 'auto');
     const techniqueSummary = byId('batch-job-techniques');
-    techniqueSummary.textContent = choices.map(([id, value]) => {
+    techniqueSummary.textContent = '手动设置 ' + choices.map(([id, value]) => {
       const technique = glossary.switches[id];
       return `${technique.name}（${technique.options[value]}）`;
     }).join(' · ');

@@ -187,7 +187,7 @@ def _checks(profile: ModelProfile, llm: ProxyClient, ledger: Ledger, *, full: bo
     checks = [
         Check("completion", "pass" if completion else "fail", "短回复可用。" if completion
               else f"短回复失败。{_failure(ledger, 'model-short')}", required=True),
-        Check("usage", "pass" if measured else "warning", "返回了输入和输出令牌用量。" if measured
+        Check("usage", "pass" if measured else "warning", "返回了输入和输出的 token 用量。" if measured
               else "短回复缺少完整用量。请在服务端启用 usage，网关会估算缺失数据。"),
     ]
     json_messages = [{"role": "user", "content": '请回复一个 JSON 对象，例如 {"ok":true}。'}]
@@ -217,7 +217,7 @@ def _checks(profile: ModelProfile, llm: ProxyClient, ledger: Ledger, *, full: bo
     streamed = bool(stream and any(event.get("choices") for event in sse_objects(stream)))
     stream_usage = streamed and usable_usage(response_usage(stream))
     if stream_usage:
-        checks.append(Check("streaming", "pass", "SSE 流式回复带有令牌用量。"))
+        checks.append(Check("streaming", "pass", "流式回复也带有 token 用量。"))
     elif streamed:
         checks.append(Check("streaming", "warning", "SSE 缺少用量。请启用 stream_options.include_usage。"))
     else:

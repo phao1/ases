@@ -489,19 +489,24 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 .batch-suite { display: flex; gap: .35rem; align-items: start; padding: .55rem; cursor: pointer;
   border: 1px solid var(--grid); border-radius: .45rem; overflow-wrap: anywhere; }
 .batch-suite input { margin: .28rem .12rem 0; }
-.batch-suite span { display: grid; gap: .12rem; min-width: 0; }
-.batch-suite span span, .batch-suite small { color: var(--secondary-ink); font-size: .83rem; }
+.batch-suite > span { display: grid; gap: .12rem; min-width: 0; }
+.batch-suite > span > span, .batch-suite small { color: var(--secondary-ink); font-size: .83rem; }
 .batch-suite:has(:checked) { border-color: var(--electric); background: var(--accent-track); }
 .batch-suite:has(:disabled) { background: var(--page); color: var(--secondary-ink); cursor: default; }
 .batch-suite .batch-suite-reason { color: var(--warning); }
 .batch-technique { display: grid; align-content: start; gap: .3rem; }
 .batch-technique small { color: var(--secondary-ink); }
+.batch-technique label, .batch-technique select { font-size: .85rem; }
 .batch-section { margin-top: .75rem; }
 .batch-section div + h5 { margin: .75rem 0 .3rem; font-size: .92rem; }
 .batch-section p { margin: .35rem 0; }
 .batch-progress p { margin: .25rem 0; font-size: .85rem; color: var(--secondary-ink); }
 .batch-tables { margin: .45rem 0; overflow: auto; max-height: 30rem; }
 .batch-tables th { text-align: left; }
+.batch-tables tbody th { min-width: 7rem; }
+#batch-counters { margin: .35rem 0 .75rem; }
+#batch-job-techniques { margin: .35rem 0 0; }
+#batch-job-title, #launch-job-title { scroll-margin-top: 7.5rem; }
 .batch-tables thead { position: sticky; top: 0; background: var(--surface); z-index: 1; }
 .batch-tables th, .batch-tables td { overflow-wrap: anywhere; }
 .batch-mark { min-width: 2.25rem; min-height: 2.25rem; padding: .25rem .5rem; }

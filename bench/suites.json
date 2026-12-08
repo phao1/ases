@@ -1,7 +1,7 @@
 [
   {
     "id": "s0", "title": "看懂代码与找问题·小",
-    "description": "在较小的商店代码库里追踪结账金额、找出问题并修改代码。",
+    "description": "仓库很小，一个小窗口就装得下。用来先跑通，比不出窗口大小的差别。",
     "path": "s0/dev.jsonl", "task_count": 36, "languages": ["Python"],
     "default_groups": ["C", "B"], "default_windows": [100000, 200000],
     "estimated_calls": {"C": 8, "C1": 8, "A": 5, "B": 5, "B0": 1, "R": 8}, "requirements": ["none"]
