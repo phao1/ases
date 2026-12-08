@@ -253,10 +253,10 @@ def test_cache_keys_knowledge_by_tree_profile_and_options(tmp_path: Path, monkey
 def test_cli_index_profile_defaults_and_opt_in(tmp_path: Path, monkeypatch) -> None:
     solve, compare = [], []
     monkeypatch.setattr(cli_solve, "_turn", lambda args, *_: solve.append(args.index_profile) or 0)
-    monkeypatch.setattr(cli_compare, "estimate", lambda spec: compare.append(spec.index_profile) or {})
+    monkeypatch.setattr(cli_compare, "estimate", lambda spec, *_, **__: compare.append(spec.index_profile) or {})
     for flags in ([], ["--index-profile", "knowledge"]):
         assert cli.main(["solve", "--workdir", str(tmp_path), "--prompt", "Read.", "--api-key-env",
-                         "ASES_TEST_UNUSED", "--upstream-base-url", "unused", *flags]) == 0
+                         "ASES_TEST_UNUSED", "--upstream-base-url", "http://127.0.0.1:1/v1", *flags]) == 0
         assert cli.main(["compare", "--repo", str(tmp_path), "--prompt", "Read.", "--mode", "qa",
                          "--budget-usd", "1", *flags]) == 0
     assert solve == compare == ["code", "knowledge"]

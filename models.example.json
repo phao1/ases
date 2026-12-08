@@ -1,0 +1,22 @@
+{
+  "default": "internal-auth",
+  "profiles": {
+    "internal-auth": {
+      "label": "Internal model (API key)",
+      "base_url": "https://model.example.internal/v1",
+      "model": "example/chat:latest",
+      "context_window": 1000000,
+      "api_key_env": "ASES_INTERNAL_MODEL_KEY",
+      "free": true,
+      "min_output": 8192
+    },
+    "internal-no-auth": {
+      "label": "Internal model (no API key)",
+      "base_url": "https://model.example.internal/v1",
+      "model": "example/chat:latest",
+      "context_window": 1000000,
+      "free": true,
+      "min_output": 8192
+    }
+  }
+}

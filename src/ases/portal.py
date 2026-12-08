@@ -19,7 +19,6 @@ from uuid import uuid4
 
 from ases import config
 from ases.compare import CompareRuntime, CompareSpec, ComparisonJob, estimate
-from ases.compare.privacy import Redactor
 from ases.compare.report import add_charts, group_view
 from ases.ledger import Ledger
 
@@ -62,7 +61,7 @@ class JobQueue:
         if data.pop("confirm_cost", None) is not True:
             raise ValueError("Confirm the maximum spend to start the job")
         spec = CompareSpec.parse(data)
-        if spec.budget_usd > self.max_usd:
+        if self.runtime.profile.has_price and spec.budget_usd > self.max_usd:
             raise ValueError(f"Budget exceeds the portal maximum of ${self.max_usd:g}")
         job_id = uuid4().hex
         job = ComparisonJob(spec, self.path / job_id, runtime=self.runtime, job_id=job_id, omit=(self.path,))
@@ -183,7 +182,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
     if not math.isfinite(max_usd) or max_usd < 0:
         raise ValueError("The portal budget maximum must be finite and nonnegative")
     settings = CompareRuntime.from_env() if runtime is None else runtime
-    redactor = Redactor(settings.api_key)
+    redactor = settings.redactor()
     page = (config.REPO_ROOT / "docs/portal/index.html").read_text(encoding="utf-8")
     page = page.replace('data-portal-mode="static"', 'data-portal-mode="live"', 1)
 
@@ -282,7 +281,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._send(200, page.encode(), "text/html")
             elif path == "/api/estimate":
                 spec = CompareSpec.parse(_estimate_fields(query), estimate=True)
-                self._json(200, {**estimate(spec), "max_usd": max_usd})
+                self._json(200, {**estimate(spec, settings.profile, omit=settings.private_paths()), "max_usd": max_usd})
             elif path == "/api/jobs":
                 self._json(200, {"jobs": server.jobs.history(), "max_usd": max_usd})
             elif match := _ROUTE.fullmatch(path):
