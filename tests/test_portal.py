@@ -130,10 +130,26 @@ def test_builds_without_runs(portal_status):
     assert all(not ratio["tasks"] for ratio in data["task_comparisons"])
     assert data["launched_jobs"] == []
     assert {item["id"] for item in data["task_comparisons"]} >= {"R1", "R2", "S1"}
-    for name in ("架构图", "关键技术", "任务对比", "设计与进展", "实验数据", "发起对比任务"):
+    for name in ("架构图", "关键技术", "任务对比", "设计与进展", "实验数据", "下发任务"):
         assert name in document
     assert "ases portal serve" in document and "全仓分头审计" in document
     assert "发起的任务" in document and "暂无已完成的发起任务" in document
+
+
+def test_launch_batch_markup_and_copy(portal_status):
+    document = run_portal(portal_status).read_text(encoding="utf-8")
+    for copy in ("跑一套评测集", "跑一个自己的任务", "先试 3 题", "100K 对 200K", "200K 对 1M", "自定义",
+                 "连接断开，正在重试", "继续剩余题目", "重试运行故障", "题数太少，不下结论", "下载结果压缩包"):
+        assert copy in document
+    assert re.search(r'name="launch-mode" value="batch" checked', document)
+    assert re.search(r'name="amount" value="3" checked', document)
+    assert re.search(r'<form id="launch-form" [^>]*hidden', document)
+    assert 'id="batch-matrix" class="table-wrap batch-tables" role="region"' in document
+    assert 'id="batch-model-result" class="launch-wide" role="status"' in document
+    assert 'class="launch-preview"' in document
+    assert 'setTimeout(refresh, 2000)' in document
+    glossary = json.loads(payload(document))["glossary"]
+    assert {"评测集", "内核", "模型", "批量任务"} <= glossary["terms"].keys()
 
 
 def test_portal_metrics_match_report(synthetic):

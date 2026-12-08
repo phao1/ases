@@ -1,0 +1,37 @@
+[
+  {
+    "id": "s0", "title": "看懂代码与找问题·小",
+    "description": "在较小的商店代码库里追踪结账金额、找出问题并修改代码。",
+    "path": "s0/dev.jsonl", "task_count": 36, "languages": ["Python"],
+    "default_groups": ["C", "B"], "default_windows": [100000, 200000],
+    "estimated_calls": {"C": 8, "C1": 8, "A": 5, "B": 5, "B0": 1, "R": 8}, "requirements": ["none"]
+  },
+  {
+    "id": "s0-180k", "title": "看懂代码与找问题·中",
+    "description": "在约 18 万令牌的商店代码库里追踪计算、检查规则和修改错误。",
+    "path": "s0-180k/dev.jsonl", "task_count": 36, "languages": ["Python"],
+    "default_groups": ["C", "B"], "default_windows": [100000, 200000],
+    "estimated_calls": {"C": 12, "C1": 8, "A": 8, "B": 8, "B0": 1, "R": 10}, "requirements": ["none"]
+  },
+  {
+    "id": "s0-900k", "title": "看懂代码与找问题·大",
+    "description": "在约 90 万令牌的商店代码库里辨认干扰信息，跨文件找证据和修错。",
+    "path": "s0-900k/dev.jsonl", "task_count": 36, "languages": ["Python"],
+    "default_groups": ["C", "B"], "default_windows": [200000, 1000000],
+    "estimated_calls": {"C": 20, "C1": 12, "A": 12, "B": 12, "B0": 1, "R": 14}, "requirements": ["none"]
+  },
+  {
+    "id": "s1", "title": "真实项目 docutils",
+    "description": "根据测试失败的线索，在真实的文档处理项目里定位或修复问题。",
+    "path": "s1/dev.jsonl", "task_count": 24, "languages": ["Python"],
+    "default_groups": ["C", "B"], "default_windows": [200000, 1000000],
+    "estimated_calls": {"C": 20, "C1": 12, "A": 12, "B": 12, "B0": 1, "R": 14}, "requirements": ["docutils"]
+  },
+  {
+    "id": "synthdocs", "title": "规格对照",
+    "description": "把当前产品规格、配置和代码对照起来，查出不一致并回答业务问题。",
+    "path": "synthdocs/dev/tasks.jsonl", "task_count": 10, "languages": ["Python"],
+    "default_groups": ["C", "B"], "default_windows": [100000, 200000],
+    "estimated_calls": {"C": 16, "C1": 10, "A": 8, "B": 8, "B0": 1, "R": 12}, "requirements": ["none"]
+  }
+]

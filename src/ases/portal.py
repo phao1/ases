@@ -1,4 +1,4 @@
-"""Serve the technical portal and queue paid comparisons on the local machine."""
+"""Serve the technical portal and queue comparisons and benchmark batches."""
 
 from __future__ import annotations
 
@@ -9,21 +9,31 @@ import re
 import socket
 import sys
 from collections import defaultdict, deque
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
+from tempfile import TemporaryDirectory
 from threading import Lock, Thread
 from time import time
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from ases import config
+from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
+from ases.batch import (
+    ACTIVE, BatchJob, BatchSpec, batch_state, default_techniques, interrupt_batch, saved_progress, status_view,
+)
+from ases.batch_progress import markdown as batch_markdown, records
 from ases.compare import CompareRuntime, CompareSpec, ComparisonJob, estimate
 from ases.compare.report import add_charts, group_view
 from ases.ledger import Ledger
+from ases.portal_options import PortalOptions
+from ases.result_archive import export_results
 
 _JOB_ID = r"[0-9a-f]{32}"
 _ROUTE = re.compile(rf"/api/jobs/({_JOB_ID})(?:/(report|report\.md|cancel))?")
+_BATCH_ROUTE = re.compile(rf"/api/batches/({_JOB_ID})(?:/(report|report\.md|export|cancel|resume|retry))?")
 _MAX_REQUEST = 65_536
 
 
@@ -38,11 +48,20 @@ def _read_json(path: Path) -> dict:
 
 
 class JobQueue:
-    def __init__(self, path: Path, runtime: CompareRuntime, max_usd: float) -> None:
-        self.path, self.runtime, self.max_usd = path.resolve(), runtime, max_usd
-        self.path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.queue: Queue[ComparisonJob | None] = Queue()
-        self.pending: dict[str, ComparisonJob] = {}
+    def __init__(self, path: Path, batches: Path, options: PortalOptions, max_usd: float) -> None:
+        self.path, self.batches = path.resolve(), batches.resolve()
+        if self.path == self.batches:
+            raise ValueError("自己的任务和批量任务需要各自的运行目录。")
+        self.options, self.max_usd = options, max_usd
+        for root in (self.path, self.batches):
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for path in self.batches.iterdir():
+            try:
+                interrupt_batch(self.directory(path.name, batch=True))
+            except (OSError, ValueError, KeyError):
+                continue
+        self.queue: Queue[ComparisonJob | BatchJob | None] = Queue()
+        self.pending: dict[str, ComparisonJob | BatchJob] = {}
         self.lock = Lock()
         self.worker = Thread(target=self._work, name="ases-portal-jobs", daemon=True)
         self.worker.start()
@@ -52,42 +71,104 @@ class JobQueue:
             try:
                 job.run()
             except Exception as exc:
-                print(f"Portal job {job.id}: {job.redact.text(str(exc))}", file=sys.stderr)
+                print(f"Portal job {job.id}: {self.options.redact.text(job.redact.text(str(exc)))}", file=sys.stderr)
             finally:
                 with self.lock:
-                    self.pending.pop(job.id, None)
+                    if isinstance(job, BatchJob):
+                        job.close()
+                    if self.pending.get(job.id) is job:
+                        del self.pending[job.id]
+            del job
 
-    def submit(self, data: dict) -> str:
-        if data.pop("confirm_cost", None) is not True:
-            raise ValueError("Confirm the maximum spend to start the job")
-        spec = CompareSpec.parse(data)
-        if self.runtime.profile.has_price and spec.budget_usd > self.max_usd:
-            raise ValueError(f"Budget exceeds the portal maximum of ${self.max_usd:g}")
-        job_id = uuid4().hex
-        job = ComparisonJob(spec, self.path / job_id, runtime=self.runtime, job_id=job_id, omit=(self.path,))
+    def _enqueue(self, job: ComparisonJob | BatchJob) -> str:
         with self.lock:
             self.pending[job.id] = job
             self.queue.put(job)
         return job.id
 
-    def directory(self, job_id: str) -> Path:
+    def submit(self, data: dict) -> str:
+        confirmed = data.pop("confirm_cost", None) is True
+        profile = self.options.profile(data.get("model_profile"))
+        if profile.has_price and not confirmed:
+            raise ValueError("请确认费用上限后再开始。")
+        if not profile.has_price:
+            data["budget_usd"] = 0
+        spec = CompareSpec.parse(data)
+        if profile.has_price and spec.budget_usd > self.max_usd:
+            raise ValueError(f"Budget exceeds the portal maximum of ${self.max_usd:g}")
+        runtime = self.options.runtime_for(spec.model_profile)
+        job_id = uuid4().hex
+        return self._enqueue(ComparisonJob(spec, self.path / job_id, runtime=runtime, job_id=job_id,
+                                           omit=(self.path, self.batches)))
+
+    def submit_batch(self, data: dict) -> str:
+        key = data.get("suite")
+        if not isinstance(key, str) or not key:
+            raise ValueError("请选择评测集。")
+        confirmed = data.pop("confirm_cost", None) is True
+        suite = self.options.suites.get(key)
+        spec = BatchSpec.parse({
+            "model_profile": self.options.runtime.profile.name, "kernel": self.options.default_kernel(),
+            "isolation": isolation_choice(self.options.runtime.isolation), "groups": suite.default_groups,
+            "small_window": suite.default_windows[0], "big_window": suite.default_windows[1],
+            **data, "suite": suite.id,
+        })
+        tasks = spec.selection.select(self.options.suites.tasks(suite))
+        profile = self.options.profile(spec.model_profile)
+        spec.validate(profile, tasks, max_usd=self.max_usd, confirmed=confirmed)
+        spec = replace(spec, budget_usd=spec.budget_usd if profile.has_price else None,
+                       techniques=tuple(dict.fromkeys((*spec.techniques, *default_techniques(tasks)))))
+        kernel = self.options.kernel(spec.kernel)
+        isolation = resolve_isolation(spec.isolation, warn=False) if kernel.local else Isolation()
+        runtime = self.options.runtime_for(spec.model_profile)
+        return self._enqueue(BatchJob.create(self.batches / uuid4().hex, suite, spec, tasks, runtime,
+                                             kernel, isolation, self.options.glossary))
+
+    def resume_batch(self, job_id: str, *, retry: bool = False) -> str:
+        path = self.directory(job_id, batch=True)
+        state = batch_state(path)
+        if state["status"] in ACTIVE:
+            raise ValueError("这项任务仍在运行或排队。")
+        runtime = self.options.runtime_for(state["spec"]["model_profile"])
+        if runtime.profile.has_price and (state["spec"].get("budget_usd") or 0) > self.max_usd:
+            raise ValueError("原费用上限超过当前门户允许的上限。")
+        kernel = self.options.kernel(state["kernel"])
+        return self._enqueue(BatchJob.reopen(path, runtime, kernel, self.options.glossary, retry=retry))
+
+    def directory(self, job_id: str, *, batch: bool = False) -> Path:
         if not re.fullmatch(_JOB_ID, job_id):
             raise FileNotFoundError("Unknown job")
-        path = self.path / job_id
+        path = (self.batches if batch else self.path) / job_id
         if path.is_symlink() or not path.is_dir():
             raise FileNotFoundError("Unknown job")
         return path
 
-    def history(self) -> list[dict]:
+    def history(self, *, batch: bool = False) -> list[dict]:
         jobs = []
-        for path in self.path.iterdir():
+        root = self.batches if batch else self.path
+        for path in root.iterdir():
             try:
-                job = _read_json(self.directory(path.name) / "job.json")
-                jobs.append({key: job[key] for key in ("id", "status", "created_at", "finished_at")} |
-                            {"source": job["spec"]["source"], "mode": job["spec"]["mode"]})
-            except (FileNotFoundError, ValueError, KeyError):
+                job = _read_json(self.directory(path.name, batch=batch) / "job.json")
+                base = {key: job[key] for key in ("id", "status", "created_at", "finished_at")}
+                details = ({"title": job["title"], "kind": "batch", "task_count": job["task_count"]} if batch
+                           else {"source": job["spec"]["source"], "mode": job["spec"]["mode"], "kind": "compare"})
+                jobs.append(base | details)
+            except (OSError, ValueError, KeyError):
                 continue
         return sorted(jobs, key=lambda job: job["created_at"], reverse=True)
+
+    def batch_status(self, job_id: str) -> dict:
+        path = self.directory(job_id, batch=True)
+        with self.lock:
+            job = self.pending.get(job_id)
+        return job.snapshot() if isinstance(job, BatchJob) else status_view(batch_state(path), saved_progress(path))
+
+    def batch_report(self, job_id: str) -> tuple[dict, dict]:
+        path = self.directory(job_id, batch=True)
+        with self.lock:
+            job = self.pending.get(job_id)
+        progress = job.progress if isinstance(job, BatchJob) else saved_progress(path)
+        return batch_state(path), progress.report()
 
     def status(self, job_id: str) -> dict:
         path = self.directory(job_id)
@@ -119,10 +200,16 @@ class JobQueue:
             job.update(report=f"/api/jobs/{job_id}/report", report_md=f"/api/jobs/{job_id}/report.md")
         return job
 
-    def cancel(self, job_id: str) -> str:
+    def cancel(self, job_id: str, *, batch: bool = False) -> str:
+        path = self.directory(job_id, batch=batch)
         with self.lock:
             job = self.pending.get(job_id)
-        return job.cancel() if job else _read_json(self.directory(job_id) / "job.json")["status"]
+            if job is None or isinstance(job, BatchJob) != batch:
+                return _read_json(path / "job.json")["status"]
+            status = job.cancel()
+            if batch and status == "cancelled":
+                del self.pending[job_id]
+            return status
 
     def close(self) -> None:
         with self.lock:
@@ -163,6 +250,22 @@ def _estimate_fields(query: str) -> dict:
     return fields
 
 
+def _batch_archive(path: Path) -> bytes:
+    with TemporaryDirectory(prefix="ases-portal-export-") as directory:
+        root = Path(directory)
+        snapshot = root / path.name
+        snapshot.mkdir()
+        for name in ("job.json", "exp.json", "tasks.jsonl"):
+            (snapshot / name).write_bytes(_file(path / name).read_bytes())
+        for name in ("results.jsonl", "ledger.jsonl"):
+            with (snapshot / name).open("w", encoding="utf-8") as stream:
+                for row in records(_file(path / name)):
+                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        archive = root / "results.zip"
+        export_results(archive, [snapshot], runs=root, summary_only=True, sanitize=True)
+        return archive.read_bytes()
+
+
 class PortalServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         try:
@@ -177,13 +280,18 @@ class _IPv6PortalServer(PortalServer):
 
 
 def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | None = None,
-                max_usd: float = 3, allow_remote: bool = False, runtime: CompareRuntime | None = None) -> PortalServer:
+                batches_dir: Path | None = None, max_usd: float = 3, allow_remote: bool = False,
+                runtime: CompareRuntime | None = None, models_file: Path | None = None) -> PortalServer:
     local = _loopback(host)
     if not local and not allow_remote:
         raise ValueError("Use a loopback bind address or pass --allow-remote")
     if not math.isfinite(max_usd) or max_usd < 0:
         raise ValueError("The portal budget maximum must be finite and nonnegative")
+    if runtime is None and models_file is not None:
+        from ases.models import select_profile
+        runtime = CompareRuntime.from_env(select_profile(models_file))
     settings = CompareRuntime.from_env() if runtime is None else runtime
+    options = PortalOptions(settings, models_file)
     redactor = settings.redactor()
     page = (config.REPO_ROOT / "docs/portal/index.html").read_text(encoding="utf-8")
     page = page.replace('data-portal-mode="static"', 'data-portal-mode="live"', 1)
@@ -200,9 +308,11 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
         def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
             self._json(code, {"error": self.responses.get(code, ("Request failed",))[0]})
 
-        def _send(self, status: int, body: bytes, mime: str) -> None:
+        def _send(self, status: int, body: bytes, mime: str, *, filename: str | None = None) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", f"{mime}; charset=utf-8")
+            self.send_header("Content-Type", mime if mime == "application/zip" else f"{mime}; charset=utf-8")
+            if filename is not None:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -215,7 +325,8 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     pass
 
         def _json(self, status: int, data: dict) -> None:
-            self._send(status, json.dumps(redactor.json(data), ensure_ascii=False, allow_nan=False).encode(),
+            public = options.redact.json(redactor.json(data))
+            self._send(status, json.dumps(public, ensure_ascii=False, allow_nan=False).encode(),
                        "application/json")
 
         def _origin_ok(self) -> bool:
@@ -283,9 +394,20 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._send(200, page.encode(), "text/html")
             elif path == "/api/estimate":
                 spec = CompareSpec.parse(_estimate_fields(query), estimate=True)
-                self._json(200, {**estimate(spec, settings.profile, omit=settings.private_paths()), "max_usd": max_usd})
+                profile = options.profile(spec.model_profile)
+                result = estimate(spec, profile, omit=options.private_paths)
+                self._json(200, {**result, "max_usd": max_usd})
+            elif path == "/api/options":
+                self._json(200, options.public(max_usd))
             elif path == "/api/jobs":
-                self._json(200, {"jobs": server.jobs.history(), "max_usd": max_usd})
+                jobs = [*server.jobs.history(), *server.jobs.history(batch=True)]
+                self._json(200, {"jobs": sorted(jobs, key=lambda job: job["created_at"], reverse=True),
+                                 "max_usd": max_usd})
+            elif path == "/api/batches":
+                self._json(200, {"batches": server.jobs.history(batch=True)})
+            elif match := _BATCH_ROUTE.fullmatch(path):
+                job_id, artifact = match.groups()
+                self._get_batch(job_id, artifact)
             elif match := _ROUTE.fullmatch(path):
                 job_id, artifact = match.groups()
                 if artifact is None:
@@ -294,11 +416,29 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     self._json(200, _read_json(server.jobs.directory(job_id) / "report.json"))
                 elif artifact == "report.md":
                     report_path = _file(server.jobs.directory(job_id) / "report.md")
-                    self._send(200, redactor.text(report_path.read_text(encoding="utf-8")).encode(), "text/markdown")
+                    report = options.redact.text(redactor.text(report_path.read_text(encoding="utf-8")))
+                    self._send(200, report.encode(), "text/markdown")
                 else:
                     raise _RequestError(405, "Use POST to cancel a job")
             else:
                 raise _RequestError(404, "Unknown portal route")
+
+        def _get_batch(self, job_id: str, artifact: str | None) -> None:
+            if artifact is None:
+                self._json(200, server.jobs.batch_status(job_id))
+            elif artifact in {"report", "report.md"}:
+                state, report = server.jobs.batch_report(job_id)
+                if artifact == "report":
+                    self._json(200, report)
+                else:
+                    value = batch_markdown(state["title"], report, options.glossary,
+                                           partial=state["status"] != "completed")
+                    self._send(200, options.redact.text(redactor.text(value)).encode(), "text/markdown")
+            elif artifact == "export":
+                archive = _batch_archive(server.jobs.directory(job_id, batch=True))
+                self._send(200, archive, "application/zip", filename=f"ases-{job_id}.zip")
+            else:
+                raise _RequestError(405, "请用任务页面上的操作按钮。")
 
         def _post(self, path: str) -> None:
             if self.headers.get("X-ASES-Portal") != "1":
@@ -306,6 +446,22 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
             if path == "/api/jobs":
                 job_id = server.jobs.submit(self._body())
                 self._json(202, {"id": job_id})
+            elif path == "/api/batches":
+                job_id = server.jobs.submit_batch(self._body())
+                self._json(202, {"id": job_id})
+            elif path == "/api/models/test":
+                body = self._body()
+                if body.keys() != {"name"} or not isinstance(body["name"], str):
+                    raise ValueError("请选择已配置的模型。")
+                self._json(200, options.test(body["name"]))
+            elif (match := _BATCH_ROUTE.fullmatch(path)) and match[2] in {"cancel", "resume", "retry"}:
+                if self._body(optional=True):
+                    raise _RequestError(400, "该操作无需额外设置。")
+                if match[2] == "cancel":
+                    self._json(200, {"id": match[1], "status": server.jobs.cancel(match[1], batch=True)})
+                else:
+                    server.jobs.resume_batch(match[1], retry=match[2] == "retry")
+                    self._json(202, {"id": match[1], "status": "queued"})
             elif (match := _ROUTE.fullmatch(path)) and match[2] == "cancel":
                 if self._body(optional=True):
                     raise _RequestError(400, "Cancel accepts an empty JSON object")
@@ -316,7 +472,8 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
     server_type = _IPv6PortalServer if ":" in host else PortalServer
     server = server_type((host, port), Handler)
     try:
-        server.jobs = JobQueue(jobs_dir or config.RUNS_DIR / "portal-jobs", settings, max_usd)
+        comparisons = jobs_dir or config.RUNS_DIR / "portal-jobs"
+        server.jobs = JobQueue(comparisons, batches_dir or comparisons.parent / "portal-batches", options, max_usd)
     except BaseException:
         server.server_close()
         raise

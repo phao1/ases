@@ -11,7 +11,7 @@ from portal_language import group_help, name_markup, window_phrase
 
 TABS = (
     ("architecture", "架构图"), ("techniques", "关键技术"), ("comparison", "任务对比"),
-    ("design", "设计与进展"), ("dashboard", "实验数据"), ("launch", "发起对比任务"),
+    ("design", "设计与进展"), ("dashboard", "实验数据"), ("launch", "下发任务"),
 )
 STATUS = {"done": "已实现", "partial": "部分实现", "todo": "尚未实现"}
 VERIFICATION = {"verified": "已有实验证据", "implemented": "已实现，待实验验证", "partial": "部分实现", "todo": "尚未实现"}
@@ -395,6 +395,91 @@ COMPARISON = f"""
 """
 
 
+def batch_launch(glossary: dict) -> str:
+    groups = []
+    for code in ("C", "B", "B0", "A", "C1", "R"):
+        item = glossary["groups"][code]
+        disabled = "checked disabled" if code == "C" else ""
+        groups.append(
+            f'<div class="launch-group"><label><input type="checkbox" name="groups" value="{code}" '
+            f'aria-describedby="batch-hint-{code}" {disabled}><span>{escape(item["name"])}</span></label>'
+            f'<p>{escape(item["portal_line"])}</p><small id="batch-hint-{code}"></small></div>'
+        )
+    return f"""
+<form id="batch-form" class="card launch-form">
+  <fieldset class="launch-groups"><legend>评测集</legend><div id="batch-suites" class="launch-group-grid"></div></fieldset>
+  <fieldset class="launch-groups"><legend>跑多少</legend><div class="launch-choice-row">
+    <label><input type="radio" name="amount" value="3" checked> 先试 3 题</label>
+    <label><input type="radio" name="amount" value="10"> 10 题</label>
+    <label><input type="radio" name="amount" value="all"> 全部</label>
+  </div></fieldset>
+  <div class="launch-fields">
+    <div><label>模型<select name="model_profile" required></select></label></div>
+    <div class="launch-model-action"><button type="button" id="batch-model-test">测一下</button></div>
+    <div id="batch-model-result" class="launch-wide" role="status" hidden></div>
+    <label class="launch-wide">内核<select name="kernel" required></select></label>
+    <ul class="launch-wide launch-hints" id="batch-kernel-hints" hidden></ul>
+  </div>
+  <fieldset class="launch-groups"><legend>对照组</legend><div class="launch-group-grid">{"".join(groups)}</div></fieldset>
+  <div class="launch-fields">
+    <label class="launch-wide">窗口<select name="window_preset" aria-describedby="batch-window-hint">
+      <option value="100000,200000">100K 对 200K</option>
+      <option value="200000,1000000">200K 对 1M</option>
+      <option value="custom">自定义</option>
+    </select></label>
+    <p class="launch-wide" id="batch-window-hint"></p>
+    <label data-batch-custom hidden>小窗口（令牌）<input name="small_window" type="number" min="1" required disabled></label>
+    <label data-batch-custom hidden>大窗口（令牌）<input name="big_window" type="number" min="1" required disabled></label>
+  </div>
+  <details class="launch-advanced">
+    <summary>更多设置</summary>
+    <div class="launch-fields">
+      <label>同时运行几次<input name="concurrency" type="number" min="1" value="2" required></label>
+      <label>每题跑几遍<input name="reps" type="number" min="1" value="1" required></label>
+      <p class="launch-wide" id="batch-machine"></p>
+      <fieldset class="launch-groups launch-wide"><legend>ASES 的做法开关</legend><div id="batch-techniques"></div></fieldset>
+      <label>隔离<select name="isolation">
+        <option value="auto">自动选择</option><option value="bwrap">使用系统隔离</option><option value="none">无隔离</option>
+      </select></label>
+    </div>
+  </details>
+  <div class="launch-fields" data-batch-price hidden>
+    <label>最多花多少（美元）<input name="budget_usd" type="number" min="0" step="any" value="1" disabled required></label>
+    <label class="check-control launch-wide"><input type="checkbox" name="confirm_cost" disabled>确认费用上限</label>
+  </div>
+  <p id="batch-summary" role="status"></p>
+  <p id="batch-time" class="note" hidden>耗时随模型和题目而变，完成几次后会显示预计剩余时间。</p>
+  <div class="launch-actions"><button type="submit" id="batch-start" class="primary" disabled>开始运行</button></div>
+  <p id="batch-error" class="launch-error" role="alert" hidden></p>
+</form>
+<section id="batch-job" aria-labelledby="batch-job-title" hidden>
+  <div class="launch-job-head">
+    <div><h3 id="batch-job-title"></h3><p id="batch-job-status" role="status"></p></div>
+    <button type="button" id="batch-cancel" hidden>取消任务</button>
+    <button type="button" id="batch-resume" hidden>继续剩余题目</button>
+    <button type="button" id="batch-retry" hidden>重试运行故障</button>
+  </div>
+  <p id="batch-job-error" class="launch-error" role="alert" hidden></p>
+  <p id="batch-counters"></p>
+  <div id="batch-lanes" class="launch-group-grid"></div>
+  <section class="card batch-section" aria-labelledby="batch-active-title">
+    <h4 id="batch-active-title">正在跑的题</h4><div id="batch-active"></div>
+  </section>
+  <section class="card batch-section" aria-labelledby="batch-results-title">
+    <h4 id="batch-results-title">逐题结果</h4><p id="batch-result-detail" role="status"></p>
+    <div id="batch-matrix" class="table-wrap batch-tables" role="region" aria-label="逐题结果表" tabindex="0"></div>
+  </section>
+  <section class="card batch-section" aria-labelledby="batch-report-title">
+    <div class="launch-actions"><h4 id="batch-report-title">对比报告</h4>
+      <a id="batch-report-link" download="批量任务报告.md">下载报告</a>
+      <a id="batch-export-link">下载结果压缩包</a>
+    </div>
+    <div id="batch-report"></div>
+  </section>
+</section>
+"""
+
+
 def launch(glossary: dict) -> str:
     round_example = glossary["rounds"]["R2"]
     groups = []
@@ -408,20 +493,38 @@ def launch(glossary: dict) -> str:
             f'{attrs.get(code, "")}>{name_markup(glossary, "groups", code, help_button=False)}</label>'
             f'{group_help(glossary, code)}</div>'
             f'<span data-launch-window="{window}">{window_phrase(round_example[window])}</span>'
-            f'<p>{escape(item["one_line"])}</p>{hint}</div>'
+            f'<p>{escape(item["portal_line"])}</p>{hint}</div>'
         )
     return f"""
-<div class="chapter-title"><h2>发起对比任务</h2></div>
+<div class="chapter-title"><h2>下发任务</h2></div>
 <div class="card launch-placeholder" id="launch-placeholder">
   <h3>需要本地运行服务</h3>
-  <p>在你自己的仓库和需求上（例如“给某个模块加一个功能”或“这段逻辑在哪里实现”），同时运行 ASES 和对照组（默认是单 Agent · 大窗口），每组从同一份仓库副本出发，最后得到并排的对比报告：谁做成了、改了哪些代码、用了多少 token、花了多少钱。</p>
-  <p>这个功能要在本机启动服务：在 ASES 仓库根目录运行 <code>.venv/bin/python -m ases portal serve</code>，再打开下面的链接。真实运行会调用模型、产生费用；开始前会先估算，并要求你确认费用上限。</p>
+  <p>在本机门户选一套评测集或填写自己的任务。运行中可以看进度和逐题结果。</p>
+  <div class="launch-preview" role="group" aria-label="界面示意">
+    <p class="launch-preview-caption">界面示意</p>
+    <div class="launch-choice-row"><strong>{escape(glossary["suites"]["s0"]["name"])}</strong><span>先试 3 题</span></div>
+    <label>{escape(glossary["groups"]["C"]["name"])} · 已完成 2 / 3 <progress value="2" max="3"></progress></label>
+    <label>{escape(glossary["groups"]["B"]["name"])} · 已完成 1 / 3 <progress value="1" max="3"></progress></label>
+  </div>
+  <p>在 ASES 仓库根目录运行 <code>.venv/bin/python -m ases portal serve</code>。</p>
   <p><a href="http://127.0.0.1:8765/#launch">打开本地门户</a></p>
   <button type="button" data-open-tab="comparison">查看已完成的任务对比</button>
 </div>
 <div id="launch-app" class="launch-layout" hidden>
   <div class="launch-main">
-    <form id="launch-form" class="card launch-form">
+    <fieldset class="launch-choice-row launch-mode" aria-label="任务方式">
+      <label><input type="radio" name="launch-mode" value="batch" checked aria-controls="batch-form"> 跑一套评测集</label>
+      <label><input type="radio" name="launch-mode" value="compare" aria-controls="launch-form"> 跑一个自己的任务</label>
+    </fieldset>
+    <p id="launch-connection" class="note" role="status">正在连接本地服务</p>
+    <div class="card launch-first-run" id="launch-first-run" hidden>
+      <h3>添加公司模型</h3>
+      <ol><li>复制示例文件 <code>cp models.example.json models.local.json</code></li>
+        <li>填接口地址、模型编号、窗口上限和密钥所在的环境变量名 4 项。无需密钥时用示例中的免密配置。</li>
+        <li>运行 <code>ases models test 模型配置名</code>，再重新启动本地门户。</li></ol>
+    </div>
+{batch_launch(glossary).strip()}
+    <form id="launch-form" class="card launch-form" hidden>
       <div class="launch-fields">
         <label>代码仓库<input name="repo" required placeholder="本地路径或 Git 仓库地址" autocomplete="off"></label>
         <label>代码版本（可选）<input name="ref" placeholder="分支、标签或提交" autocomplete="off"></label>
@@ -431,6 +534,9 @@ def launch(glossary: dict) -> str:
         </select></label>
         <label id="launch-answer-format" hidden>答复格式（可选）<input name="answer_format"></label>
         <label class="launch-wide">需求或问题描述<textarea name="prompt" rows="5" required></textarea></label>
+        <label>模型<select name="model_profile" required></select></label>
+        <label>内核<select name="kernel" required></select></label>
+        <ul class="launch-wide launch-hints" id="launch-kernel-hints" hidden></ul>
       </div>
       <fieldset class="launch-groups"><legend>要比较的做法</legend>
         <div class="launch-group-grid">{"".join(groups)}</div>
@@ -438,10 +544,11 @@ def launch(glossary: dict) -> str:
       <div class="launch-fields launch-numbers">
         <label>小窗口（token）<input name="small_window" required type="number" min="1" value="{round_example['small']}"></label>
         <label>大窗口（token）<input name="big_window" required type="number" min="1" value="{round_example['big']}"></label>
-        <label>最多花多少（美元）<input name="budget_usd" required type="number" min="0" step="any" value="1"></label>
+        <label id="launch-price">最多花多少（美元）<input name="budget_usd" required type="number" min="0" step="any" value="1"></label>
         <label class="launch-wide">测试命令（可选）<input name="test_command" placeholder="例如 python -m pytest -q" autocomplete="off"></label>
       </div>
-      <label class="check-control"><input type="checkbox" id="launch-confirm"><span id="launch-confirm-label"></span></label>
+      <label class="check-control" id="launch-confirm-control"><input type="checkbox" id="launch-confirm"><span id="launch-confirm-label"></span></label>
+      <p id="launch-free-hint" class="note" hidden></p>
       <div class="launch-actions">
         <button type="button" id="launch-estimate-button">估算费用</button>
         <button type="submit" class="primary" id="launch-start-button" disabled>开始对比</button>
@@ -453,9 +560,10 @@ def launch(glossary: dict) -> str:
       <div class="launch-job-head">
         <div><h3 id="launch-job-title"></h3><p id="launch-job-status" role="status"></p></div>
         <button type="button" id="launch-cancel" hidden>取消任务</button>
-        <a id="launch-report-link" hidden>查看完整报告</a>
+        <a id="launch-report-link" download="对比报告.md" hidden>下载完整报告</a>
       </div>
-      <label class="card run-meter launch-budget"><span id="launch-cost"></span><meter id="launch-cost-meter" min="0"></meter></label>
+      <div class="card run-meter launch-budget"><span id="launch-cost"></span>
+        <meter id="launch-cost-meter" min="0" aria-label="已用费用"></meter></div>
       <div id="launch-outcome" hidden></div>
       {CALL_KEY}
       <div id="launch-lanes" class="comparison-groups"></div>
