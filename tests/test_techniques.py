@@ -68,7 +68,7 @@ def test_solve_split_alias_combines_with_recursive_and_resolve(tmp_path, monkeyp
 def test_all_auto_result_rows_keep_legacy_bytes_and_resume(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
-    (root / "pricing.py").write_text("def amount():\n    return 5\n")
+    (root / "pricing.py").write_text("def amount():\n    return 5\n", encoding="utf-8", newline="\n")
     task = Task("amount", "T2", 0, 0, "What is the amount?")
     ctx = RunContext(tmp_path, Ledger(tmp_path / "ledger.jsonl"), FakeClient([_action("answer", value=5)]), None)
     row = RunResult(task.id, "C", "C-amount-r0", True)
@@ -97,8 +97,8 @@ def test_all_auto_result_rows_keep_legacy_bytes_and_resume(tmp_path):
 def test_small_sweep_runs_without_consult_tree_or_verification(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
-    (root / "checkout.py").write_text("def quote():\n    return 5\n")
-    (root / "rules.md").write_text("# Pricing\n## Rule\nReturn six.\n")
+    (root / "checkout.py").write_text("def quote():\n    return 5\n", encoding="utf-8", newline="\n")
+    (root / "rules.md").write_text("# Pricing\n## Rule\nReturn six.\n", encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(root, llm=None, run_id="test", window=10_000, profile="knowledge")
     task = Task("audit", "T7", 0, 0, "Find the violations.")
     llm = FakeClient([
@@ -117,7 +117,7 @@ def test_small_sweep_runs_without_consult_tree_or_verification(tmp_path):
     assert outcome.answer == ["checkout.quote"]
     assert outcome.meta["techniques"] == {**selected.to_dict(), "index": "knowledge"}
     assert outcome.meta["unverified_items"] == ["checkout.quote"]
-    board = json.loads((tmp_path / "board/run.json").read_text())
+    board = json.loads((tmp_path / "board/run.json").read_text(encoding="utf-8"))
     assert (board["entries"][0]["status"], board["entries"][0]["item"]) == ("proposed", "checkout.quote")
     sys, user = [msg["content"] for msg in llm.calls[0]["messages"]]
     assert len(idx.regions) == 1 and "- sweep {" in sys and "- list_regions {" in sys
@@ -146,7 +146,7 @@ def test_disabled_sweep_stays_unavailable_above_automatic_threshold(tmp_path):
 def test_code_index_for_synthdocs_keeps_direct_source_access(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
-    (root / "policy.md").write_text("# Policy\nContract says three.\n")
+    (root / "policy.md").write_text("# Policy\nContract says three.\n", encoding="utf-8", newline="\n")
     task = Task("mixed", "T8", 0, 0, "Get the contract rate.")
     llm = FakeClient([_action("list_files"), _action("read", address="policy.md#policy"), _action("answer", value=3)])
     ctx = RunContext(tmp_path, Ledger(tmp_path / "ledger.jsonl"), llm, None,
@@ -168,7 +168,7 @@ def test_run_flags_aliases_and_resume_use_canonical_settings(tmp_path, monkeypat
     common = ["run", "--tasks", str(tasks), "--exp", str(exp), "--groups", "C", "--proxy-port", "12345",
               "--tech", "consult=off,verify=off", "--tech", "global_view=off"]
     assert cli.main([*common, "--protocol", "v1", "--index-profile", "knowledge"]) == 0
-    saved = json.loads((exp / "exp.json").read_text())["techniques"]
+    saved = json.loads((exp / "exp.json").read_text(encoding="utf-8"))["techniques"]
     assert saved == Techniques("knowledge", "v1", "off", "auto", "off", "off").to_dict()
     [row] = read_results(exp / "results.jsonl")
     assert row.success and row.meta["techniques"] == {**saved, "sweep": "off"}
@@ -185,7 +185,7 @@ def test_run_flags_aliases_and_resume_use_canonical_settings(tmp_path, monkeypat
 def test_compare_uses_techniques_object_with_java_knowledge_index(tmp_path, monkeypatch, protocol):
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "notes.md").write_text("# Rules\nFive.\n")
+    (repo / "notes.md").write_text("# Rules\nFive.\n", encoding="utf-8", newline="\n")
     (repo / "Calc.java").write_bytes(
         b"package demo;\r\nclass Calc {\r\n    int value() { return 5; }\r\n}\r\n"
     )
@@ -208,4 +208,4 @@ def test_compare_uses_techniques_object_with_java_knowledge_index(tmp_path, monk
     assert ("# BOARD" in user) == (protocol == "v2")
     assert "3|     int value() { return 5; }" in llm.calls[1]["messages"][1]["content"]
     assert "Five." in llm.calls[2]["messages"][1]["content"]
-    assert "Calc.java:3-3" in (job.path / "handoffs" / f"{row.run_id}.jsonl").read_text()
+    assert "Calc.java:3-3" in (job.path / "handoffs" / f"{row.run_id}.jsonl").read_text(encoding="utf-8")

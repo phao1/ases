@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ases import cli, config
+from ases import cli, config, platform
 from ases.agents.kernels import KERNELS, KernelSelection, KernelUnavailable, find_node, resolve_kernel
 from ases.bench import cli_run
 from ases.bench.schema import Task, read_results, write_jsonl
@@ -49,15 +49,15 @@ def test_local_experiment_never_calls_docker(tmp_path, monkeypatch, fake_pi, loc
     root = tmp_path / "repo"
     (root / "shop").mkdir(parents=True)
     (root / "tests").mkdir()
-    (root / "shop/value.py").write_text("VALUE = 7\n")
-    (root / "tests/test_value.py").write_text("from shop.value import VALUE\ndef test_value(): assert VALUE == 8\n")
+    (root / "shop/value.py").write_text("VALUE = 7\n", encoding="utf-8", newline="\n")
+    (root / "tests/test_value.py").write_text("from shop.value import VALUE\ndef test_value(): assert VALUE == 8\n", encoding="utf-8", newline="\n")
     repo = {"kind": "path", "path": str(root), "tree_sha256": tree_sha256(root)}
     tasks = tmp_path / "tasks.jsonl"
     write_jsonl(tasks, [Task("qa", "T2", 0, 0, "Read VALUE.", tools_mode="readonly", answer=7, repo=repo),
                          Task("edit", "T1", 0, 0, "Update VALUE to 8.", repo=repo)])
     models = tmp_path / "models.json"
     models.write_text(json.dumps({"default": "fake", "profiles": {
-        "fake": {"base_url": "http://127.0.0.1:1/v1", "model": "test", "context_window": 20_000, "free": True}}}))
+        "fake": {"base_url": "http://127.0.0.1:1/v1", "model": "test", "context_window": 20_000, "free": True}}}), encoding="utf-8", newline="\n")
 
     def respond(messages):
         if messages[0]["role"] != "system":
@@ -87,8 +87,8 @@ def test_local_experiment_never_calls_docker(tmp_path, monkeypatch, fake_pi, loc
     assert {row.group for row in rows} == {"A", "B", "B0", "C", "C1", "R"}
     assert all(row.meta["kernel"] == "pi" and row.meta["isolation"] == "none" for row in rows)
     assert all(row.meta["outside_access"] == attempted for row in rows if row.task_id == "qa" and row.group in "AB")
-    assert "outside access attempts: 2 / 4" in (exp / "report.md").read_text()
-    manifest = json.loads((exp / "exp.json").read_text())
+    assert "outside access attempts: 2 / 4" in (exp / "report.md").read_text(encoding="utf-8")
+    manifest = json.loads((exp / "exp.json").read_text(encoding="utf-8"))
     assert (manifest["kernel"], manifest["kernel_version"], manifest["isolation"]) == ("pi", "1.5.2", "none")
     assert "pi_image" not in manifest and "rlm_image" not in manifest
     assert not list(local_workspace.glob("*/*"))
@@ -103,16 +103,16 @@ def test_auto_and_implicit_kernel_order(monkeypatch):
     monkeypatch.setitem(KERNELS, "pi", lambda: KernelSelection("pi", "1.5.2"))
     monkeypatch.setitem(KERNELS, "pi-docker", lambda: KernelSelection("pi-docker", "1.5.2", image_id="image"))
     assert resolve_kernel("auto").name == "pi"
-    assert resolve_kernel().name == "pi-docker"
+    assert resolve_kernel().name == ("pi" if platform.WINDOWS else "pi-docker")
     monkeypatch.setenv("ASES_KERNEL", "pi")
     assert resolve_kernel().name == "pi"
 
 
 def test_node_uses_override_before_bundled_and_enforces_minimum(tmp_path, fake_pi, monkeypatch):
     monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
-    node = tmp_path / ".tools/node/bin/node"
-    node.parent.mkdir(parents=True)
-    node.symlink_to(fake_pi("print('v22.19.0')", "node-bundled"))
+    directory = tmp_path / (".tools/node" if platform.WINDOWS else ".tools/node/bin")
+    directory.mkdir(parents=True)
+    fake_pi("print('v22.19.0')", "node", directory=directory)
     fake_pi("print('v24.0.0')", "node")
     monkeypatch.delenv("ASES_NODE_BIN", raising=False)
     assert find_node().version == "v22.19.0"
@@ -129,7 +129,7 @@ def test_compare_selects_opencode_and_records_version(tmp_path, fake_pi, monkeyp
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "amount.py").write_text("VALUE = 7\n")
+    (repo / "amount.py").write_text("VALUE = 7\n", encoding="utf-8", newline="\n")
     docker = tmp_path / "docker-called"
     fake_pi(f"from pathlib import Path\nPath({str(docker)!r}).touch()\nraise SystemExit(99)", name="docker")
     exe = fake_pi(f'''
@@ -169,7 +169,7 @@ def test_compare_selects_opencode_and_records_version(tmp_path, fake_pi, monkeyp
                      "--small-window", "10000", "--big-window", "12000", "--budget", "0", "--confirm-cost",
                      "--isolation", "none", "--job-dir", str(out)]) == 0
     assert not docker.exists()
-    state = json.loads((out / "job.json").read_text())
+    state = json.loads((out / "job.json").read_text(encoding="utf-8"))
     assert (state["spec"]["kernel"], state["spec"]["kernel_version"], state["spec"]["isolation"]) == (
         "opencode", "1.19.6", "none")
     b = next(row for row in read_results(out / "results.jsonl") if row.group == "B")
@@ -189,7 +189,7 @@ def test_doctor_json_with_fake_smoke_uses_only_scripted_replies(tmp_path, fake_p
     monkeypatch.delenv("ASES_NODE_BIN", raising=False)
     monkeypatch.delenv("ASES_MODEL_PROFILE", raising=False)
     path = tmp_path / "models.json"
-    path.write_text('{"profiles":{}}')
+    path.write_text('{"profiles":{}}', encoding="utf-8", newline="\n")
     profile = ModelProfile("smoke-fake", "http://127.0.0.1:1/v1", "ases-smoke", 32_000, free=True)
     monkeypatch.setattr(cli_doctor, "_ports", lambda: [Check("gateway_port", "pass", "端口可用。")])
     monkeypatch.setattr(cli_doctor, "scripted_model", lambda: nullcontext(profile))

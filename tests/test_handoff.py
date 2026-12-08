@@ -33,11 +33,11 @@ def test_scripted_sweep_records_visibility_claims_and_verification(tmp_path, mon
                                              ("confirmed", "dropped", "unverified", "normal")]
     audit = "\n\n\n".join(f"def {name}():\n    return {i}" for i, name in
                         enumerate(("confirmed", "dropped", "unverified", "normal"), 1))
-    (shop / "audit.py").write_text(audit + "\n")
-    (shop / "big.py").write_text("# " + "oversized " * 3500)
+    (shop / "audit.py").write_text(audit + "\n", encoding="utf-8", newline="\n")
+    (shop / "big.py").write_text("# " + "oversized " * 3500, encoding="utf-8", newline="\n")
     regions = [Region("r0", ["shop/audit.py", "shop/big.py"], 100)]
     for i in range(1, 13):
-        (shop / f"other{i}.py").write_text(f"VALUE = {i}\n")
+        (shop / f"other{i}.py").write_text(f"VALUE = {i}\n", encoding="utf-8", newline="\n")
         regions.append(Region(f"r{i}", [f"shop/other{i}.py"], 5))
     graph = codegraph.build(tmp_path)
     idx = orchestrator.Index(graph, "map", regions, orchestrator.Budgets(2, 220, 700, 3000, 5000))
@@ -90,7 +90,7 @@ def test_scripted_sweep_records_visibility_claims_and_verification(tmp_path, mon
     assert verification.ts > expert.ts and verification.addresses == (
         Address.symbol(confirmed), Address("shop/audit.py", 1, 2),
     )
-    assert "long evidence" not in path.read_text()
+    assert "long evidence" not in path.read_text(encoding="utf-8")
     assert events[-1].kind == "answer" and events[-2].dst == FINAL_CONTEXT
     stages = logged_stages(CodeItems(task, graph), events)
     assert stages.visible == stages.surfaced == {confirmed, dropped, unverified}
@@ -101,7 +101,7 @@ def test_scripted_sweep_records_visibility_claims_and_verification(tmp_path, mon
 
 def test_normal_expert_claim_can_fall_out_of_final_context(tmp_path):
     (tmp_path / "shop").mkdir()
-    (tmp_path / "shop" / "audit.py").write_text("def invalid():\n    return 42\n")
+    (tmp_path / "shop" / "audit.py").write_text("def invalid():\n    return 42\n", encoding="utf-8", newline="\n")
     task = Task("audit", "T6", 1, 0, "Find the violation.", meta={"violations": ["audit.invalid"]})
     client = FakeClient([
         action("ask_region", region="r0", question="Find the violation"),
@@ -116,7 +116,7 @@ def test_normal_expert_claim_can_fall_out_of_final_context(tmp_path):
 
 
 def test_sweep_records_candidate_omitted_by_observation_budget(tmp_path):
-    (tmp_path / "m.py").write_text("def finding():\n    return 1\n")
+    (tmp_path / "m.py").write_text("def finding():\n    return 1\n", encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="run", window=10000)
     candidate = {"candidate": "m.finding", "evidence": ["m.py:2"]}
     client = FakeClient(responder=lambda messages: (
@@ -132,11 +132,11 @@ def test_sweep_records_candidate_omitted_by_observation_budget(tmp_path):
 
 def test_worker_and_file_tools_record_addresses(tmp_path):
     source = tmp_path / "rules.py"
-    source.write_text("def value():\n    return 1\n")
+    source.write_text("def value():\n    return 1\n", encoding="utf-8", newline="\n")
 
     class Worker:
         def run(self, workdir, prompt, cfg, *, run_id):
-            source.write_text("def value():\n    return 2\n")
+            source.write_text("def value():\n    return 2\n", encoding="utf-8", newline="\n")
             return AgentResult("Changed rules.value.", 0, 0, tmp_path / "worker.log", False)
 
     client = FakeClient([
@@ -161,7 +161,7 @@ def test_worker_and_file_tools_record_addresses(tmp_path):
 def test_runner_truncates_handoffs_on_retry(tmp_path, monkeypatch, group):
     def prepare(task: Task, workdir: Path) -> None:
         workdir.mkdir(parents=True)
-        (workdir / "m.py").write_text("def f():\n    return 1\n")
+        (workdir / "m.py").write_text("def f():\n    return 1\n", encoding="utf-8", newline="\n")
 
     monkeypatch.setattr(runners, "prepare_workdir", prepare)
     monkeypatch.setattr(runners, "cleanup", shutil.rmtree)
@@ -182,5 +182,5 @@ def test_recorder_caps_claims_and_serializes_addresses(tmp_path):
     cite = Address.parse("doc.txt:6-7")
     recorder.record("claim", step=1, src="reader", dst="writer",
                     claims=[Claim("a" * 500, (cite, cite))])
-    data = json.loads(recorder.path.read_text())
+    data = json.loads(recorder.path.read_text(encoding="utf-8"))
     assert data["claims"] == [{"item": "a" * 300, "evidence": ["doc.txt:6-7"]}]

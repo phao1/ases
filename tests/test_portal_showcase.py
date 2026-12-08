@@ -24,7 +24,7 @@ FORMAL_SEED = 4004
 
 def write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8", newline="\n")
 
 
 def event(step, action, **args):

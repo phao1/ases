@@ -7,7 +7,7 @@ from textwrap import dedent
 
 import pytest
 
-from ases import cli, tokens
+from ases import cli, platform, tokens
 from ases.agents import rlm_repl
 from ases.agents.rlm import FINAL_STEP_NOTE, DockerRepl, LocalRepl, RLMConfig, RLMRunner, _compose
 from ases.bench import cli_run
@@ -28,10 +28,10 @@ def block(code):
 def task_fixture(tmp_path):
     source = tmp_path / "source"
     (source / "shop").mkdir(parents=True)
-    (source / "shop/a.py").write_text("def begin():\n    return 7 * 3\n", encoding="utf-8")
-    (source / "shop/b.py").write_text("def end(value):\n    return value * 2\n", encoding="utf-8")
+    (source / "shop/a.py").write_text("def begin():\n    return 7 * 3\n", encoding="utf-8", newline="\n")
+    (source / "shop/b.py").write_text("def end(value):\n    return value * 2\n", encoding="utf-8", newline="\n")
     (source / "tests").mkdir()
-    (source / "tests/test_visible.py").write_text("# not in the shop context\n", encoding="utf-8")
+    (source / "tests/test_visible.py").write_text("# not in the shop context\n", encoding="utf-8", newline="\n")
     repo = {"kind": "path", "path": str(source), "tree_sha256": tree_sha256(source)}
 
     def task(kind):
@@ -111,7 +111,7 @@ def test_real_repo_context_matches_b0_package_and_tests(tmp_path, monkeypatch):
     pristine = tmp_path / "minipkg-0.1.0"
     for folder in ("minipkg", "test", "examples"):
         (pristine / folder).mkdir(parents=True)
-        (pristine / folder / "sample.py").write_text("def total():\n    return 1\n", encoding="utf-8")
+        (pristine / folder / "sample.py").write_text("def total():\n    return 1\n", encoding="utf-8", newline="\n")
     monkeypatch.setenv("ASES_REAL_SRC", str(tmp_path))
     task = Task("real", "R6", 0, 0, "Find the changed function", tools_mode="readonly",
                 repo={"kind": "real", "name": "minipkg", "version": "0.1.0", "tree_sha256": tree_sha256(pristine)},
@@ -233,7 +233,13 @@ def test_repl_process_is_killed_on_timeout_or_cancel(stop, monkeypatch):
     monkeypatch.setenv("OTHER_API_KEY", "other-placeholder")
 
     def start(*args, **kwargs):
-        assert kwargs["env"] == {} and kwargs["start_new_session"]
+        if platform.WINDOWS:
+            env = kwargs["env"]
+            assert "OTHER_API_KEY" not in env and "DEEPSEEK_API_KEY" not in env
+            assert env["USERPROFILE"] == env["HOME"]
+            assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            assert kwargs["env"] == {} and kwargs["start_new_session"]
         process = popen(*args, **kwargs)
         processes.append(process)
         return process
@@ -262,7 +268,7 @@ def test_repl_process_is_killed_on_timeout_or_cancel(stop, monkeypatch):
             assert result.error == {"execution": "RLM REPL execution timed out", "total": "RLM timed out",
                                     "cancel": "RLM cancelled"}[stop]
             process, = processes
-            assert process.poll() is not None and process.returncode < 0
+            assert process.poll() == platform.KILLED_EXIT_CODE
         finally:
             release.set()
 
@@ -340,7 +346,7 @@ def test_run_cli_and_paired_report(task_fixture, tmp_path, monkeypatch):
                      "--proxy-port", "12345", "--concurrency", "1", "--rlm-local"]) == 0
     rows = read_results(exp / "results.jsonl")
     assert len(rows) == 2 and all(row.success for row in rows)
-    assert "| R | T6 | 1 | 100.0%" in (exp / "report.md").read_text()
+    assert "| R | T6 | 1 | 100.0%" in (exp / "report.md").read_text(encoding="utf-8")
     report = build_report([t2, t6, edit], rows + [
         RunResult(t2.id, "C", f"C-{t2.id}-r0", True), RunResult(t6.id, "C", f"C-{t6.id}-r0", False),
         RunResult(edit.id, "C", f"C-{edit.id}-r0", True), RunResult(edit.id, "R", f"R-{edit.id}-r0", True),

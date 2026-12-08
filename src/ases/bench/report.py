@@ -10,11 +10,11 @@ from math import comb, fsum
 from pathlib import Path
 from random import Random
 from statistics import fmean
-from tempfile import NamedTemporaryFile
 
 from ases import config
 from ases.gateway.chat import REPLY_TRUNCATED_HINT
 from ases.ledger import Ledger
+from ases.platform import atomic_write_text
 
 from .schema import QA_ONLY_GROUPS, QA_TYPES, RunResult, Task, read_results, read_tasks
 
@@ -345,7 +345,5 @@ def write_report(exp_dir: Path) -> Path:
 
 
 def write_markdown(path: Path, report: str) -> Path:
-    with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
-        tmp.write(report)
-    Path(tmp.name).replace(path)
+    atomic_write_text(path, report)
     return path

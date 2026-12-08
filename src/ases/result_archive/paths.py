@@ -1,11 +1,12 @@
 """Select result files and validate portable archive paths."""
 
 import os
-import re
 from collections.abc import Iterator, Sequence
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from unicodedata import normalize
 
+from ases import platform
+from ases.paths import windows_filename
 from ases.repository import excluded
 
 RESULT_FILES = frozenset({
@@ -22,9 +23,6 @@ _MODEL_SUFFIXES = frozenset({
     ".bin", ".ckpt", ".ggml", ".gguf", ".h5", ".hdf5", ".model", ".npy", ".npz",
     ".onnx", ".pb", ".pt", ".pth", ".safetensors", ".tflite", ".weights",
 })
-_UNSAFE = re.compile(r'[\\:<>"|?*\x00-\x1f\x7f]')
-
-
 def private_part(name: str) -> bool:
     lower = name.casefold()
     return excluded(lower) or lower in _PRIVATE_DIRS or lower.startswith(".ases-import-")
@@ -32,8 +30,7 @@ def private_part(name: str) -> bool:
 
 def safe_parts(name: str) -> tuple[str, ...]:
     parts = tuple(name.split("/"))
-    if any(not part or part.endswith((".", " ")) or _UNSAFE.search(part)
-           or PureWindowsPath(part).is_reserved() or private_part(part) for part in parts):
+    if any(not windows_filename(part) or private_part(part) for part in parts):
         raise ValueError("Unsafe archive path")
     return parts
 
@@ -69,7 +66,8 @@ class PathTree:
 
 def source_allowed(path: Path) -> bool:
     return (not any(excluded(part.casefold()) or part.casefold() in {".ssh", ".aws"} for part in path.parts)
-            and not any(parent.is_symlink() for parent in (path, *path.parents)))
+            and (not platform.WINDOWS or all(windows_filename(part) for part in path.parts if part != path.anchor))
+            and not any(parent.is_symlink() or parent.is_junction() for parent in (path, *path.parents)))
 
 
 def absolute(path: Path) -> Path:
@@ -82,7 +80,7 @@ def _descendants(root: Path) -> Iterator[Path]:
         yield root
         return
     for directory, dirs, files in root.walk(on_error=_walk_error):
-        dirs[:] = [name for name in dirs if not private_part(name)]
+        dirs[:] = [name for name in dirs if not private_part(name) and not (directory / name).is_junction()]
         for name in files:
             if not private_part(name):
                 yield directory / name

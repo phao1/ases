@@ -57,7 +57,7 @@ def batch_setup(monkeypatch, tmp_path, local_workspace):
                "label": "公司模型", "free": True, "api_key_env": "ASES_TEST_BATCH_TOKEN",
                "extra_headers": {"X-Route": _HEADER}, "extra_body": {"thinking": {"type": "disabled"}}}
     models.write_text(json.dumps({"profiles": {_MODEL: profile, "priced": {**profile, "free": False,
-                                                                           "price_input": 2}}}))
+                                                                           "price_input": 2}}}), encoding="utf-8", newline="\n")
     monkeypatch.setenv("ASES_MODELS_FILE", str(models))
     monkeypatch.setenv("ASES_TEST_BATCH_TOKEN", TEST_TOKEN)
     tasks = [Task(key, "T2", 7, 12_000, f"Which value? {key}", "readonly", answer=1)
@@ -152,19 +152,27 @@ def test_registry_matches_the_checked_in_development_sets(batch_setup, tmp_path,
     assert {task.type for task in registry.tasks(registry.get("synthdocs-cross"))} == {"T7", "T8"}
     assert not suites["s1"]["available"] and "ASES_REAL_SRC" in suites["s1"]["reason"]
     assert registry.get(str(suite)).id == "local/sample.jsonl"
-    symlink = suite.parent / "linked.jsonl"
-    symlink.symlink_to(suite.name)
     hidden = suite.parent / "held-out"
     hidden.mkdir()
     write_jsonl(hidden / "private.jsonl", read_tasks(suite))
     assert {entry["id"] for entry in registry.options()} == suites.keys()
-    for path in (symlink, hidden / "private.jsonl", tmp_path / "outside.jsonl"):
+    for path in (hidden / "private.jsonl", tmp_path / "outside.jsonl"):
         with pytest.raises(ValueError, match="找不到"):
             registry.get(str(path))
     assert main(["suites"]) == 0
     output = capsys.readouterr().out
     assert "规格对照\t10 题" in output
     assert "synthdocs-cross\t多份资料对照\t40 题" in output
+
+
+def test_registry_rejects_symlinked_suites(batch_setup, symlink):
+    _, _, suite, _, _, _ = batch_setup
+    link = suite.parent / "linked.jsonl"
+    symlink(link, suite.name)
+    registry = SuiteRegistry()
+    assert all(entry["id"] != "local/linked.jsonl" for entry in registry.options())
+    with pytest.raises(ValueError, match="找不到"):
+        registry.get(str(link))
 
 
 @pytest.mark.parametrize("suite_id", ["synthdocs-cross", "local/sample.jsonl"])
@@ -253,7 +261,7 @@ def test_batch_lifecycle_report_and_export(serve_portal, batch_setup, tmp_path, 
                 assert all(secret not in payload for secret in (TEST_TOKEN, _ENDPOINT, _HEADER, "Which value?"))
 
     exp = tmp_path / "portal-batches" / job_id
-    assert (exp / "report.md").read_text() == text
+    assert (exp / "report.md").read_text(encoding="utf-8") == text
     tasks = read_tasks(exp / "tasks.jsonl")
     valid, _ = split_infra(read_results(exp / "results.jsonl"))
     pair = next(paired_comparisons(tasks, valid, scopes=("Overall",)))
@@ -261,7 +269,7 @@ def test_batch_lifecycle_report_and_export(serve_portal, batch_setup, tmp_path, 
     assert report["pairs"][0]["interval"] == list(pair.interval)
     assert report["pairs"][0]["sign_p"] == pair.sign_p
     assert main(["report", "--exp", str(exp)]) == 0
-    assert "Paired comparisons" in (exp / "report.md").read_text()
+    assert "Paired comparisons" in (exp / "report.md").read_text(encoding="utf-8")
     assert len(fake.calls) == 6
     capsys.readouterr()
 
@@ -306,9 +314,9 @@ def test_batch_cancel_then_resume_after_portal_restart(serve_portal, batch_setup
         assert _await(request, path, "cancelled")["can_resume"]
 
     exp = tmp_path / "portal-batches" / job_id
-    state = json.loads((exp / "job.json").read_text())
+    state = json.loads((exp / "job.json").read_text(encoding="utf-8"))
     state["status"] = "running"
-    (exp / "job.json").write_text(json.dumps(state))
+    (exp / "job.json").write_text(json.dumps(state), encoding="utf-8", newline="\n")
     for filename in ("results.jsonl", "ledger.jsonl"):
         with (exp / filename).open("ab") as stream:
             stream.write(b'{"unfinished"')
@@ -327,10 +335,10 @@ def test_batch_cancel_then_resume_after_portal_restart(serve_portal, batch_setup
         if row.group == "C":
             assert row.meta["techniques"]["protocol"] == "v2"
             assert row.meta["techniques"]["verify"] == "off"
-    assert Techniques.parse(json.loads((exp / "exp.json").read_text())["techniques"]) == Techniques(protocol="v2", verify="off")
-    state = json.loads((exp / "job.json").read_text())
+    assert Techniques.parse(json.loads((exp / "exp.json").read_text(encoding="utf-8"))["techniques"]) == Techniques(protocol="v2", verify="off")
+    state = json.loads((exp / "job.json").read_text(encoding="utf-8"))
     state["status"] = "running"  # The worker died between the last result and publishing the report.
-    (exp / "job.json").write_text(json.dumps(state))
+    (exp / "job.json").write_text(json.dumps(state), encoding="utf-8", newline="\n")
     initial_calls = len(fake.calls)
     with serve_portal(runtime()) as request:
         interrupted = _get(request, path)
@@ -385,13 +393,13 @@ def test_legacy_batch_retries_with_saved_switches(serve_portal, batch_setup, tmp
         assert _await(request, path, "completed")["can_retry"]
 
     exp = tmp_path / "portal-batches" / job_id
-    state = json.loads((exp / "job.json").read_text())
+    state = json.loads((exp / "job.json").read_text(encoding="utf-8"))
     state["spec"]["techniques"] = ["knowledge", "shared-board"]
-    (exp / "job.json").write_text(json.dumps(state))
-    manifest = json.loads((exp / "exp.json").read_text())
+    (exp / "job.json").write_text(json.dumps(state), encoding="utf-8", newline="\n")
+    manifest = json.loads((exp / "exp.json").read_text(encoding="utf-8"))
     del manifest["techniques"]
     manifest.update(index_profile="knowledge", protocol="v2")
-    (exp / "exp.json").write_text(json.dumps(manifest))
+    (exp / "exp.json").write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
     [row] = read_results(exp / "results.jsonl")
     row.meta = {"protocol": "v2"}  # An old failure before the solver recorded its index.
     write_jsonl(exp / "results.jsonl", [row])

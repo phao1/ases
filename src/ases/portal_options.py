@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from threading import RLock
 
-from ases import config
+from ases import config, platform
 from ases.agents.isolation import isolation_choice
 from ases.agents.kernels import KERNEL_CHOICES, KernelSelection, KernelUnavailable, kernel_choice, resolve_kernel
 from ases.bench.suites import ESTIMATED_CALLS, SuiteRegistry
@@ -93,7 +93,8 @@ class PortalOptions:
             default_kernel = next((entry["name"] for entry in kernels if entry["available"]), default_kernel)
         cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         try:
-            memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+            memory = (platform.windows_memory()[0] if platform.WINDOWS
+                      else os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
         except (AttributeError, OSError, ValueError):
             memory = 0
         suites = self.suites.options()

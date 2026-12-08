@@ -14,7 +14,7 @@ from ases.bench.schema import QA_TYPES, read_tasks
 from ases.ledger import Ledger
 
 for exp in map(Path, sys.argv[1:]):
-    tasks = {t.id: t for t in read_tasks(Path(json.loads((exp / "exp.json").read_text())["tasks"]))}
+    tasks = {t.id: t for t in read_tasks(Path(json.loads((exp / "exp.json").read_text(encoding="utf-8"))["tasks"]))}
     ledger = Ledger(exp / "ledger.jsonl")
     rows = [json.loads(line) for line in (exp / "results.jsonl").open() if line.strip()]
     changed = infra = cleared = 0
@@ -35,5 +35,5 @@ for exp in map(Path, sys.argv[1:]):
         elif since and not bad and str(row.get("error", "")).startswith("infra:"):
             row["error"], cleared = "", cleared + 1  # an earlier attempt's provider error, not this run's
     shutil.copyfile(exp / "results.jsonl", exp / "results.jsonl.bak")
-    (exp / "results.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+    (exp / "results.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8", newline="\n")
     print(f"{exp}: {len(rows)} rows, {changed} regraded, {infra} marked infra, {cleared} infra cleared")

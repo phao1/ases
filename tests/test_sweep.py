@@ -33,7 +33,7 @@ def _regions(root: Path, count: int = 13) -> list[Region]:
     regions = []
     for i in range(count):
         file = f"m{i}.py"
-        (root / file).write_text(f"RATE = {i}\n")
+        (root / file).write_text(f"RATE = {i}\n", encoding="utf-8", newline="\n")
         regions.append(Region(f"r{i}", [file], 4))
     return regions
 
@@ -129,7 +129,7 @@ def test_sweep_expert_budgets_separators_between_files(tmp_path: Path) -> None:
     files = [f"m{i:03}.py" for i in range(500)]
     source = "VALUE = 123456"
     for file in files:
-        (tmp_path / file).write_text(f"{source}\n")
+        (tmp_path / file).write_text(f"{source}\n", encoding="utf-8", newline="\n")
     question = "Find candidates"
     file_cost = tokens.estimate(f"### {files[0]}\n   1| {source}")
     window = EXPERT_OUTPUT + tokens.estimate(SWEEP_SYSTEM) + tokens.estimate(question) + 300 + len(files) * file_cost

@@ -3,12 +3,12 @@
 import hashlib
 from io import StringIO
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from ases import tokens
 from ases.gateway.client import LLMClient
 from ases.index.codegraph import CodeGraph
 from ases.java_source import decode_java, normalize_newlines
+from ases.platform import atomic_write_text
 
 
 def _chunks(parts: list[str], limit: int) -> list[str]:
@@ -74,7 +74,5 @@ def build_cards(graph: CodeGraph, llm: LLMClient, *, run_id: str, window: int,
             pieces = [tokens.truncate_to(n, max(1, limit // 2 - 2), marker="") + "\n" for n in notes]
             notes = [summarize(merge + chunk) for chunk in _chunks(pieces, limit)]
         cards[path] = notes[0]
-        with NamedTemporaryFile("w", dir=cache_dir, encoding="utf-8", delete=False) as tmp:
-            tmp.write(cards[path])
-        Path(tmp.name).replace(cached)
+        atomic_write_text(cached, cards[path])
     return cards

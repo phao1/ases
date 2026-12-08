@@ -2,13 +2,13 @@ import configparser
 import hashlib
 import json
 import re
-import subprocess
 import sys
 import tomllib
 
 import pytest
 
 from ases import cli
+from ases.agents.isolation import run_test_process
 from ases.bench.fidelity_code import CodeItems
 from ases.bench.grade import grade
 from ases.bench.schema import Task, read_tasks
@@ -75,8 +75,8 @@ json.dump(result, sys.stdout)
 
 
 def _run_code(root, profiles):
-    result = subprocess.run([sys.executable, "-B", "-c", _EXECUTE], cwd=root, env={},
-                            text=True, input=json.dumps(profiles), capture_output=True, check=True, timeout=10)
+    result = run_test_process([sys.executable, "-B", "-c", _EXECUTE], cwd=root, env={},
+                            text=True, input=json.dumps(profiles), capture_output=True, check=True, timeout=10, encoding="utf-8")
     return json.loads(result.stdout)
 
 
@@ -136,7 +136,7 @@ def _quote_from_files(root, task):
     market, tier, category, promo = row.groups()
     unit, quantity = data["unit_cents"], data["units"]
     [config] = (root / "config").glob(f"{domain}.*")
-    assert label not in config.read_text() and label not in (root / f"shop/{domain}_pricing.py").read_text()
+    assert label not in config.read_text(encoding="utf-8") and label not in (root / f"shop/{domain}_pricing.py").read_text(encoding="utf-8")
     settings = _settings(config)
     rate = settings["rates"][f"{market}_{tier}"]
     if promo == "true":

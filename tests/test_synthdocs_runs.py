@@ -118,7 +118,7 @@ def test_synthdocs_group_c_end_to_end_and_fidelity(tmp_path):
     task_path = exp / "tasks.jsonl"
     write_jsonl(task_path, [audit, quote])
     write_jsonl(exp / "results.jsonl", rows)
-    (exp / "exp.json").write_text(json.dumps({"tasks": task_path.name}))
+    (exp / "exp.json").write_text(json.dumps({"tasks": task_path.name}), encoding="utf-8", newline="\n")
     report = fidelity.analyze(exp)
     for task, row in zip((audit, quote), rows, strict=True):
         run = report["runs"][row.run_id]

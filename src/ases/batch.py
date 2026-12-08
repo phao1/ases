@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import logging
 import math
-import subprocess
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
@@ -33,6 +31,7 @@ from ases.core.techniques import Techniques
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
 from ases.models import ModelProfile
+from ases.platform import lock_file, run_git
 
 ACTIVE = frozenset({"queued", "running", "cancelling"})
 RESUMABLE = frozenset({"interrupted", "cancelled", "failed"})
@@ -187,7 +186,7 @@ def _lease(path: Path) -> BinaryIO:
         raise ValueError("批量任务目录不可用。")
     file = lock_path.open("a+b")
     try:
-        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(file, blocking=False)
     except BaseException:
         file.close()
         raise
@@ -283,8 +282,8 @@ class BatchJob:
                 "estimated_calls": spec.reps * sum(suite.estimated_calls[group] for task in tasks
                                                    for group in spec.groups if eligible(task, group)),
             }
-            revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=config.REPO_ROOT,
-                                      capture_output=True, text=True).stdout.strip()
+            revision = run_git("rev-parse", "HEAD", cwd=config.REPO_ROOT,
+                               capture_output=True, encoding="utf-8", errors="replace").stdout.strip()
             task_hash = hashlib.sha256((path / "tasks.jsonl").read_bytes()).hexdigest()
             _write(path / "exp.json", _json({
                 "tasks": "tasks.jsonl", "tasks_sha256": task_hash, "suite": spec.suite,
@@ -439,8 +438,8 @@ class BatchJob:
                                         batch=self.runtime.rlm_batch, isolation=self.isolation)
             elif self.kernel.local:
                 rlm = replace(rlm, repl=LocalRepl(self.isolation))
-        revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=config.REPO_ROOT,
-                                  capture_output=True, text=True).stdout.strip()
+        revision = run_git("rev-parse", "HEAD", cwd=config.REPO_ROOT,
+                           capture_output=True, encoding="utf-8", errors="replace").stdout.strip()
         return RunContext(
             self.path, ledger, ProxyClient(port=port, model=profile.model, timeout_s=profile.client_timeout_s),
             pi, small_window=spec.small_window, big_window=spec.big_window, port=port,

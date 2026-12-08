@@ -25,28 +25,28 @@ def test_run_and_report_cli(tmp_path, monkeypatch, kind):
     monkeypatch.setitem(KERNELS, "pi-docker", lambda: KernelSelection("pi-docker", "1.5.2", image_id="fake-image"))
     revision = "9876543210" * 4
 
-    def git(command, **_):
-        if command == ["git", "rev-parse", "HEAD"]:
+    def git(*args, **_):
+        if args == ("rev-parse", "HEAD"):
             return SimpleNamespace(stdout=revision + "\n")
-        assert command == ["git", "status", "--porcelain", "--untracked-files=no", "--", "src"]
+        assert args == ("status", "--porcelain", "--untracked-files=no", "--", "src")
         return SimpleNamespace(stdout="")
 
-    monkeypatch.setattr(cli_run, "subprocess", SimpleNamespace(run=git))
+    monkeypatch.setattr(cli_run, "run_git", git)
     exp = tmp_path / "exp"
     args = ["run", "--tasks", str(tasks_path), "--groups", "B0", "--exp", str(exp),
             "--proxy-port", "12345", "--only-types", kind, "--only-ids", qa.id, "--limit", "1",
-            "--budget", "1", "--concurrency", "1", "--reps", "1", "--keep-workdirs"]
+            "--budget", "1", "--concurrency", "1", "--reps", "1", "--keep-workdirs", "--kernel", "pi-docker"]
     assert cli.main(args) == 0
     [row] = read_results(exp / "results.jsonl")
     assert row.success and row.meta["protocol"] == "v1"
     assert cli.main(args) == 0
     assert len(llm.calls) == 1
-    settings = json.loads((exp / "exp.json").read_text())
+    settings = json.loads((exp / "exp.json").read_text(encoding="utf-8"))
     assert Path(settings["tasks"]) == tasks_path
     assert settings["git_commit"] == revision
     assert (settings["kernel"], settings["kernel_version"], settings["pi_image"]) == ("pi-docker", "1.5.2", "fake-image")
     assert cli.main(["report", "--exp", str(exp)]) == 0
-    assert f"| B0 | {kind} | 1 | 100.0%" in (exp / "report.md").read_text()
+    assert f"| B0 | {kind} | 1 | 100.0%" in (exp / "report.md").read_text(encoding="utf-8")
 
 
 def test_run_v2_records_protocol_and_writes_board(tmp_path, monkeypatch):
@@ -74,7 +74,7 @@ def _fake_gateway(monkeypatch, module, llm):
 
 
 def test_solve_v2_completes_with_board_and_gate_metadata(tmp_path, monkeypatch, capsys):
-    (tmp_path / "rules.py").write_text("def one():\n    return 1\n")
+    (tmp_path / "rules.py").write_text("def one():\n    return 1\n", encoding="utf-8", newline="\n")
     monkeypatch.setenv("ASES_PROTOCOL_TEST_KEY", "test-placeholder")
     llm = FakeClient(replies=['{"action":"answer","value":["rules.one"]}'])
     _fake_gateway(monkeypatch, cli_solve, llm)
@@ -91,7 +91,7 @@ def test_solve_v2_completes_with_board_and_gate_metadata(tmp_path, monkeypatch, 
 def test_compare_v2_passes_protocol_to_the_job_and_results(tmp_path, monkeypatch):
     root, job = tmp_path / "repo", tmp_path / "job"
     root.mkdir()
-    (root / "rules.py").write_text("def one():\n    return 1\n")
+    (root / "rules.py").write_text("def one():\n    return 1\n", encoding="utf-8", newline="\n")
     llm = FakeClient(replies=['{"action":"answer","value":"- rules.one"}'])
     _fake_gateway(monkeypatch, engine, llm)
     monkeypatch.setattr(cli_compare, "_runtime", lambda *_: CompareRuntime(api_key="test-placeholder"))

@@ -95,4 +95,4 @@ def read_tasks(path: Path) -> list[Task]:
 
 
 def read_results(path: Path) -> list[RunResult]:
-    return [RunResult(**json.loads(line)) for line in path.read_text().splitlines() if line.strip()]
+    return [RunResult(**json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]

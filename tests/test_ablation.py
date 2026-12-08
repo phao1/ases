@@ -22,7 +22,7 @@ def test_ablate_runs_paired_arms_and_writes_chinese_verdicts(tmp_path, monkeypat
     models.write_text(json.dumps({"profiles": {"paid": {
         "base_url": "https://model.example.invalid/v1", "model": "default-model",
         "context_window": 200_000, "price_input": 1,
-    }}}))
+    }}}), encoding="utf-8", newline="\n")
     gateways, clients = {}, []
 
     def gateway(port, key, ledger, budget, *, profile, cancelled):

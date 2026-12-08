@@ -42,9 +42,9 @@ def test_render_elides_text_first_and_always_preserves_unseen_and_requests():
 
 
 def test_expert_coverage_uses_the_loaded_source_and_downgrades_other_claims(tmp_path):
-    (tmp_path / "visible.py").write_text("def rule():\n    return 2\n")
-    (tmp_path / "big.py").write_text("X = 3\n# " + "x" * 33_000)
-    (tmp_path / "other.py").write_text("Y = 4\n")
+    (tmp_path / "visible.py").write_text("def rule():\n    return 2\n", encoding="utf-8", newline="\n")
+    (tmp_path / "big.py").write_text("X = 3\n# " + "x" * 33_000, encoding="utf-8", newline="\n")
+    (tmp_path / "other.py").write_text("Y = 4\n", encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="coverage", window=10_000)
     idx.regions = [Region("r1", ["visible.py", "big.py"], 11_000)]
     raw = {
@@ -69,8 +69,8 @@ def test_expert_coverage_uses_the_loaded_source_and_downgrades_other_claims(tmp_
 def test_one_hop_limits_source_and_forwards_remaining_requests(tmp_path):
     names = ["large.py", "a.py", "b.py", "c.py", "d.py", "e.py"]
     for n, name in enumerate(["local.py", *names]):
-        (tmp_path / name).write_text(f"VALUE = {n}\n")
-    (tmp_path / "large.py").write_text("LARGE = 1\n# " + "x" * 32_000)
+        (tmp_path / name).write_text(f"VALUE = {n}\n", encoding="utf-8", newline="\n")
+    (tmp_path / "large.py").write_text("LARGE = 1\n# " + "x" * 32_000, encoding="utf-8", newline="\n")
     idx = orchestrator.build_index(tmp_path, llm=None, run_id="hop", window=10_000)
     idx.regions = [Region("r1", ["local.py"], 7)]
     first = ContextMessage("expert", "orchestrator", "request", requests=names[:-1])

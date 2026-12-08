@@ -24,3 +24,60 @@ jobs:
       - run: python -m pytest -q
       - name: Verify tracked files are unchanged
         run: git diff --exit-code HEAD
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run pytest
+        shell: powershell
+        run: |
+          python -m pip install pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest --basetemp "$env:RUNNER_TEMP\at"
+      - name: Install ASES and Pi from source
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup_source.ps1
+      - name: Smoke test with the scripted model
+        shell: powershell
+        run: .\.venv\Scripts\ases.exe doctor --kernel pi --smoke --fake-model
+      - name: Check the live portal
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $portal = Start-Process -FilePath '.\.venv\Scripts\python.exe' `
+            -ArgumentList '-m', 'ases', 'portal', 'serve', '--kernel', 'pi' -PassThru
+          try {
+            $page = $null
+            for ($attempt = 0; $attempt -lt 30; $attempt++) {
+              if ($portal.HasExited) { throw "Portal exited with code $($portal.ExitCode)." }
+              try {
+                $page = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:8765/'
+                break
+              } catch { Start-Sleep -Seconds 1 }
+            }
+            if (-not $page -or $page.StatusCode -ne 200 -or $page.Content -notmatch 'data-portal-mode="live"') {
+              throw 'The live portal did not serve its main page.'
+            }
+            $options = Invoke-RestMethod -TimeoutSec 30 -Uri 'http://127.0.0.1:8765/api/options'
+            if (-not ($options.kernels | Where-Object { $_.name -eq 'pi' -and $_.available })) {
+              throw 'The portal did not report Pi as available.'
+            }
+          } finally {
+            if (-not $portal.HasExited) {
+              taskkill.exe /PID $portal.Id /T /F
+              if (-not $portal.WaitForExit(10000)) { throw 'The portal did not stop.' }
+            }
+          }
+      - name: Verify tracked files are unchanged
+        run: git diff --exit-code HEAD

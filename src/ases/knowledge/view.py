@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from ases import tokens
 from ases.gateway.client import LLMClient
 from ases.index.partition import Region, regions
+from ases.platform import atomic_write_text
 
 from .graph import KnowledgeGraph
 from .resolve import resolve
@@ -107,9 +107,7 @@ def _summarize(view: KnowledgeView, llm: LLMClient, run_id: str, window: int,
         summary = tokens.truncate_to(" ".join(reply.text.split()[:60]), output)
         tree.summaries[key] = summary
         if path is not None:
-            with NamedTemporaryFile("w", dir=cache, encoding="utf-8", delete=False) as temp:
-                temp.write(summary)
-            Path(temp.name).replace(path)
+            atomic_write_text(path, summary)
 
 
 def _regions(graph: KnowledgeGraph, cap: int, previous: KnowledgeView | None) -> list[Region]:

@@ -10,12 +10,15 @@ from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 
-from ases import tokens
+from ases import platform, tokens
 from ases.agents.isolation import Isolation, test_launch
 from ases.index.codegraph import CodeGraph, Symbol
 from ases.java_source import JavaPaths, is_java_config, read_java
-from ases.repository import repo_files
+from ases.repository import repo_files, repo_path
+
+_TEST_LOCATION = re.compile(r"(?m)^(?P<path>[ \t]*[^:\r\n]+?\.py)(?=:[0-9]+\b)")
 
 
 def symbol_header(sym: Symbol) -> str:
@@ -62,19 +65,21 @@ def grep(root: Path, pattern: str, max_hits: int = 30, glob: str | None = None) 
             paths.extend(java_files)
             paths.extend(root / path for path in repo_files(root) if is_java_config(path)
                          and java.allowed(path, include_tests=True))
-    for path in sorted(paths):
+    for path in sorted(paths, key=Path.as_posix):
         rel = path.relative_to(root)
         if any(part.startswith(".") for part in rel.parts) or path.is_symlink() or not path.is_file():
+            continue
+        if platform.WINDOWS and repo_path(root, rel.as_posix()) is None:
             continue
         if path.suffix == ".java" and not java.allowed(rel, include_tests=True):
             continue
         lines = (StringIO(read_java(path)) if path.suffix == ".java" or (java_configs and is_java_config(path))
-                 else path.read_text(errors="replace").splitlines())
+                 else path.read_text(encoding="utf-8", errors="replace").splitlines())
         for number, line in enumerate(lines, 1):
             if regex.search(line.removesuffix("\n")):
                 total += 1
                 if len(hits) < max_hits:
-                    hits.append(f"{rel}:{number}: {line.strip()[:160]}")
+                    hits.append(f"{rel.as_posix()}:{number}: {line.strip()[:160]}")
     if total > len(hits):
         hits.append(f"({total - len(hits)} more hits)")
     return "\n".join(hits)
@@ -88,7 +93,7 @@ class TestRun:
 
 
 def run_tests(workdir: Path, args: tuple[str, ...] = ("tests",), timeout: int = 180, *,
-              isolation: Isolation | None = None) -> TestRun:
+              isolation: Isolation | None = None, cancelled: Event | None = None) -> TestRun:
     # Isolate bytecode so same-length edits made within one second are visible.
     with TemporaryDirectory() as cache:
         env = {"PATH": os.defpath, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
@@ -96,13 +101,16 @@ def run_tests(workdir: Path, args: tuple[str, ...] = ("tests",), timeout: int = 
         try:
             command = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *args]
             with test_launch(command, workdir, env, isolation) as (argv, child_env):
-                proc = subprocess.run(argv, cwd=workdir, env=child_env, stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout)
+                proc = platform.run_process(argv, cwd=workdir, env=child_env, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=timeout,
+                                            cancelled=cancelled)
             output = proc.stdout
             ok = proc.returncode == 0
         except subprocess.TimeoutExpired as exc:
-            output = (exc.stdout or b"").decode(errors="replace") + f"\npytest timed out after {timeout}s"
+            output = (exc.stdout or b"").decode("utf-8", errors="replace") + f"\npytest timed out after {timeout}s"
             ok = False
+    if platform.WINDOWS:
+        output = _TEST_LOCATION.sub(lambda match: match["path"].replace("\\", "/"), output)
     tail = output[-8000:].strip()
     # Keep the end: pytest prints the exception, location and failed node id last.
     summary = tokens.truncate_to(tail[::-1], 1500, marker="")[::-1]

@@ -16,7 +16,7 @@ from ases.gateway.client import FakeClient
 def _write(root: Path, rel: str, src: str) -> None:
     p = root / rel
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(textwrap.dedent(src).lstrip())
+    p.write_text(textwrap.dedent(src).lstrip(), encoding="utf-8", newline="\n")
 
 
 @pytest.fixture()
@@ -140,7 +140,7 @@ def test_compose_respects_budget_with_huge_observations(repo: Path):
 def test_edit_flow_replace_and_done(repo: Path):
     # Introduce a bug: FEE wrong; the test expects 11.
     b = repo / "pkg/b.py"
-    b.write_text(b.read_text().replace("FEE = 5", "FEE = 4"))
+    b.write_text(b.read_text(encoding="utf-8").replace("FEE = 5", "FEE = 4"), encoding="utf-8", newline="\n")
     llm = FakeClient(replies=[
         _act("done", "premature"),                      # rejected: no edit yet / tests failing
         _act("read_symbol", "look at step", symbol="pkg.b.step"),
@@ -151,7 +151,7 @@ def test_edit_flow_replace_and_done(repo: Path):
     task = Task(id="e", type="T4", repo_seed=0, repo_tokens=0, prompt="Fix the failing test.")
     out = orch.solve(task, repo, llm=llm, pi=None, run_id="C-e", window=10000)
     assert out.answer_text == "Restore FEE to 5"
-    assert "FEE = 5" in b.read_text()
+    assert "FEE = 5" in b.read_text(encoding="utf-8")
     first_user = llm.calls[0]["messages"][1]["content"]
     assert "run_tests (initial)" in first_user
     assert "Cannot finish" in llm.calls[1]["messages"][1]["content"]

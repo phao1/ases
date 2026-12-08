@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from ases.bench import grade as grading
 from ases.bench.grade import grade
 from ases.bench.schema import Task
 from ases.bench.synth.tasks import make_tasks, prepare_workdir
@@ -74,7 +75,7 @@ def test_edit_grading_with_and_without_reference_patch(tmp_path: Path) -> None:
 
     [patch] = task.meta["reference_patch"]
     path = repo / patch["file"]
-    path.write_text(path.read_text().replace(patch["old"], patch["new"], 1))
+    path.write_text(path.read_text(encoding="utf-8").replace(patch["old"], patch["new"], 1), encoding="utf-8", newline="\n")
     success, detail = grade(task, "", repo)
     assert success, detail
     assert not (repo / "tests" / "_hidden").exists()
@@ -92,7 +93,7 @@ def test_hidden_tests_cleaned_up_after_timeout(tmp_path: Path, monkeypatch: pyte
         assert (tmp_path / "tests" / "_hidden" / "test_slow.py").exists()
         raise subprocess.TimeoutExpired(cmd, 180, output=b"partial pytest output")
 
-    monkeypatch.setattr(subprocess, "run", timeout)
+    monkeypatch.setattr(grading, "run_process", timeout)
     success, detail = grade(task, "", tmp_path)
     assert not success
     assert "partial pytest output" in detail and "180 seconds" in detail

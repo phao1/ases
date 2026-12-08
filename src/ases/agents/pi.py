@@ -13,7 +13,8 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
-from ases import config
+from ases import config, platform
+from ases.agents import windows
 from ases.agents.isolation import HOME, Isolation, Mount
 from ases.agents.local import AgentResult, executable_in_sandbox, json_events, run_local
 from ases.gateway.chat import strip_thinking
@@ -71,14 +72,17 @@ def models_json(cfg: PiConfig, base_url: str, model: str, profile: ModelProfile 
     }, indent=2)
 
 
-def settings_json(cfg: PiConfig) -> str:
-    return json.dumps({
+def settings_json(cfg: PiConfig, *, shell: Path | None = None) -> str:
+    settings = {
         "compaction": {
             "enabled": True,
             "reserveTokens": cfg.reserve_tokens,
             "keepRecentTokens": cfg.keep_recent_tokens,
         },
-    }, indent=2)
+    }
+    if shell is not None:
+        settings["shellPath"] = str(shell)
+    return json.dumps(settings, indent=2)
 
 
 def _pi_args(cfg: PiConfig, home: Path, model: str) -> list[str]:
@@ -104,14 +108,15 @@ def _pi_env(cfg: PiConfig, home: Path) -> dict[str, str]:
     }
 
 
-def _prepare_home(runs_dir: Path, cfg: PiConfig, base_url: str, model: str, profile: ModelProfile | None) -> Path:
+def _prepare_home(runs_dir: Path, cfg: PiConfig, base_url: str, model: str, profile: ModelProfile | None,
+                  *, shell: Path | None = None) -> Path:
     runs_dir.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="pi-", dir=runs_dir.resolve()))
     home = run_dir / "home"
     pi_dir = home / "pi"
     pi_dir.mkdir(parents=True)
-    (pi_dir / "models.json").write_text(models_json(cfg, base_url, model, profile), encoding="utf-8")
-    (pi_dir / "settings.json").write_text(settings_json(cfg), encoding="utf-8")
+    (pi_dir / "models.json").write_text(models_json(cfg, base_url, model, profile), encoding="utf-8", newline="\n")
+    (pi_dir / "settings.json").write_text(settings_json(cfg, shell=shell), encoding="utf-8", newline="\n")
     shutil.copyfile(Path(__file__).with_name("window-guard.ts"), home / "window-guard.ts")
     return home
 
@@ -119,6 +124,8 @@ def _prepare_home(runs_dir: Path, cfg: PiConfig, base_url: str, model: str, prof
 def docker_cmd(cfg: PiConfig, *, workdir: Path, home: Path, run_id: str,
                prompt_env_name: str, base_url: str, model: str, image: str,
                name: str | None = None) -> list[str]:
+    if platform.WINDOWS:
+        raise ValueError("Pi Docker is unavailable in Windows source mode. Use --kernel pi.")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prompt_env_name):
         raise ValueError("Prompt environment variable must be a shell identifier")
 
@@ -143,7 +150,7 @@ def _docker_env() -> dict[str, str]:
 def _container_state(container: str, env: dict[str, str] | None = None) -> dict:
     result = subprocess.run(
         ["docker", "inspect", "--format", "{{json .State}}", container],
-        check=True, capture_output=True, text=True, env=env, timeout=10,
+        check=True, capture_output=True, encoding="utf-8", errors="replace", env=env, timeout=10,
     )
     return json.loads(result.stdout)
 
@@ -201,6 +208,8 @@ class PiRunner:
         self.redact = redact or agent_redactor(profile)
 
     def availability_error(self) -> str:
+        if platform.WINDOWS:
+            return "infra: Docker executable is unavailable in Windows source mode"
         if shutil.which("docker") is None:
             return "infra: Docker executable is unavailable"
         try:
@@ -235,7 +244,7 @@ class PiRunner:
         timed_out = False
         deadline = started + cfg.timeout_s
         try:
-            result = subprocess.run(command, check=True, capture_output=True, text=True,
+            result = subprocess.run(command, check=True, capture_output=True, encoding="utf-8", errors="replace",
                                     env={**(os.environ if host_env is None else host_env), _PROMPT_ENV: prompt},
                                     timeout=15 if name else None)
             container = result.stdout.strip() or name
@@ -283,7 +292,7 @@ class LocalPiRunner:
     def __init__(self, pi_bin: str, node_bin: str | None = None, *, runs_dir: Path, port: int,
                  model: str | None = None, api_key: str | None = None, cancelled: Event | None = None,
                  profile: ModelProfile | None = None, redact: SecretRedactor | None = None,
-                 isolation: Isolation = Isolation()) -> None:
+                 isolation: Isolation = Isolation(), shell: Path | None = None) -> None:
         self.pi_bin = pi_bin
         self.node_bin = node_bin
         self.runs_dir = runs_dir
@@ -293,10 +302,29 @@ class LocalPiRunner:
         self.profile = profile
         self.redact = redact or agent_redactor(profile, api_key)
         self.isolation = isolation
+        self.shell = shell
 
     def run(self, workdir: Path, prompt: str, cfg: PiConfig, *, run_id: str) -> AgentResult:
         cfg = _profile_config(cfg, self.profile, run_id)
         base_url = gateway_base_url(run_id, cfg.window, self.port)
+        if platform.WINDOWS:
+            executable = windows.pi_entry(self.pi_bin)
+            if executable is None:
+                raise FileNotFoundError("Pi JavaScript entry point was not found")
+            node = windows.native_executable(self.node_bin, "node.exe")
+            if node is None:
+                raise FileNotFoundError("Node executable was not found")
+            shell = self.shell or windows.git_bash()
+            if shell is None:
+                raise FileNotFoundError("Git Bash was not found. Install Git for Windows or set ASES_GIT_BASH.")
+            home = _prepare_home(self.runs_dir, cfg, base_url, self.model, self.profile, shell=shell)
+            env = {**self.isolation.environment(home, bin_dirs=(node.parent,)), **_pi_env(cfg, home)}
+            # Keep the session path short while preserving the archive reader's sessions/*/ layout.
+            env["PI_CODING_AGENT_SESSION_DIR"] = str(home / "pi" / "sessions" / "run")
+            command = [str(node), str(executable), *_pi_args(cfg, home, self.model)]
+            return run_local(command, workdir, home, env, prompt=prompt.encode("utf-8"), timeout_s=cfg.timeout_s,
+                             cancelled=self.cancelled, redact=self.redact, isolation=self.isolation,
+                             mounts=(), private=(self.runs_dir.parent,), final_text=_final_text)
         pi = shutil.which(self.pi_bin)
         if pi is None:
             raise FileNotFoundError("Pi executable was not found")
@@ -330,14 +358,17 @@ def cleanup(path: Path) -> None:
     path = path.absolute()
     if path.name in ("", ".."):
         raise ValueError("Cleanup requires a named directory")
-    try:
-        subprocess.run(
-            ["docker", "run", "--rm", "-v", f"{path.parent}:/d",
-             "python:3.12-alpine", "rm", "-rf", f"/d/{path.name}"],
-            check=True, capture_output=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
+    if not platform.WINDOWS:
         try:
-            shutil.rmtree(path)
-        except FileNotFoundError:
+            subprocess.run(
+                ["docker", "run", "--rm", "-v", f"{path.parent}:/d",
+                 "python:3.12-alpine", "rm", "-rf", f"/d/{path.name}"],
+                check=True, capture_output=True,
+            )
+            return
+        except (OSError, subprocess.CalledProcessError):
             pass
+    try:
+        platform.rmtree(path)
+    except FileNotFoundError:
+        pass

@@ -28,15 +28,15 @@ def _action(action: str, **args) -> str:
 
 def _repo(root: Path) -> None:
     root.mkdir(exist_ok=True)
-    (root / "rules.md").write_text("# Billing\n## Settled refunds\nSettled refunds must be zero.\n", encoding="utf-8")
-    (root / "billing.py").write_text("def refund():\n    return 5\n", encoding="utf-8")
-    (root / "settings.json").write_text('{"handler": "billing.refund"}', encoding="utf-8")
+    (root / "rules.md").write_text("# Billing\n## Settled refunds\nSettled refunds must be zero.\n", encoding="utf-8", newline="\n")
+    (root / "billing.py").write_text("def refund():\n    return 5\n", encoding="utf-8", newline="\n")
+    (root / "settings.json").write_text('{"handler": "billing.refund"}', encoding="utf-8", newline="\n")
 
 
 def test_tree_has_bounded_fanout_and_complete_paged_navigation(tmp_path: Path) -> None:
     for i in range(150):
-        (tmp_path / f"subject-{i:03}.txt").write_text(f"Topic {i}\n" + "a whole paragraph " * 4)
-    (tmp_path / "guide.md").write_text("".join(f"# Subject {i}\nDetails for topic {i}.\n" for i in range(155)))
+        (tmp_path / f"subject-{i:03}.txt").write_text(f"Topic {i}\n" + "a whole paragraph " * 4, encoding="utf-8", newline="\n")
+    (tmp_path / "guide.md").write_text("".join(f"# Subject {i}\nDetails for topic {i}.\n" for i in range(155)), encoding="utf-8", newline="\n")
     graph = build(tmp_path)
     view = build_view(graph, region_cap=20, window=10_000, run_id="test")
     tree = view.tree
@@ -77,10 +77,10 @@ def test_tree_has_bounded_fanout_and_complete_paged_navigation(tmp_path: Path) -
 
 def test_incremental_tree_reuses_units_and_unaffected_branches(tmp_path: Path) -> None:
     for i in range(30):
-        (tmp_path / f"topic-{i:02}.md").write_text(f"# Introduction\nTopic {i}.\n## Rule\nAlways use cents.\n")
+        (tmp_path / f"topic-{i:02}.md").write_text(f"# Introduction\nTopic {i}.\n## Rule\nAlways use cents.\n", encoding="utf-8", newline="\n")
     original = build_view(build(tmp_path), region_cap=20, window=10_000, run_id="test")
     changed = tmp_path / "topic-07.md"
-    changed.write_text(changed.read_text().replace("cents", "mills"))
+    changed.write_text(changed.read_text(encoding="utf-8").replace("cents", "mills"), encoding="utf-8", newline="\n")
     updated = build_view(build(tmp_path), region_cap=20, window=10_000, run_id="test", previous=original)
     before, after = original.tree.nodes, updated.tree.nodes
     assert before.keys() == after.keys()
@@ -97,9 +97,9 @@ def test_incremental_tree_reuses_units_and_unaffected_branches(tmp_path: Path) -
 
 def test_incremental_keeps_feasible_regions_when_a_file_grows(tmp_path: Path) -> None:
     for i in range(8):
-        (tmp_path / f"{i}.txt").write_text("x" * 28)
+        (tmp_path / f"{i}.txt").write_text("x" * 28, encoding="utf-8", newline="\n")
     original = build_view(build(tmp_path), region_cap=39, window=10_000, run_id="test")
-    (tmp_path / "7.txt").write_text("x" * 31)
+    (tmp_path / "7.txt").write_text("x" * 31, encoding="utf-8", newline="\n")
     updated = build_view(build(tmp_path), region_cap=39, window=10_000, run_id="test", previous=original)
     assert [r.files for r in updated.regions] == [r.files for r in original.regions]
     assert [r.tokens for r in updated.regions] == [36, 37]
@@ -110,9 +110,9 @@ def test_incremental_keeps_feasible_regions_when_a_file_grows(tmp_path: Path) ->
 
 def test_halo_expert_sees_neighbor_signature_within_budget(tmp_path: Path) -> None:
     (tmp_path / "shipping.py").write_text("def refund(amount: int):\n    return amount // 7  # BODY_SENTINEL\n"
-                                           + "# filler " * 1100)
+                                           + "# filler " * 1100, encoding="utf-8", newline="\n")
     (tmp_path / "rules.md").write_text("# Refund Rules\nUse \x60shipping.refund\x60 for settled refunds.\n"
-                                       + "Documentation. " * 650)
+                                       + "Documentation. " * 650, encoding="utf-8", newline="\n")
     plain = _build(tmp_path)
     assert not plain.knowledge.halos
     index = _build(tmp_path, halo_tokens=80)
@@ -209,7 +209,7 @@ def test_knowledge_summaries_are_opt_in_metered_and_cached(tmp_path: Path) -> No
     again = _build(root, llm=FakeClient(), summaries=True, cards_dir=cache)
     assert again.repo_map == full.repo_map
     source = root / "billing.py"
-    source.write_text(source.read_text().replace("return 5", "return 0"))
+    source.write_text(source.read_text(encoding="utf-8").replace("return 5", "return 0"), encoding="utf-8", newline="\n")
     incremental = FakeClient(responder=lambda _: "Updated.")
     updated = _build(root, llm=incremental, summaries=True, cards_dir=cache, previous=full)
     assert len(incremental.calls) == sum(node is not tree.nodes[key] for key, node in updated.knowledge.tree.nodes.items())
@@ -220,7 +220,7 @@ def test_cache_keys_knowledge_by_tree_profile_and_options(tmp_path: Path, monkey
     _repo(tmp_path)
     state = tmp_path / "state"
     state.mkdir()
-    (state / "history.log").write_text("This file belongs to the ASES state directory.")
+    (state / "history.log").write_text("This file belongs to the ASES state directory.", encoding="utf-8", newline="\n")
     options = {"run_id": "run", "window": 10_000, "profile": "knowledge"}
     code = index_cache.load_or_build(tmp_path, state, run_id="run", window=10_000)
     first = index_cache.load_or_build(tmp_path, state, **options)
@@ -239,7 +239,7 @@ def test_cache_keys_knowledge_by_tree_profile_and_options(tmp_path: Path, monkey
     cached = index_cache.load_or_build(tmp_path, state, **options)
     assert cached.repo_map == first.repo_map
     assert cached.knowledge.tree.to_data() == first.knowledge.tree.to_data() and not prior
-    (tmp_path / "rules.md").write_text("# Billing\n## Settled refunds\nSettled refunds must be five.\n")
+    (tmp_path / "rules.md").write_text("# Billing\n## Settled refunds\nSettled refunds must be five.\n", encoding="utf-8", newline="\n")
     updated = index_cache.load_or_build(tmp_path, state, **options)
     assert len(prior) == 1 and prior[0].knowledge.tree.to_data() == first.knowledge.tree.to_data()
     assert "must be five" in orchestrator.resolve(tmp_path, "rules.md#billing/settled-refunds")

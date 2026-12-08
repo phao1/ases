@@ -21,7 +21,7 @@ _WINDOW = 10_000
 
 
 def _git(repo, *args, check=True):
-    return subprocess.run(["git", *args], cwd=repo, check=check, capture_output=True, text=True)
+    return subprocess.run(["git", *args], cwd=repo, check=check, capture_output=True, text=True, encoding="utf-8")
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def repo(tmp_path, monkeypatch):
     root = tmp_path / "repo"
     root.mkdir()
     _git(root, "init", "-q")
-    (root / "rules.py").write_text(_SOURCE)
+    (root / "rules.py").write_text(_SOURCE, encoding="utf-8", newline="\n")
     _git(root, "add", "rules.py")
     return root
 
@@ -91,7 +91,7 @@ def _events(text):
 def test_edit_runs_pi_and_flushes_events_to_file(repo, tmp_path, monkeypatch, fake_pi, upstream, capsys, model):
     tests = repo / "tests"
     tests.mkdir()
-    (tests / "test_rules.py").write_text("from rules import value\n\ndef test_value():\n    assert value() == 8\n")
+    (tests / "test_rules.py").write_text("from rules import value\n\ndef test_value():\n    assert value() == 8\n", encoding="utf-8", newline="\n")
     _git(repo, "add", "tests")
     staged = _git(repo, "ls-files", "--stage").stdout
     monkeypatch.setenv("ASES_TEST_PROMPT", "Make the test pass")
@@ -115,11 +115,11 @@ def test_edit_runs_pi_and_flushes_events_to_file(repo, tmp_path, monkeypatch, fa
         _action("run_tests"),
         _action("done", summary="Changed the value to 8.", scratchpad="The tests pass."),
     ]
-    with upstream(replies, lambda: live.append(_events(events_path.read_text()))) as (url, calls):
+    with upstream(replies, lambda: live.append(_events(events_path.read_text(encoding="utf-8")))) as (url, calls):
         assert cli.main(_args(repo, url, "--prompt-env", "ASES_TEST_PROMPT", "--model", model,
                               "--events", str(events_path))) == 0
     assert capsys.readouterr() == ("", "")
-    events = _events(events_path.read_text())
+    events = _events(events_path.read_text(encoding="utf-8"))
     assert live[0] == events[:2]
     assert live[1][-1]["kind"] == "pi_end"
     assert events[0]["type"] == "session_started"
@@ -148,10 +148,10 @@ def test_edit_runs_pi_and_flushes_events_to_file(repo, tmp_path, monkeypatch, fa
     assert all(entry["window"] == _WINDOW and entry["status"] == 200 for entry in ledger.entries())
     assert events[-1]["cost_usd"] == ledger.total_cost()
     assert (ledger.total_cost() > 0) == (model == "deepseek-v4-pro")
-    session = json.loads((state / "sessions" / f"{session_id}.json").read_text())
+    session = json.loads((state / "sessions" / f"{session_id}.json").read_text(encoding="utf-8"))
     assert session["turns"] == [{"prompt": "Make the test pass", "final_message": events[-2]["text"],
                                  "scratchpad": "The tests pass."}]
-    assert (repo / "rules.py").read_text() == _SOURCE.replace("7", "8")
+    assert (repo / "rules.py").read_text(encoding="utf-8") == _SOURCE.replace("7", "8")
     assert _git(repo, "ls-files", "--stage").stdout == staged
     assert _git(repo, "rev-parse", "--verify", "HEAD", check=False).returncode != 0
 
@@ -159,11 +159,11 @@ def test_edit_runs_pi_and_flushes_events_to_file(repo, tmp_path, monkeypatch, fa
 def test_qa_resume_reuses_index_and_bills_current_turn(repo, tmp_path, monkeypatch, upstream, capsys):
     excluded = repo / ".ases" / "ignored.py"
     excluded.parent.mkdir()
-    excluded.write_text("ignored = 1\n")
+    excluded.write_text("ignored = 1\n", encoding="utf-8", newline="\n")
     _git(repo, "add", "-f", ".ases/ignored.py")
     state = repo / "local-state"
     prompt = tmp_path / "prompt.txt"
-    prompt.write_text("Original question\n" + "背景" * 500, encoding="utf-8")
+    prompt.write_text("Original question\n" + "背景" * 500, encoding="utf-8", newline="\n")
     build = orchestrator.build_index
     builds = []
 
@@ -196,8 +196,8 @@ def test_qa_resume_reuses_index_and_bills_current_turn(repo, tmp_path, monkeypat
         assert first[-1]["answer"] == 7 and first[-1]["calls"] == 3
         assert first[-1]["max_delivered_tokens"] == 220
 
-        excluded.write_text("ignored = 2\n")
-        (repo / "untracked.py").write_text("untracked = 3\n")
+        excluded.write_text("ignored = 2\n", encoding="utf-8", newline="\n")
+        (repo / "untracked.py").write_text("untracked = 3\n", encoding="utf-8", newline="\n")
         assert cli.main([*qa, "--prompt", "Follow-up question", "--session-id", session_id]) == 0
         resumed = _events(capsys.readouterr().out)
         assert resumed[0] == first[0]
@@ -216,15 +216,15 @@ def test_qa_resume_reuses_index_and_bills_current_turn(repo, tmp_path, monkeypat
         assert _events(capsys.readouterr().out)[-1]["window"] == 20_000
         assert builds == [_WINDOW]
 
-        (repo / "rules.py").write_text(_SOURCE.replace("7", "8"))
+        (repo / "rules.py").write_text(_SOURCE.replace("7", "8"), encoding="utf-8", newline="\n")
         assert cli.main([*qa, "--prompt", "What changed?"]) == 0
         assert _events(capsys.readouterr().out)[-1]["answer"] == 8
     assert builds == [_WINDOW, _WINDOW]
     snapshots = list((state / "index").iterdir())
     assert len(snapshots) == 2 and all(re.fullmatch(r"[0-9a-f]{64}", path.name) for path in snapshots)
-    assert {json.loads(path.read_text())["window"] for path in snapshots} == {_WINDOW, 20_000}
-    turns = json.loads((state / "sessions" / f"{session_id}.json").read_text())["turns"]
-    assert [turn["prompt"] for turn in turns] == [prompt.read_text(), "Follow-up question"]
+    assert {json.loads(path.read_text(encoding="utf-8"))["window"] for path in snapshots} == {_WINDOW, 20_000}
+    turns = json.loads((state / "sessions" / f"{session_id}.json").read_text(encoding="utf-8"))["turns"]
+    assert [turn["prompt"] for turn in turns] == [prompt.read_text(encoding="utf-8"), "Follow-up question"]
     assert turns[0]["scratchpad"] == "Checked rules.py:2"
     entries = Ledger(state / "ledger.jsonl").entries()
     assert len(entries) == 6 and entries[1]["run_id"] == entries[0]["run_id"] + ".expert"

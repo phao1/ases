@@ -3,7 +3,6 @@
 import ast
 import json
 import re
-import subprocess
 import sys
 import tomllib
 from collections import Counter, defaultdict
@@ -13,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from ases import cli
+from ases.agents.isolation import run_test_process
 from ases.bench.grade import grade
 from ases.bench.runners import RunContext, run_one, task_prompt
 from ases.bench.schema import read_tasks, write_jsonl
@@ -124,8 +124,8 @@ class _Evaluator:
         self.handling_default = ast.literal_eval(value)
 
     def _run(self, cases):
-        result = subprocess.run([sys.executable, "-B", "-c", _EXECUTE], cwd=self.root, env={}, text=True,
-                                input=json.dumps(cases), capture_output=True, timeout=15, check=True)
+        result = run_test_process([sys.executable, "-B", "-c", _EXECUTE], cwd=self.root, env={}, text=True,
+                                input=json.dumps(cases), capture_output=True, timeout=15, check=True, encoding="utf-8")
         return json.loads(result.stdout)
 
     def _settle(self, unit, count, percent, release):
@@ -291,10 +291,10 @@ def test_cross_fidelity_reports_addressed_handoffs_for_both_groups(tmp_path, pro
             assert row.meta["protocol"] == protocol and row.meta["techniques"]["index"] == "knowledge"
             rows.append(row)
 
-    (exp / "exp.json").write_text(json.dumps({"tasks": str(SUITE)}))
+    (exp / "exp.json").write_text(json.dumps({"tasks": str(SUITE)}), encoding="utf-8", newline="\n")
     write_jsonl(exp / "results.jsonl", rows)
     assert cli.main(["fidelity", "--exp", str(exp)]) == 0
-    report = json.loads((exp / "fidelity.json").read_text())
+    report = json.loads((exp / "fidelity.json").read_text(encoding="utf-8"))
     assert set(report["by_protocol"][protocol]["groups"]) == {"C", "C1"}
     for row in rows:
         run = report["runs"][row.run_id]

@@ -4,12 +4,12 @@ from ases.tokens import estimate
 
 
 def test_map_degrades_low_rank_modules_first_and_respects_budget(tmp_path):
-    (tmp_path / "core.py").write_text("def compute(amount: int) -> int:\n    return amount * 7\n")
+    (tmp_path / "core.py").write_text("def compute(amount: int) -> int:\n    return amount * 7\n", encoding="utf-8", newline="\n")
     (tmp_path / "worker.py").write_text(
         "import core\n"
         "def calculate_with_tax(amount: int, country: str) -> int:\n"
         "    return core.compute(amount)\n"
-        "def _private():\n    pass\n"
+        "def _private():\n    pass\n", encoding="utf-8", newline="\n"
     )
     graph = build(tmp_path)
     cards = {"core.py": "Price arithmetic.", "worker.py": "Uses tax rules."}

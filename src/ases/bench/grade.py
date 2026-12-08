@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
 
 from ases.agents.isolation import Isolation, test_launch
 from ases.knowledge.address import Address
+from ases.paths import repo_relative
+from ases.platform import rmtree, run_process
+from ases.repository import excluded
 
 from .real.suite import check_repair
 from .schema import Task
@@ -140,7 +143,8 @@ def _tail(output: str) -> str:
     return "\n".join(output.strip().splitlines()[-12:])[-1500:]
 
 
-def grade(task: Task, answer_text: str, workdir: Path, *, isolation: Isolation | None = None) -> tuple[bool, str]:
+def grade(task: Task, answer_text: str, workdir: Path, *, isolation: Isolation | None = None,
+          cancelled: Event | None = None) -> tuple[bool, str]:
     """Grade a read-only answer or run the appropriate test suite."""
     if task.type in {"T2", "T8"}:
         return _grade_answer(task, answer_text)
@@ -151,9 +155,11 @@ def grade(task: Task, answer_text: str, workdir: Path, *, isolation: Isolation |
     if task.type == "R6":
         return _grade_localisation(task, answer_text)
     if task.type == "R4":
-        return check_repair(task, workdir, isolation=isolation)
+        return check_repair(task, workdir, isolation=isolation, cancelled=cancelled)
 
     hidden = workdir / "tests" / "_hidden"
+    if not hidden.resolve().is_relative_to(workdir.resolve()):
+        return False, "Hidden test directory must be inside the worktree"
     try:
         hidden.mkdir(parents=True)
     except OSError as exc:
@@ -161,8 +167,8 @@ def grade(task: Task, answer_text: str, workdir: Path, *, isolation: Isolation |
 
     try:
         for relpath, source in task.hidden_tests.items():
-            path = Path(relpath)
-            if not path.parts or path.is_absolute() or ".." in path.parts:
+            path = repo_relative(relpath)
+            if path is None or any(excluded(part) for part in path.parts):
                 return False, f"Invalid hidden test path: {relpath}"
             test = hidden / path
             test.parent.mkdir(parents=True, exist_ok=True)
@@ -177,8 +183,9 @@ def grade(task: Task, answer_text: str, workdir: Path, *, isolation: Isolation |
         }
         command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"]
         with test_launch(command, workdir, env, isolation) as (argv, child_env):
-            result = subprocess.run(argv, cwd=workdir, env=child_env, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=_TIMEOUT_S)
+            result = run_process(argv, cwd=workdir, env=child_env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=_TIMEOUT_S,
+                                 cancelled=cancelled)
         return result.returncode == 0, _tail(result.stdout) or f"pytest exited {result.returncode}"
     except subprocess.TimeoutExpired as exc:
         output = (exc.stdout or b"").decode("utf-8", errors="replace")
@@ -187,4 +194,4 @@ def grade(task: Task, answer_text: str, workdir: Path, *, isolation: Isolation |
     except OSError as exc:
         return False, f"Could not stage or run tests: {exc}"
     finally:
-        shutil.rmtree(hidden)
+        rmtree(hidden)

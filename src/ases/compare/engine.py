@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import shutil
 import subprocess
 import time
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
 from threading import Event, RLock, Thread
 from uuid import uuid4
 
@@ -33,6 +31,7 @@ from ases.gateway.proxy import make_server
 from ases.ledger import Ledger, summarize
 from ases.model_options import read_key
 from ases.models import ModelProfile, builtin_profile, parse_base_url, select_profile
+from ases.platform import atomic_write_text, rmtree
 from ases.privacy import SecretRedactor
 
 from .artifacts import DIFF_LIMIT, changes, run_test
@@ -128,11 +127,7 @@ def _json(value: dict) -> str:
 
 
 def _write(path: Path, text: str) -> None:
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete_on_close=False) as temp:
-        # The staged file is cleaned up even when publishing fails.
-        temp.write(text)
-        temp.flush()
-        os.replace(temp.name, path)
+    atomic_write_text(path, text)
 
 
 class ComparisonJob:
@@ -216,7 +211,7 @@ class ComparisonJob:
         _write(self.path / "job.json", _json(self.state))
 
     def _append(self, name: str, data: dict) -> None:
-        with (self.path / name).open("a", encoding="utf-8") as stream:
+        with (self.path / name).open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(_json(data))
 
     def _event(self, group: str, event_type: str, **details: object) -> None:
@@ -360,7 +355,7 @@ class ComparisonJob:
             except (OSError, ValueError) as exc:
                 row.error = row.error or str(exc)
         if workdir is not None:
-            shutil.rmtree(workdir.parent, ignore_errors=True)
+            rmtree(workdir.parent, ignore_errors=True)
 
         row.secs = time.monotonic() - started
         entries = self._account(row)
@@ -467,7 +462,7 @@ class ComparisonJob:
         except Exception as exc:
             status, error = "failed", str(exc) or type(exc).__name__
         finally:
-            shutil.rmtree(self.path / "pi", ignore_errors=True)
+            rmtree(self.path / "pi", ignore_errors=True)
         with self.lock:
             if self.cancelled.is_set():
                 status, error = "cancelled", "Cancelled"

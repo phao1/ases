@@ -166,7 +166,7 @@ class CodeGraph:
         return cls(**data)
 
     def save(self, path: Path) -> None:
-        path.write_text(self.to_json(), encoding="utf-8")
+        path.write_text(self.to_json(), encoding="utf-8", newline="\n")
 
     @classmethod
     def load(cls, path: Path) -> CodeGraph:
@@ -327,7 +327,8 @@ def source_paths(root: Path, include_tests: bool = False) -> Iterator[Path]:
     excluded = {"__pycache__", "venv", "node_modules"}
     java_paths = JavaPaths(root)
     for directory, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in excluded)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in excluded
+                         and not Path(directory, d).is_junction())
         parent = Path(directory).relative_to(root)
         python_tests = bool({"test", "tests"}.intersection(parent.parts))
         for name in sorted(files):

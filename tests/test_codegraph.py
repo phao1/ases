@@ -58,7 +58,7 @@ def repo(tmp_path):
     for name, source in sources.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(dedent(source).strip() + "\n", encoding="utf-8")
+        path.write_text(dedent(source).strip() + "\n", encoding="utf-8", newline="\n")
     return tmp_path
 
 

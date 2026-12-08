@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from ases.platform import rmtree
 
 from ._patches import apply_patches
 from .grade import grade
@@ -97,7 +98,7 @@ def _check(args: argparse.Namespace) -> int:
                 continue
             finally:
                 if repo.exists():
-                    shutil.rmtree(repo)
+                    rmtree(repo)
             if unpatched:
                 print(f"{task.id} FAIL original checkout passed ({before})")
             elif not patched:

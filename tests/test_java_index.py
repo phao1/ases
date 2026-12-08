@@ -62,7 +62,7 @@ def test_javadoc_multiline_annotation_and_ranges(tmp_path):
                 return input;
             }
         }
-    """), encoding="utf-8")
+    """), encoding="utf-8", newline="\n")
     graph = build(tmp_path)
     symbol = graph.symbols["demo.Main.real"]
     assert symbol.signature == '@Trace(values = {"(]", "{"}) public int real( int input)'
@@ -385,7 +385,7 @@ def test_overloads_are_discoverable_and_each_has_a_readable_lookup(tmp_path):
             int run() { return pick(1) + pick(1, "a"); }
         }
     """)
-    (tmp_path / "Main.java").write_text(text, encoding="utf-8")
+    (tmp_path / "Main.java").write_text(text, encoding="utf-8", newline="\n")
     graph = CodeGraph.from_json(build(tmp_path).to_json())
     assert graph.resolve("demo.Main.pick") == [
         "demo.Main.pick", "demo.Main.pick(String)", "demo.Main.pick(int,String)", "demo.Main.pick(int,String,String)",

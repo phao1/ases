@@ -62,7 +62,7 @@ def test_coupled_files_cluster_within_cap_and_oversized_file_is_alone(tmp_path):
         "huge.py": "# Large source line" * 80 + "\n",
     }
     for file, source in sources.items():
-        (tmp_path / file).write_text(source)
+        (tmp_path / file).write_text(source, encoding="utf-8", newline="\n")
     graph = build(tmp_path)
     cap = graph.files["b.py"] + graph.files["z.py"]
     partition = regions(graph, cap_tokens=cap)

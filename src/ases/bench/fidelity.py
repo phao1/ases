@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import shutil
 import tarfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable
@@ -18,6 +17,7 @@ from ases.core.handoff import HandoffEvent, read_events
 from ases.core.handoff_context import FINAL_CONTEXT
 from ases.index import codegraph
 from ases.ledger import Ledger
+from ases.platform import rmtree
 
 from .fidelity_code import TASK_TYPES, CodeItems, answer_prose, trace_addresses
 from .fidelity_pi import PiTranscript, archive_transcripts, directory_transcripts, match_transcript
@@ -351,7 +351,7 @@ def analyze(exp: Path) -> dict:
                 existing = next((path for path in workdirs if path.is_dir() and not path.is_symlink()), None)
                 patched = bool(task.meta.get("patch"))
                 if patched and pristine is not None:
-                    shutil.rmtree(checkout)
+                    rmtree(checkout)
                     pristine = None
                 if existing is None and pristine is not None:
                     graph = pristine
@@ -364,7 +364,7 @@ def analyze(exp: Path) -> dict:
                 for attempt in attempts:
                     reports[report_key(*_identity(attempt.row))] = _run(attempt, code, graph, manifest, logs)
                 if existing is None and patched:
-                    shutil.rmtree(checkout)
+                    rmtree(checkout)
     by_protocol = defaultdict(list)
     for row in reports.values():
         by_protocol[row["protocol"]].append(row)

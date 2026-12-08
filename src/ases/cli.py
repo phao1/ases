@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
 
-from ases import config
+from ases import config, platform
 from ases.gateway.proxy import serve
 from ases.ledger import Ledger
 from ases.model_options import add_model_args, profile_from_args, read_key
@@ -109,6 +109,10 @@ register("regions", "Print the repository regions as JSON", _regions_args, _inde
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    if platform.WINDOWS:
+        for stream in (sys.stdout, sys.stderr):
+            if reconfigure := getattr(stream, "reconfigure", None):
+                reconfigure(encoding="utf-8", errors="replace", newline="\n")
     parser = argparse.ArgumentParser(prog="ases")
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name, help_text, add_args, handler in _commands:

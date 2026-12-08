@@ -7,23 +7,13 @@ from pathlib import Path
 from ases import tokens
 from ases.java_source import read_java
 from ases.knowledge.logs import is_log
-from ases.repository import excluded, repo_files, source_documents
+from ases.repository import repo_files, repo_path, source_documents
 
 QA_FILE_TOOLS = """\
 - list_files {"prefix": "src/", "page": 1} -> file paths under a prefix (both arguments optional)
 - read_file {"file": "relative/path", "start_line": 1, "end_line": 80} -> text with line numbers
 Use these tools for source, documentation, and configuration outside the Python symbol map.
 """
-
-
-def repo_path(root: Path, name: str) -> Path | None:
-    relative = Path(name)
-    if not relative.parts or relative.is_absolute() or any(part == ".." or excluded(part) for part in relative.parts):
-        return None
-    path = (root / relative).resolve()
-    if path.is_relative_to(root) and not any(excluded(part) for part in path.relative_to(root).parts):
-        return path
-    return None
 
 
 def list_paths(root: Path, prefix: str = "", page: int = 1) -> str:
@@ -68,7 +58,7 @@ def grep(root: Path, pattern: str, *, omit: tuple[Path, ...] = (), skip_logs: bo
         lines = StringIO(text) if path.suffix == ".java" else text.splitlines()
         for number, line in enumerate(lines, 1):
             if regex.search(line.removesuffix("\n")[:4000]):
-                hits.append(f"{path}:{number}: {line.strip()[:160]}")
+                hits.append(f"{path.as_posix()}:{number}: {line.strip()[:160]}")
                 if len(hits) == 25:
                     return "\n".join([*hits, "(first 25 matches)"])
     return "\n".join(hits) or "No matches."

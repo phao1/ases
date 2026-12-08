@@ -56,7 +56,8 @@ class RegionAnswer:
 
 
 def _numbered(path: Path, rel: str) -> str:
-    lines = StringIO(read_java(path)) if path.suffix == ".java" else path.read_text(errors="replace").splitlines()
+    lines = (StringIO(read_java(path)) if path.suffix == ".java"
+             else path.read_text(encoding="utf-8", errors="replace").splitlines())
     return f"### {rel}\n" + "\n".join(f"{i:4d}| " + line.removesuffix("\n") for i, line in enumerate(lines, 1))
 
 

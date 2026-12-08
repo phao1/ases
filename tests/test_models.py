@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from ases import cli, config
+from ases import cli, config, platform
 from ases.models import ModelProfile, builtin_profile, load_profiles, select_profile
 
 _BASE_URL = "https://models.fixture.internal/gateway/v1"
@@ -13,7 +13,7 @@ _BASE_URL = "https://models.fixture.internal/gateway/v1"
 def _file(path, name, *, overrides=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     values = {"base_url": _BASE_URL, "model": "team/chat:v1", "context_window": 1_000_000, **(overrides or {})}
-    path.write_text(json.dumps({"default": name, "profiles": {name: values}}), encoding="utf-8")
+    path.write_text(json.dumps({"default": name, "profiles": {name: values}}), encoding="utf-8", newline="\n")
     return path
 
 
@@ -45,7 +45,7 @@ def test_models_validate_and_read_private_references(tmp_path, monkeypatch):
         "extra_headers": {"X-Test": "env:ASES_MODEL_TEST_HEADER"},
     })
     key = "fixture-model-credential"
-    (tmp_path / "probe.key").write_text(key + "\n", encoding="utf-8")
+    (tmp_path / "probe.key").write_text(key + "\n", encoding="utf-8", newline="\n")
     monkeypatch.setenv("ASES_MODEL_TEST_HEADER", "fixture-header")
     profile = select_profile(path)
     assert profile.read_key() == key
@@ -121,7 +121,8 @@ def test_models_init_list_and_force(tmp_path, monkeypatch, capsys):
             "--window", "500000", "--api-key-env", "ASES_FIXTURE_KEY"]
     assert cli.main(init) == 0
     path = tmp_path / "models.local.json"
-    assert path.stat().st_mode & 0o777 == 0o600
+    if not platform.WINDOWS:
+        assert path.stat().st_mode & 0o777 == 0o600
     assert select_profile(path).model == "org/model:latest"
     original = path.read_bytes()
     with pytest.raises(SystemExit, match="2"):

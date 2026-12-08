@@ -16,7 +16,6 @@ from math import ceil, floor, log10
 from os import SEEK_END
 from pathlib import Path
 from statistics import fmean, median
-from tempfile import NamedTemporaryFile
 from unicodedata import east_asian_width
 from urllib.parse import quote
 
@@ -28,6 +27,7 @@ from ases.bench import report
 from ases.bench.schema import QA_TYPES, RunResult, Task, read_results, read_tasks
 from ases.call_chart import call_series
 from ases.ledger import Ledger
+from ases.platform import atomic_write_text
 
 import portal_comparison as task_compare
 import portal_jobs
@@ -284,7 +284,7 @@ def total_spend(root: Path) -> float | None:
     # Keep spend.py's directory selection and full precision without changing its CLI.
     command = "import runpy, sys\nprint(runpy.run_path(sys.argv[1])['total'])"
     result = subprocess.run([sys.executable, "-c", command, str(SCRIPT_DIR / "spend.py")],
-                            cwd=root, capture_output=True, text=True, check=True)
+                            cwd=root, capture_output=True, text=True, check=True, encoding="utf-8")
     lines = result.stdout.splitlines()
     return float(lines[-1]) if len(lines) > 2 else None  # A ledger line precedes the two summaries.
 
@@ -1328,14 +1328,7 @@ mountPortal();
 
 def write_text(out: Path, document: str) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=out.parent, delete=False) as file:
-        temp = Path(file.name)
-        try:
-            file.write(document)
-            file.close()
-            temp.replace(out)
-        finally:
-            temp.unlink(missing_ok=True)
+    atomic_write_text(out, document)
 
 
 def build_portal(root: Path, out: Path, now: datetime, design_out: Path | None = None) -> Path:

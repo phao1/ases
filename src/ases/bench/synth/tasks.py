@@ -5,13 +5,14 @@ from __future__ import annotations
 import errno
 import json
 import shutil
-import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
+
+from ases.agents.isolation import run_test_process
 
 from .._patches import Patch as _Patch, apply_patches, patched_files
 from ..real import copy_tree, verified_source
@@ -168,10 +169,8 @@ def _read_tasks(
             calls.append((entry, inputs))
             expected.append(chain.evaluate(case))
 
-    result = subprocess.run(
-        [sys.executable, "-B", "-c", _EXECUTE_CASES], cwd=repo, env={},
-        input=json.dumps(calls), text=True, capture_output=True, check=True, timeout=30,
-    )
+    result = run_test_process([sys.executable, "-B", "-c", _EXECUTE_CASES], repo, input=json.dumps(calls),
+                              encoding="utf-8", errors="replace", capture_output=True, check=True, timeout=30)
     answers = json.loads(result.stdout)
     assert answers == expected, "Executed shop disagrees with the chain simulation"
     for task, answer in zip(tasks, answers, strict=True):

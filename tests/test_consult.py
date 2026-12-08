@@ -14,7 +14,7 @@ from ases.index.partition import Region
 def _write(root, name, source):
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source, encoding="utf-8")
+    path.write_text(source, encoding="utf-8", newline="\n")
 
 
 def _reply(*claims, kind="finding"):

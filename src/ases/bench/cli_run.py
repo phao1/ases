@@ -1,11 +1,9 @@
 """Experiment CLI and lifecycle of the in-process gateway."""
 
 import argparse
-import fcntl
 import hashlib
 import json
 import math
-import subprocess
 import sys
 import threading
 from collections.abc import Iterator
@@ -16,6 +14,7 @@ from pathlib import Path
 from typing import get_args
 
 from ases import config
+from ases.platform import lock_file, run_git
 from ases.agents.isolation import Isolation, resolve_isolation, work_root
 from ases.agents.kernels import KernelSelection, KernelUnavailable, add_kernel_args, kernel_choice, resolve_kernel
 from ases.agents.rlm import DockerRepl, configured_runner
@@ -84,8 +83,8 @@ def _report(args: argparse.Namespace) -> None:
 
 def _dirty() -> bool:
     # Only code changes make a result non-reproducible; docs/report edits during a run do not.
-    out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no", "--", "src"],
-                         cwd=config.REPO_ROOT, capture_output=True, text=True)
+    out = run_git("status", "--porcelain", "--untracked-files=no", "--", "src", cwd=config.REPO_ROOT,
+                  capture_output=True, encoding="utf-8", errors="replace")
     return bool(out.stdout.strip())
 
 
@@ -145,8 +144,8 @@ def run_experiment(args: argparse.Namespace, groups: list[str], tasks: list[Task
 @contextmanager
 def experiment_lock(exp: Path) -> Iterator[None]:
     exp.mkdir(parents=True, exist_ok=True)
-    with (exp / ".exp.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with (exp / ".exp.lock").open("a+b") as lock:
+        lock_file(lock)
         yield
 
 
@@ -169,8 +168,8 @@ def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], 
                 redact: SecretRedactor, port: int | None, frozen: FrozenExperiment | None = None) -> int:
     ledger = Ledger(exp / "ledger.jsonl")
     meta_path = exp / "exp.json"
-    revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=config.REPO_ROOT,
-                              capture_output=True, text=True).stdout.strip()
+    revision = run_git("rev-parse", "HEAD", cwd=config.REPO_ROOT,
+                       capture_output=True, encoding="utf-8", errors="replace").stdout.strip()
     private = {"handler", "models_file", "upstream_base_url", "api_key_env", "env_file",
                "tech", "protocol", "index_profile", "switches", "group"}
     settings = {name: str(value) if isinstance(value, Path) else value

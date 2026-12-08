@@ -23,7 +23,7 @@ DECISION = "ECC (protocol ecc-v1, 200000 → 1000000): "
 
 def _write_protocol(path: Path, **changes: object) -> Path:
     settings = json.loads(PROTOCOL.read_bytes()) | changes
-    path.write_text(json.dumps(settings), encoding="utf-8")
+    path.write_text(json.dumps(settings), encoding="utf-8", newline="\n")
     return path
 
 
@@ -289,6 +289,8 @@ def test_formal_report_cli_prints_and_writes(experiment, capsys):
 
 @pytest.fixture
 def runner_checkout(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("The legacy Bash runner uses POSIX shebangs and executable modes")
     checkout = tmp_path / "checkout"
     script = checkout / "scripts/formal_ecc.sh"
     script.parent.mkdir(parents=True)
@@ -313,7 +315,7 @@ def runner_checkout(tmp_path):
         "    out = Path(args[args.index('--out') + 1])\n"
         "    out.parent.mkdir(parents=True, exist_ok=True)\n"
         "    out.write_text('synthetic script test fixture for seed ' + args[2] + '\\n')\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     bin_dir = checkout / "bin"
     bin_dir.mkdir()
@@ -326,7 +328,7 @@ def runner_checkout(tmp_path):
         '  status) printf "%s" "${FORMAL_TEST_GIT_STATUS:-}" ;;\n'
         "  *) exit 2 ;;\n"
         "esac\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     git.chmod(0o755)
     env = os.environ | {"ASES_PYTHON": sys.executable, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
@@ -336,7 +338,7 @@ def runner_checkout(tmp_path):
 def test_script_syntax_and_unset_commit(runner_checkout):
     checkout, script, _, env = runner_checkout
     subprocess.run(["bash", "-n", script], check=True)
-    result = subprocess.run(["bash", script, "--dry-run"], env=env, text=True, capture_output=True)
+    result = subprocess.run(["bash", script, "--dry-run"], env=env, text=True, capture_output=True, encoding="utf-8")
     assert result.returncode != 0 and "code_commit is empty" in result.stderr
     assert not (checkout / "runs").exists()
 
@@ -348,7 +350,7 @@ def test_script_syntax_and_unset_commit(runner_checkout):
 def test_script_rejects_changed_source(runner_checkout, settings, message):
     checkout, script, protocol_path, env = runner_checkout
     _write_protocol(protocol_path, code_commit=COMMIT)
-    result = subprocess.run(["bash", script, "--dry-run"], env=env | settings, text=True, capture_output=True)
+    result = subprocess.run(["bash", script, "--dry-run"], env=env | settings, text=True, capture_output=True, encoding="utf-8")
     assert result.returncode != 0 and message in result.stderr
     assert not (checkout / "commands.jsonl").exists()
 
@@ -359,7 +361,7 @@ def test_script_verifies_all_seeds_before_running(runner_checkout):
     root = "custom run root"
     cmd = ["bash", script, "--protocol", protocol_path, "--root", root]
     log = checkout / "commands.jsonl"
-    result = subprocess.run([*cmd, "--dry-run"], env=env, text=True, capture_output=True)
+    result = subprocess.run([*cmd, "--dry-run"], env=env, text=True, capture_output=True, encoding="utf-8")
     assert result.returncode != 0
     hashes = {}
     for seed in (4004, 5005, 6006):
@@ -367,19 +369,19 @@ def test_script_verifies_all_seeds_before_running(runner_checkout):
         digest = sha256(tasks.read_bytes()).hexdigest()
         hashes[str(seed)] = digest
         assert f"Seed {seed} has no task_sha256 entry. Freeze SHA-256 {digest}." in result.stderr
-    assert [json.loads(line)[0][0] for line in log.read_text().splitlines()] == ["gen-tasks"] * 3
+    assert [json.loads(line)[0][0] for line in log.read_text(encoding="utf-8").splitlines()] == ["gen-tasks"] * 3
 
     _write_protocol(protocol_path, code_commit=COMMIT, task_sha256=hashes | {"6006": "wrong"})
-    result = subprocess.run(cmd, env=env, text=True, capture_output=True)
+    result = subprocess.run(cmd, env=env, text=True, capture_output=True, encoding="utf-8")
     assert result.returncode != 0 and "Seed 6006 SHA-256 mismatch" in result.stderr
-    assert len(log.read_text().splitlines()) == 3
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 3
 
     _write_protocol(protocol_path, code_commit=COMMIT, task_sha256=hashes)
     subprocess.run([*cmd, "--dry-run"], env=env, check=True, capture_output=True)
-    assert len(log.read_text().splitlines()) == 3
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 3
 
     subprocess.run(cmd, env=env, check=True, capture_output=True)
-    gen1, gen2, gen3, *runs, report = map(json.loads, log.read_text().splitlines())
+    gen1, gen2, gen3, *runs, report = map(json.loads, log.read_text(encoding="utf-8").splitlines())
     for seed, (gen_args, _), (run_args, run_env) in zip((4004, 5005, 6006), (gen1, gen2, gen3), runs, strict=True):
         directory = exp_dir(Path(root), seed)
         tasks = str(directory / "tasks.jsonl")
