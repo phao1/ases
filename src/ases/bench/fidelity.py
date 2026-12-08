@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ases import config
+from ases.core.grep import TOOLS_VERSION
 from ases.core.handoff import HandoffEvent, read_events
 from ases.core.handoff_context import FINAL_CONTEXT
 from ases.index import codegraph
@@ -110,10 +111,17 @@ def logged_stages(code: CodeItems, events: list[HandoffEvent], *, protocol: str 
 def _post_hoc(code: CodeItems, row: RunResult, graph: codegraph.CodeGraph, window: int) -> _Stages:
     final, extras = code.final(row.answer_text)
     trace = row.meta.get("trace")
+    version = row.meta.get("tools_version")
     visible = None
-    if isinstance(trace, list) and code.kind not in SYNTHDOCS_TYPES:
-        addresses = trace_addresses(trace, graph, window)
-        visible = {item.item for item in code.truth if code.loaded(item, addresses)}
+    if isinstance(trace, list):
+        synthdocs = code.kind in SYNTHDOCS_TYPES
+        if synthdocs:
+            trace = [event for event in trace if version == TOOLS_VERSION and event.get("action") == "grep"]
+        if trace or not synthdocs:
+            knowledge = row.meta.get("techniques", {}).get("index", row.meta.get("index_profile")) == "knowledge"
+            addresses = trace_addresses(trace, graph, window, tools_version=version,
+                                        all_sources=knowledge or synthdocs, skip_logs=knowledge)
+            visible = {item.item for item in code.truth if code.loaded(item, addresses)}
     return _Stages(visible, None, None, final, extras)
 
 

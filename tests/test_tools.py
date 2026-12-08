@@ -16,10 +16,12 @@ def test_read_symbol_and_search(tmp_path):
     assert "tax.tax @ tax.py:2" in text and "def tax(amount)" in text
     assert estimate(tools.read_symbol(graph, "orders.total", max_tokens=10)) <= 10
     assert "orders.total" in tools.read_symbol(graph, "total")
-    assert tools.grep(tmp_path, r"\bRATE\b", max_hits=1) == (
-        "orders.py:3: return tax.tax(amount) + tax.RATE\n(2 more hits)"
+    assert tools.grep(tmp_path, r"\bRATE\b") == (
+        "3 matches in 2 files. Showing 1-3.\n"
+        "orders.py:3: return tax.tax(amount) + tax.RATE\ntax.py:1: RATE = 7\n"
+        "tax.py:3: return amount * RATE"
     )
-    assert not tools.grep(tmp_path, "RATE", glob="*.txt")
+    assert "No searchable paths matched path" in tools.grep(tmp_path, "RATE", path="*.txt")
     listing = tools.list_files(graph)
     assert listing.index("orders.py") < listing.index("tax.py")
     assert str(graph.files["orders.py"]) in listing

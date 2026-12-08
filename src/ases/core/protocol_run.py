@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ases import tokens
 from ases.core import tools
 from ases.core.blackboard import Blackboard, Entry
 from ases.core.context_sources import log_spans, template_locations
+from ases.core.grep import GrepResult, Hit
 from ases.core.handoff import Address as LogAddress, HandoffRecorder
 from ases.core.handoff_context import PromptView
 from ases.core.messages import PROTOCOLS, Claim, ContextMessage, ProtocolVersion
@@ -57,6 +59,7 @@ class ToolResult:
     entries: tuple[Entry, ...] = ()
     virtual: str = ""
     locations: tuple[tuple[LogAddress, Span], ...] | None = None
+    grep: GrepResult | None = None
 
     @classmethod
     def source(cls, file: SourceFile | LogRange, page: SourcePage) -> ToolResult:
@@ -83,6 +86,7 @@ class _Observation:
     result: ToolResult
     generation: int
     delivered: int = 0
+    grep_generations: dict[str, int] = field(default_factory=dict)
 
 
 class ProtocolRun:
@@ -97,7 +101,7 @@ class ProtocolRun:
         self._observations: dict[int, _Observation] = {}
         self.consult_calls = 0
 
-    def reader(self, graph: CodeGraph) -> SourceReader:
+    def reader(self, graph: CodeGraph | None) -> SourceReader:
         return SourceReader(self.root, graph, omit=self.omit, large_python=self.large_python, strict_lines=True,
                             extended=not self.large_python)
 
@@ -176,16 +180,50 @@ class ProtocolRun:
         return ToolResult(f"Board: {entry.id} [{entry.status}] version {entry.version}")
 
     def observe(self, position: int, action: str, heading: str, result: ToolResult) -> None:
-        if result.rows or result.entries:
-            self._observations[position] = _Observation(action, heading, result, self._generations.get(result.path, 0))
+        grep_paths = {hit.path for _, hit in result.grep.hits} if result.grep is not None else set()
+        if result.rows or result.entries or grep_paths:
+            self._observations[position] = _Observation(
+                action, heading, result, self._generations.get(result.path, 0),
+                grep_generations={path: self._generations.get(path, 0) for path in grep_paths})
 
-    def delivered(self, view: PromptView, step: int, ts: float) -> None:
+    @staticmethod
+    def _grep_span(hit: Hit, reader: SourceReader) -> Span | None:
+        try:
+            source = reader.read(Address("lines", hit.path, start=hit.number, end=hit.number))
+        except ValueError:
+            return None
+        if not isinstance(source, SourceSpan):
+            return None
+        line_start, line_end = source.spans[0]
+        text = source.file.text
+        start = line_start + hit.start
+        end = start + len(hit.excerpt)
+        if end > line_end or text[start:end] != hit.excerpt:
+            return None
+        if hit.complete and not (text[line_start:start].strip() or text[end:line_end].strip()):
+            return line_start, line_end
+        return (start, end) if start < end else None
+
+    def delivered(self, view: PromptView, step: int, ts: float, *, graph: CodeGraph | None = None) -> None:
+        grep_reader = None
+        grep_spans: dict[str, list[Span]] = defaultdict(list)
         for position, text in enumerate(view.observations, view.offset):
             obs = self._observations.get(position)
             if obs is None or not text.startswith(obs.heading):
                 continue
             result = obs.result
             body = text[len(obs.heading):]
+            if result.grep is not None:
+                if hits := result.grep.delivered(body, obs.delivered):
+                    obs.delivered = hits[-1][0]
+                    if grep_reader is None:
+                        grep_reader = self.reader(graph)
+                    for _, hit in hits:
+                        if self._generations.get(hit.path, 0) != obs.grep_generations[hit.path]:
+                            continue
+                        if (span := self._grep_span(hit, grep_reader)) is not None:
+                            grep_spans[hit.path].append(span)
+                continue
             if result.entries and body == result.text:
                 view.board_claims.extend(entry.handoff("retained") for entry in result.entries
                                          if self.board.entries[entry.id].status not in {"stale", "refuted"})
@@ -200,6 +238,8 @@ class ProtocolRun:
             if self.recorder is not None:
                 self.recorder.record("load", step=step, ts=ts, src=f"tool:{obs.action}", dst="orchestrator",
                                      addresses=result.addresses(merge_spans(spans)))
+        for path, spans in grep_spans.items():
+            self._read[path] = merge_spans((*self._read.get(path, ()), *spans))
 
     def _stamp(self, name: str) -> tuple[int, ...]:
         try:
@@ -213,6 +253,7 @@ class ProtocolRun:
 
     def watch(self, *paths: str) -> dict[str, tuple[int, ...]]:
         pending = {obs.result.path for obs in self._observations.values() if obs.result.rows}
+        pending.update(path for obs in self._observations.values() for path in obs.grep_generations)
         return {name: self._stamp(name) for name in self.board.dependency_paths() | pending | set(paths) if name}
 
     def changed(self, before: dict[str, tuple[int, ...]]) -> set[str]:

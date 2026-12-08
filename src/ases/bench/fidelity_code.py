@@ -11,9 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ases.core import tools
+from ases.core.grep import TOOLS_VERSION
 from ases.core.handoff import Address, Claim
 from ases.core.handoff_context import citations, source_addresses
-from ases.core.orchestrator import Budgets
+from ases.core.orchestrator import Budgets, grep_observation
+from ases.core.protocol import Action
 from ases.index import codegraph, partition
 from ases.knowledge.address import Address as SourceAddress
 from ases.knowledge.spans import SourceReader
@@ -346,8 +348,23 @@ class CodeItems:
         )
 
 
-def trace_addresses(trace: Iterable[dict], graph: codegraph.CodeGraph, window: int) -> set[Address]:
-    """Replay deterministic legacy tools. Region calls approximate full coverage."""
+def trace_grep_addresses(root: Path, args: dict, budgets: Budgets, *, tools_version: int | None = None,
+                         all_sources: bool = False, skip_logs: bool = False,
+                         omit: tuple[Path, ...] = ()) -> tuple[Address, ...]:
+    if tools_version is None:
+        result = tools.legacy_grep(root, str(args.get("pattern", "")))
+        return source_addresses("grep", result)
+    if tools_version == TOOLS_VERSION:
+        page = grep_observation(Action("grep", args), root, budgets, all_sources=all_sources,
+                                skip_logs=skip_logs, omit=omit)
+        return tuple(Address(hit.path, hit.number, hit.number) for _, hit in page.hits)
+    return ()
+
+
+def trace_addresses(trace: Iterable[dict], graph: codegraph.CodeGraph, window: int, *,
+                    tools_version: int | None = None, all_sources: bool = False,
+                    skip_logs: bool = False, omit: tuple[Path, ...] = ()) -> set[Address]:
+    """Replay deterministic tools. Region calls approximate full coverage."""
     addresses: set[Address] = set()
     budgets = Budgets.for_window(window)
     regions = None
@@ -364,7 +381,7 @@ def trace_addresses(trace: Iterable[dict], graph: codegraph.CodeGraph, window: i
         elif action == "read_symbol":
             result = tools.read_symbol(graph, str(args.get("symbol", "")), max_tokens=budgets.obs_max - 100)
             addresses.update(source_addresses(action, result))
-        elif action == "grep":
-            result = tools.grep(graph.root, str(args.get("pattern", "")), max_hits=25)
-            addresses.update(source_addresses(action, result))
+        elif action == "grep" and isinstance(args, dict):
+            addresses.update(trace_grep_addresses(graph.root, args, budgets, tools_version=tools_version,
+                                                  all_sources=all_sources, skip_logs=skip_logs, omit=omit))
     return addresses

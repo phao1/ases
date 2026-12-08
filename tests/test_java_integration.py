@@ -173,6 +173,8 @@ def test_orchestrator_java_qa_and_region_prompts(tmp_path, protocol):
     assert outcome.answer == 3
     prompts = [[m["content"] for m in call["messages"]] for call in llm.calls]
     assert "repository with Java source" in prompts[0][0] and "pkg.Type.method" in prompts[0][0]
+    assert '"pattern": "<regular expression>"' in prompts[0][0]
+    assert "matching source and Java configuration lines file:line" in prompts[0][0]
     assert "pom.xml:1: <artifactId>marker</artifactId>" in prompts[1][1]
     assert "Overloads for 'demo.Calc.total'" in prompts[2][1] and "demo.Calc.total()" in prompts[2][1]
     assert "int total() { return 3; }" in prompts[3][1]
@@ -260,8 +262,11 @@ def test_python_only_index_regions_map_and_prompts_match_baseline(tmp_path, prof
     client = FakeClient(replies=[_action("read_symbol", symbol="shop.cart.total"), _action("answer", value=24)])
     task = Task("frozen", "T2", 2, 0, "What is the total for price 3?")
     orchestrator.solve_qa(task, tmp_path, idx, llm=client, run_id="frozen", window=10_000, max_steps=3)
+    old_grep = '- grep {"pattern": "<python regex>"}           -> matching lines file:line'
+    messages = [[{**msg, "content": msg["content"].replace(orchestrator.GREP_TOOL, old_grep)}
+                 for msg in call["messages"]] for call in client.calls]
     assert (hashlib.sha256(graph_json.encode()).hexdigest(),
             _snapshot([asdict(region) for region in idx.regions]), _snapshot(idx.repo_map),
-            _snapshot([call["messages"] for call in client.calls])) == expected
+            _snapshot(messages)) == expected
     if idx.knowledge is not None:
         assert _snapshot(idx.knowledge.graph.to_data()) == "c8d85df22c0b04017c61483de3be4dfeda9a6d2d142290334dd9f939ff594d62"

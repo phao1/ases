@@ -34,6 +34,7 @@ from ases.core.call_budget import CallBudget, account
 from ases.core.consult import CONSULT_TOOL, consult
 from ases.core.expert_messages import STRUCTURED_ADDRESSES
 from ases.core.experts import ask_region
+from ases.core.grep import GREP_TOOL, TOOLS_VERSION, GrepResult, search
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.handoff_context import OrchestratorHandoff, PromptView, evidence_addresses, text_claims, worker_claims
 from ases.core.messages import ProtocolVersion
@@ -100,6 +101,7 @@ class Index:
     regions: list[partition.Region]
     budgets: "Budgets"
     knowledge: KnowledgeView | None = None
+    omit: tuple[Path, ...] = ()
     question_splits: dict[str, QuestionSplit] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @property
@@ -107,11 +109,12 @@ class Index:
         return "knowledge" if self.knowledge is not None else "code"
 
 
-def index_for_window(graph: codegraph.CodeGraph, window: int, *, cards: dict[str, str] | None = None) -> Index:
+def index_for_window(graph: codegraph.CodeGraph, window: int, *, cards: dict[str, str] | None = None,
+                     omit: tuple[Path, ...] = ()) -> Index:
     b = Budgets.for_window(window)
     regions = partition.regions(graph, cap_tokens=b.region_cap)
     return Index(graph=graph, repo_map=repomap.render(graph, cards, budget_tokens=b.map_max),
-                 regions=regions, budgets=b)
+                 regions=regions, budgets=b, omit=omit)
 
 
 def _flat_map(idx: Index) -> str:
@@ -154,7 +157,7 @@ def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: in
     if llm is not None and cards_dir is not None:
         from ases.index.cards import build_cards
         cards = build_cards(graph, llm, run_id=f"{run_id}.index", window=window, cache_dir=cards_dir)
-    return index_for_window(graph, window, cards=cards)
+    return index_for_window(graph, window, cards=cards, omit=omit)
 
 
 # --------------------------------------------------------------------------------------------
@@ -175,7 +178,7 @@ Reply with exactly ONE JSON object and nothing else:
 QA_TOOLS = """\
 Tools:
 - read_symbol {"symbol": "pkg.module.func"}  -> exact source + constants used (with values) + callees
-- grep {"pattern": "<python regex>"}           -> matching lines file:line
+{grep_tool}
 - callers {"symbol": "pkg.module.func"}        -> who calls it
 - calc {"expr": "(4480 - 59) * 87 // 100"}      -> exact integer arithmetic (Python semantics: // floors)
 {ask_region}- answer {"value": <integer, string, or list of strings>, "derivation": "<reasoning with file:line>"}
@@ -183,19 +186,19 @@ For numeric questions, work like a careful interpreter: follow the call chain fr
 operation in order to the running value, and record intermediate values in the scratchpad.
 Never do arithmetic in your head: compute every intermediate value with calc (you may batch
 the whole chain into one calc expression once you have read all steps).
-"""
+""".replace("{grep_tool}", GREP_TOOL)
 
 EDIT_TOOLS = """\
 Tools:
 - read_symbol {"symbol": "pkg.module.func"}  -> exact source + constants used (with values) + callees
-- grep {"pattern": "<python regex>"}           -> matching lines file:line
+{grep_tool}
 - callers {"symbol": "pkg.module.func"} / impact {"symbol": "..."} -> direct / transitive callers
 - run_tests {}                                  -> runs the test suite, returns failures
 - replace {"file": "relpath.py", "old": "<exact existing text>", "new": "<replacement>"}
       exact single-occurrence replacement applied by the system (copy `old` verbatim from read_symbol output, including indentation)
 {delegate}- done {"summary": "..."}                       -> finish (only after run_tests passes)
 Fix the root cause, not the test. Keep all existing tests passing. Make minimal edits.
-"""
+""".replace("{grep_tool}", GREP_TOOL)
 
 
 ASK_REGION_TOOL = ('- ask_region {"region": "r3", "question": "..."} -> a helper that reads that whole '
@@ -405,7 +408,17 @@ def _remember(st: LoopState, action: Action, b: "Budgets") -> None:
 
 
 def _observation_head(action: Action) -> str:
-    return f"[{action.action} {json.dumps(action.args, ensure_ascii=False)[:200]}]\n"
+    args = action.args
+    if action.action == "grep":
+        # Keep the budget and the page boundaries stable as the page argument changes.
+        args = {key: args[key] for key in sorted(args) if key != "page"}
+    return f"[{action.action} {json.dumps(args, ensure_ascii=False)[:200]}]\n"
+
+
+def grep_observation(action: Action, workdir: Path, budgets: Budgets, *, all_sources: bool = False,
+                     omit: tuple[Path, ...] = (), skip_logs: bool = False) -> GrepResult:
+    return search(workdir, action.args, max_tokens=budgets.obs_max, heading=_observation_head(action),
+                  all_sources=all_sources, omit=omit, skip_logs=skip_logs)
 
 
 def _activity(on_event: Callable[[dict], None] | None, kind: str, detail: str) -> None:
@@ -432,7 +445,7 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
 
         def delivered() -> None:
             if context is not None:
-                context.delivered(view, st.steps, started)
+                context.delivered(view, st.steps, started, graph=idx.graph)
             if handoff is not None:
                 handoff.prompt(view, st.steps, started)
     action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow,
@@ -458,8 +471,10 @@ def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budget
     }):
         handoff.observe(len(st.observations), action.action, heading, result if isinstance(result, ToolResult) else None)
     st.observations.append(tokens.truncate_to(heading + text, b.obs_max))
-    st.trace.append({"step": st.steps, "action": action.action,
-                     "args": {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()}})
+    # A truncated pattern or selector can replay a different grep. Keep these arguments as JSON.
+    args = (action.args.copy() if action.action == "grep" else
+            {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()})
+    st.trace.append({"step": st.steps, "action": action.action, "args": args})
 
 
 def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_id: str,
@@ -536,10 +551,10 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
     if action.action == "read_symbol":
         return tools.read_symbol(g, str(a.get("symbol", "")), max_tokens=idx.budgets.obs_max - 100)
     if action.action == "grep":
-        pattern = str(a.get("pattern", ""))
-        if view is not None and user_task:
-            return repository_tools.grep(workdir, pattern, omit=view.omit, skip_logs=True)
-        return repository_tools.grep(workdir, pattern) if user_task or file_tools else tools.grep(workdir, pattern, max_hits=25)
+        page = grep_observation(action, workdir, idx.budgets, all_sources=view is not None or user_task or file_tools,
+                                omit=context.omit if context is not None else view.omit if view else idx.omit,
+                                skip_logs=view is not None)
+        return ToolResult(page.text, grep=page)
     if action.action == "calc":
         return tools.calc(str(a.get("expr", a.get("expression", ""))))
     if action.action in ("callers", "impact"):
@@ -637,7 +652,7 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                and (resolving or selected.resolve == "off" and techniques.verify == "on"))
     if recursive or resolving or enforce:
         llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
-    with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
+    with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window, max_steps=max_steps,
                             multi_agent=multi_agent, on_event=on_event, stop_on_overflow=stop_on_overflow,
@@ -647,6 +662,7 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                             report_verification=selected.resolve != "auto")
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
+    outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
     if split is not None:
         shown = _flat_map(idx) if view is not None and selected.global_view == "off" else idx.repo_map
@@ -880,7 +896,7 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                                  and selected.automatic_review(len(idx.regions)))
     if recursive:
         llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
-    with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
+    with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
@@ -888,6 +904,7 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                               test_isolation=test_isolation, recursive=recursive, cancelled=cancelled)
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
+    outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
     return outcome
 
