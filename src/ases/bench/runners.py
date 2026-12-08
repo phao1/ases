@@ -27,7 +27,7 @@ from ases.core.handoff import HandoffRecorder
 from ases.core.messages import ProtocolVersion
 from ases.core.techniques import Techniques
 from ases.core.tools import TestRun
-from ases.file_lock import lock_file
+from ases.file_lock import open_locked
 from ases.gateway.client import LLMClient, ReplyTruncated
 from ases.knowledge import IndexProfile
 from ases.ledger import Ledger, summarize
@@ -524,9 +524,8 @@ def run_many(groups: list[str], tasks: list[Task], ctx: RunContext, *, reps: int
     def stopped() -> bool:
         return cancelled() or stop_scheduling is not None and stop_scheduling.is_set()
 
-    with results_path.open("a+b") as stream:
-        # One coordinator per results file, including concurrent invocations of the CLI.
-        lock_file(stream)
+    # One coordinator per results file, including concurrent invocations of the CLI.
+    with open_locked(results_path, "a+b") as stream:
         claimed = _completed(stream, ctx.techniques, {task.id: task for task in tasks}, groups,
                              retry_infra=retry_infra, plan=ctx.plan)
 
