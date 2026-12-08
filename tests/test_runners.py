@@ -4,17 +4,19 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from ases.agents.pi import AgentResult
 from ases.bench import runners
-from ases.bench.runners import RunContext, run_many, run_one
-from ases.bench.schema import read_results
+from ases.bench.runners import RunContext, RunPlan, run_many, run_one
+from ases.bench.schema import RunResult, Task, read_results
 from ases.bench.synth.tasks import make_tasks
 from ases.core import orchestrator
-from ases.gateway.client import FakeClient
+from ases.core.techniques import Techniques
+from ases.gateway.client import BudgetExhausted, FakeClient
 from ases.index.codegraph import CodeGraph
 from ases.index.partition import Region
 from ases.ledger import Ledger
@@ -105,6 +107,30 @@ def test_b0_schedules_t6_with_the_full_patched_shop(ctx, tasks):
     ]
     for patch in task.meta["patch"]:
         assert patch["new"] in content and patch["old"] not in content
+
+
+@pytest.mark.parametrize("kind", ("T2", "U2"))
+def test_b0_leaves_omitted_paths_out_of_the_prompt(ctx, kind):
+    workdir = ctx.exp_dir / "repo"
+    shop = workdir / "shop"
+    hidden = shop / "omitted"
+    hidden.mkdir(parents=True)
+    (shop / "main.py").write_text("EXAMPLE = 1\n")
+    (hidden / "nested.py").write_text("EXAMPLE = 2\n")
+    single = shop / "skip.py"
+    single.write_text("EXAMPLE = 3\n")
+    ctx.omit_paths = (single, hidden)
+    ctx.llm = FakeClient(["ANSWER=1"])
+    task = Task("paths", kind, 0, 0, "Read the available source.")
+    row = RunResult(task.id, "B0", "B0-paths-r0", False)
+
+    runners.run_agent(ctx, task, workdir, row)
+
+    [call] = ctx.llm.calls
+    [message] = call["messages"]
+    content = message["content"]
+    assert "### shop/main.py" in content
+    assert "shop/skip.py" not in content and "shop/omitted/" not in content
 
 
 def test_c_solver_receives_public_task_and_small_window(ctx, tasks, monkeypatch):
@@ -201,3 +227,23 @@ def test_budget_stops_new_jobs(ctx, tasks, caplog):
     rows = run_many(["B0"], tasks[:3], ctx, concurrency=1, budget_usd=.5, results_path=path)
     assert len(rows) == 1 and read_results(path) == rows
     assert "budget exhausted" in caplog.text and len(ctx.llm.calls) == 1
+
+
+def test_formal_seed_budget_failure_is_saved_before_stopping(ctx, tasks):
+    task = tasks[0]
+    run_id = f"B0-{task.id}-r0"
+
+    def deny(messages):
+        ctx.ledger.record({"run_id": run_id, "status": 429, "budget_exhausted": True, "budget_scope": "job"})
+        raise BudgetExhausted()
+
+    ctx.llm = FakeClient(responder=deny)
+    ctx.cancelled = Event()
+    techniques = Techniques("code", "v1", "off", "off", "off", "off", "off", "off", "static")
+    ctx.plan = RunPlan({("B0", task.type): techniques}, "protocol", "model", (100, .6))
+    path = ctx.exp_dir / "results.jsonl"
+
+    [row] = run_many(["B0"], [task], ctx, reps=2, concurrency=1, results_path=path)
+
+    assert ctx.cancelled.is_set() and len(ctx.llm.calls) == 1
+    assert row.error == "infra: seed budget exhausted" and read_results(path) == [row]

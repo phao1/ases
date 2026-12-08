@@ -72,6 +72,7 @@ class Claim:
 class Coverage:
     seen: list[str] = field(default_factory=list)
     unseen: list[str] = field(default_factory=list)
+    reasons: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,10 @@ class ContextMessage:
     requests: list[str] = field(default_factory=list)
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), ensure_ascii=True, separators=(",", ":"))
+        data = asdict(self)
+        if not self.coverage.reasons:
+            del data["coverage"]["reasons"]
+        return json.dumps(data, ensure_ascii=True, separators=(",", ":"))
 
     @classmethod
     def _parse(cls, data: object, src: str, dst: str, coverage: Coverage) -> ContextMessage:
@@ -103,8 +107,13 @@ class ContextMessage:
         coverage = data.get("coverage")
         if not isinstance(coverage, dict):
             raise ValueError("Expected a coverage object")
+        unseen = _addresses(coverage.get("unseen"))
+        reasons = coverage.get("reasons", {})
+        if (not isinstance(reasons, dict)
+                or any(key not in unseen or not isinstance(reason, str) for key, reason in reasons.items())):
+            raise ValueError("Expected reasons keyed by unseen address")
         return cls._parse(data, data["src"], data["dst"],
-                          Coverage(_addresses(coverage.get("seen")), _addresses(coverage.get("unseen"))))
+                          Coverage(_addresses(coverage.get("seen")), unseen, reasons))
 
     @classmethod
     def from_model(cls, text: str, *, src: str, dst: str, coverage: Coverage) -> ContextMessage:
@@ -115,8 +124,10 @@ class ContextMessage:
 
     def render(self, budget_tokens: int) -> str:
         """Always include unseen addresses and requests, even if they alone exceed the budget."""
+        unseen = [f"{value} ({self.coverage.reasons[value]})" if value in self.coverage.reasons else value
+                  for value in self.coverage.unseen]
         signals = (f"{self.src} → {self.dst} ({self.kind})\n"
-                   f"Unseen: {', '.join(self.coverage.unseen) or '(none)'}\n"
+                   f"Unseen: {', '.join(unseen) or '(none)'}\n"
                    f"Requests: {', '.join(self.requests) or '(none)'}")
         seen = f"\nSeen: {', '.join(self.coverage.seen) or '(none)'}"
 

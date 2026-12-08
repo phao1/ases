@@ -8,7 +8,7 @@ import secrets
 import shutil
 import subprocess
 from collections import Counter
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from random import Random
@@ -98,7 +98,12 @@ def _selected_techniques(requested: Techniques) -> dict[tuple[str, TaskType], Te
         options = replace(requested, consult=requested.consult if group == "C" else "off",
                           sweep="on" if (requested.sweep == "on" and group == "C" and kind in QA_KINDS) else "off")
         effective = run_techniques(options, group, task)
-        selected[group, kind] = replace(effective, split="static") if effective.split == "auto" else effective
+        selected[group, kind] = replace(
+            effective,
+            recursive="on" if group == "C" and effective.recursive == "on" else "off",
+            resolve="on" if group == "C" and effective.protocol == "v2" and effective.resolve == "on" else "off",
+            split="static" if effective.split == "auto" else effective.split,
+        )
     return selected
 
 
@@ -178,12 +183,18 @@ def load_frozen(root: Path) -> FrozenProtocol:
         raise ValueError("Invalid formal stop rules")
     conditions = _field(data, "techniques", dict)
     expected = {f"{group}/{kind}": (group, kind) for group, kind in _conditions()}
+    switches = Techniques.options().keys()
     if conditions.keys() != expected.keys() or any(
-        not isinstance(entry, dict) or entry.keys() != asdict(Techniques()).keys() or "auto" in entry.values()
+        not isinstance(entry, dict) or entry.keys() != switches or "auto" in entry.values()
         for entry in conditions.values()
     ):
         raise ValueError("All formal techniques must be resolved for each registered condition")
     techniques = {expected[key]: Techniques.parse(value) for key, value in conditions.items()}
+    for (group, _), selected in techniques.items():
+        if selected.recursive == "on" and group != "C":
+            raise ValueError("Formal recursive=on requires group C")
+        if selected.resolve == "on" and (group != "C" or selected.protocol != "v2"):
+            raise ValueError("Formal resolve=on requires group C with protocol=v2")
     plan = RunPlan(techniques, fingerprint, model_id, (calls, usd))
     return FrozenProtocol(settings, src_tree, plan, context_window, kernel_name, kernel_version,
                           isolation, concurrency, _field(data, "accept_estimated", bool), task_files)
@@ -257,7 +268,7 @@ def freeze(root: Path, *, source: SourceRevision, profile: ModelProfile, kernel:
             "groups": GROUPS, "task_types": list(TASK_MIX), "task_mix": TASK_MIX, "families": FAMILIES,
             "task_files": task_files, "task_sha256": hashes, "primary": PRIMARY, "secondary": SECONDARY,
             **DECISION, "decision_rule": DECISION_RULE, "accept_estimated": accept_estimated,
-            "techniques": {f"{group}/{kind}": asdict(choice) for (group, kind), choice in conditions.items()},
+            "techniques": {f"{group}/{kind}": choice.to_dict() for (group, kind), choice in conditions.items()},
             "ablation_report_sha256": ablation_sha256, "budget_usd": budget,
             "stop_rules": {**STOP_RULES, "concurrency": concurrency, "core_calls": CORE_CAPS[0],
                            "core_usd": CORE_CAPS[1]},

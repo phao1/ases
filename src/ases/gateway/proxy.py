@@ -121,7 +121,7 @@ def _rewrite(body: bytes | None, request: dict, no_think: bool) -> bytes | None:
 # upstream cost is incurred. The exact check uses the upstream usage afterwards.
 _MAX_BYTES_PER_TOKEN = 10
 _FUSED_GROUPS = {"C", "C1", "R"}
-_TASK_FAMILY = re.compile(r"((?:C1?|R)-.+-r[0-9]+)(?:\.[A-Za-z0-9_]+)?")
+_TASK_FAMILY = re.compile(r"((?:A|B0?|C1?|R)-.+-r[0-9]+)(?:\.[A-Za-z0-9_]+)?")
 _RETRY_STATUSES = {429, 502, 503, 504}
 _PRIVATE_REQUEST_HEADERS = _HOP_HEADERS | {"authorization", "host", "accept-encoding"}
 
@@ -555,6 +555,8 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                 }
                 if budget_exhausted and not was_cancelled:
                     entry["budget_exhausted"] = True
+                elif status == 429:
+                    entry["rate_limited"] = True
                 if pre_rejected:
                     entry["pre_rejected"] = True
                 if unmetered and (not rejected or estimated):

@@ -24,6 +24,7 @@ from ases.agents.pi import LocalPiRunner, PiRunner
 from ases.agents.rlm import LocalRepl, RLMRunner, configured_runner
 from ases.bench.runners import RunContext, infra_error, run_agent, run_techniques, task_prompt, user_b0_output
 from ases.bench.schema import RunResult, Task
+from ases.bench.suites import ESTIMATED_CALLS
 from ases.bench.synth.tasks import prepare_workdir
 from ases.core.handoff import HandoffRecorder
 from ases.core.tools import TestRun
@@ -57,6 +58,7 @@ class CompareRuntime:
     sandbox_tests: bool = False
     rlm_local: bool = False
     rlm_batch: bool = False
+    extra_private_paths: tuple[Path, ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         if self.upstream_base_url is not None:
@@ -78,7 +80,7 @@ class CompareRuntime:
                         job_dir=job_dir, source=source)
 
     def private_paths(self) -> tuple[Path, ...]:
-        paths = self.profile.private_paths()
+        paths = (*self.profile.private_paths(), *self.extra_private_paths)
         if self.env_file is not None and self.profile.builtin and self.profile.api_key_env == "DEEPSEEK_API_KEY":
             paths = (*paths, self.env_file.absolute(), self.env_file.resolve())
         return paths
@@ -98,7 +100,7 @@ def _check_windows(spec: CompareSpec, profile: ModelProfile) -> None:
 def estimate(spec: CompareSpec, profile: ModelProfile | None = None, *,
              omit: tuple[Path, ...] = ()) -> dict:
     """Estimate input size and rough group costs using repository text and configured prices."""
-    profile = select_profile() if profile is None else profile
+    profile = select_profile(name=spec.model_profile) if profile is None else profile
     _check_windows(spec, profile)
     source = RepoSource.parse(spec.repo, spec.ref)
     prompt = task_prompt(_task(spec, "estimate"))
@@ -107,7 +109,7 @@ def estimate(spec: CompareSpec, profile: ModelProfile | None = None, *,
     groups = []
     for group in spec.groups:
         window = spec.window(group)
-        calls = {"C": 8, "C1": 8, "A": 5, "B": 5, "B0": 1, "R": 8}[group]
+        calls = ESTIMATED_CALLS[group]
         output = user_b0_output(window) if group == "B0" else min(1500, window // 5)
         output = profile.output_limit(output, window)
         input_tokens = scan.prompt_tokens if group == "B0" else min(window - output, scan.repo_tokens + tokens.estimate(prompt) + 1024)
@@ -116,6 +118,7 @@ def estimate(spec: CompareSpec, profile: ModelProfile | None = None, *,
                        "estimated_input_tokens": input_tokens,
                        "fits": input_tokens + output <= window if group == "B0" else None})
     return {"repo_tokens": scan.repo_tokens, "model": profile.model, "model_profile": profile.name,
+            "free": not profile.has_price,
             "context_window": profile.context_window, "peak": peak, "groups": groups,
             "estimated_usd": sum(group["estimated_usd"] for group in groups), "budget_usd": spec.budget_usd}
 
@@ -139,7 +142,7 @@ class ComparisonJob:
         if not spec.prompt.strip():
             raise ValueError("A task prompt is required")
         self.spec = spec
-        self.runtime = CompareRuntime.from_env() if runtime is None else runtime
+        self.runtime = CompareRuntime.from_env(select_profile(name=spec.model_profile)) if runtime is None else runtime
         profile = self.runtime.profile
         _check_windows(spec, profile)
         self.source = RepoSource.parse(spec.repo, spec.ref)
@@ -191,7 +194,9 @@ class ComparisonJob:
                             "kernel_version": self.kernel.version if self.kernel else None}
         if isolation is not None:
             self.kernel_meta["isolation"] = isolation.mode
-        fields = {**asdict(spec), **self.kernel_meta, "sandbox_tests": sandbox_tests}
+        fields = {**asdict(spec), **self.kernel_meta, "sandbox_tests": sandbox_tests,
+                  "techniques": spec.techniques.to_dict(), "model_profile": profile.name,
+                  "free": not profile.has_price}
         if spec.protocol == "v1":
             del fields["protocol"]
         self.state = {
@@ -251,7 +256,7 @@ class ComparisonJob:
         info = self.state["groups"][group]
         return RunResult(self.id, group, info["run_id"], None, meta={
             "window": info["window"], "protocol": self.spec.protocol, **self.kernel_meta,
-            "techniques": asdict(run_techniques(self.spec.techniques, group, _task(self.spec, self.id))),
+            "techniques": run_techniques(self.spec.techniques, group, _task(self.spec, self.id)).to_dict(),
             "files_changed": [], "diff_stat": "", "diff": "", "diff_truncated": False,
             "call_series": [], "max_delivered_tokens": 0, "unmetered_calls": 0,
         })

@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ases import tokens
-from ases.core.experts import RegionAnswer, ask_region
+from ases.config import Budget
+from ases.core.call_budget import CallBudget, account
+from ases.core.experts import RegionAnswer, ask_region, plan_split, split_answer, unread_region
 from ases.core.handoff import Claim, HandoffRecorder
 from ases.core.handoff_context import evidence_addresses, sweep_claims
 from ases.core.messages import ContextMessage, ProtocolVersion
@@ -232,36 +234,83 @@ def expert_concurrency() -> int:
 
 def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: str,
           window: int, observation_budget: int, recorder: HandoffRecorder | None = None,
-          step: int = 0, protocol: ProtocolVersion = "v1") -> SweepResult:
+          step: int = 0, protocol: ProtocolVersion = "v1", recursive: bool = False) -> SweepResult:
     concurrency = expert_concurrency()
+    plans = {}
+    if recursive:
+        for region in idx.regions:
+            plan = plan_split(idx, workdir, region, question, run_id=run_id, window=window, protocol=protocol,
+                              for_sweep=True, recorder=recorder, step=step)
+            if plan is not None:
+                plans[region.id] = plan
+    reserve = int(isinstance(llm, CallBudget))
+    calls = account(llm, Budget().c_task_caps(len(idx.regions))[0]) if plans else (
+        llm if isinstance(llm, CallBudget) and llm.split else None)
+    client = calls if calls is not None else llm
 
-    def ask(region: str) -> RegionAnswer:
+    def ask(region: str, request_limit: int = 3) -> RegionAnswer:
         try:
             if protocol == "v2":
-                return ask_region(idx, workdir, region, question, llm=llm, run_id=run_id, window=window,
-                                  for_sweep=True, recorder=recorder, step=step, protocol="v2")
-            return ask_region(idx, workdir, region, question, llm=llm, run_id=run_id,
+                return ask_region(idx, workdir, region, question, llm=client, run_id=run_id, window=window,
+                                  for_sweep=True, recorder=recorder, step=step, protocol="v2",
+                                  **({"request_limit": request_limit} if request_limit != 3 else {}))
+            return ask_region(idx, workdir, region, question, llm=client, run_id=run_id,
                               window=window, for_sweep=True, recorder=recorder, step=step)
         except (BudgetExhausted, LLMError, OSError, RecursionError) as exc:
             return RegionAnswer({}, type(exc).__name__)
 
     regions = [r.id for r in idx.regions]
+    directory = {region.id: region for region in idx.regions}
+
+    def answers(pool: ThreadPoolExecutor) -> Iterator[RegionAnswer]:
+        if calls is None:
+            yield from pool.map(ask, regions)
+            return
+        calls.split = True
+        # Allocate in region order and let each split use the same concurrency as the outer sweep.
+        i = 0
+        while i < len(regions):
+            region = regions[i]
+            if plan := plans.get(region):
+                yield split_answer(plan.ask(calls, concurrency, reserve=reserve), protocol, for_sweep=True)
+                i += 1
+            elif available := calls.remaining(reserve):
+                followup = protocol == "v2" and available >= 2
+                width = min(concurrency, available // (2 if followup else 1))
+                end = i + 1
+                while end < min(i + width, len(regions)) and regions[end] not in plans:
+                    end += 1
+                yield from pool.map(lambda region: ask(region, 3 if followup else 0), regions[i:end])
+                i = end
+            else:
+                message = unread_region(idx, directory[region], "call cap or gateway budget reached", for_sweep=True)
+                yield split_answer(message, protocol, for_sweep=True)
+                i += 1
+
     candidates = []
     failures = []
     empty = 0
     messages = []
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        for region, answer in zip(regions, pool.map(ask, regions), strict=True):
+        for region, answer in zip(regions, answers(pool), strict=True):
             if protocol == "v2":
                 if answer.message is None:
                     failures.append(f"{region}: {answer.error}")
+                    if calls is not None:
+                        messages.append(unread_region(idx, directory[region], f"expert failed ({answer.error})",
+                                                      for_sweep=True))
                 else:
                     messages.append(answer.message)
-                    empty += not answer.message.claims
+                    gaps = answer.message.coverage.reasons
+                    if gaps:
+                        failures.append(f"{region}: {len(gaps)} unseen addresses, see board coverage")
+                    empty += not answer.message.claims and not gaps
                 continue
+            if answer.message is not None:
+                messages.append(answer.message)
             found, no_findings = _findings(region, answer.data)
             candidates.extend(found)
-            empty += no_findings
+            empty += no_findings and not (answer.message and answer.error)
             if answer.error or (not found and not no_findings):
                 failures.append(f"{region}: {answer.error or 'empty expert response'}")
 
@@ -285,7 +334,7 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
             omitted = [Claim(candidate.candidate, evidence_addresses(candidate.evidence), "omitted")
                        for candidate in candidates if candidate.candidate not in names]
             recorder.record("claim", step=step, src="sweep", dst="orchestrator", claims=(*retained, *omitted))
-        return SweepResult(text, batches)
+        return SweepResult(text, batches, tuple(messages))
 
     for depth in range(MAX_LEAD_DEPTH + 1):
         candidates = list(merge_candidates(candidates).values())
@@ -305,8 +354,11 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
             if payload is None:
                 kept.extend(batch)
                 continue
+            if calls is not None and not calls.remaining(reserve):
+                kept.extend(batch)
+                continue
             batches += 1
-            decision = reduce_candidates(batch, payload, llm, run_id, window, recorder, step)
+            decision = reduce_candidates(batch, payload, client, run_id, window, recorder, step)
             invented += decision.invented
             if decision.error:
                 failures.append(f"lead level {depth + 1} batch {batches}: {decision.error}")

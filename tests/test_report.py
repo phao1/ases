@@ -95,10 +95,28 @@ def test_infra_rows_are_excluded_and_superseded():
     assert "| B | T2 | 1 | 100.0% |" in report and "| C | T2 |" not in report
 
 
-def test_resume_reruns_infra_rows(tmp_path):
+def test_resume_uses_latest_attempt_and_can_count_infra_as_done():
     import io
-    from ases.bench.runners import _completed, infra_error
-    stream = io.BytesIO(b'{"run_id": "A-q-r0", "error": ""}\n{"run_id": "B-q-r0", "error": "infra: upstream 402"}\n')
+    from ases.bench.runners import _completed
+
+    stream = io.BytesIO(
+        b'{"run_id": "A-q-r0", "error": "infra: upstream 402"}\n'
+        b'{"run_id": "B-q-r0", "error": ""}\n'
+        b'{"run_id": "A-q-r0", "error": ""}\n'
+        b'{"run_id": "B-q-r0", "error": "infra: upstream 402"}'
+    )
     assert _completed(stream) == {"A-q-r0"}
+    assert stream.getvalue().endswith(b"\n")
+    assert _completed(stream, retry_infra=False) == {"A-q-r0", "B-q-r0"}
+
+
+def test_infra_error_distinguishes_upstream_429s_from_budget_refusals():
+    from ases.bench.runners import infra_error
+
     assert infra_error([{"status": 200}, {"status": 402}]) == "infra: upstream 402"
     assert infra_error([{"status": 200}, {"status": 400}, {"status": 429}]) == ""
+    assert infra_error([{"status": 429, "rate_limited": True}]) == "infra: upstream 429"
+    assert infra_error([{"status": 429}], rate_limits=True) == "infra: upstream 429"
+    refusal = {"status": 429, "budget_exhausted": True}
+    assert infra_error([refusal], rate_limits=True) == ""
+    assert infra_error([refusal | {"rate_limited": True}]) == ""

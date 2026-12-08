@@ -21,7 +21,7 @@ from ases.ledger import Ledger
 
 from .fidelity_code import TASK_TYPES, CodeItems, answer_prose, trace_addresses
 from .fidelity_pi import PiTranscript, archive_transcripts, directory_transcripts, match_transcript
-from .report import write_markdown
+from .report import REVIEW_STATS, review_cells, review_totals, write_markdown
 from .schema import SYNTHDOCS_TYPES, RunResult, Task, read_tasks
 from .synth.tasks import prepare_workdir
 
@@ -173,6 +173,7 @@ def _run_report(row: RunResult, code: CodeItems, stages: _Stages, mode: str) -> 
         "false_items": _ids(stages.false_claims), "final_extras": sorted(stages.extras),
         "leaked_items": _ids(None if stages.false_claims is None else stages.false_claims & stages.extras),
         "unverified_items": list(board_audit) if isinstance(board_audit, list) else _ids(stages.unverified),
+        **{key: row.meta[key] for key in REVIEW_STATS if key in row.meta},
     }
     return {**report, **aggregate([report])}
 
@@ -196,7 +197,7 @@ def aggregate(runs: Iterable[dict]) -> dict:
         measured = [row[key] for row in rows if row[key] is not None]
         report[count] = sum(map(len, measured)) if measured else None
         report[count + "_known_runs"] = len(measured)
-    return report
+    return {**report, **review_totals(rows)}
 
 
 def _read_rows(path: Path) -> list[RunResult]:
@@ -416,6 +417,11 @@ def render_markdown(report: dict, group_names: dict[str, str]) -> str:
                     losses = [f"{data['losses'][key]}（{data['loss_shares'][key]:.1%}）"
                               if data['loss_shares'][key] is not None else "—" for key in _LOSSES]
                     lines.append("| " + " | ".join([protocol, group, kind, *losses]) + " |")
+    reviews = [(group, data) for group, data in sorted(report["groups"].items()) if REVIEW_STATS.keys() & data.keys()]
+    if reviews:
+        lines.extend(["", "## 作答复核", "", "| 组别 | 冲突（发现 / 已裁决 / 未决） | 核验（检查 / 保留 / 移除 / 未核验） |",
+                      "| --- | --- | --- |"])
+        lines.extend("| " + " | ".join((group, *review_cells(data))) + " |" for group, data in reviews)
     lines.extend(["", f"排除 {report['infra_attempts']} 条基础设施失败记录，"
                   f"其中 {len(report['infra_excluded'])} 个运行没有可用的重试结果。", ""])
     return "\n".join(lines)

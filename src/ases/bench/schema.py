@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Iterable, Literal
+from typing import BinaryIO, Iterable, Iterator, Literal
 
 TaskType = Literal["T1", "T2", "T3", "T4", "T6", "T7", "T8", "R4", "R6", "U1", "U2"]
 SYNTHDOCS_TYPES: tuple[TaskType, ...] = ("T7", "T8")
@@ -50,6 +50,24 @@ class RunResult:
     rejected_calls: int = 0
     error: str = ""
     meta: dict = field(default_factory=dict)
+
+
+def complete_records(stream: BinaryIO, *, repair_tail: bool = False) -> Iterator[dict]:
+    """Read complete records and optionally repair an interrupted final append."""
+    for line in stream:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if line.endswith(b"\n"):
+                raise
+            if repair_tail:
+                stream.truncate(stream.tell() - len(line))
+            break
+        if repair_tail and not line.endswith(b"\n"):
+            stream.write(b"\n")
+        yield record
 
 
 def write_jsonl(path: Path, rows: Iterable[object]) -> None:

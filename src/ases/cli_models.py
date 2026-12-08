@@ -187,7 +187,7 @@ def _checks(profile: ModelProfile, llm: ProxyClient, ledger: Ledger, *, full: bo
     checks = [
         Check("completion", "pass" if completion else "fail", "短回复可用。" if completion
               else f"短回复失败。{_failure(ledger, 'model-short')}", required=True),
-        Check("usage", "pass" if measured else "warning", "返回了输入和输出令牌用量。" if measured
+        Check("usage", "pass" if measured else "warning", "返回了输入和输出的 token 用量。" if measured
               else "短回复缺少完整用量。请在服务端启用 usage，网关会估算缺失数据。"),
     ]
     json_messages = [{"role": "user", "content": '请回复一个 JSON 对象，例如 {"ok":true}。'}]
@@ -217,7 +217,7 @@ def _checks(profile: ModelProfile, llm: ProxyClient, ledger: Ledger, *, full: bo
     streamed = bool(stream and any(event.get("choices") for event in sse_objects(stream)))
     stream_usage = streamed and usable_usage(response_usage(stream))
     if stream_usage:
-        checks.append(Check("streaming", "pass", "SSE 流式回复带有令牌用量。"))
+        checks.append(Check("streaming", "pass", "流式回复也带有 token 用量。"))
     elif streamed:
         checks.append(Check("streaming", "warning", "SSE 缺少用量。请启用 stream_options.include_usage。"))
     else:
@@ -241,10 +241,11 @@ def _unavailable(hint: str, *, full: bool) -> list[Check]:
     return checks
 
 
-def _diagnose(profile: ModelProfile, key: str | None, *, full: bool) -> list[Check]:
+def _diagnose(profile: ModelProfile, key: str | None, *, full: bool,
+              upstream_base_url: str | None = None) -> list[Check]:
     with TemporaryDirectory(prefix="ases-model-test-") as temp:
         ledger = Ledger(Path(temp) / "ledger.jsonl")
-        with make_server(0, key, ledger, math.inf, profile=profile) as server:
+        with make_server(0, key, ledger, math.inf, profile=profile, upstream_base_url=upstream_base_url) as server:
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
@@ -255,22 +256,30 @@ def _diagnose(profile: ModelProfile, key: str | None, *, full: bool) -> list[Che
                 thread.join()
 
 
+def test_profile(profile: ModelProfile, key: str | None, *, full: bool = False,
+                 upstream_base_url: str | None = None) -> list[Check]:
+    if profile.needs_key and not key:
+        return _unavailable("请配置模型所需的密钥。", full=full)
+    try:
+        return _diagnose(profile, key, full=full, upstream_base_url=upstream_base_url)
+    except (OSError, ValueError):
+        return _unavailable("无法启动网关。请检查 CA 文件和本地监听权限。", full=full)
+
+
+def check_lines(checks: list[Check]) -> list[str]:
+    return [f"{_GLYPHS[check.status]} {check.message}" for check in checks]
+
+
 def _test(args: argparse.Namespace) -> int:
     profile = select_profile(args.models_file, args.name)
     key = _probe(profile.read_key)
-    if profile.needs_key and not key:
-        checks = _unavailable("请配置模型所需的密钥。", full=args.full)
-    else:
-        try:
-            checks = _diagnose(profile, key, full=args.full)
-        except (OSError, ValueError):
-            checks = _unavailable("无法启动网关。请检查 CA 文件和本地监听权限。", full=args.full)
+    checks = test_profile(profile, key, full=args.full)
     ok = all(check.status == "pass" for check in checks if check.required)
     redact = SecretRedactor(key, base_url=profile.base_url, header_values=profile.headers().values())
     if args.json:
         print(json.dumps({"name": redact.text(profile.name), "ok": ok,
                           "checks": [asdict(check) for check in checks]}, ensure_ascii=False))
     else:
-        for check in checks:
-            print(f"{_GLYPHS[check.status]} {check.message}")
+        for line in check_lines(checks):
+            print(line)
     return 0 if ok else 1

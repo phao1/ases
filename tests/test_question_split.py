@@ -3,8 +3,11 @@ from dataclasses import replace
 
 import pytest
 
+from ases import tokens
 from ases.bench.schema import Task
 from ases.core import orchestrator, question_split
+from ases.core.expert_messages import STRUCTURED_ADDRESSES
+from ases.core.messages import Claim, ContextMessage
 from ases.core.techniques import Techniques
 from ases.gateway.client import FakeClient
 from ases.index.partition import Region
@@ -121,3 +124,48 @@ def test_auto_and_static_send_identical_prompts(tmp_path):
         calls.extend(client.calls)
     assert calls[0] == calls[1]
     assert not idx.question_splits
+
+
+@pytest.mark.parametrize("tool", ["ask_region", "sweep"])
+def test_question_region_ids_resolve_for_recursive_experts(tmp_path, monkeypatch, tool):
+    monkeypatch.setenv("ASES_SWEEP_CONCURRENCY", "1")
+    (tmp_path / "policy.md").write_text("# Old policy\n" + "Archived settlement details.\n" * 700 +
+                                        "# Current surcharge\nThe current surcharge is 7913.\n")
+    (tmp_path / "dispatch.log").write_text("INFO dispatch completed\n" * 100)
+    window = 5400
+    task = Task("qa", "T2", 0, 0, "What is the current settlement surcharge?")
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="qa", window=window, profile="knowledge")
+    split = question_split.split_for_question(idx, task.prompt)
+    region = next(region for region in split.index.regions if "policy.md" in region.files)
+    assert region.id not in {original.id for original in idx.regions}
+    parents, leaves = 0, 0
+
+    def respond(messages):
+        nonlocal parents, leaves
+        system, user = [message["content"] for message in messages]
+        claims = []
+        if system.startswith("You are the orchestrator"):
+            parents += 1
+            if parents == 1:
+                assert region.id in user
+                return json.dumps({"action": tool, "args": {"region": region.id, "question": task.prompt}})
+            assert "Unknown region" not in user
+            assert "The confirmed surcharge is 7913" in user
+            return '{"action":"answer","args":{"value":7913}}'
+        if "one sub-block" in system:
+            leaves += 1
+            assert STRUCTURED_ADDRESSES in system
+            if "The current surcharge is 7913." in user:
+                claims.append(Claim("c", "The confirmed surcharge is 7913", ["policy.md#current-surcharge"],
+                                    "high", "read"))
+        return ContextMessage("expert", "board", "finding", claims).to_json()
+
+    client = FakeClient(responder=respond)
+    result = orchestrator.solve(task, tmp_path, llm=client, pi=None, run_id="qa", window=window, index=idx,
+                                techniques=Techniques(protocol="v2", split="question", recursive="on", sweep="on"))
+    assert result.answer == 7913 and leaves > 1
+    assert result.meta["split"]["mode"] == "question"
+    board = json.loads((tmp_path / ".ases/board/qa.json").read_text())
+    assert any(entry["author"] == f"expert:{region.id}" and entry["basis"] == "read" for entry in board["entries"])
+    for call in client.calls:
+        assert sum(tokens.estimate(message["content"]) for message in call["messages"]) + call["max_tokens"] <= window

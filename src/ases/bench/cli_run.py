@@ -10,7 +10,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from itertools import product
 from pathlib import Path
 from typing import get_args
@@ -20,7 +20,9 @@ from ases.agents.isolation import Isolation, resolve_isolation, work_root
 from ases.agents.kernels import KernelSelection, KernelUnavailable, add_kernel_args, kernel_choice, resolve_kernel
 from ases.agents.rlm import DockerRepl, configured_runner
 from ases.bench.report import group_window, write_markdown, write_report
-from ases.bench.runners import CORE_GROUPS, GROUPS, RunContext, RunPlan, _run_id, run_many, run_techniques
+from ases.bench.runners import (
+    CORE_GROUPS, GROUPS, RunContext, RunPlan, _run_id, run_many, run_techniques, validate_techniques,
+)
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task, TaskType, read_tasks
 from ases.core.messages import PROTOCOLS
 from ases.core.techniques import Techniques
@@ -131,9 +133,7 @@ def run_experiment(args: argparse.Namespace, groups: list[str], tasks: list[Task
     redact = SecretRedactor(key, base_url=profile.base_url, header_values=profile.headers().values())
     try:
         if frozen is None:
-            for group in groups:
-                for task in tasks:
-                    run_techniques(techniques, group, task)
+            validate_techniques(techniques, groups, tasks)
         exp = exp.resolve()
         with experiment_lock(exp):
             return _run_locked(args, groups, tasks, techniques, exp=exp, budget=budget,
@@ -179,14 +179,12 @@ def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], 
         settings["protocol"] = "v2"
     settings.update(tasks=str(args.tasks.resolve()), tasks_sha256=hashlib.sha256(args.tasks.read_bytes()).hexdigest(),
                     git_commit=revision, groups=",".join(groups), exp=str(exp), budget=budget,
-                    context_window=profile.context_window,
-                    index_profile="code" if techniques.index == "auto" else techniques.index,
-                    techniques=asdict(techniques))
+                    context_window=profile.context_window)
     if frozen is None:
-        settings.update(model=profile.model, model_profile=profile.name)
+        settings.update(model=profile.model, model_profile=profile.name,
+                        index_profile="code" if techniques.index == "auto" else techniques.index,
+                        techniques=techniques.to_dict())
     else:
-        settings.pop("techniques")
-        settings.pop("index_profile")
         settings.update(frozen.plan.identity())
     settings = {name: redact.json(value) for name, value in settings.items()}
     previous = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}

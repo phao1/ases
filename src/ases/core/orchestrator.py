@@ -18,7 +18,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Collection
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from difflib import unified_diff
 from pathlib import Path
 
@@ -29,6 +29,8 @@ from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task
 from ases.config import Budget
 from ases.core import repository_tools, tools
+from ases.core.answer_review import AUDIT_TYPES, AnswerReview, Disputes
+from ases.core.call_budget import CallBudget, account
 from ases.core.consult import CONSULT_TOOL, consult
 from ases.core.expert_messages import STRUCTURED_ADDRESSES
 from ases.core.experts import ask_region
@@ -39,9 +41,10 @@ from ases.core.protocol import Action, parse_action
 from ases.core.protocol_run import ProtocolRun, ToolResult, answer_items, board_tools, protocol_run
 from ases.core.question_split import QuestionSplit, split_for_question
 from ases.core.region_directory import LIST_REGIONS_TOOL, list_regions, region_directory
+from ases.core.review_source import ReviewSource
 from ases.core.sweep import sweep
 from ases.core.techniques import Techniques
-from ases.gateway.client import ContextOverflow, LLMClient
+from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient
 from ases.index import codegraph, partition, repomap
 from ases.java_source import decode_java, normalize_newlines
 from ases.knowledge import IndexProfile, resolve
@@ -116,7 +119,7 @@ def _flat_map(idx: Index) -> str:
 
 def _indexed_techniques(techniques: Techniques, idx: Index, protocol: ProtocolVersion | None, *,
                         multi_agent: bool, qa: bool) -> Techniques:
-    selected = techniques.with_aliases(protocol=protocol).resolve(default_index=idx.profile,
+    selected = techniques.with_aliases(protocol=protocol).for_run(default_index=idx.profile,
                                                                  multi_agent=multi_agent, qa=qa,
                                                                  regions=len(idx.regions))
     if selected.index != idx.profile:
@@ -462,10 +465,13 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                  window: int, multi_agent: bool = True, *, paged_regions: bool = False,
                  user_task: bool = False, recorder: HandoffRecorder | None = None,
                  step: int = 0, context: ProtocolRun | None = None, techniques: Techniques = Techniques(),
-                 file_tools: bool = False) -> str | ToolResult | None:
+                 file_tools: bool = False, recursive: bool = False) -> str | ToolResult | None:
     a, g = action.args, idx.graph
     view = idx.knowledge
     budget = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
+    remaining = llm.remaining(1) if isinstance(llm, CallBudget) and llm.split else None
+    if (remaining == 0 and action.action == "ask_region" and multi_agent):
+        return "Expert call cap reached. No additional source was read."
     if context is not None:
         if action.action in {"read", "read_symbol"}:
             return context.read(action.action, a, g, budget)
@@ -476,15 +482,20 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
             try:
                 result = consult(idx, workdir, a.get("question"), a.get("rounds"), llm=llm, run_id=run_id,
                                  window=window, observation_budget=budget, board=context.board,
-                                 max_calls=limit - context.consult_calls, recorder=recorder, step=step,
+                                 max_calls=remaining if remaining is not None else limit - context.consult_calls,
+                                 recorder=recorder, step=step,
                                  omit=context.omit, allow_nodes=view is None or techniques.global_view == "on")
             except ValueError as exc:
                 return f"Consult: {exc}"
             context.consult_calls += result.calls
             return ToolResult(result.text, entries=result.entries)
         if action.action == "ask_region" and multi_agent:
+            options = {"recursive": True} if recursive else {}
+            if remaining == 1:
+                options["request_limit"] = 0
             result = ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")),
-                                llm=llm, run_id=run_id, window=window, recorder=recorder, step=step, protocol="v2")
+                                llm=llm, run_id=run_id, window=window, recorder=recorder, step=step, protocol="v2",
+                                **options)
             if result.message is None:
                 return f"Expert failed: {result.error}"
             entries = context.receive((result.message,), g, step=step)
@@ -548,6 +559,8 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         return f"{action.action} of {sym}:\n" + ("\n".join(lines) or "(none)")
     if action.action == "ask_region" and multi_agent:
         options = {"verify": False} if techniques.verify == "off" else {}
+        if recursive:
+            options["recursive"] = True
         return ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")), llm=llm,
                           run_id=run_id, window=window, recorder=recorder, step=step, **options)
     if action.action == "list_regions" and paged_regions:
@@ -558,12 +571,55 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
 # --------------------------------------------------------------------------------------------
 # QA flow
 # --------------------------------------------------------------------------------------------
+def _format_answer(task: Task, value: object, derivation: str) -> tuple[str, str]:
+    if isinstance(value, list):
+        rendered = json.dumps(value, ensure_ascii=False) if task.type == "T7" else ", ".join(map(str, value))
+    else:
+        rendered = str(value)
+    return rendered, rendered if task.type == "U2" else f"{derivation}\nANSWER={rendered}"
+
+
+def _review_answer(action: Action, task: Task, value: object, derivation: str, review: AnswerReview, *,
+                   resolving: bool, enforce: bool, report_conflicts: bool,
+                   report_verification: bool) -> tuple[object, str, dict]:
+    _, text = _format_answer(task, value, derivation)
+    items = answer_items(task.type, value, text)
+    if items is None and task.type in AUDIT_TYPES:
+        items = []
+    disputes = (review.adjudicate(value, derivation, action.args.get("evidence"), items)
+                if resolving else Disputes())
+    meta = {}
+    if disputes.pairs or resolving and report_conflicts:
+        meta["conflicts"] = disputes.counts
+    if items is not None and (enforce or disputes.pairs):
+        checked = review.check_items(items, disputes, verify=enforce)
+        if checked.dropped:
+            value = (json.dumps(checked.items, ensure_ascii=False)
+                     if task.type == "U2" and isinstance(value, str) and value.lstrip().startswith("[")
+                     else checked.items)
+            derivation = "\n".join(filter(None, (derivation, "复核排除：" + "、".join(checked.dropped))))
+        if enforce and (report_verification or checked.checked or checked.dropped or checked.unverified):
+            meta["verification"] = {"checked": checked.checked, "kept": len(set(checked.items)),
+                                    "dropped": len(checked.dropped), "unverified": len(checked.unverified)}
+    elif disputes.pairs:
+        value, derivation = review.reread(disputes, value, derivation)
+        if type(value) not in {int, str}:
+            value = None
+        if task.type in {"T2", "T8"} and (value is None or isinstance(value, str)
+                and not re.fullmatch(r"[+-]?[0-9][0-9,_]*", value.strip())):
+            value, derivation = None, "复核未能确认数值。"
+    if disputes.unresolved:
+        undecided = "未决：" + "、".join(review.disputed_items(disputes.unresolved))
+        derivation = "\n".join(filter(None, (derivation, undecided)))
+    return value, derivation, meta
+
+
 def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: str, window: int,
              max_steps: int | None = None, multi_agent: bool = True,
              on_event: Callable[[dict], None] | None = None,
              stop_on_overflow: bool = False, recorder: HandoffRecorder | None = None,
              protocol: ProtocolVersion | None = None, state_dir: Path | None = None,
-             techniques: Techniques = Techniques(),
+             techniques: Techniques = Techniques(), max_calls: int | None = None,
              on_region_count: Callable[[int], None] | None = None) -> SolveOutcome:
     split = None
     if techniques.split == "question":
@@ -573,15 +629,24 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
     if on_region_count is not None:
         on_region_count(len(idx.regions))
     view = idx.knowledge
+    automatic = selected.automatic_review(len(idx.regions))
+    recursive = multi_agent and (selected.recursive == "on" or selected.recursive == "auto" and automatic)
+    resolving = selected.protocol == "v2" and (selected.resolve == "on" or selected.resolve == "auto" and automatic)
+    enforce = (selected.protocol == "v2" and task.type in AUDIT_TYPES and selected.verify == "on"
+               and (resolving or selected.resolve == "off" and techniques.verify == "on"))
+    if recursive or resolving or enforce:
+        llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
                       large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window, max_steps=max_steps,
                             multi_agent=multi_agent, on_event=on_event, stop_on_overflow=stop_on_overflow,
                             recorder=recorder, context=context, techniques=selected,
-                            file_tools=techniques.index == "code" and task.type in SYNTHDOCS_TYPES)
+                            file_tools=techniques.index == "code" and task.type in SYNTHDOCS_TYPES,
+                            recursive=recursive, resolving=resolving, enforce=enforce,
+                            report_verification=selected.resolve != "auto")
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
-    outcome.meta["techniques"] = asdict(selected)
+    outcome.meta["techniques"] = selected.to_dict()
     if split is not None:
         shown = _flat_map(idx) if view is not None and selected.global_view == "off" else idx.repo_map
         outcome.meta.update(split={"mode": "question", "moved_files": split.moved_files,
@@ -593,7 +658,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
 def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: str, window: int,
               max_steps: int | None, multi_agent: bool, on_event: Callable[[dict], None] | None,
               stop_on_overflow: bool, recorder: HandoffRecorder | None, context: ProtocolRun | None,
-              techniques: Techniques, file_tools: bool) -> SolveOutcome:
+              techniques: Techniques, file_tools: bool, recursive: bool, resolving: bool,
+              enforce: bool, report_verification: bool) -> SolveOutcome:
     sweeping = techniques.sweep == "on"
     consulting = techniques.consult == "on"
     verifying = techniques.verify == "on"
@@ -637,21 +703,36 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
     handoff = OrchestratorHandoff(recorder, has_regions=bool(region_list) and (paged or multi_agent)) if recorder else None
     sweep_meta: dict[str, int] = {}
     while st.steps < step_limit:
-        if st.steps == step_limit - 1:
+        if st.steps == step_limit - 1 or isinstance(llm, CallBudget) and llm.split and llm.remaining() == 1:
             # Graceful finish: a run that found the answer must not lose it to the step limit.
             st.observations.append(FINAL_STEP_NOTE if context is None else FINAL_STEP_NOTE.replace(
                 "scratchpad and observations", "board, scratchpad and observations"))
-        action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
-                                  stop_on_overflow=stop_on_overflow, on_event=on_event, handoff=handoff,
-                                  context=context, flat_map=flat_map)
+        try:
+            action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
+                                      stop_on_overflow=stop_on_overflow, on_event=on_event, handoff=handoff,
+                                      context=context, flat_map=flat_map)
+        except BudgetExhausted:
+            if not isinstance(llm, CallBudget) or not llm.split:
+                raise
+            partial = "\n".join(st.observations[-idx.budgets.obs_keep:])
+            return SolveOutcome(f"{partial}\nANSWER=none", {"steps": st.steps, "trace": st.trace,
+                                                           "error": "budget exhausted", **sweep_meta},
+                                scratchpad=st.scratchpad)
         if action.action == "answer":
             value = action.args.get("value")
             deriv = str(action.args.get("derivation", ""))
+            review_meta = {}
+            if context is not None and isinstance(llm, CallBudget) and (resolving or enforce):
+                reader = context.reader(idx.graph)
+                review = AnswerReview(context.board, ReviewSource(reader, llm, window, run_id, st.steps, recorder),
+                                      task.prompt)
+                value, deriv, review_meta = _review_answer(action, task, value, deriv, review, resolving=resolving,
+                                                          enforce=enforce, report_conflicts=techniques.resolve == "on",
+                                                          report_verification=report_verification)
             st.trace.append({"step": st.steps, "action": "answer", "value": value})
-            rendered = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
-            if task.type == "T7" and isinstance(value, list):
-                rendered = json.dumps(value, ensure_ascii=False)
-            text = rendered if user_task else f"{deriv}\nANSWER={rendered}"
+            rendered, text = _format_answer(task, value, deriv)
+            if user_task and deriv and review_meta.get("conflicts", {}).get("found"):
+                text = f"{text}\n\n{deriv}"
             if handoff is not None and view is not None:
                 if task.type in {"T6", "T7", "R6"}:
                     claims = tuple(Claim(name, verdict="final") for name in answer_items(task.type, value, text) or ())
@@ -662,15 +743,18 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                 else:
                     claims = text_claims(rendered) if user_task else (*text_claims(deriv), Claim(rendered, verdict="final"))
                 handoff.finish(view, st.steps, claims)
-            meta = {"steps": st.steps + 1, "trace": st.trace, **sweep_meta}
+            meta = {"steps": st.steps + 1, "trace": st.trace, **sweep_meta, **review_meta}
             if context is not None and (items := answer_items(task.type, value, text)) is not None:
                 meta["unverified_items"] = context.board.unverified(items, idx.graph)
             return SolveOutcome(text, meta, answer=value, scratchpad=st.scratchpad)
         if action.action == "sweep" and sweeping:
+            options = {"protocol": "v2"} if context is not None else {}
+            if recursive:
+                options["recursive"] = True
             result = sweep(idx, workdir, str(action.args.get("question", "")), llm=llm, run_id=run_id,
                            window=window, observation_budget=idx.budgets.obs_max
                            - tokens.estimate(_observation_head(action)), recorder=recorder, step=st.steps,
-                           **({"protocol": "v2"} if context is not None else {}))
+                           **options)
             if context is not None:
                 context.receive(result.messages, idx.graph, step=st.steps)
             out = result.text
@@ -680,7 +764,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
                                paged_regions=paged or flat, user_task=user_task, recorder=recorder, step=st.steps,
-                               context=context, techniques=techniques, file_tools=file_tools)
+                               context=context, techniques=techniques, file_tools=file_tools, recursive=recursive)
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
                    "Reply with one JSON object using the listed tools.")
@@ -802,18 +886,22 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                run_check: Callable[[Path], tools.TestRun] | None = None,
                recorder: HandoffRecorder | None = None, protocol: ProtocolVersion | None = None,
                state_dir: Path | None = None, techniques: Techniques = Techniques(),
-               test_isolation: Isolation | None = None) -> SolveOutcome:
+               test_isolation: Isolation | None = None, max_calls: int | None = None) -> SolveOutcome:
     view = idx.knowledge
     selected = _indexed_techniques(techniques, idx, protocol, multi_agent=multi_agent, qa=False)
+    recursive = multi_agent and (selected.recursive == "on" or selected.recursive == "auto"
+                                 and selected.automatic_review(len(idx.regions)))
+    if recursive:
+        llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else (),
                       large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
                               run_check=run_check, recorder=recorder, context=context, techniques=selected,
-                              test_isolation=test_isolation)
+                              test_isolation=test_isolation, recursive=recursive)
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
-    outcome.meta["techniques"] = asdict(selected)
+    outcome.meta["techniques"] = selected.to_dict()
     return outcome
 
 
@@ -821,7 +909,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 window: int, max_steps: int, multi_agent: bool, standalone: bool,
                 on_event: Callable[[dict], None] | None, run_check: Callable[[Path], tools.TestRun] | None,
                 recorder: HandoffRecorder | None, context: ProtocolRun | None,
-                techniques: Techniques, test_isolation: Isolation | None) -> SolveOutcome:
+                techniques: Techniques, test_isolation: Isolation | None, recursive: bool) -> SolveOutcome:
     user_task = task.type == "U1"
     flat = idx.knowledge is not None and techniques.global_view == "off"
     flat_map = _flat_map(idx) if flat else None
@@ -887,9 +975,15 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 context.invalidate(paths, idx.graph, step=st.steps)
 
     while st.steps < max_steps:
-        action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
-                                  stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
-                                  flat_map=flat_map)
+        try:
+            action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
+                                      stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
+                                      flat_map=flat_map)
+        except BudgetExhausted:
+            if not isinstance(llm, CallBudget) or not llm.split:
+                raise
+            return SolveOutcome(st.observations[-1], {"steps": st.steps, "trace": st.trace,
+                                                     "error": "budget exhausted"}, scratchpad=st.scratchpad)
         a = action.args
         if action.action == "done":
             ok, detail = run_tests("final")
@@ -957,7 +1051,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
                                user_task=user_task, recorder=recorder, step=st.steps, context=context,
-                               techniques=techniques, paged_regions=flat)
+                               techniques=techniques, paged_regions=flat, recursive=recursive)
             if out is None:
                 out = (f"Invalid or unknown action {action.action!r}: {a.get('error', '')}. "
                        "Reply with one JSON object using the listed tools.")
@@ -994,11 +1088,15 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
           recorder: HandoffRecorder | None = None,
           profile: IndexProfile | None = None, halo_tokens: int = 0, summaries: bool = False,
           protocol: ProtocolVersion | None = None, state_dir: Path | None = None,
-          techniques: Techniques = Techniques(), test_isolation: Isolation | None = None) -> SolveOutcome:
+          techniques: Techniques = Techniques(), test_isolation: Isolation | None = None,
+          max_calls: int | None = None) -> SolveOutcome:
     selection = techniques.with_aliases(index_profile=profile, protocol=protocol)
     idx = index
-    selected = selection.resolve(default_index=idx.profile if idx else "code", multi_agent=multi_agent,
+    selected = selection.for_run(default_index=idx.profile if idx else "code", multi_agent=multi_agent,
                                  qa=task.type in QA_TYPES)
+    if idx is None and cards_dir is not None and (selected.recursive == "on" or selected.protocol == "v2"
+            and (selected.index == "knowledge" or selection.verify == "on" or selected.resolve == "on")):
+        llm = CallBudget(llm)
     if idx is None and selected.index == "knowledge":
         idx = build_index(workdir, llm=llm, run_id=run_id, window=window, profile="knowledge",
                           halo_tokens=halo_tokens, summaries=summaries, cards_dir=cards_dir)
@@ -1014,14 +1112,15 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
     if task.type in QA_TYPES:
         out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
                        multi_agent=multi_agent, on_event=on_event, stop_on_overflow=standalone,
-                       recorder=recorder, techniques=selection, state_dir=state_dir,
+                       recorder=recorder, techniques=selection, state_dir=state_dir, max_calls=max_calls,
                        on_region_count=on_region_count)
     else:
         if on_region_count is not None:
             on_region_count(len(idx.regions))
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
                          multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check,
-                         recorder=recorder, techniques=selection, state_dir=state_dir, test_isolation=test_isolation)
+                         recorder=recorder, techniques=selection, state_dir=state_dir, test_isolation=test_isolation,
+                         max_calls=max_calls)
     shown = _flat_map(idx) if idx.knowledge is not None and selected.global_view == "off" else idx.repo_map
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent)
     out.meta.setdefault("regions", len(idx.regions))

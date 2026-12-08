@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import defaultdict
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from statistics import fmean
 
@@ -121,15 +121,17 @@ def _arms(switches: list[str], tasks: list[Task], group: str) -> dict[str, Techn
         raise ValueError("--switches must list one or more of " + ", ".join(Techniques.__dataclass_fields__))
     multi = group == "C"
     all_qa = all(task.type in QA_TYPES for task in tasks)
-    if group == "C1" and set(switches).intersection({"consult", "sweep"}):
-        raise ValueError("Ablating consult or sweep requires helper agents (group C)")
+    if group == "C1" and set(switches).intersection({"consult", "sweep", "recursive"}):
+        raise ValueError("Ablating consult, sweep or recursive requires helper agents (group C)")
     if "sweep" in switches and not all_qa:
         raise ValueError("Ablating sweep requires selecting only QA tasks")
     full = Techniques(index="knowledge", protocol="v2", consult="on" if multi else "off",
-                      sweep="on" if multi and all_qa else "auto", verify="on", global_view="on")
+                      sweep="on" if multi and all_qa else "auto", verify="on", global_view="on",
+                      recursive="on" if "recursive" in switches else "auto",
+                      resolve="on" if "resolve" in switches else "auto")
     alternatives = {
         "index": {"index": "code", "global_view": "off"},
-        "protocol": {"protocol": "v1", "consult": "off"},
+        "protocol": {"protocol": "v1", "consult": "off", **({"resolve": "off"} if full.resolve == "on" else {})},
     }
     arms = {"full": full}
     for switch in switches:
@@ -167,7 +169,7 @@ def _run_arms(args: argparse.Namespace, tasks: list[Task], switches: list[str], 
         comparisons[switch] = {"arm": arm, "also_disabled": also_disabled, **result}
     report = {"group": args.group, "tasks": str(args.tasks.resolve()), "reps": args.reps,
               "budget_usd": args.budget, "budget_per_arm_usd": budget if profile.has_price else None,
-              "arms": {name: asdict(selected) for name, selected in arms.items()}, "comparisons": comparisons}
+              "arms": {name: selected.to_dict() for name, selected in arms.items()}, "comparisons": comparisons}
     write_markdown(args.exp / "ablation.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     print(write_markdown(args.exp / "ablation.md", _markdown(report)))
     return 0

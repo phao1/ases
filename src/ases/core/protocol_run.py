@@ -97,12 +97,12 @@ class ProtocolRun:
         self._observations: dict[int, _Observation] = {}
         self.consult_calls = 0
 
-    def _reader(self, graph: CodeGraph) -> SourceReader:
+    def reader(self, graph: CodeGraph) -> SourceReader:
         return SourceReader(self.root, graph, omit=self.omit, large_python=self.large_python, strict_lines=True,
                             extended=not self.large_python)
 
     def receive(self, messages: tuple[ContextMessage, ...], graph: CodeGraph, *, step: int) -> tuple[Entry, ...]:
-        return self.board.receive(messages, self._reader(graph), step=step)
+        return self.board.receive(messages, self.reader(graph), step=step)
 
     def read(self, action: str, args: dict, graph: CodeGraph, budget: int) -> ToolResult:
         if action == "read_symbol":
@@ -121,7 +121,7 @@ class ProtocolRun:
             except ValueError as exc:
                 return ToolResult(f"Invalid address: {exc}")
         try:
-            source = self._reader(graph).read(address)
+            source = self.reader(graph).read(address)
             if symbol is None:
                 file = source if isinstance(source, LogRange) else source.file
                 location = f" ({file.name})" if address.kind == "symbol" else ""
@@ -164,7 +164,7 @@ class ProtocolRun:
                                          "addresses": args.get("addresses", list(prior.addresses) if prior else []),
                                          "item": args.get("item", prior.item if prior else ""),
                                          "polarity": args.get("polarity", prior.polarity if prior else None)})
-                entry = self.board.add(claim, self._reader(graph), author="orchestrator", step=step,
+                entry = self.board.add(claim, self.reader(graph), author="orchestrator", step=step,
                                        supersedes=entry_id, reason=reason)
             elif op in ("verify", "refute") and entry_id and reason.strip():
                 entry = self.board.review(entry_id, "verified" if op == "verify" else "refuted", reason,
@@ -224,7 +224,7 @@ class ProtocolRun:
             self._read.pop(name, None)
             if is_log(name):
                 self._read.pop(str(Address("log", name, ("summary",))), None)
-        self.board.invalidate(changed, self._reader(graph), step=step)
+        self.board.invalidate(changed, self.reader(graph), step=step)
 
 
 def answer_items(kind: str, value: object, answer: str) -> list[str] | None:

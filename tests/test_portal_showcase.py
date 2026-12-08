@@ -204,7 +204,7 @@ def test_showcase_builds_all_cases_from_public_offline_fixtures(portal_modules, 
     assert tree["kind"] == "offline" and tree["map_rebuilt"] is True
     assert any(node["children"] for node in tree["root"]["children"])
     assert all(len(node["previews"]) <= 3 for node in tree["root"]["children"])
-    assert sim["kind"] == "simulated" and len(sim["scenarios"]) == len(STORIES) == 5
+    assert sim["kind"] == "simulated" and len(sim["scenarios"]) == len(STORIES) == 7
     assert sim["scenarios"][0]["v2"]["board"][0]["addresses"] == ["sym:rules.amount"]
     assert {item["id"] for item in sim["synthdocs"]["excerpts"]} == {"heading", "key", "symbol"}
     assert "RISK-CAP" in sim["synthdocs"]["excerpts"][0]["source"]

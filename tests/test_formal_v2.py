@@ -99,7 +99,9 @@ def test_freeze_default_mix_explicit_techniques_public_fields_and_pilot(tmp_path
                                                  "Private model label", "fixture-header", str(ablation), str(pilot)))
     assert all("auto" not in values.values() for values in data["techniques"].values())
     assert data["techniques"]["C/T7"] == {"index": "knowledge", "protocol": "v2", "consult": "on", "sweep": "on",
-                                          "verify": "off", "global_view": "on", "split": "static"}
+                                          "verify": "off", "global_view": "on", "split": "static",
+                                          "recursive": "off", "resolve": "off"}
+    assert all(values["recursive"] == values["resolve"] == "off" for values in data["techniques"].values())
     assert data["techniques"]["C1/T7"]["consult"] == "off" and data["techniques"]["C1/T7"]["sweep"] == "off"
     assert data["techniques"]["C/T1"]["sweep"] == "off" and "C1/T1" not in data["techniques"]
     for seed in SEEDS:
@@ -159,7 +161,22 @@ def test_check_and_run_refuse_mutations_before_starting_gateway(tmp_path, runtim
     data = json.loads(original) | {"accept_estimated": True}
     protocol_path.write_text(json.dumps(data), encoding="utf-8")
     refuses("report", "Frozen protocol SHA-256 mismatch")
+
+    digest_path = root / "protocol.sha256"
+    for name in ("recursive", "resolve"):
+        for value in (None, "auto"):
+            data = json.loads(original)
+            switches = data["techniques"]["C/T7"]
+            if value is None:
+                del switches[name]
+            else:
+                switches[name] = value
+            raw = json.dumps(data).encode("utf-8")
+            protocol_path.write_bytes(raw)
+            digest_path.write_text(sha256(raw).hexdigest() + "\n", encoding="ascii")
+            refuses("check", "All formal techniques must be resolved")
     protocol_path.write_bytes(original)
+    digest_path.write_text(sha256(original).hexdigest() + "\n", encoding="ascii")
     (runtime.checkout / "notes.md").write_text("New docs-only commit\n", encoding="utf-8")
     _commit(runtime.checkout, "notes.md")
     assert _command("check", root) == 0
@@ -185,7 +202,10 @@ def test_fake_formal_runs_all_families_and_retries_only_infra(tmp_path, runtime,
     for kind, count in mix.items():
         monkeypatch.setitem(formal_v2.TASK_MIX, kind, count)
     root = tmp_path / "formal"
-    frozen = _freeze(root, monkeypatch, "--reps", "1", "--tech", "verify=off", "--budget", "0")
+    frozen = _freeze(root, monkeypatch, "--reps", "1", "--tech", "recursive=on,resolve=on,protocol=v2", "--budget", "0")
+    for (group, _), techniques in frozen.plan.techniques.items():
+        expected = "on" if group == "C" else "off"
+        assert techniques.recursive == techniques.resolve == expected
     seed_tasks = {seed: {task.id: task for task in frozen.read_seed(seed)[1]} for seed in SEEDS}
     first_task = next(task.id for task in seed_tasks[SEEDS[0]].values() if task.type == "T2")
     retry = (SEEDS[0], f"B0-{first_task}-r0")
@@ -199,15 +219,21 @@ def test_fake_formal_runs_all_families_and_retries_only_infra(tmp_path, runtime,
             self.reply_lock = Lock()
 
         def chat(self, messages, *, run_id, window, **kwargs):
-            group, task_id = run_id.split("-", 1)
+            parent, _, helper = run_id.partition(".")
+            group, task_id = parent.split("-", 1)
             task = seed_tasks[self.seed][task_id.rsplit("-r", 1)[0]]
-            assert self.windows[run_id] == window
+            assert self.windows[parent] == window
+            if group in {"C", "C1"}:
+                assert self.ledger.run_caps(parent) == frozen.plan.core_caps
             key = self.seed, run_id
             called[key] += 1
             if key == retry and called[key] == 1:
                 self.ledger.record({"run_id": run_id, "window": window, "status": 429})
                 raise LLMError("simulated rate limit")
-            if task.type in formal_v2.QA_KINDS:
+            if helper:
+                assert helper == "verify" and group == "C" and task.type == "T7"
+                reply = json.dumps({"verdict": "undecidable"})
+            elif task.type in formal_v2.QA_KINDS:
                 correct = task.type in {"T2", "T7"} and group != "C1"
                 if task.type in {"T6", "T7"}:
                     value = task.meta["violations"] if correct else []
@@ -267,7 +293,9 @@ def test_fake_formal_runs_all_families_and_retries_only_infra(tmp_path, runtime,
     assert _command("check", root) == 0 and not gateways
     assert _command("run", root) == 0
     assert [client.seed for client in gateways.values()] == list(SEEDS)
-    assert sum(called.values()) == 162 and called[retry] == 1
+    assert sum(count for (_, run_id), count in called.items() if "." not in run_id) == 162
+    assert called[retry] == 1 and any(run_id.endswith(".verify") for _, run_id in called)
+    first_calls = called.copy()
     for seed in SEEDS:
         path, tasks = frozen.read_seed(seed)
         kind = {task.id: task.type for task in tasks}
@@ -276,6 +304,8 @@ def test_fake_formal_runs_all_families_and_retries_only_infra(tmp_path, runtime,
         assert sum(row.success for row in rows if row.group == "B" and kind[row.task_id] in formal_v2.EDIT_KINDS) == 3
         assert {row.group for row in rows if kind[row.task_id] in formal_v2.EDIT_KINDS} == {"B", "C"}
         assert all(row.meta["formal_protocol_sha256"] == frozen.settings.sha256 for row in rows)
+        assert all(row.meta["techniques"] == frozen.plan.techniques[row.group, kind[row.task_id]].to_dict()
+                   for row in rows)
         assert not {MODEL_ID, PROFILE} & set(path.with_name("exp.json").read_text(encoding="utf-8").split('"'))
     first = frozen.read_seed(SEEDS[0])[0].with_name("results.jsonl")
     assert next(row for row in read_results(first) if row.run_id == retry[1]).error == "infra: upstream 429"
@@ -285,7 +315,7 @@ def test_fake_formal_runs_all_families_and_retries_only_infra(tmp_path, runtime,
     _commit(runtime.checkout, "notes.md")
     assert _command("run", root) == 0
     assert [client.seed for client in gateways.values()] == list(SEEDS) * 2
-    assert sum(called.values()) == 163 and called[retry] == 2
+    assert called == first_calls + Counter({retry: 1})
     rows = [row for row in read_results(first) if row.run_id == retry[1]]
     assert len(rows) == 2 and rows[-1].success
 
@@ -319,7 +349,7 @@ def test_estimated_usage_requires_frozen_opt_in(tmp_path, runtime, monkeypatch, 
                                "prompt_tokens": prompt, "completion_tokens": 4})
                 meta = frozen.plan.identity() | {
                     "git_commit": frozen.settings.code_commit, "kernel": "pi", "kernel_version": "1.5.2",
-                    "isolation": "none", "techniques": vars(technique),
+                    "isolation": "none", "techniques": technique.to_dict(),
                     "max_delivered_tokens": prompt + 4, "accepted_max_prompt_tokens": prompt,
                 }
                 rows.append(RunResult(task.id, group, run_id, task.type in {"T2", "T7"}, n_calls=1, meta=meta))
