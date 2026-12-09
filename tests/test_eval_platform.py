@@ -306,3 +306,191 @@ def test_running_job_keeps_last_results_on_outage_and_only_resumes_on_original_p
     assert restarted.sync_once()
     result = restarted.get(job)
     assert result["finished_at"] and result["rounds"][0]["attempts"][0]["resolved"]
+
+
+def _fake_clock(monkeypatch):
+    from ases import eval_tasks
+
+    clock = [1000.0]
+    monkeypatch.setattr(eval_tasks, "time", lambda: clock[0])
+    return clock
+
+
+class _FakePlatform:
+    base_url = "https://fixture.invalid/eval"
+    submission = staticmethod(EvalPlatform.submission)
+
+    def __init__(self):
+        self.posts, self.reads = [], 0
+
+
+def test_unsent_dispatch_is_retried_and_a_lost_dispatch_ends_with_an_actionable_error(tmp_path, monkeypatch):
+    from ases.eval_tasks import EvalTasks
+
+    clock = _fake_clock(monkeypatch)
+
+    class Refused(_FakePlatform):
+        down = True
+
+        def submit(self, data):
+            self.posts.append(data)
+            if self.down:
+                raise EvalPlatformError("无法连接评测平台。", status=502, unsent=True)
+            return {"id": 3, "evaluation_id": 4, "status": "queued"}
+
+    client = Refused()
+    tasks = EvalTasks(tmp_path / "a.sqlite3", client)
+    job = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    assert tasks.sync_once()
+    assert tasks.get(job)["status"] == "queued" and "无法连接" in tasks.get(job)["rounds"][0]["error"]
+    client.down = False
+    clock[0] += 60
+    assert tasks.sync_once()
+    assert len(client.posts) == 2 and tasks.get(job)["rounds"][0]["evaluation_id"] == 4
+
+    class Lost(_FakePlatform):
+        def submit(self, data):
+            self.posts.append(data)
+            raise EvalPlatformError("连接中断", status=502)
+
+        def runs(self, *, suite, page):
+            return []
+
+    client = Lost()
+    tasks = EvalTasks(tmp_path / "b.sqlite3", client)
+    job = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    for _ in range(30):
+        clock[0] += 60
+        tasks.sync_once()
+    result = tasks.get(job)
+    assert len(client.posts) == 1 and result["finished_at"] and result["status"] == "failed"
+    assert result["rounds"][0]["label"] in result["rounds"][0]["error"]
+    assert not tasks.sync_once()
+
+
+def test_rate_limited_dispatch_is_retried_not_failed(tmp_path, monkeypatch):
+    from ases.eval_tasks import EvalTasks
+
+    clock = _fake_clock(monkeypatch)
+
+    class Busy(_FakePlatform):
+        def submit(self, data):
+            self.posts.append(data)
+            if len(self.posts) == 1:
+                raise EvalPlatformError("评测平台返回 HTTP 429。", status=429)
+            return {"id": 3, "evaluation_id": 4, "status": "queued"}
+
+    client = Busy()
+    tasks = EvalTasks(tmp_path / "a.sqlite3", client)
+    job = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    assert tasks.sync_once() and not tasks.get(job)["finished_at"]
+    clock[0] += 60
+    assert tasks.sync_once() and tasks.get(job)["rounds"][0]["evaluation_id"] == 4
+
+
+def test_subset_run_finishes_and_missing_results_do_not_block_forever(tmp_path, monkeypatch):
+    from ases.eval_tasks import EvalTasks
+
+    clock = _fake_clock(monkeypatch)
+
+    class Finished(_FakePlatform):
+        attempts_rows = [{"short_id": "a", "resolved": False}]
+
+        def submit(self, data):
+            return {"id": 1, "evaluation_id": 2, "status": "queued"}
+
+        def run(self, eid):
+            return {"status": "done", "task_count": 20}  # the whole set, not the chosen subset
+
+        def attempts(self, eid):
+            return self.attempts_rows
+
+        def events(self, eid):
+            return []
+
+    client = Finished()
+    tasks = EvalTasks(tmp_path / "a.sqlite3", client)
+    subset = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m",
+                           "tasks": ["a"]})
+    assert tasks.sync_once() and tasks.sync_once()
+    assert tasks.get(subset)["status"] == "done" and tasks.get(subset)["finished_at"]
+
+    whole = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    for _ in range(4):
+        clock[0] += 60
+        tasks.sync_once()
+    assert not tasks.get(whole)["finished_at"] and "1/20" in tasks.get(whole)["rounds"][0]["error"]
+    for _ in range(10):
+        clock[0] += 60
+        tasks.sync_once()
+    result = tasks.get(whole)
+    assert result["finished_at"] and "1/20" in result["rounds"][0]["error"]
+    assert result["rounds"][0]["attempts"] == client.attempts_rows
+
+
+def test_active_round_reads_results_only_when_the_run_changes_or_a_minute_passes(tmp_path, monkeypatch):
+    from ases.eval_tasks import EvalTasks
+
+    clock = _fake_clock(monkeypatch)
+
+    class Long(_FakePlatform):
+        detail = {"status": "running", "task_count": 500}
+        attempt_reads = 0
+
+        def submit(self, data):
+            return {"id": 1, "evaluation_id": 2, "status": "queued"}
+
+        def run(self, eid):
+            return dict(self.detail)
+
+        def attempts(self, eid):
+            self.attempt_reads += 1
+            return []
+
+        def events(self, eid):
+            return []
+
+    client = Long()
+    tasks = EvalTasks(tmp_path / "a.sqlite3", client)
+    tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    end = clock[0] + 600
+    while clock[0] < end:
+        clock[0] += 1
+        while tasks.sync_once():
+            pass
+    assert client.attempt_reads <= 11
+    reads = client.attempt_reads
+    client.detail = {**client.detail, "resolved_count": 1}
+    clock[0] += 15
+    assert tasks.sync_once() and client.attempt_reads == reads + 1
+
+
+def test_tasks_database_from_the_first_version_is_upgraded(tmp_path):
+    import sqlite3
+
+    from ases.eval_tasks import EvalTasks
+
+    path = tmp_path / "old.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE rounds (
+            job TEXT NOT NULL, rep INTEGER NOT NULL, label TEXT NOT NULL, phase TEXT NOT NULL,
+            due REAL, ticket TEXT, registration INTEGER, evaluation INTEGER, page INTEGER DEFAULT 1,
+            status TEXT NOT NULL, detail TEXT DEFAULT '{}', attempts TEXT DEFAULT '[]',
+            events TEXT DEFAULT '[]', error TEXT DEFAULT '', events_error TEXT DEFAULT '',
+            synced REAL, finished REAL, PRIMARY KEY (job, rep))""")
+    EvalTasks(path, None)
+    EvalTasks(path, None)
+    with sqlite3.connect(path) as db:
+        assert "waiting" in {column[1] for column in db.execute("PRAGMA table_info(rounds)")}
+
+
+def test_connection_refused_is_reported_as_unsent(tmp_path):
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with pytest.raises(EvalPlatformError) as error:
+        EvalPlatform(f"http://127.0.0.1:{port}/eval").submit(
+            {"eval_set": "s", "version": "v", "model": "m", "agent_engine": "opencode"})
+    assert error.value.unsent and "可能未知" not in str(error.value)

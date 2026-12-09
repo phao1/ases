@@ -500,7 +500,7 @@ def eval_platform_form() -> str:
             <option value="claude-code">Claude Code</option>
           </select></label>
           <label>被测版本<select name="version" required aria-describedby="eval-version-hint"></select></label>
-          <label>平台模型 ID<input name="model" list="eval-model-ids" autocomplete="off" required></label>
+          <label><span>平台模型 ID</span><input name="model" list="eval-model-ids" autocomplete="off" required></label>
           <datalist id="eval-model-ids"></datalist>
           <label>Variant<select name="variant"><option value="new">新版本（new）</option>
             <option value="baseline">基线（baseline）</option></select></label>

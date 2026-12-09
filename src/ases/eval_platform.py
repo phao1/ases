@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import ssl
 from http.client import HTTPException
 from pathlib import Path
@@ -21,9 +22,11 @@ _MAX_JSON_BYTES = 16 * 1024 * 1024
 
 
 class EvalPlatformError(ValueError):
-    def __init__(self, message: str, *, status: int | None = None) -> None:
+    def __init__(self, message: str, *, status: int | None = None, unsent: bool = False) -> None:
         super().__init__(message)
         self.status = status
+        # True only when the request provably never reached the platform (no connection was made).
+        self.unsent = unsent
 
 
 class _KeepEndpoint(HTTPRedirectHandler):
@@ -130,9 +133,11 @@ class EvalPlatform:
                                     status=exc.code) from None
         except (HTTPException, OSError) as exc:
             reason = exc.reason if isinstance(exc, URLError) else exc
-            hint = ("证书校验失败。请检查平台证书或 ASES_EVAL_CA_FILE。" if isinstance(reason, ssl.SSLCertVerificationError)
+            certificate = isinstance(reason, ssl.SSLCertVerificationError)
+            hint = ("证书校验失败。请检查平台证书或 ASES_EVAL_CA_FILE。" if certificate
                     else "无法连接评测平台。请检查接口地址和公司内网连接。")
-            raise EvalPlatformError(hint + unknown, status=502) from None
+            unsent = certificate or isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+            raise EvalPlatformError(hint + ("" if unsent else unknown), status=502, unsent=unsent) from None
         if len(raw) > _MAX_JSON_BYTES:
             raise EvalPlatformError("平台响应超过 16 MB。" + unknown, status=502)
         try:
