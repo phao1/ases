@@ -16,6 +16,7 @@ from ases.models import parse_base_url
 from ases.privacy import SecretRedactor
 
 ENGINES = ("opencode", "claude-code")
+RUNS_PAGE_SIZE = 50
 _MAX_JSON_BYTES = 16 * 1024 * 1024
 
 
@@ -178,7 +179,8 @@ class EvalPlatform:
                        "Content-Disposition": f'attachment; filename="{name}"; filename*=UTF-8\'\'{name}'}
             return self._object(f"/api/versions/{ref}/artifacts", file=file, headers=headers)
 
-    def submit(self, data: dict) -> dict:
+    @staticmethod
+    def submission(data: dict) -> dict:
         if data.keys() - {"eval_set", "version", "model", "agent_engine", "variant", "repeats", "tasks", "label",
                           "start_judge"}:
             raise EvalPlatformError("评测提交包含未知字段。")
@@ -190,8 +192,10 @@ class EvalPlatform:
             if key in data:
                 payload[key] = _required_text(data[key], label)
         repeats = data.get("repeats", [1])
-        if not isinstance(repeats, list) or not repeats or any(type(n) is not int or n < 1 for n in repeats):
-            raise EvalPlatformError("重复序号必须是正整数列表。")
+        if not isinstance(repeats, list) or not repeats or any(
+            type(n) is not int or not 1 <= n < 2**63 for n in repeats
+        ):
+            raise EvalPlatformError("重复序号必须是 64 位正整数列表。")
         payload["repeats"] = list(dict.fromkeys(repeats))
         if "tasks" in data:
             if not isinstance(data["tasks"], list):
@@ -203,16 +207,21 @@ class EvalPlatform:
             if type(data["start_judge"]) is not bool:
                 raise EvalPlatformError("自动判题必须选择开启或关闭。")
             payload["start_judge"] = data["start_judge"]
+        return payload
+
+    def submit(self, data: dict) -> dict:
+        payload = self.submission(data)
         receipt = self._object("/api/runs", payload=payload)
-        ids = (receipt.get("id"), receipt.get("evaluation_id"))
-        if not any(type(value) is int and value > 0 for value in ids):
+        ids = {key: receipt[key] for key in ("id", "evaluation_id")
+               if type(receipt.get(key)) is int and 0 < receipt[key] < 2**63}
+        if not ids:
             raise EvalPlatformError("平台未返回运行编号。请先查看平台运行记录，再决定是否重试。", status=502)
-        return {k: receipt[k] for k in ("id", "evaluation_id", "label", "status") if k in receipt}
+        return {**ids, **{k: receipt[k] for k in ("label", "status") if isinstance(receipt.get(k), str)}}
 
     def runs(self, *, suite: str | None = None, page: int = 1) -> list[dict]:
         if type(page) is not int or page < 1:
             raise EvalPlatformError("运行列表页码必须是正整数。")
-        query = {"page": page, "limit": 50}
+        query = {"page": page, "limit": RUNS_PAGE_SIZE}
         if suite is not None:
             query["eval_set"] = _required_text(suite, "评测集")
         return self._rows("/api/runs?" + urlencode(query))
@@ -222,3 +231,6 @@ class EvalPlatform:
 
     def attempts(self, evaluation_id: int) -> list[dict]:
         return self._rows(f"/api/runs/{_evaluation_id(evaluation_id)}/attempts")
+
+    def events(self, evaluation_id: int) -> list[dict]:
+        return self._rows(f"/api/runs/{_evaluation_id(evaluation_id)}/events?limit=50")

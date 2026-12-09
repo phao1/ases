@@ -1,4 +1,4 @@
-function mountEvalPlatform(request) {
+function mountEvalPlatform(request, choose) {
   const panel = byId('launch-platform-eval');
   const form = byId('eval-platform-form');
   const fields = form.elements;
@@ -6,16 +6,10 @@ function mountEvalPlatform(request) {
   const start = byId('eval-start');
   const refreshCatalog = byId('eval-load-catalog');
   const loadTasks = byId('eval-load-tasks');
-  const refreshRuns = byId('eval-refresh-runs');
   const taskList = byId('eval-task-list');
-  const runs = byId('eval-runs');
-  const detail = byId('eval-run-detail');
-  const statusLabels = {queued: '排队中', running: '运行中', judging: '判题中', agent_done: '执行结束',
-                        done: '已完成', partial: '部分完成', failed: '失败', aborted: '已中止'};
-  let catalog, runId, poll;
-  let loading = false, submitting = false, refreshing = false;
+  let catalog, retrySubmission;
+  let loading = false, submitting = false;
   const split = value => value.trim().split(/[,，\s]+/).filter(Boolean);
-  const state = value => statusLabels[value] ?? value ?? '—';
   const validId = value => Number.isSafeInteger(value) && value > 0;
   const selection = () => fields.eval_set.value;
 
@@ -47,9 +41,13 @@ function mountEvalPlatform(request) {
       selectOptions(fields.eval_set, [['', '请选择评测集'], ...catalog.suites.filter(row => row.slug).map(row =>
         [row.slug, [row.name ?? row.slug, row.slug, row.task_count == null ? null : `${row.task_count} 题`]
           .filter((value, index, all) => value && all.indexOf(value) === index).join(' · ')])], selection());
+      byId('eval-model-ids').replaceChildren(...(catalog.model_ids ?? []).map(id => {
+        const item = element('option');
+        item.value = id;
+        return item;
+      }));
       updateVersions();
       status.textContent = `已读取 ${catalog.suites.length} 套平台评测集。`;
-      await loadRuns();
     } catch (error) {
       status.textContent = launchErrorText(error);
     } finally {
@@ -58,68 +56,7 @@ function mountEvalPlatform(request) {
     }
   }
 
-  function describeRun(run) {
-    return [run.label || (validId(run.evaluation_id) ? `#${run.evaluation_id}` : '平台运行'),
-      state(run.status), run.model, run.task_count == null || run.resolved_count == null ? null
-        : `通过 ${run.resolved_count}/${run.task_count} 题`].filter(Boolean).join(' · ');
-  }
-
-  async function loadRuns() {
-    if (refreshing) return;
-    clearTimeout(poll);
-    refreshing = refreshRuns.disabled = true;
-    showLaunchError('eval-runs-error');
-    try {
-      const {runs: rows} = await request('/api/eval/runs');
-      runs.replaceChildren();
-      if (rows.length) {
-        const list = element('ul');
-        for (const run of rows) {
-          const item = element('li');
-          item.append(validId(run.evaluation_id)
-            ? button(describeRun(run), () => showRun(run.evaluation_id)) : element('span', describeRun(run)));
-          list.append(item);
-        }
-        runs.append(list);
-      } else {
-        runs.textContent = '平台暂无运行记录。';
-      }
-      if (!panel.hidden && rows.some(run => ['queued', 'running', 'judging'].includes(run.status))) {
-        poll = setTimeout(loadRuns, 8000);
-      }
-    } catch (error) {
-      showLaunchError('eval-runs-error', launchErrorText(error));
-    } finally {
-      refreshing = refreshRuns.disabled = false;
-    }
-  }
-
-  async function showRun(id) {
-    runId = id;
-    detail.hidden = false;
-    detail.textContent = `正在读取评测 #${id}。`;
-    try {
-      const {run} = await request(`/api/eval/runs/${id}`);
-      if (runId !== id) return;
-      detail.replaceChildren(element('h4', `评测 #${id}`), element('p', describeRun(run)));
-      if (run.error) detail.append(element('p', run.error, 'launch-error'));
-      const {attempts} = await request(`/api/eval/runs/${id}/attempts`);
-      if (runId !== id) return;
-      if (!attempts.length) {
-        detail.append(element('p', '暂无逐题结果。'));
-        return;
-      }
-      detail.append(batchTable(['题目', '状态', '通过'], attempts.map(row => [
-        row.short_id ?? row.task_id ?? row.id ?? '—', state(row.status),
-        row.resolved === true || row.resolved === 1 ? '通过' : row.resolved === false || row.resolved === 0 ? '未通过' : '—',
-      ])));
-    } catch (error) {
-      if (runId === id) detail.append(element('p', launchErrorText(error), 'launch-error'));
-    }
-  }
-
   refreshCatalog.addEventListener('click', loadCatalog);
-  refreshRuns.addEventListener('click', loadRuns);
   fields.agent_engine.addEventListener('change', updateVersions);
   fields.version.addEventListener('change', updateButtons);
   fields.eval_set.addEventListener('change', () => {
@@ -159,22 +96,23 @@ function mountEvalPlatform(request) {
     submitting = true;
     updateButtons();
     showLaunchError('eval-submit-error');
-    showLaunchError('eval-receipt');
     try {
       const rounds = split(fields.repeats.value);
       if (!rounds.length || rounds.some(value => !/^\d+$/.test(value) || !validId(Number(value)))) {
         throw new Error('轮次序号须为正整数，用逗号分隔，例如 1,2,3。');
       }
-      const data = {agent_engine: fields.agent_engine.value, eval_set: selection(), version: fields.version.value,
+      const data = {agent_engine: fields.agent_engine.value, source: 'eval-platform', suite: selection(), version: fields.version.value,
                     model: fields.model.value.trim(), variant: fields.variant.value, repeats: rounds.map(Number),
                     tasks: split(fields.tasks.value), start_judge: fields.start_judge.checked};
       if (fields.label.value.trim()) data.label = fields.label.value.trim();
-      const receipt = await request('/api/eval/runs', data);
-      const id = receipt.evaluation_id ?? receipt.id;
-      showLaunchError('eval-receipt', [id != null ? `平台已受理 #${id}` : '平台已受理', receipt.label,
-        receipt.status ? state(receipt.status) : null].filter(Boolean).join(' · '));
-      await loadRuns();
-      if (validId(receipt.evaluation_id)) await showRun(receipt.evaluation_id);
+      const key = JSON.stringify(data);
+      if (key !== retrySubmission?.key) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        retrySubmission = {key, id: Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')};
+      }
+      const {id} = await request('/api/batches', {...data, request_id: retrySubmission.id});
+      retrySubmission = undefined;
+      choose('eval', id, true);
     } catch (error) {
       showSubmitError(form, 'eval-submit-error', error);
     } finally {
@@ -185,8 +123,58 @@ function mountEvalPlatform(request) {
 
   return visible => {
     panel.hidden = !visible;
-    if (!visible) clearTimeout(poll);
-    else if (!catalog) loadCatalog();
-    else loadRuns();
+    if (visible && !catalog) loadCatalog();
   };
+}
+
+function evalStatus(value) {
+  const labels = {queued: '排队中', confirming: '核对派发回执', collecting: '收取逐题结果中', running: '运行中', judging: '判题中',
+    agent_done: '引擎执行结束', done: '已完成', partial: '部分完成', failed: '失败', aborted: '已中止'};
+  return labels[value] ?? value ?? '—';
+}
+
+function drawEvalTask(job) {
+  byId('eval-job-title').textContent = job.title;
+  byId('eval-job-status').textContent = [
+    evalStatus(job.status), job.spec.eval_set, job.spec.agent_engine, job.spec.version, job.spec.model,
+  ].join(' · ');
+  showLaunchError('eval-job-error', job.can_sync || job.finished_at ? '' : '请恢复该任务原来的平台地址以继续同步。');
+  const link = byId('eval-job-report');
+  link.hidden = false;
+  link.href = '/api/jobs/' + job.id + '/report';
+  const sections = job.rounds.map(round => {
+    const section = element('section', undefined, 'card');
+    const run = round.run;
+    section.append(element('h4', '第 ' + round.rep + ' 轮 · ' + evalStatus(round.status)));
+    const info = [
+      round.evaluation_id && '平台评测 #' + round.evaluation_id,
+      run.resolved_count != null && '通过 ' + run.resolved_count + ' / ' + (run.task_count ?? '—') + ' 题',
+      run.tokens_total != null && number.format(run.tokens_total) + ' token',
+      run.tool_calls != null && run.tool_calls + ' 次工具调用',
+      round.synced_at && '最近同步 ' + new Date(round.synced_at * 1000).toLocaleString('zh-CN'),
+    ].filter(Boolean);
+    if (info.length) section.append(element('p', info.join(' · ')));
+    if (round.error || run.error) section.append(element('p', [round.error, run.error].filter(Boolean).join(' · '), 'launch-error'));
+    if (round.attempts.length) {
+      const wrap = element('div', undefined, 'table-wrap');
+      wrap.append(batchTable(['题目', '状态', '判题结果'], round.attempts.map(row => [
+        row.short_id ?? row.task_id ?? row.id ?? '—', evalStatus(row.status),
+        row.resolved === true || row.resolved === 1 ? '通过' : row.resolved === false || row.resolved === 0 ? '未通过' : '—',
+      ])));
+      section.append(wrap);
+    } else section.append(element('p', '尚未收到逐题结果。'));
+    section.append(element('h5', '执行与判题事件'));
+    if (round.events_error) section.append(element('p', round.events_error, 'launch-error'));
+    if (round.events.length) {
+      const events = element('ul');
+      for (const event of round.events) {
+        const message = [event.created_at ?? event.ts, event.event_type ?? event.type ?? event.kind,
+          event.message ?? event.detail].filter(value => typeof value === 'string' || typeof value === 'number');
+        events.append(element('li', message.join(' · ') || JSON.stringify(event)));
+      }
+      section.append(events);
+    } else if (!round.events_error) section.append(element('p', '平台尚未返回事件。'));
+    return section;
+  });
+  byId('eval-job-rounds').replaceChildren(...sections);
 }

@@ -490,18 +490,18 @@ def batch_job() -> str:
 
 def eval_platform_form() -> str:
     return """
-    <section id="launch-platform-eval" class="card launch-form" aria-labelledby="eval-platform-heading" hidden>
-      <h3 id="eval-platform-heading">平台评测</h3>
+    <section id="launch-platform-eval" class="card launch-form" aria-label="公司评测集任务设置" hidden>
       <p class="note" id="eval-platform-status" role="status"></p>
       <form id="eval-platform-form" class="launch-form">
         <div class="launch-fields">
+          <label>评测集<select name="eval_set" required></select></label>
           <label>被测引擎<select name="agent_engine" required>
             <option value="opencode">OpenCode</option>
             <option value="claude-code">Claude Code</option>
           </select></label>
-          <label>评测集<select name="eval_set" required></select></label>
           <label>被测版本<select name="version" required aria-describedby="eval-version-hint"></select></label>
-          <label>平台模型 ID<input name="model" autocomplete="off" required></label>
+          <label>平台模型 ID<input name="model" list="eval-model-ids" autocomplete="off" required></label>
+          <datalist id="eval-model-ids"></datalist>
           <label>Variant<select name="variant"><option value="new">新版本（new）</option>
             <option value="baseline">基线（baseline）</option></select></label>
           <label>轮次序号<input name="repeats" value="1" placeholder="例如 1,2,3" required></label>
@@ -516,19 +516,9 @@ def eval_platform_form() -> str:
           </div>
         </div>
         <div id="eval-task-list" hidden></div>
-        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>发起平台评测</button></div>
+        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>下发评测任务</button></div>
         <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
-        <p id="eval-receipt" role="status" hidden></p>
       </form>
-      <section aria-labelledby="eval-runs-heading">
-        <div class="launch-job-head">
-          <h4 id="eval-runs-heading">平台运行记录</h4>
-          <button type="button" id="eval-refresh-runs">刷新运行记录</button>
-        </div>
-        <p id="eval-runs-error" class="launch-error" role="alert" hidden></p>
-        <div id="eval-runs"></div>
-        <div id="eval-run-detail" hidden></div>
-      </section>
     </section>
 """
 
@@ -568,7 +558,11 @@ def launch(glossary: dict) -> str:
     <fieldset class="launch-choice-row launch-mode" aria-label="任务方式">
       <label><input type="radio" name="launch-mode" value="batch" checked aria-controls="batch-form"> 跑一套评测集</label>
       <label><input type="radio" name="launch-mode" value="compare" aria-controls="launch-form"> 跑一个自己的任务</label>
-      <label><input type="radio" name="launch-mode" value="platform" aria-controls="launch-platform-eval"> 平台评测</label>
+    </fieldset>
+    <fieldset id="batch-source" class="launch-choice-row launch-mode">
+      <legend>评测集来源</legend>
+      <label><input type="radio" name="suite-source" value="local" checked> ASES 本机评测集</label>
+      <label><input type="radio" name="suite-source" value="eval-platform"> 公司评测平台</label>
     </fieldset>
     <p id="launch-connection" class="note" role="status">正在连接本地服务</p>
     <div class="card launch-first-run" id="launch-first-run" hidden>
@@ -649,6 +643,13 @@ def launch(glossary: dict) -> str:
       <p id="launch-error" class="launch-error" role="alert" hidden></p>
     </form>
 {eval_platform_form().strip()}
+    <section id="eval-job" aria-labelledby="eval-job-title" hidden>
+      <div class="launch-job-head"><h3 id="eval-job-title">公司评测任务</h3>
+        <a id="eval-job-report" download="eval-results.json" hidden>下载评测结果 JSON</a></div>
+      <p id="eval-job-status" role="status"></p>
+      <p id="eval-job-error" class="launch-error" role="alert" hidden></p>
+      <div id="eval-job-rounds"></div>
+    </section>
 {batch_job().strip()}
     <section id="launch-job" aria-labelledby="launch-job-title" hidden>
       <div class="launch-job-head">

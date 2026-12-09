@@ -114,7 +114,7 @@ function mountLaunch() {
   let options;
   let poll, polling = false, reconnected = false;
   let starting = false, acting = false, testing = false, estimating = false;
-  let historyKey, compareKey;
+  let historyKey, compareKey, evalKey, evalFinished;
 
   async function request(path, data) {
     const init = data === undefined ? {} : {
@@ -144,7 +144,7 @@ function mountLaunch() {
 
   const batchForm = mountBatchForm(request, choose);
   const batchView = mountBatchView(act);
-  const platformView = mountEvalPlatform(request);
+  const platformView = mountEvalPlatform(request, choose);
   const modelConfig = () => options?.model_configs.find(item => item.id === fields.model_config.value);
   const model = () => modelConfig()?.model_profiles.find(item => item.name === fields.model_profile.value);
   const kernelAvailable = () => options?.kernels.some(item => item.name === fields.kernel.value && item.available);
@@ -427,9 +427,10 @@ function mountLaunch() {
       const item = button(undefined, () => choose(job.kind, job.id, true), 'launch-history-item');
       item.setAttribute('aria-current', String(selected?.id === job.id));
       const date = new Date(job.created_at * 1000).toLocaleString('zh-CN');
-      const kind = job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
+      const kind = job.kind === 'eval' ? '公司评测' : job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
+      const status = job.kind === 'eval' ? evalStatus(job.status) : runStatus[job.status][1];
       item.append(element('strong', job.title ?? job.source),
-                  element('small', `${kind} · ${runStatus[job.status][1]} · ${date}`));
+                  element('small', `${kind} · ${status} · ${date}`));
       return item;
     }));
   }
@@ -437,7 +438,7 @@ function mountLaunch() {
   function choose(kind, id, focus = false) {
     const showHeading = () => {
       if (!focus) return;
-      const heading = byId(kind === 'batch' ? 'batch-job-title' : 'launch-job-title');
+      const heading = byId(kind === 'eval' ? 'eval-job-title' : kind === 'batch' ? 'batch-job-title' : 'launch-job-title');
       heading.tabIndex = -1;
       heading.focus({preventScroll: true});
       heading.scrollIntoView({block: 'start'});
@@ -447,9 +448,17 @@ function mountLaunch() {
       return;
     }
     selected = {kind, id};
-    byId('launch-job').hidden = kind !== 'compare' || !platformPanel.hidden;
-    byId('batch-job').hidden = kind !== 'batch' || !platformPanel.hidden;
-    if (kind === 'batch') batchView.reset();
+    byId('launch-job').hidden = kind !== 'compare';
+    byId('batch-job').hidden = kind !== 'batch';
+    byId('eval-job').hidden = kind !== 'eval';
+    if (kind === 'eval') {
+      byId('eval-job-title').textContent = '公司评测任务';
+      byId('eval-job-status').textContent = '正在读取任务';
+      byId('eval-job-rounds').replaceChildren();
+      byId('eval-job-report').hidden = true;
+      showLaunchError('eval-job-error');
+      evalKey = evalFinished = undefined;
+    } else if (kind === 'batch') batchView.reset();
     else {
       compareKey = undefined;
       byId('launch-job-title').textContent = '自己的任务';
@@ -518,6 +527,14 @@ function mountLaunch() {
             if (current === selected) batchView.drawReport(report, key, job.status !== 'completed');
           }
         }
+      } else if (current?.kind === 'eval' && !(evalFinished && jobs.find(job => job.id === current.id)?.finished_at === evalFinished)) {
+        const job = await request(`/api/jobs/${current.id}`);
+        const key = JSON.stringify(job);
+        if (current === selected && key !== evalKey) {
+          drawEvalTask(job);
+          evalKey = key;
+          evalFinished = job.finished_at;
+        }
       } else if (current?.kind === 'compare') {
         const job = await request(`/api/jobs/${current.id}`);
         const key = `${current.id}/${job.status}`;
@@ -533,7 +550,7 @@ function mountLaunch() {
       reconnected = false;
     } catch (exc) {
       if (exc.status === 404 && selected) {
-        showLaunchError(selected.kind === 'batch' ? 'batch-job-error' : 'launch-job-error', launchErrorText(exc));
+        showLaunchError(selected.kind === 'eval' ? 'eval-job-error' : selected.kind === 'batch' ? 'batch-job-error' : 'launch-job-error', launchErrorText(exc));
       } else {
         connection.textContent = exc.status ? `${launchErrorText(exc)} 正在重试。`
           : '连接断开，正在重试。请确认 ASES 门户进程仍在运行。';
@@ -565,22 +582,21 @@ function mountLaunch() {
     }
   }
 
-  for (const radio of document.querySelectorAll('[name="launch-mode"]')) {
-    radio.addEventListener('change', () => {
-      const platform = radio.value === 'platform';
-      form.hidden = radio.value !== 'compare';
-      byId('batch-form').hidden = radio.value !== 'batch';
-      platformView(platform);
-      byId('launch-app').classList.toggle('platform-launch', platform);
-      byId('launch-history').hidden = platform;
-      byId('launch-job').hidden = platform || selected?.kind !== 'compare';
-      byId('batch-job').hidden = platform || selected?.kind !== 'batch';
-      editor.hidden = platform || !options?.can_edit_models;
-      const customModel = options?.model_configs.some(source => source.label !== 'models.example.json'
-        && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
-      byId('launch-first-run').hidden = platform || !options || customModel;
-      refreshTerms();
-    });
+  function updateLaunchMode() {
+    const batch = document.querySelector('[name="launch-mode"]:checked').value === 'batch';
+    const external = batch && document.querySelector('[name="suite-source"]:checked').value === 'eval-platform';
+    byId('batch-source').hidden = !batch;
+    form.hidden = batch;
+    byId('batch-form').hidden = !batch || external;
+    platformView(external);
+    editor.hidden = external || !options?.can_edit_models;
+    const customModel = options?.model_configs.some(source => source.label !== 'models.example.json'
+      && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
+    byId('launch-first-run').hidden = external || !options || customModel;
+    refreshTerms();
+  }
+  for (const radio of document.querySelectorAll('[name="launch-mode"], [name="suite-source"]')) {
+    radio.addEventListener('change', updateLaunchMode);
   }
   fields.mode.addEventListener('change', updateMode);
   for (const size of ['small_window', 'big_window']) fields[size].addEventListener('input', updateWindows);
