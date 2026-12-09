@@ -6,7 +6,7 @@ from math import fsum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ases.platform import atomic_replace, lock_file
+from ases.platform import atomic_replace, open_locked
 
 
 class Ledger:
@@ -56,10 +56,8 @@ class Ledger:
     def record(self, entry: dict) -> None:
         line = json.dumps(entry, allow_nan=False) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8", newline="\n") as file:
-            lock_file(file)
+        with open_locked(self.path, "a", encoding="utf-8", newline="\n") as file:
             file.write(line)
-            # Closing the file flushes the line before releasing the lock.
 
     def entries(self, run_id: str | None = None, *, family: bool = False, since: float = 0.0) -> list[dict]:
         """Entries for `run_id`; with `family`, also its sub-runs (`<run_id>.<role>`).
@@ -67,12 +65,10 @@ class Ledger:
         `since` drops entries recorded before that time (a resumed run must not inherit the
         calls, cost or provider errors of an earlier attempt with the same run_id)."""
         try:
-            file = self.path.open(encoding="utf-8")
+            with open_locked(self.path, "r", encoding="utf-8", shared=True) as file:
+                entries = [json.loads(line) for line in file if line.strip()]
         except FileNotFoundError:
             return []
-        with file:
-            lock_file(file, shared=True)
-            entries = [json.loads(line) for line in file if line.strip()]
         if since:
             entries = [entry for entry in entries if entry.get("ts", since) >= since]  # no ts: keep
         if run_id is None:

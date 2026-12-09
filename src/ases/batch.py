@@ -108,6 +108,7 @@ class BatchSpec:
     concurrency: int = 2
     budget_usd: float | None = None
     techniques: Techniques = Techniques()
+    model_config: str | None = None
 
     @classmethod
     def parse(cls, fields: Mapping) -> BatchSpec:
@@ -117,6 +118,8 @@ class BatchSpec:
         for key in ("suite", "model_profile"):
             if not isinstance(value.get(key), str) or not value[key].strip() or "\0" in value[key]:
                 raise ValueError("请选择评测集和模型。")
+        if value.get("model_config") is not None and not isinstance(value["model_config"], str):
+            raise ValueError("请选择门户列出的模型配置文件。")
         if "selection" in value:
             value["selection"] = TaskSelection.parse(value["selection"])
         if "groups" in value:
@@ -146,7 +149,8 @@ class BatchSpec:
         except ValueError as exc:
             raise ValueError(_technique_message(exc)) from None
         if self.big_window > profile.context_window:
-            raise ValueError("所选窗口超过这个模型的上限。请选小一点的窗口或换一个模型。")
+            raise ValueError(f"大窗口设为 {self.big_window:,} token，所选模型上限为 {profile.context_window:,} token。"
+                             "请调小大窗口或换一个模型。")
         if profile.has_price:
             budget = self.budget_usd
             if type(budget) not in (int, float) or not 0 <= budget <= max_usd:
@@ -267,6 +271,11 @@ class BatchJob:
     @classmethod
     def create(cls, path: Path, suite: Suite, spec: BatchSpec, tasks: list[Task], runtime: CompareRuntime,
                kernel: KernelSelection, isolation: Isolation, glossary: dict) -> BatchJob:
+        try:
+            revision = run_git("rev-parse", "HEAD", cwd=config.REPO_ROOT,
+                               capture_output=True, encoding="utf-8", errors="replace").stdout.strip()
+        except OSError:
+            raise ValueError("无法运行 Git 来记录评测版本。请确认已安装 Git，且门户进程的 PATH 能找到它。") from None
         path.mkdir(mode=0o700)
         lease = _lease(path)
         try:
@@ -278,12 +287,10 @@ class BatchJob:
                 "id": path.name, "kind": "batch", "title": suite.title, "status": "queued", "error": "",
                 "created_at": time(), "started_at": None, "finished_at": None, "spec": asdict(spec),
                 "kernel": kernel.name, "kernel_version": kernel.version, "isolation": isolation.mode,
-                "free": not profile.has_price, "task_count": len(tasks),
+                "free": not profile.has_price, "pricing_unknown": profile.pricing_unknown, "task_count": len(tasks),
                 "estimated_calls": spec.reps * sum(suite.estimated_calls[group] for task in tasks
                                                    for group in spec.groups if eligible(task, group)),
             }
-            revision = run_git("rev-parse", "HEAD", cwd=config.REPO_ROOT,
-                               capture_output=True, encoding="utf-8", errors="replace").stdout.strip()
             task_hash = hashlib.sha256((path / "tasks.jsonl").read_bytes()).hexdigest()
             _write(path / "exp.json", _json({
                 "tasks": "tasks.jsonl", "tasks_sha256": task_hash, "suite": spec.suite,

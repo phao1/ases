@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import math
@@ -21,12 +22,13 @@ from uuid import uuid4
 
 from ases import config
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
+from ases.agents.kernels import KernelUnavailable
 from ases.batch import ACTIVE, BatchJob, BatchSpec, batch_state, interrupt_batch, saved_progress, status_view
 from ases.batch_progress import markdown as batch_markdown, records
 from ases.compare import CompareRuntime, CompareSpec, ComparisonJob, estimate
 from ases.compare.report import add_charts, group_view
 from ases.ledger import Ledger
-from ases.portal_options import PortalOptions
+from ases.portal_options import PortalOptions, discover_models
 from ases.result_archive import export_results
 
 _JOB_ID = r"[0-9a-f]{32}"
@@ -86,48 +88,74 @@ class JobQueue:
 
     def submit(self, data: dict) -> str:
         confirmed = data.pop("confirm_cost", None) is True
-        profile = self.options.profile(data.get("model_profile"))
+        runtime = self.options.runtime_for(data.get("model_profile"), data.get("model_config"))
+        profile = runtime.profile
         if profile.has_price and not confirmed:
-            raise ValueError("请确认费用上限后再开始。")
+            raise _RequestError(400, "请确认费用上限后再开始。", field="launch-confirm")
         if not profile.has_price:
             data["budget_usd"] = 0
         spec = CompareSpec.parse(data)
         if profile.has_price and spec.budget_usd > self.max_usd:
-            raise ValueError(f"Budget exceeds the portal maximum of ${self.max_usd:g}")
-        runtime = self.options.runtime_for(spec.model_profile)
+            raise _RequestError(400, f"Budget exceeds the portal maximum of ${self.max_usd:g}", field="budget_usd")
+        if hint := self.options.missing_key_hint(runtime):
+            raise _RequestError(400, hint, field="model_profile")
         job_id = uuid4().hex
-        return self._enqueue(ComparisonJob(spec, self.path / job_id, runtime=runtime, job_id=job_id,
-                                           omit=(self.path, self.batches)))
+        try:
+            job = ComparisonJob(spec, self.path / job_id, runtime=runtime, job_id=job_id,
+                                omit=(self.path, self.batches))
+        except KernelUnavailable as exc:
+            raise _RequestError(400, f"所选内核无法启动。{exc}", field="kernel") from None
+        except OSError as exc:
+            raise _job_save_error(exc) from None
+        return self._enqueue(job)
 
     def submit_batch(self, data: dict) -> str:
         key = data.get("suite")
         if not isinstance(key, str) or not key:
-            raise ValueError("请选择评测集。")
+            raise _RequestError(400, "请选择评测集。", field="suite")
         confirmed = data.pop("confirm_cost", None) is True
-        suite = self.options.suites.get(key)
+        try:
+            suite = self.options.suites.get(key)
+        except ValueError as exc:
+            raise _RequestError(400, str(exc), field="suite") from None
         spec = BatchSpec.parse({
             "model_profile": self.options.runtime.profile.name, "kernel": self.options.default_kernel(),
             "isolation": isolation_choice(self.options.runtime.isolation), "groups": suite.default_groups,
             "small_window": suite.default_windows[0], "big_window": suite.default_windows[1],
             **data, "suite": suite.id,
         })
-        tasks = spec.selection.select(self.options.suites.tasks(suite))
-        profile = self.options.profile(spec.model_profile)
-        spec.validate(profile, tasks, max_usd=self.max_usd, confirmed=confirmed)
-        if not profile.has_price:
+        try:
+            available_tasks = self.options.suites.tasks(suite)
+        except ValueError as exc:
+            raise _RequestError(400, str(exc), field="suite") from None
+        tasks = spec.selection.select(available_tasks)
+        runtime = self.options.runtime_for(spec.model_profile, spec.model_config)
+        spec.validate(runtime.profile, tasks, max_usd=self.max_usd, confirmed=confirmed)
+        if not runtime.profile.has_price:
             spec = replace(spec, budget_usd=None)
-        kernel = self.options.kernel(spec.kernel)
-        isolation = resolve_isolation(spec.isolation, warn=False) if kernel.local else Isolation()
-        runtime = self.options.runtime_for(spec.model_profile)
-        return self._enqueue(BatchJob.create(self.batches / uuid4().hex, suite, spec, tasks, runtime,
-                                             kernel, isolation, self.options.glossary))
+        if hint := self.options.missing_key_hint(runtime):
+            raise _RequestError(400, hint, field="model_profile")
+        try:
+            kernel = self.options.kernel(spec.kernel)
+        except ValueError as exc:
+            raise _RequestError(400, str(exc), field="kernel") from None
+        try:
+            isolation = resolve_isolation(spec.isolation, warn=False) if kernel.local else Isolation()
+        except ValueError as exc:
+            raise _RequestError(400, str(exc), field="isolation") from None
+        try:
+            job = BatchJob.create(self.batches / uuid4().hex, suite, spec, tasks, runtime,
+                                  kernel, isolation, self.options.glossary)
+        except OSError as exc:
+            raise _job_save_error(exc) from None
+        return self._enqueue(job)
 
     def resume_batch(self, job_id: str, *, retry: bool = False) -> str:
         path = self.directory(job_id, batch=True)
         state = batch_state(path)
         if state["status"] in ACTIVE:
             raise ValueError("这项任务仍在运行或排队。")
-        runtime = self.options.runtime_for(state["spec"]["model_profile"])
+        runtime = self.options.runtime_for(state["spec"]["model_profile"], state["spec"].get("model_config"))
         if runtime.profile.has_price and (state["spec"].get("budget_usd") or 0) > self.max_usd:
             raise ValueError("原费用上限超过当前门户允许的上限。")
         kernel = self.options.kernel(state["kernel"])
@@ -379,7 +407,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 else:
                     self._get(path, query)
             except _RequestError as exc:
-                self._json(exc.code, {"error": str(exc)})
+                self._json(exc.code, exc.payload())
             except FileNotFoundError:
                 self._json(404, {"error": "Job or report is unavailable"})
             except (ValueError, OverflowError) as exc:
@@ -392,11 +420,19 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._send(200, page.encode(), "text/html")
             elif path == "/api/estimate":
                 spec = CompareSpec.parse(_estimate_fields(query), estimate=True)
-                profile = options.profile(spec.model_profile)
+                profile = options.profile(spec.model_profile, spec.model_config)
                 result = estimate(spec, profile, omit=options.private_paths)
                 self._json(200, {**result, "max_usd": max_usd})
             elif path == "/api/options":
-                self._json(200, options.public(max_usd))
+                self._json(200, {**options.public(max_usd), "can_edit_models": local})
+            elif path == "/api/models/edit":
+                if not local:
+                    raise _RequestError(403, "请通过本机门户修改模型配置。")
+                fields = _estimate_fields(query)
+                if fields.keys() - {"model_profile", "model_config"}:
+                    raise ValueError("请选择已配置的模型。")
+                editable = options.editable_profile(fields.get("model_profile"), fields.get("model_config"))
+                self._send(200, json.dumps(editable, ensure_ascii=False).encode(), "application/json")
             elif path == "/api/jobs":
                 jobs = [*server.jobs.history(), *server.jobs.history(batch=True)]
                 self._json(200, {"jobs": sorted(jobs, key=lambda job: job["created_at"], reverse=True),
@@ -449,9 +485,17 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._json(202, {"id": job_id})
             elif path == "/api/models/test":
                 body = self._body()
-                if body.keys() != {"name"} or not isinstance(body["name"], str):
+                if body.keys() - {"name", "model_config"} or not isinstance(body.get("name"), str):
                     raise ValueError("请选择已配置的模型。")
-                self._json(200, options.test(body["name"]))
+                self._json(200, options.test(body["name"], body.get("model_config")))
+            elif path == "/api/models/configure":
+                if not local:
+                    raise _RequestError(403, "请通过本机门户修改模型配置。")
+                self._json(200, options.configure_local(self._body()))
+            elif path == "/api/models/discover":
+                if not local:
+                    raise _RequestError(403, "请通过本机门户读取模型列表。")
+                self._json(200, {"models": discover_models(self._body())})
             elif (match := _BATCH_ROUTE.fullmatch(path)) and match[2] in {"cancel", "resume", "retry"}:
                 if self._body(optional=True):
                     raise _RequestError(400, "该操作无需额外设置。")
@@ -481,6 +525,29 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
 
 
 class _RequestError(Exception):
-    def __init__(self, code: int, message: str) -> None:
+    def __init__(self, code: int, message: str, *, field: str | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.field = field
+
+    def payload(self) -> dict:
+        return {"error": str(self), **({"field": self.field} if self.field else {})}
+
+
+def _job_save_error(exc: OSError) -> _RequestError:
+    winerror = getattr(exc, "winerror", None)
+    if winerror in {32, 33}:
+        hint = "任务文件正被其他程序占用。请关闭占用文件的程序后重试。"
+    elif isinstance(exc, PermissionError):
+        hint = "系统拒绝写入。请确认任务运行目录可写，且任务文件未被其他程序占用。"
+    elif exc.errno == errno.ENOSPC:
+        hint = "磁盘空间不足。请释放任务运行目录所在磁盘的空间。"
+    elif isinstance(exc, FileNotFoundError):
+        hint = "找不到任务运行目录或所需文件。请检查启动门户时指定的运行目录。"
+    else:
+        hint = "请确认任务运行目录可用且可写。"
+    system_error = f"errno {exc.errno}" if exc.errno is not None else ""
+    if winerror is not None:
+        system_error = f"WinError {winerror}"
+    prefix = f"保存任务文件失败（{system_error}）。" if system_error else "保存任务文件失败。"
+    return _RequestError(500, prefix + hint)

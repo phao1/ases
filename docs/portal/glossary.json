@@ -194,8 +194,8 @@
   },
   "kernels": {
     "auto": {
-      "name": "自动选择 Pi",
-      "hint": "没有可用的 Pi。请运行 scripts/setup_source.sh 安装本机版 Pi。"
+      "name": "自动选择",
+      "hint": "请安装 Pi、OpenCode 或 DeepSeek Harness。"
     },
     "pi": {
       "name": "Pi（本机版）",
@@ -208,6 +208,10 @@
     "opencode": {
       "name": "OpenCode（本机版）",
       "hint": "请运行 scripts/setup_source.sh --with-opencode。"
+    },
+    "dsh": {
+      "name": "DeepSeek Harness（DSH）",
+      "hint": "请安装 Node.js 24.9+ 和 @deepseek-ai/dsh@0.2.2-rc.5，或设置 ASES_DSH_BIN。"
     }
   },
   "switches": {

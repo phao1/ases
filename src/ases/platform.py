@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
 from threading import Event
@@ -19,7 +19,6 @@ from typing import IO, Any, BinaryIO
 
 WINDOWS = sys.platform == "win32"
 KILLED_EXIT_CODE = 1 if WINDOWS else -signal.SIGKILL
-_LOCK_OFFSET = 1 << 40  # Keep mandatory Windows locks outside the JSONL data.
 
 
 class ProcessCancelled(RuntimeError):
@@ -27,7 +26,7 @@ class ProcessCancelled(RuntimeError):
 
 
 def lock_file(file: IO[Any], *, blocking: bool = True, shared: bool = False) -> None:
-    """Hold a lock until the stream closes, including when an append needs flushing."""
+    """Hold a lock until the stream closes. On Windows use a dedicated lock file."""
     if not WINDOWS:
         import fcntl
 
@@ -37,22 +36,37 @@ def lock_file(file: IO[Any], *, blocking: bool = True, shared: bool = False) -> 
 
     import msvcrt
 
-    # msvcrt serializes ledger readers as well as writers. Unlocked artifact readers can still read the data.
-    position = file.tell()
-    file.seek(_LOCK_OFFSET)
+    descriptor = file.fileno()
+    position = os.lseek(descriptor, 0, os.SEEK_CUR)
+    os.lseek(descriptor, 0, os.SEEK_SET)
     try:
         while True:
             try:
-                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
                 return
             except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                     raise
                 if not blocking:
                     raise BlockingIOError(errno.EAGAIN, "File is locked") from exc
                 time.sleep(0.05)
     finally:
-        file.seek(position)
+        os.lseek(descriptor, position, os.SEEK_SET)
+
+
+@contextmanager
+def open_locked(path: Path, mode: str, *, encoding: str | None = None, newline: str | None = None,
+                shared: bool = False) -> Iterator[IO[Any]]:
+    """Open data under a lock held until buffered writes are flushed."""
+    with ExitStack() as stack:
+        if WINDOWS:
+            target = path.resolve()
+            guard = stack.enter_context(target.with_name(target.name + ".lock").open("a+b"))
+            lock_file(guard, shared=shared)
+        stream = stack.enter_context(path.open(mode, encoding=encoding, newline=newline))
+        if not WINDOWS:
+            lock_file(stream, shared=shared)
+        yield stream
 
 
 def process_group_flags() -> dict[str, bool | int]:

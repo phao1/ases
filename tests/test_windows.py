@@ -26,14 +26,14 @@ def test_file_lock_excludes_other_writers_without_blocking_artifact_readers(tmp_
     path = tmp_path / "results.jsonl"
     data = b'{"ready":true}\n'
     path.write_bytes(data)
-    with path.open("a+b") as writer:
-        platform.lock_file(writer)
+    lock_path = path.with_suffix(".jsonl.lock") if platform.WINDOWS else path
+    with platform.open_locked(path, "a+b"):
         with path.open("rb") as reader:
             assert reader.read() == data
+        with lock_path.open("a+b") as lock:
             with pytest.raises(BlockingIOError):
-                platform.lock_file(reader, blocking=False)
-    with path.open("rb") as reader:
-        platform.lock_file(reader)
+                platform.lock_file(lock, blocking=False)
+    with platform.open_locked(path, "rb", shared=True) as reader:
         assert reader.read() == data
 
 
@@ -50,7 +50,7 @@ def test_windows_lock_retries_contention_and_preserves_position(monkeypatch, tmp
 
     monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=locking, LK_NBLCK=2))
     monkeypatch.setattr(platform.time, "sleep", pauses.append)
-    path = tmp_path / "ledger.jsonl"
+    path = tmp_path / "ledger.jsonl.lock"
     path.write_bytes(b"line\n")
     with path.open("r+b", buffering=0) as file:
         file.seek(2)
@@ -60,7 +60,7 @@ def test_windows_lock_retries_contention_and_preserves_position(monkeypatch, tmp
             with pytest.raises(BlockingIOError):
                 platform.lock_file(file, blocking=False)
         assert file.tell() == 2
-    assert offsets == [platform._LOCK_OFFSET] * (2 if blocking else 1)
+    assert offsets == [0] * (2 if blocking else 1)
     assert len(pauses) == int(blocking) and path.read_bytes() == b"line\n"
 
 

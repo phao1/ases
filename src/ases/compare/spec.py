@@ -36,6 +36,7 @@ class CompareSpec:
     isolation: str | None = None
     sandbox_tests: bool = False
     model_profile: str | None = None
+    model_config: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("repo", "prompt", "ref", "test_command", "answer_format"):
@@ -49,7 +50,7 @@ class CompareSpec:
         if self.mode not in ("edit", "qa"):
             raise ValueError("mode must be edit or qa")
         if self.kernel is not None and self.kernel not in KERNEL_CHOICES:
-            raise ValueError("kernel must be auto, pi, pi-docker or opencode")
+            raise ValueError("Choose a kernel from " + ", ".join(KERNEL_CHOICES))
         if self.isolation is not None and self.isolation not in ISOLATIONS:
             raise ValueError("isolation must be auto, bwrap or none")
         if type(self.sandbox_tests) is not bool:
@@ -58,6 +59,8 @@ class CompareSpec:
             not isinstance(self.model_profile, str) or not self.model_profile.strip() or "\0" in self.model_profile
         ):
             raise ValueError("请选择已配置的模型。")
+        if self.model_config is not None and not isinstance(self.model_config, str):
+            raise ValueError("请选择门户列出的模型配置文件。")
         if isinstance(self.groups, str):
             groups = [group.strip() for group in self.groups.split(",") if group.strip()]
         elif isinstance(self.groups, (tuple, list)):

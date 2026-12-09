@@ -13,7 +13,8 @@ function mountBatchForm(request, choose) {
   let kernelLocal = true;
 
   const currentSuite = () => options?.suites.find(suite => suite.id === fields.suite?.value);
-  const currentModel = () => options?.model_profiles.find(model => model.name === fields.model_profile.value);
+  const modelSource = () => options?.model_configs.find(source => source.id === fields.model_config.value);
+  const currentModel = () => modelSource()?.model_profiles.find(model => model.name === fields.model_profile.value);
   const selection = () => fields.amount.value === 'all' ? {mode: 'all'} : {mode: 'first', limit: +fields.amount.value};
   const chosenGroups = () => groups.filter(input => input.checked && (input.value === 'C' || !input.disabled))
     .map(input => input.value);
@@ -85,7 +86,7 @@ function mountBatchForm(request, choose) {
       ? `${parts.join(' × ')} = ${number.format(attempts)} 次`
       : `${parts.join('、')}，实际运行 ${number.format(attempts)} 次`;
     byId('batch-summary').textContent = tasks && reps > 0
-      ? `将运行 ${total}，预计约 ${number.format(calls)} 次模型调用${free ? '，免费' : ''}`
+      ? `将运行 ${total}，预计约 ${number.format(calls)} 次模型调用${free ? '，' + noPriceLabel(model) : ''}`
       : '请选择一套可运行的评测集。';
     start.disabled = starting || !tasks || !model || !kernel?.available || !validWindows ||
       !form.checkValidity() || (!free && !fields.confirm_cost.checked);
@@ -101,9 +102,10 @@ function mountBatchForm(request, choose) {
     update();
   }
 
-  function configure(newOptions) {
+  function configure(newOptions, selection) {
     const previousSuite = currentSuite()?.id;
-    const previousModel = fields.model_profile.value;
+    const previousModel = selection?.model_profile ?? fields.model_profile.value;
+    const previousConfig = selection?.model_config ?? fields.model_config.value;
     const previousKernel = fields.kernel.value;
     const previousTechniques = techniqueValues();
     const first = !options;
@@ -134,7 +136,10 @@ function mountBatchForm(request, choose) {
       if (fallback) fallback.checked = true;
     }
 
-    configureModel(fields.model_profile, options, previousModel);
+    configureModelSources(fields.model_config, options.model_configs, previousConfig);
+    const source = modelSource();
+    configureModel(fields.model_profile, source.model_profiles, source.default_profile, previousModel);
+    if (selection) modelResult.hidden = true;
     configureKernel(fields.kernel, byId('batch-kernel-hints'), options, previousKernel);
     techniques.replaceChildren(...options.techniques.map(technique => {
       const field = element('div', undefined, 'batch-technique');
@@ -175,7 +180,11 @@ function mountBatchForm(request, choose) {
   form.addEventListener('input', event => {
     const name = event.target.name;
     if (name === 'suite') selectSuite(true);
-    if (name === 'model_profile') {
+    if (name === 'model_config') {
+      const source = modelSource();
+      configureModel(fields.model_profile, source.model_profiles, source.default_profile);
+    }
+    if (name === 'model_profile' || name === 'model_config') {
       setWindows(currentSuite()?.default_windows, true);
       modelResult.hidden = true;
       fields.confirm_cost.checked = false;
@@ -185,20 +194,12 @@ function mountBatchForm(request, choose) {
     update();
   });
   checkModel.addEventListener('click', async () => {
-    const name = fields.model_profile.value;
+    const selection = {name: fields.model_profile.value, model_config: fields.model_config.value};
     testing = true;
     update();
-    modelResult.hidden = false;
-    modelResult.textContent = '正在检查短回复、工具调用和用量。';
     try {
-      const result = await request('/api/models/test', {name});
-      if (fields.model_profile.value !== name) return;
-      const list = element('ul', undefined, 'launch-hints');
-      list.append(...result.lines.map(line => element('li', line)));
-      modelResult.replaceChildren(list);
-      refreshTerms();
-    } catch (exc) {
-      if (fields.model_profile.value === name) modelResult.textContent = launchErrorText(exc);
+      await showModelTest(request, selection, modelResult, () =>
+        fields.model_profile.value === selection.name && fields.model_config.value === selection.model_config);
     } finally {
       testing = false;
       update();
@@ -213,7 +214,8 @@ function mountBatchForm(request, choose) {
     try {
       const [small_window, big_window] = windowValues();
       const spec = {suite: currentSuite().id, selection: selection(), groups: chosenGroups(),
-                    model_profile: fields.model_profile.value, kernel: fields.kernel.value,
+                    model_config: fields.model_config.value, model_profile: fields.model_profile.value,
+                    kernel: fields.kernel.value,
                     isolation: kernelLocal ? fields.isolation.value : 'none', small_window, big_window,
                     concurrency: fields.concurrency.valueAsNumber, reps: fields.reps.valueAsNumber,
                     techniques: techniqueValues()};
@@ -222,7 +224,7 @@ function mountBatchForm(request, choose) {
       fields.confirm_cost.checked = false;
       choose('batch', job.id, true);
     } catch (exc) {
-      showLaunchError('batch-error', launchErrorText(exc));
+      showSubmitError(form, 'batch-error', exc);
     } finally {
       starting = false;
       update();
@@ -294,7 +296,7 @@ function mountBatchView(act) {
     const {calls, tokens, cost_usd: cost} = job.usage;
     const totals = groups.reduce((acc, group) => [acc[0] + job.groups[group].done, acc[1] + job.groups[group].total], [0, 0]);
     const counters = [`已完成 ${totals[0]}/${totals[1]} 次`, `${number.format(calls)} 次调用`,
-                      `${number.format(tokens)} token`, job.free ? '免费' : `已用 ${money(cost)} / $${job.spec.budget_usd}`];
+                      `${number.format(tokens)} token`, job.free ? noPriceLabel(job) : `已用 ${money(cost)} / $${job.spec.budget_usd}`];
     if (job.eta_s != null) counters.push(`预计还需 ${formatDuration(job.eta_s)}`);
     byId('batch-counters').textContent = counters.join(' · ');
     byId('batch-lanes').replaceChildren(...groups.map(group => {

@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 
 import pytest
 
-from ases import cli, portal
+from ases import cli, portal, portal_options
 from ases.agents.isolation import Isolation
 from ases.agents.kernels import KERNELS, KernelSelection
 from ases.agents.pi import LocalPiRunner, PiRunner, scaled
@@ -19,7 +19,8 @@ from ases.gateway.client import ReplyTruncated
 from ases.ledger import Ledger
 from ases.models import ModelProfile, select_profile
 
-from test_portal_live import serve_portal
+from test_compare import repo
+from test_portal_live import portal_config_root, serve_portal
 
 _MODEL = "org/fixture-chat:1m"
 _KEY = "fixture-endpoint-auth-private"
@@ -121,6 +122,58 @@ def test_models_test_fails_when_short_completion_has_no_answer(tmp_path, http_up
         assert cli.main(["models", "test", "work", "--models-file", str(models), "--json"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["checks"][0]["required"] and report["checks"][0]["status"] == "fail"
+
+
+def test_portal_local_model_auth_can_be_configured_and_removed(tmp_path, http_upstream, serve_portal,
+                                                       portal_config_root, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    startup = tmp_path / "startup.json"
+    startup.write_text('{"profiles": {}}')
+
+    def respond(request):
+        if request.get("tools"):
+            return _reply(None, finish_reason="tool_calls",
+                          tool_calls=[{"function": {"name": "ases_probe", "arguments": "{}"}}])
+        if request.get("stream"):
+            chunk = {"choices": [{"delta": {"content": "OK"}}], "usage": _USAGE}
+            return 200, "text/event-stream", b"data: " + json.dumps(chunk).encode() + b"\n\n"
+        return _reply("{}" if request.get("response_format") else "OK")
+
+    def models_list(address, profile):
+        def get(method, path, body, headers):
+            assert address == url and headers == {"Authorization": f"Bearer {_KEY}"}
+            return 200, [], json.dumps({"data": [{"id": _MODEL}, {"id": _KEY}]}).encode()
+        return get
+
+    monkeypatch.setattr(portal_options, "_url_upstream", models_list)
+    with http_upstream(respond) as (url, calls), serve_portal(models_file=startup) as request:
+        status, missing = request("POST", "/api/models/test", {"name": "deepseek-flash"}, authorized=True)
+        assert status == 200 and not missing["ok"] and not calls
+        assert "DEEPSEEK_API_KEY" in missing["lines"][0]
+        fields = {"name": "proxy", "base_url": url, "model": _MODEL, "context_window": 30_000}
+        status, discovered = request("POST", "/api/models/discover", {"base_url": url, "api_key": _KEY}, authorized=True)
+        assert status == 200 and discovered == {"models": [{"id": _MODEL, "context_window": None}]}
+        status, selected = request("POST", "/api/models/configure", {**fields, "api_key": _KEY}, authorized=True)
+        assert status == 200 and selected == {"model_profile": "proxy", "model_config": "local"}
+        local_file = portal_config_root / "models.local.json"
+        saved = local_file.read_text()
+        assert _KEY not in saved and "api_key_file" in saved
+        key_file = select_profile(local_file).api_key_file
+        assert key_file is not None and key_file.is_file()
+        status, loaded = request("GET", "/api/models/edit?" + urlencode(selected))
+        assert status == 200 and loaded["has_key_file"] and _KEY not in json.dumps(loaded)
+
+        test_data = {"name": "proxy", "model_config": "local"}
+        status, check = request("POST", "/api/models/test", test_data, authorized=True)
+        assert status == 200 and check["ok"] and _KEY not in json.dumps(check)
+        assert len(calls) == 4 and all(headers["Authorization"] == f"Bearer {_KEY}" for _, headers, _ in calls)
+
+        status, _ = request("POST", "/api/models/configure", {**fields, "api_key_env": ""}, authorized=True)
+        assert status == 200 and not key_file.exists()
+        assert not select_profile(local_file).needs_key
+        status, check = request("POST", "/api/models/test", test_data, authorized=True)
+        assert status == 200 and check["ok"] and len(calls) == 8
+        assert all("Authorization" not in headers for _, headers, _ in calls[4:])
 
 
 def test_run_free_profile_windows_index_manifest_resume_and_redaction(tmp_path, monkeypatch, http_upstream, capsys):
@@ -275,6 +328,64 @@ def test_compare_job_snapshot_and_portal_responses_exclude_profile_secrets(
     output = capsys.readouterr()
     assert all(secret not in json.dumps(seen) + output.out + output.err
                for secret in (_KEY, _HEADER))
+
+
+def test_portal_compare_selects_config_profile_and_harness(
+    tmp_path, repo, http_upstream, serve_portal, portal_config_root, fake_pi, local_workspace, monkeypatch,
+):
+    opencode = fake_pi('''
+        import json
+        import sys
+
+        if sys.argv[1:] == ["--version"]:
+            print("1.19.6")
+        else:
+            print(json.dumps({"type": "text", "part": {"text": "1"}}))
+    ''', "opencode")
+    monkeypatch.setenv("ASES_OPENCODE_BIN", str(opencode))
+
+    def respond(request):
+        if request.get("tools"):
+            return _reply(None, finish_reason="tool_calls",
+                          tool_calls=[{"function": {"name": "ases_probe", "arguments": "{}"}}])
+        if request.get("stream"):
+            chunk = {"choices": [{"delta": {"content": "1"}, "finish_reason": "stop"}], "usage": _USAGE}
+            return 200, "text/event-stream", b"data: " + json.dumps(chunk).encode() + b"\n\n"
+        return _reply(json.dumps({"action": "answer", "args": {"value": "1"}}))
+
+    with http_upstream(respond) as (url, calls):
+        startup = _config(tmp_path / "startup-models.json", url, model="startup")
+        _config(portal_config_root / "models.local.json", url, model="local-model", context_window=24_000)
+        _config(portal_config_root / "models.example.json", url, model="example-model")
+        runtime = CompareRuntime.from_env(select_profile(startup))
+        with serve_portal(runtime, models_file=startup) as request:
+            status, options = request("GET", "/api/options")
+            assert status == 200 and str(tmp_path) not in json.dumps(options)
+            assert {item["id"]: item["label"] for item in options["model_configs"]} == {
+                "default": startup.name, "local": "models.local.json", "example": "models.example.json",
+            }
+            fields = {"repo": str(repo), "mode": "qa", "groups": "C,B", "kernel": "opencode",
+                      "small_window": 8000, "big_window": 12_000, "model_profile": "work", "model_config": "local"}
+            status, estimate = request("GET", "/api/estimate?" + urlencode(fields))
+            assert status == 200 and estimate["model"] == "local-model"
+            defaults = {key: value for key, value in fields.items() if key != "model_config"}
+            assert request("GET", "/api/estimate?" + urlencode(defaults))[1]["model"] == "startup"
+            assert not calls
+            status, check = request("POST", "/api/models/test", {"name": "work", "model_config": "local"}, authorized=True)
+            assert status == 200 and check["ok"]
+            assert request("POST", "/api/models/test", {"name": "work", "model_config": str(startup)}, authorized=True)[0] == 400
+            status, queued = request("POST", "/api/jobs", {**fields, "prompt": "What is VALUE?"}, authorized=True)
+            assert status == 202, queued
+            for _ in range(100):
+                _, job = request("GET", f"/api/jobs/{queued['id']}")
+                if job["status"] == "completed":
+                    break
+                threading.Event().wait(.02)
+            assert job["status"] == "completed", job
+            spec = job["spec"]
+            assert (spec["kernel"], spec["kernel_version"]) == ("opencode", "1.19.6")
+            assert (spec["model_config"], spec["model_profile"], spec["model"]) == ("local", "work", "local-model")
+            assert len(calls) == 5 and all(payload["model"] == "local-model" for _, _, payload in calls)
 
 
 @pytest.mark.parametrize("truncated", [False, True])

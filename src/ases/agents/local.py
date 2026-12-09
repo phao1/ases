@@ -51,6 +51,30 @@ def executable_in_sandbox(executable: Path) -> tuple[Path, Mount]:
     return target, Mount(real, target)
 
 
+WINDOWS_NPM_SHIMS = {".cmd", ".bat", ".ps1"}
+
+
+def node_package_command(executable: Path, node: Path, package: str) -> list[str]:
+    if not platform.WINDOWS:
+        return [str(executable)]
+    suffix = executable.suffix.lower()
+    if suffix in {".js", ".cjs", ".mjs"}:
+        return [str(node), str(executable)]
+    if suffix not in WINDOWS_NPM_SHIMS:
+        return [str(executable)]
+    prefix = executable.parent
+    modules = prefix.parent if prefix.name.lower() == ".bin" else prefix / "node_modules"
+    root = (modules / package).resolve()
+    try:
+        binary = json.loads((root / "package.json").read_text(encoding="utf-8"))["bin"]
+        entry = (root / (binary[executable.stem] if isinstance(binary, dict) else binary)).resolve()
+    except (OSError, ValueError, KeyError, TypeError):
+        raise OSError(f"Cannot resolve the npm entry point for {package}") from None
+    if not entry.is_relative_to(root) or not entry.is_file():
+        raise OSError(f"Cannot resolve the npm entry point for {package}")
+    return [str(node), str(entry)]
+
+
 def run_local(command: list[str], workdir: Path, home: Path, env: dict[str, str], *,
               prompt: bytes, timeout_s: float, cancelled: Event | None, redact: SecretRedactor,
               isolation: Isolation, mounts: tuple[Mount, ...], private: tuple[Path, ...],

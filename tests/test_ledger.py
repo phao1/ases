@@ -1,7 +1,12 @@
+import errno
+import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
+from ases import platform
 from ases.ledger import Ledger
 
 
@@ -73,6 +78,34 @@ def test_concurrent_appends_from_threads(tmp_path):
         (str(worker), call) for worker in range(8) for call in range(10)
     }
     assert all(entry["payload"] == payload for entry in entries)
+
+
+def test_windows_ledger_uses_shared_sidecar_for_read_and_write(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.jsonl"
+    calls = []
+
+    def locking(fd, mode, length):
+        assert mode == 2 and length == 1 and os.lseek(fd, 0, os.SEEK_CUR) == 0
+        calls.append(os.fstat(fd).st_ino)
+
+    monkeypatch.setattr(platform, "WINDOWS", True)
+    backend = SimpleNamespace(LK_NBLCK=2, locking=locking)
+    monkeypatch.setitem(sys.modules, "msvcrt", backend)
+    ledger = Ledger(path)
+    entry = {"run_id": "new", "prompt_tokens": 17}
+    ledger.record(entry)
+
+    assert ledger.entries() == [entry]
+    sidecar = tmp_path / "ledger.jsonl.lock"
+    assert sidecar.stat().st_size == 0
+    assert calls == [sidecar.stat().st_ino] * 2
+
+    def busy(fd, mode, length):
+        raise OSError(errno.EACCES, "simulated lock contention")
+
+    monkeypatch.setattr(backend, "locking", busy)
+    with sidecar.open("a+b") as guard, pytest.raises(BlockingIOError):
+        platform.lock_file(guard, blocking=False)
 
 
 def test_resumed_attempt_ignores_earlier_entries(tmp_path):

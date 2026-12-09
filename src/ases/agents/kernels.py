@@ -13,8 +13,10 @@ from typing import Protocol
 
 from ases import config, platform
 from ases.agents import windows
+from ases.agents.dsh import DSH_PACKAGE, LocalDshRunner
 from ases.agents.isolation import ISOLATIONS, WINDOWS_BWRAP_ERROR, Isolation
-from ases.agents.opencode import OFFLINE_ENV, LocalOpenCodeRunner
+from ases.agents.local import WINDOWS_NPM_SHIMS, node_package_command
+from ases.agents.opencode import OFFLINE_ENV, OPENCODE_PACKAGE, LocalOpenCodeRunner
 from ases.agents.pi import AgentResult, LocalPiRunner, PiConfig, PiRunner, _docker_env
 from ases.models import ModelProfile
 from ases.privacy import SecretRedactor
@@ -59,7 +61,10 @@ class KernelSelection:
             return PiRunner(image=self.image_id, **options)
         if self.name == "pi":
             return LocalPiRunner(str(self.binary), str(self.node), shell=self.shell, isolation=isolation, **options)
-        return LocalOpenCodeRunner(str(self.binary), isolation=isolation, **options)
+        if self.name == "dsh":
+            assert self.binary is not None and self.node is not None
+            return LocalDshRunner(self.binary, self.node, isolation=isolation, **options)
+        return LocalOpenCodeRunner(str(self.binary), node_bin=self.node, isolation=isolation, **options)
 
 
 def _executable(name: str) -> Path | None:
@@ -70,9 +75,12 @@ def _executable(name: str) -> Path | None:
             return windows.pi_entry(override)
         if name == "node":
             return windows.native_executable(override, tools / "node" / "node.exe", "node.exe")
-        modules = tools / "node_modules"
-        return windows.native_executable(override, modules / "opencode-windows-x64-baseline/bin/opencode.exe",
-                                         modules / "opencode-windows-x64/bin/opencode.exe", "opencode.exe")
+        if name == "opencode":
+            modules = tools / "node_modules"
+            native = windows.native_executable(override, modules / "opencode-windows-x64-baseline/bin/opencode.exe",
+                                               modules / "opencode-windows-x64/bin/opencode.exe", "opencode.exe")
+            if native is not None:
+                return native
     bundled = (Path("node/bin/node") if name == "node" else Path("node_modules/.bin") / name)
     for candidate in (override, str(config.REPO_ROOT / ".tools" / bundled), name):
         if candidate and (found := shutil.which(str(Path(candidate).expanduser()))):
@@ -80,25 +88,25 @@ def _executable(name: str) -> Path | None:
     return None
 
 
-def _version(binary: Path, *, node: Path | None = None) -> str | None:
-    with TemporaryDirectory(prefix="ases-version-") as directory:
-        home = Path(directory)
-        env = Isolation().environment(home)
-        command = [str(binary), "--version"]
-        if node is not None:
-            if platform.WINDOWS:
-                command.insert(0, str(node))
-                bin_dir = node.parent
-            else:
-                (home / "node").symlink_to(node)
-                bin_dir = home
-            env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
-        env.update(OFFLINE_ENV, PI_OFFLINE="1", PI_TELEMETRY="0")
-        try:
-            result = platform.run_process(command, cwd=home, env=env, capture_output=True,
+def _version(binary: Path, *, node: Path | None = None, package: str | None = None) -> str | None:
+    try:
+        with TemporaryDirectory(prefix="ases-version-") as directory:
+            home = Path(directory)
+            env = Isolation().environment(home)
+            command = [str(binary)]
+            if node is not None:
+                if platform.WINDOWS:
+                    command = node_package_command(binary, node, package) if package else [str(node), str(binary)]
+                    bin_dir = node.parent
+                else:
+                    (home / "node").symlink_to(node)
+                    bin_dir = home
+                env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+            env.update(OFFLINE_ENV, PI_OFFLINE="1", PI_TELEMETRY="0")
+            result = platform.run_process([*command, "--version"], cwd=home, env=env, capture_output=True,
                                           encoding="utf-8", errors="replace", timeout=6)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     version = result.stdout.strip()
     return version if result.returncode == 0 and _VERSION.fullmatch(version) else None
 
@@ -130,9 +138,31 @@ def _local_pi() -> KernelSelection:
 
 
 def _local_opencode() -> KernelSelection:
-    if (path := _executable("opencode")) is None or (version := _version(path)) is None:
-        raise KernelUnavailable("OpenCode unavailable. " + (_WINDOWS_INSTALL if platform.WINDOWS else _INSTALL))
-    return KernelSelection("opencode", version, path)
+    hint = "OpenCode unavailable. " + (_WINDOWS_INSTALL if platform.WINDOWS else _INSTALL)
+    if (path := _executable("opencode")) is None:
+        raise KernelUnavailable(hint)
+    if platform.WINDOWS and path.suffix.lower() in WINDOWS_NPM_SHIMS:
+        node = find_node().path
+        version = _version(path, node=node, package=OPENCODE_PACKAGE)
+    else:
+        node = None
+        version = _version(path)
+    if version is None:
+        raise KernelUnavailable(hint)
+    return KernelSelection("opencode", version, path, node)
+
+
+def _local_dsh() -> KernelSelection:
+    if (path := _executable("dsh")) is None:
+        raise KernelUnavailable("Install @deepseek-ai/dsh or set ASES_DSH_BIN.")
+    node = find_node()
+    match = _VERSION.fullmatch(node.version)
+    assert match is not None
+    if tuple(map(int, match.groups())) < (24, 9, 0):
+        raise KernelUnavailable("DeepSeek Harness requires Node.js 24.9 or newer.")
+    if (version := _version(path, node=node.path, package=DSH_PACKAGE)) is None:
+        raise KernelUnavailable("DeepSeek Harness did not report a version.")
+    return KernelSelection("dsh", version, path, node.path)
 
 
 def _docker_pi() -> KernelSelection:
@@ -157,8 +187,9 @@ def _docker_pi() -> KernelSelection:
     return KernelSelection("pi-docker", version, image_id=image_id)
 
 
-KERNELS = {"pi": _local_pi, "pi-docker": _docker_pi, "opencode": _local_opencode}
+KERNELS = {"pi": _local_pi, "pi-docker": _docker_pi, "opencode": _local_opencode, "dsh": _local_dsh}
 KERNEL_CHOICES = ("auto", *KERNELS)
+AUTO_KERNELS = tuple(KERNELS)
 _LEGACY_NAMES = {"local": "pi", "docker": "pi-docker"}
 
 
@@ -166,7 +197,7 @@ def kernel_choice(requested: str | None = None) -> str | None:
     choice = requested if requested is not None else os.environ.get("ASES_KERNEL") or None
     choice = _LEGACY_NAMES.get(choice, choice)
     if choice is not None and choice not in KERNEL_CHOICES:
-        raise ValueError("Choose kernel auto, pi, pi-docker or opencode")
+        raise ValueError("Choose a kernel from " + ", ".join(KERNEL_CHOICES))
     return choice
 
 
@@ -174,12 +205,17 @@ def resolve_kernel(requested: str | None = None) -> KernelSelection:
     choice = kernel_choice(requested)
     if choice in KERNELS:
         return KERNELS[choice]()
-    if platform.WINDOWS:
-        return KERNELS["pi"]()
     # An unspecified choice preserves the historical image preference for frozen runs.
-    candidates = ("pi", "pi-docker") if choice == "auto" else ("pi-docker", "pi")
+    if choice == "auto":
+        candidates = AUTO_KERNELS
+    elif platform.WINDOWS:
+        candidates = ("pi",)
+    else:
+        candidates = ("pi-docker", "pi")
     failures = []
     for name in candidates:
+        if platform.WINDOWS and name == "pi-docker":
+            continue
         try:
             return KERNELS[name]()
         except KernelUnavailable as exc:

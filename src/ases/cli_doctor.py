@@ -113,27 +113,28 @@ def _run(args: argparse.Namespace) -> int:
         node = find_node()
         checks.append(Check("node", "pass", f"Node.js {node.version}"))
     except KernelUnavailable:
-        need_node = kernel is None or kernel.name == "pi"
+        need_node = kernel is None or kernel.node is not None
         hint = ("下载地址 https://nodejs.org/en/download 。" if platform.WINDOWS
                 else "可运行 scripts/setup_source.sh --with-node。")
         checks.append(Check("node", "fail" if need_node else "warning",
                             "需要 Node.js 22.19 或更新版本。" + hint))
     if platform.WINDOWS:
         bash = windows.git_bash()
-        needs_bash = choice in {"auto", "pi"}
+        needs_bash = choice == "pi" or kernel is not None and kernel.name == "pi"
         checks.append(Check("git_bash", "pass" if bash else "fail" if needs_bash else "warning",
                             "找到 Git Bash。" if bash else
                             "Pi 需要 Git Bash。请安装 Git for Windows，或用 ASES_GIT_BASH 指定 bash.exe。"))
     setup = "scripts/setup_source.ps1" if platform.WINDOWS else "scripts/setup_source.sh"
     opencode_flag = "-WithOpenCode" if platform.WINDOWS else "--with-opencode"
-    for name, label, installer in (("pi", "Pi", setup), ("opencode", "OpenCode", f"{setup} {opencode_flag}")):
+    for name, label, installer in (("pi", "Pi", setup), ("opencode", "OpenCode", f"{setup} {opencode_flag}"),
+                                   ("dsh", "DeepSeek Harness", "npm install -g @deepseek-ai/dsh@0.2.2-rc.5")):
         try:
             found = kernel if kernel is not None and kernel.name == name else resolve_kernel(name)
             checks.append(Check(name, "pass", f"{label} {found.version}"))
         except KernelUnavailable:
             checks.append(Check(name, "warning", f"{label} 不可用。可运行 {installer}。"))
     if kernel is None:
-        checks.append(Check("kernel", "fail", "所选内核不可用。请安装 Pi 或 OpenCode，并检查 --kernel。"))
+        checks.append(Check("kernel", "fail", "所选内核不可用。请检查 Pi、OpenCode 或 DeepSeek Harness 的安装。"))
     isolation = None
     try:
         if kernel is not None and not kernel.local and not args.sandbox_tests:

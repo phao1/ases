@@ -93,6 +93,48 @@ def test_formal_gateway_estimates_missing_usage_for_builtin_profile(tmp_path):
     assert entry["prompt_tokens"] == estimate_prompt({"messages": _MESSAGES}) and entry["completion_tokens"] > 0
 
 
+def test_stream_only_profile_keeps_both_client_formats_and_meters_usage(tmp_path):
+    ledger = Ledger(tmp_path / "ledger")
+    usage = {"prompt_tokens": 80, "completion_tokens": 20}
+    events = [
+        {"id": "fixture-stream", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hel"}}]},
+        {"choices": [{"index": 0, "delta": {"content": "lo", "tool_calls": [
+            {"index": 0, "id": "call_fixture", "type": "function", "function": {"name": "read", "arguments": '{"path":'}},
+        ]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": '"demo.py"}'}},
+        ]}, "finish_reason": "tool_calls"}]},
+        {"choices": [], "usage": usage},
+    ]
+    stream = b": ping\n\n" + b"".join(
+        b"data: " + json.dumps(event).encode() + b"\n\n" for event in events
+    ) + b"data: [DONE]\n\n"
+    requests = []
+
+    def upstream(method, path, body, headers):
+        requests.append(json.loads(body))
+        assert "Authorization" not in headers
+        return 200, [("Content-Type", "text/event-stream")], stream
+
+    with _gateway(ledger, _profile(stream_only=True, modalities=["text", "image"]), upstream) as client:
+        completion = client.chat(_MESSAGES, run_id="json", window=500)
+        assert completion.text == "hello" and completion.usage == usage
+        [choice] = completion.raw["choices"]
+        assert choice["finish_reason"] == "tool_calls"
+        assert choice["message"]["tool_calls"] == [
+            {"id": "call_fixture", "type": "function", "function": {"name": "read", "arguments": '{"path":"demo.py"}'}},
+        ]
+        raw_stream = client.request({"messages": _MESSAGES, "stream": True}, run_id="sse", window=500)
+        assert raw_stream == stream
+        with pytest.raises(ContextOverflow):
+            client.chat(_MESSAGES, run_id="overflow", window=95)
+
+    assert len(requests) == 3 and all(request["stream"] is True for request in requests)
+    assert all(request["stream_options"]["include_usage"] is True for request in requests)
+    assert [entry["status"] for entry in ledger.entries()] == [200, 200, 400]
+    assert all(entry["prompt_tokens"] == 80 and entry["completion_tokens"] == 20 for entry in ledger.entries())
+
+
 def test_custom_rewrite_headers_output_limit_and_openai_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("ASES_TEST_CUSTOM_HEADER", "probe-header-value")
     ledger = Ledger(tmp_path / "ledger")

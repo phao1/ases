@@ -122,6 +122,41 @@ def test_node_uses_override_before_bundled_and_enforces_minimum(tmp_path, fake_p
         find_node()
 
 
+def test_windows_dsh_probe_launches_node_with_the_npm_entry(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from ases.agents import kernels
+
+    modules = tmp_path / "node_modules"
+    shim = modules / ".bin" / "dsh.cmd"
+    shim.parent.mkdir(parents=True)
+    shim.touch()
+    package = modules / "@deepseek-ai" / "dsh"
+    package.mkdir(parents=True)
+    entry = package / "cli.js"
+    entry.touch()
+    (package / "package.json").write_text('{"bin":{"dsh":"cli.js"}}')
+    node = tmp_path / "node.exe"
+    node.write_bytes(b"fixture executable")
+    monkeypatch.setattr(platform, "WINDOWS", True)
+
+    def run(command, *, cwd, env, **_):
+        assert env["PATH"].split(os.pathsep)[0] == str(node.parent)
+        assert not (cwd / "node.exe").exists()
+        assert command == [str(node), str(entry), "--version"]
+        return SimpleNamespace(stdout="0.2.2-rc.5\n", returncode=0)
+
+    monkeypatch.setattr(platform, "run_process", run)
+    assert kernels._version(shim, node=node, package=kernels.DSH_PACKAGE) == "0.2.2-rc.5"
+
+    def denied(*_):
+        raise PermissionError("fixture filesystem denied")
+
+    monkeypatch.setattr(kernels, "node_package_command", denied)
+    assert kernels._version(shim, node=node, package=kernels.DSH_PACKAGE) is None
+
+
 def test_compare_selects_opencode_and_records_version(tmp_path, fake_pi, monkeypatch, local_workspace):
     from ases import cli_compare
     from ases.compare import CompareRuntime, engine
