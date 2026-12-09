@@ -11,6 +11,7 @@ from ases.compare.engine import CompareRuntime
 from ases.compare.spec import BIG_WINDOW, SMALL_WINDOW
 from ases.core.messages import PROTOCOLS
 from ases.core.techniques import Techniques
+from ases.eval_platform import EvalPlatform
 from ases.knowledge import PROFILES
 from ases.model_options import add_model_args, profile_from_args
 from ases.models import ModelProfile
@@ -52,6 +53,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     serve.add_argument("--jobs-dir", type=Path)
     serve.add_argument("--max-usd", type=float, default=3.0)
     serve.add_argument("--allow-remote", action="store_true")
+    serve.add_argument("--eval-base-url", help="external evaluation platform (or ASES_EVAL_BASE_URL)")
     serve.add_argument("--env-file", type=Path, default=Path(".env"))
     add_model_args(serve)
     add_kernel_args(serve)
@@ -103,7 +105,8 @@ def _serve(args: argparse.Namespace) -> int:
     runtime = replace(_runtime(args.env_file, profile_from_args(args)), kernel=args.kernel, isolation=args.isolation,
                       sandbox_tests=args.sandbox_tests)
     with make_server(args.host, args.port, jobs_dir=args.jobs_dir, max_usd=args.max_usd,
-                     allow_remote=args.allow_remote, runtime=runtime, models_file=args.models_file) as server:
+                     allow_remote=args.allow_remote, runtime=runtime, models_file=args.models_file,
+                     eval_platform=EvalPlatform.from_env(args.eval_base_url)) as server:
         host = f"[{args.host}]" if ":" in args.host else args.host
         print(f"ASES portal at http://{host}:{server.server_port}", flush=True)
         server.serve_forever()

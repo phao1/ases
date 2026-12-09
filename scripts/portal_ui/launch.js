@@ -101,6 +101,7 @@ function mountLaunch() {
   const editorFields = Object.fromEntries([...editor.querySelectorAll('[name]')].map(input => [input.name, input]));
   const editorStatus = byId('launch-model-editor-status');
   const editorButtons = [...editor.querySelectorAll('button')];
+  const platformPanel = byId('launch-platform-eval');
   const configureButtons = [...document.querySelectorAll('[data-configure-model]')];
   const importModels = byId('launch-import-models');
   let discoveredModels = [];
@@ -143,6 +144,7 @@ function mountLaunch() {
 
   const batchForm = mountBatchForm(request, choose);
   const batchView = mountBatchView(act);
+  const platformView = mountEvalPlatform(request);
   const modelConfig = () => options?.model_configs.find(item => item.id === fields.model_config.value);
   const model = () => modelConfig()?.model_profiles.find(item => item.name === fields.model_profile.value);
   const kernelAvailable = () => options?.kernels.some(item => item.name === fields.kernel.value && item.available);
@@ -235,10 +237,10 @@ function mountLaunch() {
     configureModelSources(fields.model_config, options.model_configs, selection?.model_config ?? previousConfig);
     setConfigProfiles(selection?.model_profile ?? (previousConfig === fields.model_config.value ? fields.model_profile.value : undefined));
     configureKernel(fields.kernel, byId('launch-kernel-hints'), options, fields.kernel.value);
-    editor.hidden = !options.can_edit_models;
+    editor.hidden = !options.can_edit_models || !platformPanel.hidden;
     for (const control of configureButtons) control.hidden = !options.can_edit_models;
-    byId('launch-first-run').hidden = options.model_configs.some(source => source.label !== 'models.example.json'
-      && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
+    byId('launch-first-run').hidden = !platformPanel.hidden || options.model_configs.some(source =>
+      source.label !== 'models.example.json' && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
     fields.budget_usd.max = options.max_usd;
     if (first || fields.budget_usd.valueAsNumber > options.max_usd) {
       fields.budget_usd.value = options.defaults.budget_usd;
@@ -445,8 +447,8 @@ function mountLaunch() {
       return;
     }
     selected = {kind, id};
-    byId('launch-job').hidden = kind !== 'compare';
-    byId('batch-job').hidden = kind !== 'batch';
+    byId('launch-job').hidden = kind !== 'compare' || !platformPanel.hidden;
+    byId('batch-job').hidden = kind !== 'batch' || !platformPanel.hidden;
     if (kind === 'batch') batchView.reset();
     else {
       compareKey = undefined;
@@ -565,8 +567,18 @@ function mountLaunch() {
 
   for (const radio of document.querySelectorAll('[name="launch-mode"]')) {
     radio.addEventListener('change', () => {
+      const platform = radio.value === 'platform';
       form.hidden = radio.value !== 'compare';
       byId('batch-form').hidden = radio.value !== 'batch';
+      platformView(platform);
+      byId('launch-app').classList.toggle('platform-launch', platform);
+      byId('launch-history').hidden = platform;
+      byId('launch-job').hidden = platform || selected?.kind !== 'compare';
+      byId('batch-job').hidden = platform || selected?.kind !== 'batch';
+      editor.hidden = platform || !options?.can_edit_models;
+      const customModel = options?.model_configs.some(source => source.label !== 'models.example.json'
+        && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
+      byId('launch-first-run').hidden = platform || !options || customModel;
       refreshTerms();
     });
   }

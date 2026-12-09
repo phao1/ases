@@ -27,6 +27,7 @@ from ases.batch import ACTIVE, BatchJob, BatchSpec, batch_state, interrupt_batch
 from ases.batch_progress import markdown as batch_markdown, records
 from ases.compare import CompareRuntime, CompareSpec, ComparisonJob, estimate
 from ases.compare.report import add_charts, group_view
+from ases.eval_platform import EvalPlatform, EvalPlatformError
 from ases.ledger import Ledger
 from ases.portal_options import PortalOptions, discover_models
 from ases.result_archive import export_results
@@ -34,6 +35,7 @@ from ases.result_archive import export_results
 _JOB_ID = r"[0-9a-f]{32}"
 _ROUTE = re.compile(rf"/api/jobs/({_JOB_ID})(?:/(report|report\.md|cancel))?")
 _BATCH_ROUTE = re.compile(rf"/api/batches/({_JOB_ID})(?:/(report|report\.md|export|cancel|resume|retry))?")
+_EVAL_RUN_ROUTE = re.compile(r"/api/eval/runs/([1-9][0-9]{0,18})(/attempts)?")
 _MAX_REQUEST = 65_536
 
 
@@ -307,7 +309,8 @@ class _IPv6PortalServer(PortalServer):
 
 def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | None = None,
                 batches_dir: Path | None = None, max_usd: float = 3, allow_remote: bool = False,
-                runtime: CompareRuntime | None = None, models_file: Path | None = None) -> PortalServer:
+                runtime: CompareRuntime | None = None, models_file: Path | None = None,
+                eval_platform: EvalPlatform | None = None) -> PortalServer:
     local = _loopback(host)
     if not local and not allow_remote:
         raise ValueError("Use a loopback bind address or pass --allow-remote")
@@ -408,6 +411,9 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     self._get(path, query)
             except _RequestError as exc:
                 self._json(exc.code, exc.payload())
+            except EvalPlatformError as exc:
+                status = exc.status
+                self._json(400 if status is None else status if 400 <= status < 500 else 502, {"error": str(exc)})
             except FileNotFoundError:
                 self._json(404, {"error": "Job or report is unavailable"})
             except (ValueError, OverflowError) as exc:
@@ -425,6 +431,8 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._json(200, {**result, "max_usd": max_usd})
             elif path == "/api/options":
                 self._json(200, {**options.public(max_usd), "can_edit_models": local})
+            elif path.startswith("/api/eval/"):
+                self._get_eval(path, query)
             elif path == "/api/models/edit":
                 if not local:
                     raise _RequestError(403, "请通过本机门户修改模型配置。")
@@ -457,6 +465,38 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
             else:
                 raise _RequestError(404, "Unknown portal route")
 
+        def _eval_client(self) -> EvalPlatform:
+            if not local:
+                raise _RequestError(403, "请通过本机门户访问评测平台。")
+            if eval_platform is None:
+                raise _RequestError(503, "请设置 ASES_EVAL_BASE_URL 或启动参数 --eval-base-url，然后重启门户。")
+            return eval_platform
+
+        def _get_eval(self, path: str, query: str) -> None:
+            client = self._eval_client()
+            fields = parse_qs(query, keep_blank_values=True, max_num_fields=2)
+            if any(len(values) != 1 for values in fields.values()):
+                raise _RequestError(400, "评测平台查询参数不能重复。")
+            if path == "/api/eval/catalog" and not fields:
+                self._json(200, {"suites": client.suites(), "versions": [
+                    {key: row[key] for key in ("label", "alias", "engine", "file_size") if key in row}
+                    for row in client.versions()
+                ]})
+            elif path == "/api/eval/tasks" and fields.keys() == {"suite"}:
+                tasks = client.tasks(fields["suite"][0])
+                self._json(200, {"short_ids": [row["short_id"] for row in tasks if isinstance(row.get("short_id"), str)]})
+            elif path == "/api/eval/runs" and fields.keys() <= {"suite", "page"}:
+                self._json(200, {"runs": client.runs(suite=fields.get("suite", [None])[0],
+                                                     page=int(fields.get("page", ["1"])[0]))})
+            elif not fields and (match := _EVAL_RUN_ROUTE.fullmatch(path)):
+                evaluation_id = int(match[1])
+                if match[2]:
+                    self._json(200, {"attempts": client.attempts(evaluation_id)})
+                else:
+                    self._json(200, {"run": client.run(evaluation_id)})
+            else:
+                raise _RequestError(400, "评测平台查询参数或路径有误。")
+
         def _get_batch(self, job_id: str, artifact: str | None) -> None:
             if artifact is None:
                 self._json(200, server.jobs.batch_status(job_id))
@@ -483,6 +523,9 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
             elif path == "/api/batches":
                 job_id = server.jobs.submit_batch(self._body())
                 self._json(202, {"id": job_id})
+            elif path == "/api/eval/runs":
+                client = self._eval_client()
+                self._json(202, client.submit(self._body()))
             elif path == "/api/models/test":
                 body = self._body()
                 if body.keys() - {"name", "model_config"} or not isinstance(body.get("name"), str):

@@ -595,6 +595,7 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 .launch-placeholder button { margin-top: .8rem; }
 .design-card pre { margin: .65rem 0; overflow-x: auto; }
 .launch-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(12rem, 21%); gap: .9rem; align-items: start; }
+.launch-layout.platform-launch { grid-template-columns: minmax(0, 1fr); }
 .launch-main, .launch-history { min-width: 0; }
 .launch-form { display: grid; gap: .85rem; }
 .launch-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
@@ -1019,6 +1020,7 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
     <fieldset class="launch-choice-row launch-mode" aria-label="任务方式">
       <label><input type="radio" name="launch-mode" value="batch" checked aria-controls="batch-form"> 跑一套评测集</label>
       <label><input type="radio" name="launch-mode" value="compare" aria-controls="launch-form"> 跑一个自己的任务</label>
+      <label><input type="radio" name="launch-mode" value="platform" aria-controls="launch-platform-eval"> 平台评测</label>
     </fieldset>
     <p id="launch-connection" class="note" role="status">正在连接本地服务</p>
     <div class="card launch-first-run" id="launch-first-run" hidden>
@@ -1145,6 +1147,46 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
       <div id="launch-estimate" role="status"></div>
       <p id="launch-error" class="launch-error" role="alert" hidden></p>
     </form>
+<section id="launch-platform-eval" class="card launch-form" aria-labelledby="eval-platform-heading" hidden>
+      <h3 id="eval-platform-heading">平台评测</h3>
+      <p class="note" id="eval-platform-status" role="status"></p>
+      <form id="eval-platform-form" class="launch-form">
+        <div class="launch-fields">
+          <label>被测引擎<select name="agent_engine" required>
+            <option value="opencode">OpenCode</option>
+            <option value="claude-code">Claude Code</option>
+          </select></label>
+          <label>评测集<select name="eval_set" required></select></label>
+          <label>被测版本<select name="version" required aria-describedby="eval-version-hint"></select></label>
+          <label>平台模型 ID<input name="model" autocomplete="off" required></label>
+          <label>Variant<select name="variant"><option value="new">新版本（new）</option>
+            <option value="baseline">基线（baseline）</option></select></label>
+          <label>轮次序号<input name="repeats" value="1" placeholder="例如 1,2,3" required></label>
+          <label>运行标签（可选）<input name="label" autocomplete="off"></label>
+          <label>题目子集<input name="tasks" placeholder="填写 short_id，用逗号分隔" aria-describedby="eval-tasks-hint"></label>
+          <p class="launch-wide note" id="eval-version-hint" hidden></p>
+          <p class="launch-wide note" id="eval-tasks-hint">题目留空会评测整套。</p>
+          <label class="check-control"><input type="checkbox" name="start_judge" checked> 自动判题</label>
+          <div class="launch-actions">
+            <button type="button" id="eval-load-catalog">刷新评测集和版本</button>
+            <button type="button" id="eval-load-tasks" disabled>查看题目编号</button>
+          </div>
+        </div>
+        <div id="eval-task-list" hidden></div>
+        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>发起平台评测</button></div>
+        <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
+        <p id="eval-receipt" role="status" hidden></p>
+      </form>
+      <section aria-labelledby="eval-runs-heading">
+        <div class="launch-job-head">
+          <h4 id="eval-runs-heading">平台运行记录</h4>
+          <button type="button" id="eval-refresh-runs">刷新运行记录</button>
+        </div>
+        <p id="eval-runs-error" class="launch-error" role="alert" hidden></p>
+        <div id="eval-runs"></div>
+        <div id="eval-run-detail" hidden></div>
+      </section>
+    </section>
 <section id="batch-job" aria-labelledby="batch-job-title" hidden>
   <div class="launch-job-head">
     <div><h3 id="batch-job-title"></h3><p id="batch-job-status" role="status"></p></div>
@@ -1191,7 +1233,7 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
       </section>
     </section>
   </div>
-  <aside class="card launch-history" aria-labelledby="launch-history-title">
+  <aside class="card launch-history" id="launch-history" aria-labelledby="launch-history-title">
     <h3 id="launch-history-title">任务历史</h3><div id="launch-jobs"></div>
   </aside>
 </div>
@@ -2948,6 +2990,199 @@ function mountBatchView(act) {
   return {reset, draw, drawReport, hasReport: key => reportReady && reportKey === key};
 }
 
+function mountEvalPlatform(request) {
+  const panel = byId('launch-platform-eval');
+  const form = byId('eval-platform-form');
+  const fields = form.elements;
+  const status = byId('eval-platform-status');
+  const start = byId('eval-start');
+  const refreshCatalog = byId('eval-load-catalog');
+  const loadTasks = byId('eval-load-tasks');
+  const refreshRuns = byId('eval-refresh-runs');
+  const taskList = byId('eval-task-list');
+  const runs = byId('eval-runs');
+  const detail = byId('eval-run-detail');
+  const statusLabels = {queued: '排队中', running: '运行中', judging: '判题中', agent_done: '执行结束',
+                        done: '已完成', partial: '部分完成', failed: '失败', aborted: '已中止'};
+  let catalog, runId, poll;
+  let loading = false, submitting = false, refreshing = false;
+  const split = value => value.trim().split(/[,，\s]+/).filter(Boolean);
+  const state = value => statusLabels[value] ?? value ?? '—';
+  const validId = value => Number.isSafeInteger(value) && value > 0;
+  const selection = () => fields.eval_set.value;
+
+  function updateButtons() {
+    start.disabled = loading || submitting || !catalog || !selection() || !fields.version.value;
+    loadTasks.disabled = !selection() || loading;
+  }
+
+  function updateVersions() {
+    const engine = fields.agent_engine.value;
+    const versions = (catalog?.versions ?? []).filter(row => row.label &&
+      (!row.engine || (row.engine === 'cc' ? 'claude-code' : row.engine) === engine));
+    const previous = fields.version.value;
+    selectOptions(fields.version, [['', '请选择版本'], ...versions.map(row =>
+      [row.label, row.alias ? `${row.label} · ${row.alias}` : row.label])], previous);
+    const hint = byId('eval-version-hint');
+    hint.hidden = !catalog || versions.length > 0;
+    hint.textContent = '平台暂无这个引擎的已登记版本。请先在平台的「被测版本」中登记。';
+    updateButtons();
+  }
+
+  async function loadCatalog() {
+    if (loading) return;
+    loading = refreshCatalog.disabled = true;
+    updateButtons();
+    status.textContent = '正在读取平台评测集和被测版本。';
+    try {
+      catalog = await request('/api/eval/catalog');
+      selectOptions(fields.eval_set, [['', '请选择评测集'], ...catalog.suites.filter(row => row.slug).map(row =>
+        [row.slug, [row.name ?? row.slug, row.slug, row.task_count == null ? null : `${row.task_count} 题`]
+          .filter((value, index, all) => value && all.indexOf(value) === index).join(' · ')])], selection());
+      updateVersions();
+      status.textContent = `已读取 ${catalog.suites.length} 套平台评测集。`;
+      await loadRuns();
+    } catch (error) {
+      status.textContent = launchErrorText(error);
+    } finally {
+      loading = refreshCatalog.disabled = false;
+      updateButtons();
+    }
+  }
+
+  function describeRun(run) {
+    return [run.label || (validId(run.evaluation_id) ? `#${run.evaluation_id}` : '平台运行'),
+      state(run.status), run.model, run.task_count == null || run.resolved_count == null ? null
+        : `通过 ${run.resolved_count}/${run.task_count} 题`].filter(Boolean).join(' · ');
+  }
+
+  async function loadRuns() {
+    if (refreshing) return;
+    clearTimeout(poll);
+    refreshing = refreshRuns.disabled = true;
+    showLaunchError('eval-runs-error');
+    try {
+      const {runs: rows} = await request('/api/eval/runs');
+      runs.replaceChildren();
+      if (rows.length) {
+        const list = element('ul');
+        for (const run of rows) {
+          const item = element('li');
+          item.append(validId(run.evaluation_id)
+            ? button(describeRun(run), () => showRun(run.evaluation_id)) : element('span', describeRun(run)));
+          list.append(item);
+        }
+        runs.append(list);
+      } else {
+        runs.textContent = '平台暂无运行记录。';
+      }
+      if (!panel.hidden && rows.some(run => ['queued', 'running', 'judging'].includes(run.status))) {
+        poll = setTimeout(loadRuns, 8000);
+      }
+    } catch (error) {
+      showLaunchError('eval-runs-error', launchErrorText(error));
+    } finally {
+      refreshing = refreshRuns.disabled = false;
+    }
+  }
+
+  async function showRun(id) {
+    runId = id;
+    detail.hidden = false;
+    detail.textContent = `正在读取评测 #${id}。`;
+    try {
+      const {run} = await request(`/api/eval/runs/${id}`);
+      if (runId !== id) return;
+      detail.replaceChildren(element('h4', `评测 #${id}`), element('p', describeRun(run)));
+      if (run.error) detail.append(element('p', run.error, 'launch-error'));
+      const {attempts} = await request(`/api/eval/runs/${id}/attempts`);
+      if (runId !== id) return;
+      if (!attempts.length) {
+        detail.append(element('p', '暂无逐题结果。'));
+        return;
+      }
+      detail.append(batchTable(['题目', '状态', '通过'], attempts.map(row => [
+        row.short_id ?? row.task_id ?? row.id ?? '—', state(row.status),
+        row.resolved === true || row.resolved === 1 ? '通过' : row.resolved === false || row.resolved === 0 ? '未通过' : '—',
+      ])));
+    } catch (error) {
+      if (runId === id) detail.append(element('p', launchErrorText(error), 'launch-error'));
+    }
+  }
+
+  refreshCatalog.addEventListener('click', loadCatalog);
+  refreshRuns.addEventListener('click', loadRuns);
+  fields.agent_engine.addEventListener('change', updateVersions);
+  fields.version.addEventListener('change', updateButtons);
+  fields.eval_set.addEventListener('change', () => {
+    fields.tasks.value = '';
+    taskList.replaceChildren();
+    taskList.hidden = true;
+    updateButtons();
+  });
+  loadTasks.addEventListener('click', async () => {
+    const suite = selection();
+    taskList.hidden = false;
+    taskList.textContent = '正在读取题目编号。';
+    try {
+      const {short_ids: ids} = await request('/api/eval/tasks?' + new URLSearchParams({suite}));
+      if (suite !== selection()) return;
+      if (!ids.length) {
+        taskList.textContent = '平台未返回 short_id。可手动填写或留空跑整套。';
+        return;
+      }
+      const label = element('label', `从 ${ids.length} 个题目编号中选择`);
+      const select = element('select');
+      selectOptions(select, [['', '请选择题目编号'], ...ids.map(id => [id, id])], '');
+      select.addEventListener('change', () => {
+        if (select.value) fields.tasks.value = [...new Set([...split(fields.tasks.value), select.value])].join(',');
+        select.value = '';
+      });
+      label.append(select);
+      taskList.replaceChildren(label);
+    } catch (error) {
+      if (suite === selection()) taskList.textContent = launchErrorText(error);
+    }
+  });
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (start.disabled) return;
+    submitting = true;
+    updateButtons();
+    showLaunchError('eval-submit-error');
+    showLaunchError('eval-receipt');
+    try {
+      const rounds = split(fields.repeats.value);
+      if (!rounds.length || rounds.some(value => !/^\d+$/.test(value) || !validId(Number(value)))) {
+        throw new Error('轮次序号须为正整数，用逗号分隔，例如 1,2,3。');
+      }
+      const data = {agent_engine: fields.agent_engine.value, eval_set: selection(), version: fields.version.value,
+                    model: fields.model.value.trim(), variant: fields.variant.value, repeats: rounds.map(Number),
+                    tasks: split(fields.tasks.value), start_judge: fields.start_judge.checked};
+      if (fields.label.value.trim()) data.label = fields.label.value.trim();
+      const receipt = await request('/api/eval/runs', data);
+      const id = receipt.evaluation_id ?? receipt.id;
+      showLaunchError('eval-receipt', [id != null ? `平台已受理 #${id}` : '平台已受理', receipt.label,
+        receipt.status ? state(receipt.status) : null].filter(Boolean).join(' · '));
+      await loadRuns();
+      if (validId(receipt.evaluation_id)) await showRun(receipt.evaluation_id);
+    } catch (error) {
+      showSubmitError(form, 'eval-submit-error', error);
+    } finally {
+      submitting = false;
+      updateButtons();
+    }
+  });
+
+  return visible => {
+    panel.hidden = !visible;
+    if (!visible) clearTimeout(poll);
+    else if (!catalog) loadCatalog();
+    else loadRuns();
+  };
+}
+
 function showLaunchError(id, text = '') {
   const node = byId(id);
   node.textContent = text;
@@ -3051,6 +3286,7 @@ function mountLaunch() {
   const editorFields = Object.fromEntries([...editor.querySelectorAll('[name]')].map(input => [input.name, input]));
   const editorStatus = byId('launch-model-editor-status');
   const editorButtons = [...editor.querySelectorAll('button')];
+  const platformPanel = byId('launch-platform-eval');
   const configureButtons = [...document.querySelectorAll('[data-configure-model]')];
   const importModels = byId('launch-import-models');
   let discoveredModels = [];
@@ -3093,6 +3329,7 @@ function mountLaunch() {
 
   const batchForm = mountBatchForm(request, choose);
   const batchView = mountBatchView(act);
+  const platformView = mountEvalPlatform(request);
   const modelConfig = () => options?.model_configs.find(item => item.id === fields.model_config.value);
   const model = () => modelConfig()?.model_profiles.find(item => item.name === fields.model_profile.value);
   const kernelAvailable = () => options?.kernels.some(item => item.name === fields.kernel.value && item.available);
@@ -3185,10 +3422,10 @@ function mountLaunch() {
     configureModelSources(fields.model_config, options.model_configs, selection?.model_config ?? previousConfig);
     setConfigProfiles(selection?.model_profile ?? (previousConfig === fields.model_config.value ? fields.model_profile.value : undefined));
     configureKernel(fields.kernel, byId('launch-kernel-hints'), options, fields.kernel.value);
-    editor.hidden = !options.can_edit_models;
+    editor.hidden = !options.can_edit_models || !platformPanel.hidden;
     for (const control of configureButtons) control.hidden = !options.can_edit_models;
-    byId('launch-first-run').hidden = options.model_configs.some(source => source.label !== 'models.example.json'
-      && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
+    byId('launch-first-run').hidden = !platformPanel.hidden || options.model_configs.some(source =>
+      source.label !== 'models.example.json' && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
     fields.budget_usd.max = options.max_usd;
     if (first || fields.budget_usd.valueAsNumber > options.max_usd) {
       fields.budget_usd.value = options.defaults.budget_usd;
@@ -3395,8 +3632,8 @@ function mountLaunch() {
       return;
     }
     selected = {kind, id};
-    byId('launch-job').hidden = kind !== 'compare';
-    byId('batch-job').hidden = kind !== 'batch';
+    byId('launch-job').hidden = kind !== 'compare' || !platformPanel.hidden;
+    byId('batch-job').hidden = kind !== 'batch' || !platformPanel.hidden;
     if (kind === 'batch') batchView.reset();
     else {
       compareKey = undefined;
@@ -3515,8 +3752,18 @@ function mountLaunch() {
 
   for (const radio of document.querySelectorAll('[name="launch-mode"]')) {
     radio.addEventListener('change', () => {
+      const platform = radio.value === 'platform';
       form.hidden = radio.value !== 'compare';
       byId('batch-form').hidden = radio.value !== 'batch';
+      platformView(platform);
+      byId('launch-app').classList.toggle('platform-launch', platform);
+      byId('launch-history').hidden = platform;
+      byId('launch-job').hidden = platform || selected?.kind !== 'compare';
+      byId('batch-job').hidden = platform || selected?.kind !== 'batch';
+      editor.hidden = platform || !options?.can_edit_models;
+      const customModel = options?.model_configs.some(source => source.label !== 'models.example.json'
+        && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
+      byId('launch-first-run').hidden = platform || !options || customModel;
       refreshTerms();
     });
   }

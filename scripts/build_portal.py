@@ -1292,7 +1292,7 @@ def render(data: Snapshot, content: dict, glossary: dict) -> str:
     style = (ASSETS / "portal.css").read_text(encoding="utf-8")
     script = "\n".join((ASSETS / name).read_text(encoding="utf-8")
                        for name in ("portal.js", "architecture.js", "overview.js", "replay.js", "comparison.js",
-                                    "batch.js", "launch.js", "showcase.js"))
+                                    "batch.js", "eval.js", "launch.js", "showcase.js"))
     return f'''<!doctype html>
 <html lang="zh-CN" data-theme="auto" data-portal-mode="static">
 <head>

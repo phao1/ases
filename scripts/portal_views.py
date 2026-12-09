@@ -488,6 +488,51 @@ def batch_job() -> str:
 """
 
 
+def eval_platform_form() -> str:
+    return """
+    <section id="launch-platform-eval" class="card launch-form" aria-labelledby="eval-platform-heading" hidden>
+      <h3 id="eval-platform-heading">平台评测</h3>
+      <p class="note" id="eval-platform-status" role="status"></p>
+      <form id="eval-platform-form" class="launch-form">
+        <div class="launch-fields">
+          <label>被测引擎<select name="agent_engine" required>
+            <option value="opencode">OpenCode</option>
+            <option value="claude-code">Claude Code</option>
+          </select></label>
+          <label>评测集<select name="eval_set" required></select></label>
+          <label>被测版本<select name="version" required aria-describedby="eval-version-hint"></select></label>
+          <label>平台模型 ID<input name="model" autocomplete="off" required></label>
+          <label>Variant<select name="variant"><option value="new">新版本（new）</option>
+            <option value="baseline">基线（baseline）</option></select></label>
+          <label>轮次序号<input name="repeats" value="1" placeholder="例如 1,2,3" required></label>
+          <label>运行标签（可选）<input name="label" autocomplete="off"></label>
+          <label>题目子集<input name="tasks" placeholder="填写 short_id，用逗号分隔" aria-describedby="eval-tasks-hint"></label>
+          <p class="launch-wide note" id="eval-version-hint" hidden></p>
+          <p class="launch-wide note" id="eval-tasks-hint">题目留空会评测整套。</p>
+          <label class="check-control"><input type="checkbox" name="start_judge" checked> 自动判题</label>
+          <div class="launch-actions">
+            <button type="button" id="eval-load-catalog">刷新评测集和版本</button>
+            <button type="button" id="eval-load-tasks" disabled>查看题目编号</button>
+          </div>
+        </div>
+        <div id="eval-task-list" hidden></div>
+        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>发起平台评测</button></div>
+        <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
+        <p id="eval-receipt" role="status" hidden></p>
+      </form>
+      <section aria-labelledby="eval-runs-heading">
+        <div class="launch-job-head">
+          <h4 id="eval-runs-heading">平台运行记录</h4>
+          <button type="button" id="eval-refresh-runs">刷新运行记录</button>
+        </div>
+        <p id="eval-runs-error" class="launch-error" role="alert" hidden></p>
+        <div id="eval-runs"></div>
+        <div id="eval-run-detail" hidden></div>
+      </section>
+    </section>
+"""
+
+
 def launch(glossary: dict) -> str:
     round_example = glossary["rounds"]["R2"]
     groups = []
@@ -523,6 +568,7 @@ def launch(glossary: dict) -> str:
     <fieldset class="launch-choice-row launch-mode" aria-label="任务方式">
       <label><input type="radio" name="launch-mode" value="batch" checked aria-controls="batch-form"> 跑一套评测集</label>
       <label><input type="radio" name="launch-mode" value="compare" aria-controls="launch-form"> 跑一个自己的任务</label>
+      <label><input type="radio" name="launch-mode" value="platform" aria-controls="launch-platform-eval"> 平台评测</label>
     </fieldset>
     <p id="launch-connection" class="note" role="status">正在连接本地服务</p>
     <div class="card launch-first-run" id="launch-first-run" hidden>
@@ -602,6 +648,7 @@ def launch(glossary: dict) -> str:
       <div id="launch-estimate" role="status"></div>
       <p id="launch-error" class="launch-error" role="alert" hidden></p>
     </form>
+{eval_platform_form().strip()}
 {batch_job().strip()}
     <section id="launch-job" aria-labelledby="launch-job-title" hidden>
       <div class="launch-job-head">
@@ -620,7 +667,7 @@ def launch(glossary: dict) -> str:
       </section>
     </section>
   </div>
-  <aside class="card launch-history" aria-labelledby="launch-history-title">
+  <aside class="card launch-history" id="launch-history" aria-labelledby="launch-history-title">
     <h3 id="launch-history-title">任务历史</h3><div id="launch-jobs"></div>
   </aside>
 </div>
