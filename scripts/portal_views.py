@@ -609,6 +609,7 @@ def launch(glossary: dict) -> str:
         <button type="button" id="launch-cancel" hidden>取消任务</button>
         <a id="launch-report-link" download="对比报告.md" hidden>下载完整报告</a>
       </div>
+      <p id="launch-job-error" class="launch-error" role="alert" hidden></p>
       <div class="card run-meter launch-budget"><span id="launch-cost"></span>
         <meter id="launch-cost-meter" min="0" aria-label="已用费用"></meter></div>
       <div id="launch-outcome" hidden></div>

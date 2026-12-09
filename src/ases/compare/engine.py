@@ -128,11 +128,16 @@ def _json(value: dict) -> str:
 
 
 def _write(path: Path, text: str) -> None:
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete_on_close=False) as temp:
-        # The staged file is cleaned up even when publishing fails.
-        temp.write(text)
-        temp.flush()
-        os.replace(temp.name, path)
+    staged = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
+            staged = Path(temp.name)
+            temp.write(text)
+        # Windows can deny replacing a file whose writing handle is still open.
+        os.replace(staged, path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 class ComparisonJob:

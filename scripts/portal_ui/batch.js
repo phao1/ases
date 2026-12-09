@@ -224,7 +224,7 @@ function mountBatchForm(request, choose) {
       fields.confirm_cost.checked = false;
       choose('batch', job.id, true);
     } catch (exc) {
-      showLaunchError('batch-error', launchErrorText(exc));
+      showSubmitError(form, 'batch-error', exc);
     } finally {
       starting = false;
       update();

@@ -1,3 +1,4 @@
+import errno
 import http.client
 import json
 import threading
@@ -11,6 +12,7 @@ from ases import config, portal
 from ases import portal_options
 from ases.agents.kernels import KernelSelection
 from ases.compare import CompareRuntime
+from ases.compare import engine as compare_engine
 from ases.gateway import proxy
 from ases.gateway.client import FakeClient
 from ases.models import select_profile
@@ -112,6 +114,54 @@ def test_portal_options_survive_missing_kernel_labels_and_unavailable_probes(ser
         kernels = {kernel["name"]: kernel for kernel in options["kernels"]}
         assert kernels["opencode"]["label"] == "opencode"
         assert not kernels["opencode"]["available"] and kernels["dsh"]["available"]
+
+
+def test_new_jobs_report_missing_model_key_before_queueing(serve_portal, repo):
+    compare = {"repo": str(repo), "prompt": "What is VALUE?", "confirm_cost": True}
+    batch = {"suite": "s0", "budget_usd": 1, "confirm_cost": True}
+    with serve_portal(CompareRuntime()) as request:
+        for route, data in (("/api/jobs", compare), ("/api/batches", batch)):
+            status, error = request("POST", route, {**data, "model_profile": "deepseek-flash"}, authorized=True)
+            assert status == 400 and error["field"] == "model_profile"
+            assert "DEEPSEEK_API_KEY" in error["error"] and "本地 Profile" in error["error"]
+        assert request("GET", "/api/jobs")[1]["jobs"] == []
+
+
+def test_submit_reports_a_task_file_sharing_violation(serve_portal, repo, monkeypatch):
+    def locked(*args, **kwargs):
+        error = PermissionError(errno.EACCES, "fixture file lock", "/private/job.json")
+        error.winerror = 32
+        raise error
+
+    monkeypatch.setattr(portal, "ComparisonJob", locked)
+    data = {"repo": str(repo), "prompt": "What is VALUE?", "confirm_cost": True}
+    with serve_portal(CompareRuntime(api_key=TEST_TOKEN)) as request:
+        status, error = request("POST", "/api/jobs", data, authorized=True)
+        assert status == 500
+        assert "WinError 32" in error["error"] and "文件正被其他程序占用" in error["error"]
+        assert "/private" not in error["error"]
+
+
+def test_job_metadata_is_replaced_after_the_writer_closes(tmp_path, monkeypatch):
+    handles = []
+    temp_file, replace_file = compare_engine.NamedTemporaryFile, compare_engine.os.replace
+
+    def tracked(*args, **kwargs):
+        handle = temp_file(*args, **kwargs)
+        handles.append(handle)
+        return handle
+
+    def windows_replace(source, target):
+        assert handles[-1].closed, "Windows can deny replacing an open source file"
+        replace_file(source, target)
+
+    monkeypatch.setattr(compare_engine, "NamedTemporaryFile", tracked)
+    monkeypatch.setattr(compare_engine.os, "replace", windows_replace)
+    path = tmp_path / "job.json"
+    compare_engine._write(path, "first")
+    compare_engine._write(path, "updated")
+    assert path.read_text() == "updated"
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_portal_discovers_and_updates_local_gateway_profiles(serve_portal, tmp_path, repo, monkeypatch):

@@ -5,13 +5,32 @@ function showLaunchError(id, text = '') {
 }
 
 function launchErrorText(error) {
-  if (/^[\u3400-\u9fff]/.test(error.message)) return error.message;
-  if (error.message.includes('maximum')) return '已超过本机门户允许的费用上限。';
-  if (/window|context/i.test(error.message)) return '所选窗口超过模型的上限，请调整窗口。';
-  if (/repository/i.test(error.message)) return '无法读取代码仓库，请检查地址和访问权限。';
-  if (error.status === 404) return '找不到所选任务或报告。';
-  if (error.status === 403) return '请在启动服务的这台机器上打开门户。';
-  return '请求未能完成。请检查本地服务和所选设置。';
+  const message = error.message?.trim() || '门户服务未返回错误详情。';
+  if (/^[\u3400-\u9fff]/.test(message)) return message;
+  const maximum = message.match(/^Budget exceeds the portal maximum of (\$[\d.]+)$/);
+  if (maximum) return `费用上限超过当前门户允许的 ${maximum[1]}。请调低金额。`;
+  if (message.startsWith('ASES_WORK_DIR')) return 'ASES_WORK_DIR 配置有误。请将它设为 ASES 仓库和任务运行目录之外的可写目录。';
+  if (message.startsWith('bwrap isolation is unavailable')) return '隔离方式不可用。请选「自动」，或安装 bubblewrap 并启用非特权用户命名空间。';
+  if (message === 'Invalid Git ref') return '代码版本格式不正确。请填写不含空格的分支、标签或提交，或留空使用当前版本。';
+  if (message === 'The repository must be a readable directory') return '代码仓库路径无法读取。请填写门户所在电脑上的可读目录，或提供 Git 仓库地址。';
+  if (message === 'The small window cannot exceed the big window') return '小窗口不能大于大窗口。请调整两个窗口的大小。';
+  const windowLimit = message.match(/^(\w+) window (\d+) must be positive and within the model profile .+ limit of (\d+) tokens$/);
+  if (windowLimit) {
+    const [, group, requested, limit] = windowLimit;
+    const label = ['B', 'B0'].includes(group) ? '大窗口' : '小窗口';
+    return `${label}设为 ${requested} token，所选模型上限为 ${limit} token。请调小窗口或换一个模型。`;
+  }
+  if (error.status === 413) return '任务内容过长。请缩短需求或问题描述后再下发。';
+  if (error.status === 403) return `门户拒绝了这个请求（HTTP 403）。请通过启动门户时显示的地址打开页面。${message}`;
+  return error.status ? `门户返回 HTTP ${error.status}。${message}` : message;
+}
+
+function showSubmitError(form, id, error) {
+  showLaunchError(id, launchErrorText(error));
+  const field = error.field ? form.elements.namedItem(error.field) : null;
+  const alert = byId(id);
+  alert.tabIndex = -1;
+  (field?.focus ? field : field?.[0] ?? alert).focus();
 }
 
 function noPriceLabel(model) {
@@ -101,11 +120,22 @@ function mountLaunch() {
       method: 'POST', headers: {'Content-Type': 'application/json', 'X-ASES-Portal': '1'},
       body: JSON.stringify(data),
     };
-    const response = await fetch(path, init);
-    const body = await response.json();
-    if (!response.ok) {
-      const error = new Error(body.error);
+    let response;
+    try {
+      response = await fetch(path, init);
+    } catch {
+      throw new Error('浏览器未收到门户服务的响应。请确认 ASES 门户进程仍在运行，再刷新页面。');
+    }
+    const body = await response.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      const error = new Error(`门户接口返回了非 JSON 响应（HTTP ${response.status}）。请确认当前地址是 ASES 门户的服务地址。`);
       error.status = response.status;
+      throw error;
+    }
+    if (!response.ok) {
+      const error = new Error(typeof body.error === 'string' && body.error ? body.error : `门户服务未返回错误详情（HTTP ${response.status}）。`);
+      error.status = response.status;
+      error.field = body.field;
       throw error;
     }
     return body;
@@ -373,7 +403,7 @@ function mountLaunch() {
     } catch (exc) {
       if (isCurrent()) {
         output.replaceChildren();
-        showLaunchError('launch-error', launchErrorText(exc));
+        showSubmitError(form, 'launch-error', exc);
       }
     } finally {
       estimating = false;
@@ -422,6 +452,7 @@ function mountLaunch() {
       compareKey = undefined;
       byId('launch-job-title').textContent = '自己的任务';
       byId('launch-job-status').textContent = '正在读取任务';
+      showLaunchError('launch-job-error');
       for (const name of ['launch-outcome', 'launch-cancel', 'launch-report-link']) byId(name).hidden = true;
       for (const name of ['launch-lanes', 'launch-trace', 'launch-cost']) byId(name).replaceChildren();
     }
@@ -438,6 +469,7 @@ function mountLaunch() {
     const harness = options?.kernels.find(item => item.name === job.spec.kernel)?.label ?? job.spec.kernel;
     byId('launch-job-status').textContent = [runStatus[job.status][1], harness, job.spec.model_profile]
       .filter(Boolean).join(' · ');
+    if (job.status === 'failed' && job.error) showLaunchError('launch-job-error', job.error);
     const calls = `${number.format(job.ledger.calls)} 次调用`;
     byId('launch-cost').textContent = free ? `${calls} · ${noPriceLabel(job.spec)}` : `已花费 ${money(cost)} / $${cap} · ${calls}`;
     meter.hidden = free;
@@ -499,9 +531,10 @@ function mountLaunch() {
       reconnected = false;
     } catch (exc) {
       if (exc.status === 404 && selected) {
-        showLaunchError(selected.kind === 'batch' ? 'batch-job-error' : 'launch-error', launchErrorText(exc));
+        showLaunchError(selected.kind === 'batch' ? 'batch-job-error' : 'launch-job-error', launchErrorText(exc));
       } else {
-        connection.textContent = '连接断开，正在重试';
+        connection.textContent = exc.status ? `${launchErrorText(exc)} 正在重试。`
+          : '连接断开，正在重试。请确认 ASES 门户进程仍在运行。';
         connection.hidden = false;
         reconnected = true;
       }
@@ -515,7 +548,7 @@ function mountLaunch() {
     if (!selected || acting) return;
     const {kind, id} = selected;
     const control = byId(kind === 'batch' ? `batch-${action}` : 'launch-cancel');
-    const errorId = kind === 'batch' ? 'batch-job-error' : 'launch-error';
+    const errorId = kind === 'batch' ? 'batch-job-error' : 'launch-job-error';
     acting = true;
     control.disabled = true;
     showLaunchError(errorId);
@@ -574,7 +607,7 @@ function mountLaunch() {
       confirm.checked = false;
       choose('compare', job.id, true);
     } catch (exc) {
-      showLaunchError('launch-error', launchErrorText(exc));
+      showSubmitError(form, 'launch-error', exc);
     } finally {
       starting = false;
       updateConfirm();

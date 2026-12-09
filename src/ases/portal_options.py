@@ -204,16 +204,20 @@ class PortalOptions:
     def default_kernel(self) -> str:
         return kernel_choice(self.runtime.kernel) or "auto"
 
+    @staticmethod
+    def missing_key_hint(runtime: CompareRuntime) -> str:
+        profile = runtime.profile
+        if not profile.needs_key or runtime.api_key:
+            return ""
+        if profile.builtin:
+            return "内置 DeepSeek Profile 需要 DEEPSEEK_API_KEY。使用本地代理时，请选择或配置本地 Profile。"
+        if profile.api_key_env:
+            return f"门户进程未设置 {profile.api_key_env}。免密代理可在「配置连接」中选择无需密钥。"
+        return "未读到已配置的密钥文件。请在「配置连接」中重新设置鉴权。"
+
     def test(self, name: str, model_config: str | None = None) -> dict:
         runtime = self.runtime_for(name, model_config)
-        profile = runtime.profile
-        if profile.needs_key and not runtime.api_key:
-            if profile.builtin:
-                hint = "内置 DeepSeek Profile 需要 DEEPSEEK_API_KEY。使用本地代理时，请选择或配置本地 Profile。"
-            elif profile.api_key_env:
-                hint = f"门户进程未设置 {profile.api_key_env}。免密代理可在「配置连接」中选择无需密钥。"
-            else:
-                hint = "未读到已配置的密钥文件。请在「配置连接」中重新设置鉴权。"
+        if hint := self.missing_key_hint(runtime):
             return {"ok": False, "lines": [f"✗ 未发送模型请求。{hint}"]}
         checks = test_profile(runtime.profile, runtime.api_key, upstream_base_url=runtime.upstream_base_url)
         return {"ok": all(check.status == "pass" for check in checks if check.required), "lines": check_lines(checks)}
