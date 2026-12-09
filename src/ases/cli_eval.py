@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from ases.eval_platform import ENGINES, EvalPlatform, EvalPlatformError
@@ -11,6 +12,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     command = subparsers.add_parser("eval", help="connect to an external eval platform")
     command.add_argument("--base-url", help="platform address (default: ASES_EVAL_BASE_URL)")
     commands = command.add_subparsers(dest="eval_command", required=True)
+    mock = commands.add_parser("mock-server", help="serve a local demo eval platform")
+    mock.add_argument("--host", default="127.0.0.1")
+    mock.add_argument("--port", type=int, default=8799)
+    mock.add_argument("--speed", type=float, default=1)
+    mock.add_argument("--auth-token", default="")
     commands.add_parser("suites", help="list platform evaluation sets")
     tasks = commands.add_parser("tasks", help="list tasks and short IDs in an evaluation set")
     tasks.add_argument("suite")
@@ -43,6 +49,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 
 def _run(args: argparse.Namespace) -> None:
+    if args.eval_command == "mock-server":
+        from ases.eval_mock import serve
+
+        serve(args.host, args.port, speed=args.speed, auth_token=args.auth_token,
+              faults=os.environ.get("ASES_EVAL_MOCK_FAULTS", ""))
+        return
     client = EvalPlatform.from_env(args.base_url)
     if client is None:
         raise EvalPlatformError("请设置 ASES_EVAL_BASE_URL 或通过 ases eval --base-url 提供平台地址。")

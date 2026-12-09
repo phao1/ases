@@ -24,10 +24,11 @@ def _loopback(host: str) -> bool:
 
 class SecretRedactor:
     def __init__(self, key: str | None, *, base_url: str | None = None,
-                 header_values: Iterable[str] = (), replacement: str = "[REDACTED]") -> None:
+                 header_values: Iterable[str] = (), secrets: Iterable[str] = (),
+                 replacement: str = "[REDACTED]") -> None:
         literals = set()
         # Short header values ("1", "search") are routing hints; replacing them would corrupt ordinary text.
-        for secret in (key, *(value for value in header_values if len(value) >= _MIN_HEADER_SECRET)):
+        for secret in (key, *secrets, *(value for value in header_values if len(value) >= _MIN_HEADER_SECRET)):
             if secret:
                 literals.update((secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]))
         patterns = []

@@ -486,6 +486,21 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 .launch-advanced > div { margin-top: .65rem; }
 .launch-fields input[type=checkbox] { width: auto; padding: 0; }
 .launch-fields label.check-control { display: flex; align-items: center; }
+.eval-notice { padding: .7rem .85rem; border-radius: .4rem; background: var(--accent-track); }
+.eval-catalog-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem; }
+.eval-catalog-head > div { min-width: 0; overflow-wrap: anywhere; }
+.eval-fields label, #eval-platform-form .launch-fields label { align-content: start; }
+.eval-task-action { align-self: end; }
+.eval-checks { margin: 0; padding: 0; list-style: none; }
+.eval-checks li { padding-block: .3rem; overflow-wrap: anywhere; }
+.eval-checks li + li { border-top: 1px solid var(--grid); }
+.eval-checks .check-pass { color: var(--good); }
+.eval-checks .check-fail { color: var(--critical); }
+#eval-connection form { margin-top: .65rem; }
+#eval-job-rounds { display: grid; gap: .7rem; }
+#eval-job-rounds .card { min-width: 0; overflow-wrap: anywhere; }
+#eval-job-rounds h4, #eval-job-rounds h5 { margin: 0 0 .4rem; }
+#eval-job-rounds ul { padding-left: 1.25rem; margin-bottom: 0; }
 .batch-suite { display: flex; gap: .35rem; align-items: start; padding: .55rem; cursor: pointer;
   border: 1px solid var(--grid); border-radius: .45rem; overflow-wrap: anywhere; }
 .batch-suite input { margin: .28rem .12rem 0; }
@@ -538,6 +553,9 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
   .module-implementation { grid-column: 2; }
   .trace-list li { grid-template-columns: 2.2rem minmax(0, 1fr); gap: .25rem .45rem; }
   .trace-args { grid-column: 2; }
+}
+@media (max-width: 480px) {
+  #launch-platform-eval .launch-fields { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; }

@@ -11,7 +11,6 @@ from ases.compare.engine import CompareRuntime
 from ases.compare.spec import BIG_WINDOW, SMALL_WINDOW
 from ases.core.messages import PROTOCOLS
 from ases.core.techniques import Techniques
-from ases.eval_platform import EvalPlatform
 from ases.knowledge import PROFILES
 from ases.model_options import add_model_args, profile_from_args
 from ases.models import ModelProfile
@@ -106,7 +105,7 @@ def _serve(args: argparse.Namespace) -> int:
                       sandbox_tests=args.sandbox_tests)
     with make_server(args.host, args.port, jobs_dir=args.jobs_dir, max_usd=args.max_usd,
                      allow_remote=args.allow_remote, runtime=runtime, models_file=args.models_file,
-                     eval_platform=EvalPlatform.from_env(args.eval_base_url)) as server:
+                     eval_base_url=args.eval_base_url) as server:
         host = f"[{args.host}]" if ":" in args.host else args.host
         print(f"ASES portal at http://{host}:{server.server_port}", flush=True)
         server.serve_forever()

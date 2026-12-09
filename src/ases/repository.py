@@ -12,7 +12,7 @@ from ases.models import LOCAL_MODELS
 from ases.paths import repo_relative, windows_filename
 
 MAX_SOURCE_BYTES = 200_000
-_EXCLUDED = {".git", "__pycache__", "node_modules", ".venv", ".pytest_cache", LOCAL_MODELS}
+_EXCLUDED = {".git", "__pycache__", "node_modules", ".venv", ".pytest_cache", LOCAL_MODELS, "eval-platform.json"}
 _SOURCE_EXTENSIONS = set("""
     .asm .astro .bash .c .cc .cfg .clj .cmake .conf .cpp .cs .css .csv .cxx .dart .el .erb .ex .exs
     .fs .go .gradle .graphql .groovy .h .hpp .hs .htm .html .ini .java .jinja .jl .js .json .jsonc
@@ -25,7 +25,8 @@ _SOURCE_NAMES = {"cmakelists.txt", "dockerfile", "gemfile", "license", "makefile
 
 def excluded(name: str) -> bool:
     folded = name.casefold()
-    return (folded if platform.WINDOWS else name) in _EXCLUDED or folded == ".env" or folded.startswith(".env.")
+    return ((folded if platform.WINDOWS else name) in _EXCLUDED or folded == ".env"
+            or folded.startswith((".env.", ".eval-platform.json.")))
 
 
 def repo_path(root: Path, name: str) -> Path | None:

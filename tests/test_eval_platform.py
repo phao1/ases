@@ -1,191 +1,353 @@
+import http.client
 import json
+import os
+import stat
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlsplit
+from time import monotonic, sleep
+from urllib.parse import urlsplit
 
 import pytest
 
-from ases import cli
+from ases import cli, eval_tasks
+from ases.eval_mock import MockEvalPlatform
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 
-from test_portal_live import serve_portal
+from test_portal_live import portal_config_root, serve_portal
 
-_SUITE = {"slug": "fixture-suite", "name": "Fixture suite", "task_count": 2}
-_VERSION = {"label": "fixture-version", "engine": "opencode", "file_size": 10, "file_path": "/fixture/private"}
-_RUN = {"id": 12, "evaluation_id": 91, "label": "fixture-run", "status": "queued"}
-_CREDENTIAL = "fixture-platform-token"
+_SUITE = "swe-bench-pro-v2-python"
+_VERSION = "opencode-1.14.1"
+_TASK = "pro-v2-py-02"
+_CREDENTIAL = "fixture-eval-credential"
+
+
+@pytest.fixture(autouse=True)
+def no_eval_environment(monkeypatch):
+    for name in ("ASES_EVAL_BASE_URL", "ASES_EVAL_TOKEN", "ASES_EVAL_COOKIE", "ASES_EVAL_CA_FILE",
+                 "ASES_EVAL_MOCK_FAULTS"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
 def eval_endpoint(loopback_http):
     @contextmanager
-    def start():
-        calls = []
-        tracked = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_):
-                pass
-
-            def respond(self, status, data, headers=()):
-                body = json.dumps(data).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                for name, value in headers:
-                    self.send_header(name, value)
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_GET(self):
-                url = urlsplit(self.path)
-                calls.append(("GET", url.path, parse_qs(url.query), dict(self.headers)))
-                data = {
-                    "/eval/api/eval-sets": [_SUITE],
-                    "/eval/api/eval-sets/fixture-suite/tasks": [{"short_id": "case-01"}, {"short_id": "case-02"}],
-                    "/eval/api/versions": [_VERSION],
-                    "/eval/api/runs": [*tracked, _RUN],
-                    "/eval/api/runs/91": _RUN,
-                    "/eval/api/runs/91/attempts": [{"short_id": "case-01", "status": "done", "resolved": True}],
-                }
-                for row in tracked:
-                    prefix = "/eval/api/runs/" + str(row["evaluation_id"])
-                    data.update({prefix: {**row, "task_count": 1, "tokens_total": 108, "status": "done"},
-                                 prefix + "/attempts": [{"short_id": "case-02", "resolved": False}],
-                                 prefix + "/events": [{"message": "judge finished"}]})
-                if url.path.endswith("/api/eval-sets/redirect/tasks"):
-                    self.respond(302, {}, [("Location", "/eval/api/should-not-follow")])
-                elif url.path.endswith("/api/eval-sets/forbidden/tasks"):
-                    self.respond(403, {"detail": _CREDENTIAL})
-                else:
-                    self.respond(200, data[url.path])
-
-            def do_POST(self):
-                body = self.rfile.read(int(self.headers["Content-Length"]))
-                if self.headers["Content-Type"] == "application/json":
-                    body = json.loads(body)
-                calls.append(("POST", self.path, body, dict(self.headers)))
-                if self.path == "/eval/api/runs" and body["model"] == "missing":
-                    self.respond(422, {"detail": [{"loc": ["body", "model"], "msg": "unknown model"}]})
-                elif self.path == "/eval/api/runs" and body["model"] == "tracked":
-                    rep = body["repeats"][0]
-                    record = {"id": rep, "evaluation_id": 700 + rep, "label": body["label"], "status": "queued"}
-                    tracked.append(record)
-                    self.respond(200, {k: record[k] for k in ("id", "label", "status")})
-                elif self.path == "/eval/api/runs":
-                    self.respond(200, {**_RUN, "started": "fixture shell banner"})
-                elif self.path == "/eval/api/versions":
-                    self.respond(201, _VERSION)
-                elif self.path == "/eval/api/versions/fixture-version/artifacts":
-                    self.respond(201, {"file_size": len(body)})
-
-        with loopback_http(Handler) as port:
-            yield f"http://127.0.0.1:{port}/eval/docs", calls
+    def start(**settings):
+        mock = MockEvalPlatform(**settings)
+        with loopback_http(mock.handler()) as port:
+            yield f"http://127.0.0.1:{port}/eval", mock
 
     return start
 
 
+@pytest.fixture
+def refused_connection(monkeypatch, loopback_http):
+    connect = http.client.HTTPConnection.connect
+
+    def refuse_one_port(connection):
+        if connection.host == "127.0.0.1" and connection.port == 1:
+            raise ConnectionRefusedError
+        return connect(connection)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", refuse_one_port)
+    return "http://127.0.0.1:1/eval"
+
+
+def _spec(**overrides):
+    return {"eval_set": _SUITE, "version": _VERSION, "agent_engine": "opencode",
+            "model": "deepseek-v3.2", "tasks": [_TASK], **overrides}
+
+
+def _portal_spec(**overrides):
+    spec = _spec(**overrides)
+    suite = spec.pop("eval_set")
+    return {**spec, "suite": suite, "source": "eval-platform"}
+
+
+def _settings(url, **overrides):
+    return {"base_url": url, "auth": "none", **overrides}
+
+
+def _wait_for(check):
+    end = monotonic() + 6
+    while monotonic() < end:
+        if result := check():
+            return result
+        sleep(.01)
+    pytest.fail("The worker did not reach the expected state")
+
+
+def _mock_response(url, suffix):
+    endpoint = urlsplit(url)
+    connection = http.client.HTTPConnection(endpoint.hostname, endpoint.port)
+    try:
+        connection.request("GET", endpoint.path + suffix)
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
+
+
 def test_platform_portal_catalog_submit_and_attempts(eval_endpoint, serve_portal):
-    with eval_endpoint() as (url, calls), serve_portal(eval_platform=EvalPlatform(url, token=_CREDENTIAL)) as request:
-        assert not calls
+    with eval_endpoint(auth_token=_CREDENTIAL) as (url, mock), serve_portal(
+        eval_platform=EvalPlatform(url + "/docs", token=_CREDENTIAL)
+    ) as request:
         code, catalog = request("GET", "/api/eval/catalog")
-        assert code == 200 and catalog["suites"] == [_SUITE]
-        assert catalog["versions"] == [{k: v for k, v in _VERSION.items() if k != "file_path"}]
-        code, tasks = request("GET", "/api/eval/tasks?suite=fixture-suite")
-        assert code == 200 and tasks == {"short_ids": ["case-01", "case-02"]}
-        data = {"eval_set": _SUITE["slug"], "version": _VERSION["label"], "agent_engine": "opencode",
-                "model": "fixture-model", "tasks": ["case-02"], "variant": "baseline", "repeats": [1, 3],
-                "start_judge": True}
+        assert code == 200 and catalog["suites"] == mock.suites
+        assert len(catalog["versions"]) == 4 and _CREDENTIAL not in json.dumps(catalog)
+        assert request("GET", f"/api/eval/tasks?suite={_SUITE}") == (
+            200, {"short_ids": [task["short_id"] for task in mock.tasks[_SUITE]]}
+        )
+        data = _spec(variant="baseline", repeats=[1, 3], start_judge=True)
         assert request("POST", "/api/eval/runs", data)[0] == 403
         assert request("POST", "/api/eval/runs", {**data, "agent_engine": "pi"}, authorized=True)[0] == 400
-        assert all(method == "GET" for method, *_ in calls)
-        assert request("POST", "/api/eval/runs", data, authorized=True) == (202, _RUN)
-        assert calls[-1][:3] == ("POST", "/eval/api/runs", data)
-        assert request("GET", "/api/eval/runs?suite=fixture-suite&page=2") == (200, {"runs": [_RUN]})
-        assert calls[-1][2] == {"eval_set": ["fixture-suite"], "limit": ["50"], "page": ["2"]}
-        assert request("GET", "/api/eval/runs/91") == (200, {"run": _RUN})
-        status, body = request("GET", "/api/eval/runs/91/attempts")
-        assert status == 200 and body["attempts"][0]["resolved"]
-        assert all(headers["Authorization"] == f"Bearer {_CREDENTIAL}" for *_, headers in calls)
-        status, body = request("POST", "/api/eval/runs", {**data, "model": "missing"}, authorized=True)
+        assert mock.run_posts == 0
+        status, receipt = request("POST", "/api/eval/runs", data, authorized=True)
+        assert status == 202 and receipt["status"] == "queued"
+        assert mock.run_posts == 1
+        runs = request("GET", f"/api/eval/runs?suite={_SUITE}")[1]["runs"]
+        assert runs[1]["id"] == receipt["id"] and runs[1]["evaluation_id"] != receipt["id"]
+        assert [run["repeat_index"] for run in runs[:2]] == [3, 1]
+        assert all(run["tasks_subset"] == [_TASK] and run["variant"] == "baseline" for run in runs[:2])
+        assert request("GET", f"/api/eval/runs?suite={_SUITE}&page=2") == (200, {"runs": []})
+        evaluation = runs[-1]["evaluation_id"]
+        assert request("GET", f"/api/eval/runs/{evaluation}")[1]["run"]["status"] == "done"
+        assert request("GET", f"/api/eval/runs/{evaluation}/attempts")[1]["attempts"][0]["resolved"]
+        status, body = request("POST", "/api/eval/runs", _spec(model="missing"), authorized=True)
         assert status == 422 and "body.model unknown model" in body["error"]
 
 
 def test_disabled_platform_does_not_affect_portal(serve_portal):
     with serve_portal() as request:
         assert request("GET", "/api/jobs")[0] == 200
+        status, settings = request("GET", "/api/eval/settings")
+        assert status == 200 and not settings["configured"] and not settings["has_credential"]
+        assert settings["source"] == "none"
         status, body = request("GET", "/api/eval/catalog")
-        assert status == 503 and "ASES_EVAL_BASE_URL" in body["error"]
+        assert status == 503 and "尚未连接" in body["error"]
+
+
+def test_saved_settings_are_private_and_activate_without_restart(eval_endpoint, serve_portal, tmp_path):
+    with eval_endpoint(auth_token=_CREDENTIAL) as (url, _):
+        data = _settings(url, auth="cookie", credential=f"eval_token={_CREDENTIAL}")
+        path = tmp_path / "jobs" / "eval-platform.json"
+        with serve_portal() as request:
+            assert request("POST", "/api/eval/settings", data)[0] == 403
+            assert request("POST", "/api/eval/settings/test", data, authorized=True,
+                           headers={"Origin": "https://elsewhere.invalid"})[0] == 403
+            assert not path.exists()
+            status, saved = request("POST", "/api/eval/settings", data, authorized=True)
+            assert status == 200 and saved["source"] == "local" and saved["configured"]
+            assert saved["base_url"] == url and saved["auth"] == "cookie" and saved["has_credential"]
+            assert "credential" not in saved and _CREDENTIAL not in json.dumps(saved)
+            assert request("GET", "/api/eval/catalog")[0] == 200
+            assert json.loads(path.read_text(encoding="utf-8"))["credential"] == data["credential"]
+            if os.name == "posix":
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            reusing = _settings(url + "/docs", auth="cookie")
+            assert request("POST", "/api/eval/settings/test", reusing, authorized=True)[1]["ok"]
+            assert request("POST", "/api/eval/settings", reusing, authorized=True) == (200, saved)
+            assert request("POST", "/api/eval/settings", {**reusing, "base_url": "https://other.invalid"},
+                           authorized=True)[0] == 400
+        with serve_portal() as request:
+            assert request("GET", "/api/eval/settings") == (200, saved)
+            assert request("GET", "/api/eval/catalog")[0] == 200
+
+
+def test_environment_settings_override_disk_and_are_never_saved(eval_endpoint, serve_portal, monkeypatch, tmp_path):
+    with eval_endpoint(auth_token=_CREDENTIAL) as (active, _), eval_endpoint(faults="empty") as (saved, _):
+        monkeypatch.setenv("ASES_EVAL_BASE_URL", active)
+        monkeypatch.setenv("ASES_EVAL_TOKEN", _CREDENTIAL)
+        with serve_portal() as request:
+            code, public = request("POST", "/api/eval/settings", _settings(saved), authorized=True)
+            assert code == 200 and public["base_url"] == active and public["source"] == "environment"
+            assert public["has_credential"] and _CREDENTIAL not in json.dumps(public)
+            assert len(request("GET", "/api/eval/catalog")[1]["suites"]) == 9
+        path = tmp_path / "jobs" / "eval-platform.json"
+        assert _CREDENTIAL not in path.read_text(encoding="utf-8")
+        monkeypatch.delenv("ASES_EVAL_BASE_URL")
+        monkeypatch.delenv("ASES_EVAL_TOKEN")
+        with serve_portal() as request:
+            assert request("GET", "/api/eval/settings")[1]["base_url"] == saved
+            assert request("GET", "/api/eval/catalog")[1]["suites"] == []
+
+
+def test_environment_authentication_can_apply_to_the_saved_address(eval_endpoint, serve_portal, monkeypatch):
+    with eval_endpoint(auth_token=_CREDENTIAL) as (url, _):
+        with serve_portal() as request:
+            assert request("POST", "/api/eval/settings", _settings(url), authorized=True)[0] == 200
+            assert request("GET", "/api/eval/catalog")[0] == 401
+        monkeypatch.setenv("ASES_EVAL_COOKIE", f"eval_token={_CREDENTIAL}")
+        with serve_portal() as request:
+            settings = request("GET", "/api/eval/settings")[1]
+            assert settings["source"] == "environment" and settings["auth"] == "cookie"
+            assert settings["base_url"] == url and settings["has_credential"]
+            assert request("GET", "/api/eval/catalog")[0] == 200
+
+
+def test_remote_portal_cannot_read_test_or_save_connection_settings(serve_portal, monkeypatch):
+    from ases import portal
+
+    monkeypatch.setattr(portal, "_loopback", lambda _host: False)
+    with serve_portal(allow_remote=True) as request:
+        assert request("GET", "/api/eval/settings")[0] == 403
+        for suffix in ("", "/test"):
+            assert request("POST", "/api/eval/settings" + suffix, {}, authorized=True)[0] == 403
+
+
+def test_connection_test_gives_a_result_per_step(eval_endpoint, refused_connection, serve_portal):
+    cases = {
+        "refused": ([False] * 5, "拒绝连接"),
+        "wrong token": ([True, False, False, False, False], "HTTP 401"),
+        "redirect": ([True, False, False, False, False], "平台要求单点登录跳转，请改用 token 或 Cookie"),
+        "ok": ([True] * 5, "9 套评测集"),
+    }
+    with eval_endpoint(auth_token=_CREDENTIAL) as (active, _), eval_endpoint(faults="302") as (redirect, _):
+        inputs = {"refused": _settings(refused_connection), "wrong token": _settings(active, auth="bearer", credential="wrong"),
+                  "redirect": _settings(redirect), "ok": _settings(active, auth="bearer", credential=_CREDENTIAL)}
+        with serve_portal() as request:
+            for case, (passes, reason) in cases.items():
+                status, result = request("POST", "/api/eval/settings/test", inputs[case], authorized=True)
+                assert status == 200 and result["ok"] == all(passes)
+                assert [x["id"] for x in result["steps"]] == ["address", "auth", "suites", "versions", "runs"]
+                assert [x["ok"] for x in result["steps"]] == passes
+                output = json.dumps(result, ensure_ascii=False)
+                assert reason in output and _CREDENTIAL not in output
+            assert request("GET", "/api/eval/settings")[1]["source"] == "none"
+
+
+def test_unknown_response_shape_describes_keys_only_and_limits_preview(eval_endpoint, serve_portal, monkeypatch):
+    original = MockEvalPlatform._get
+    private_value = "server-only-example-value"
+
+    def bad_shape(self, path, query, *, empty):
+        if path == "/api/eval-sets":
+            return 200, {"unexpected": {"name": private_value, "auth": _CREDENTIAL},
+                         "metadata" * 80: "also private", "past-limit": "ignore"}
+        return original(self, path, query, empty=empty)
+
+    monkeypatch.setattr(MockEvalPlatform, "_get", bad_shape)
+    with eval_endpoint(auth_token=_CREDENTIAL) as (url, _), serve_portal() as request:
+        status, result = request("POST", "/api/eval/settings/test",
+                                 _settings(url, auth="bearer", credential=_CREDENTIAL), authorized=True)
+        assert status == 200 and not result["ok"]
+        address, auth, suites, versions, runs = result["steps"]
+        assert all(step["ok"] for step in (address, auth, versions, runs))
+        assert not suites["ok"]
+        message = suites["reason"]
+        shape = message.split("字段结构为 ")[1].split("。请核对")[0]
+        assert len(shape) == 200 and '"unexpected": {"name", "auth"}' in shape
+        assert private_value not in message and _CREDENTIAL not in message and "past-limit" not in message
+
+
+def test_platform_records_cannot_echo_a_cookie_value(eval_endpoint, serve_portal, monkeypatch):
+    original = MockEvalPlatform._get
+
+    def reflected(self, path, query, *, empty):
+        if path == "/api/runs":
+            return 200, [{"id": 1, "remark": f"Server reflected {_CREDENTIAL}", "set-cookie": "other-session-value"}]
+        return original(self, path, query, empty=empty)
+
+    monkeypatch.setattr(MockEvalPlatform, "_get", reflected)
+    with eval_endpoint(auth_token=_CREDENTIAL) as (url, _), serve_portal(
+        eval_platform=EvalPlatform(url, cookie=f"eval_token={_CREDENTIAL}; theme=light")
+    ) as request:
+        status, result = request("GET", "/api/eval/runs")
+        assert status == 200
+        assert _CREDENTIAL not in json.dumps(result) and "other-session-value" not in json.dumps(result)
 
 
 def test_client_does_not_follow_platform_redirects_or_expose_credentials(eval_endpoint):
-    with eval_endpoint() as (url, calls):
+    with eval_endpoint(faults="302") as (url, _):
         client = EvalPlatform(url, token=_CREDENTIAL)
-        with pytest.raises(EvalPlatformError, match="HTTP 302"):
-            client.tasks("redirect")
-        assert len(calls) == 1
-        with pytest.raises(EvalPlatformError, match="鉴权配置") as error:
-            client.tasks("forbidden")
+        with pytest.raises(EvalPlatformError, match="HTTP 302") as error:
+            client.tasks(_SUITE)
         assert _CREDENTIAL not in str(error.value)
         with pytest.raises(EvalPlatformError, match="单个标识符"):
             client.tasks("../../versions")
-        assert len(calls) == 2
 
 
-def test_cli_register_upload_and_submit_does_not_guess_a_local_engine(eval_endpoint, tmp_path, monkeypatch, capsys):
+def test_cli_register_upload_and_submit_on_demo_platform(eval_endpoint, tmp_path, monkeypatch, capsys):
     binary = tmp_path / "opencode-fixture"
     binary.write_bytes(b"fixture program")
-    with eval_endpoint() as (url, calls):
+    with eval_endpoint() as (url, mock):
         monkeypatch.setenv("ASES_EVAL_BASE_URL", url)
-        monkeypatch.delenv("ASES_EVAL_TOKEN", raising=False)
-        monkeypatch.delenv("ASES_EVAL_COOKIE", raising=False)
-        assert cli.main(["eval", "register-version", _VERSION["label"], "--engine", "opencode"]) == 0
-        assert calls[-1][:3] == ("POST", "/eval/api/versions", {"label": _VERSION["label"], "engine": "opencode"})
-        assert cli.main(["eval", "upload-binary", _VERSION["label"], str(binary), "--confirm-upload"]) == 0
-        assert calls[-1][2] == b"fixture program"
-        assert calls[-1][3]["Content-Type"] == "application/octet-stream"
+        assert cli.main(["eval", "register-version", "test-opencode", "--engine", "opencode"]) == 0
+        assert cli.main(["eval", "upload-binary", "test-opencode", str(binary), "--confirm-upload"]) == 0
+        assert mock.versions[-1]["file_size"] == len(binary.read_bytes())
         capsys.readouterr()
-        assert cli.main(["eval", "submit", "--suite", _SUITE["slug"], "--version", _VERSION["label"],
-                         "--engine", "opencode", "--model", "fixture-model"]) == 0
-        assert "tasks" not in calls[-1][2] and calls[-1][2]["repeats"] == [1]
+        assert cli.main(["eval", "submit", "--suite", _SUITE, "--version", "test-opencode",
+                         "--engine", "opencode", "--model", "deepseek-v3.2"]) == 0
         receipt = json.loads(capsys.readouterr().out)
-        assert receipt == _RUN
+        assert receipt["status"] == "queued"
+        assert "evaluation_id" not in receipt
+        assert mock.runs[9000 + receipt["id"]].spec["repeat_index"] == 1
 
 
-def test_batch_dispatch_collects_results_without_browser_and_keeps_them_after_restart(serve_portal, eval_endpoint):
-    import time
+def test_mock_server_cli_uses_explicit_options(monkeypatch):
+    from ases import eval_mock
 
-    with eval_endpoint() as (url, calls), serve_portal(eval_platform=EvalPlatform(url)) as request:
-        payload = {"suite": "fixture-suite", "source": "eval-platform", "agent_engine": "opencode",
-                   "version": "fixture-version", "model": "tracked", "repeats": [1, 3], "tasks": ["case-02"],
-                   "request_id": "a" * 32}
+    settings = {}
+
+    def serve(host, port, **options):
+        settings.update(host=host, port=port, **options)
+
+    monkeypatch.setattr(eval_mock, "serve", serve)
+    monkeypatch.setenv("ASES_EVAL_MOCK_FAULTS", "wrapped")
+    assert cli.main(["eval", "mock-server", "--port", "0", "--speed", "5"]) == 0
+    assert settings == {"host": "127.0.0.1", "port": 0, "speed": 5, "auth_token": "", "faults": "wrapped"}
+
+
+def test_batch_dispatch_collects_results_without_browser_and_keeps_them_after_restart(serve_portal, eval_endpoint, monkeypatch):
+    monkeypatch.setattr(eval_tasks, "_POLL", .02)
+    with eval_endpoint(speed=200) as (url, mock), serve_portal(eval_platform=EvalPlatform(url)) as request:
+        payload = _portal_spec(repeats=[1, 2], request_id="a" * 32)
         assert request("POST", "/api/batches", payload)[0] == 403
         code, created = request("POST", "/api/batches", payload, authorized=True)
         assert code == 202 and created["id"] == payload["request_id"]
         assert request("POST", "/api/batches", payload, authorized=True) == (202, created)
         assert request("POST", "/api/batches", {**payload, "model": "changed"}, authorized=True)[0] == 409
-        # No HTTP read drives the worker. Wait for it to collect both result sets.
-        deadline = time.monotonic() + 6
-        while sum(path.endswith("/attempts") for _, path, *_ in calls) < 2:
-            assert time.monotonic() < deadline
-            time.sleep(.02)
-        posts = [body for method, _, body, _ in calls if method == "POST"]
-        assert [p["repeats"] for p in posts] == [[1], [3]]
-        assert len({p["label"] for p in posts}) == 2
-        assert all(p["tasks"] == ["case-02"] and p["eval_set"] == "fixture-suite" for p in posts)
+        job_id = created["id"]
+        _wait_for(lambda: request("GET", f"/api/jobs/{job_id}")[1]["finished_at"])
+        assert mock.run_posts == 2
 
     with serve_portal() as request:
-        job_id = created["id"]
         for path, key in (("/api/jobs", "jobs"), ("/api/batches", "batches")):
             history = request("GET", path)[1][key]
             assert [(j["id"], j["kind"], j["status"]) for j in history] == [(job_id, "eval", "done")]
         status, job = request("GET", f"/api/jobs/{job_id}/report")
         assert status == 200 and job["finished_at"] and not job["can_sync"]
         assert request("GET", f"/api/batches/{job_id}") == (200, job)
-        assert [r["evaluation_id"] for r in job["rounds"]] == [701, 703]
+        assert all(r["evaluation_id"] != r["registration_id"] for r in job["rounds"])
+        assert [r["attempts"][0]["resolved"] for r in job["rounds"]] == [True, False]
         for row in job["rounds"]:
-            assert row["attempts"][0]["resolved"] is False and row["run"]["tokens_total"] == 108
-            assert row["events"][0]["message"] == "judge finished" and row["synced_at"]
+            assert row["attempts"][0]["short_id"] == _TASK and row["run"]["tokens_total"] == 1804
+            assert row["events"][-1]["message"] == "判题完成。" and row["synced_at"]
+
+
+def test_in_flight_job_keeps_its_original_connection_across_swap_and_restart(eval_endpoint, serve_portal, monkeypatch):
+    remote_time, worker_time = [0.0], _fake_clock(monkeypatch)
+    with eval_endpoint(clock=lambda: remote_time[0], auth_token=_CREDENTIAL) as (original, old), \
+         eval_endpoint(clock=lambda: remote_time[0]) as (replacement, new):
+        with serve_portal() as request:
+            request("POST", "/api/eval/settings", _settings(original, auth="bearer", credential=_CREDENTIAL),
+                    authorized=True)
+            original_id = request("POST", "/api/batches", _portal_spec(), authorized=True)[1]["id"]
+            original_path = f"/api/jobs/{original_id}"
+            _wait_for(lambda: request("GET", original_path)[1]["rounds"][0]["evaluation_id"])
+            assert not request("GET", original_path)[1]["finished_at"]
+            assert request("POST", "/api/eval/settings", _settings(replacement), authorized=True)[0] == 200
+            assert request("GET", original_path)[1]["can_sync"]
+            replacement_id = request("POST", "/api/batches", _portal_spec(), authorized=True)[1]["id"]
+            _wait_for(lambda: new.run_posts == 1)
+            assert old.run_posts == 1
+
+        remote_time[0] = 10
+        worker_time[0] += 60
+        with serve_portal() as request:
+            assert request("GET", "/api/eval/settings")[1]["base_url"] == replacement
+            _wait_for(lambda: request("GET", original_path)[1]["finished_at"])
+            _wait_for(lambda: request("GET", f"/api/jobs/{replacement_id}")[1]["finished_at"])
+            assert request("GET", original_path)[1]["rounds"][0]["events"][-1]["event_type"] == "done"
+            assert old.run_posts == new.run_posts == 1
 
 
 def test_uncertain_dispatch_is_reconciled_after_restart_and_late_results_are_collected(tmp_path, monkeypatch):
@@ -246,15 +408,14 @@ def test_uncertain_dispatch_is_reconciled_after_restart_and_late_results_are_col
 def test_dispatch_rejection_records_the_upstream_field_and_never_reposts(eval_endpoint, tmp_path):
     from ases.eval_tasks import EvalTasks
 
-    with eval_endpoint() as (url, calls):
+    with eval_endpoint() as (url, mock):
         tasks = EvalTasks(tmp_path / "eval.sqlite3", EvalPlatform(url))
-        job = tasks.submit({"eval_set": "fixture-suite", "agent_engine": "opencode",
-                            "version": "fixture-version", "model": "missing"})
+        job = tasks.submit(_spec(model="missing"))
         assert tasks.sync_once() and not tasks.sync_once()
         snapshot = tasks.get(job)
         assert snapshot["status"] == "failed" and snapshot["finished_at"]
         assert "body.model unknown model" in snapshot["rounds"][0]["error"]
-        assert len(calls) == 1
+        assert mock.run_posts == 1
 
 
 def test_running_job_keeps_last_results_on_outage_and_only_resumes_on_original_platform(tmp_path, monkeypatch):
@@ -484,13 +645,97 @@ def test_tasks_database_from_the_first_version_is_upgraded(tmp_path):
         assert "waiting" in {column[1] for column in db.execute("PRAGMA table_info(rounds)")}
 
 
-def test_connection_refused_is_reported_as_unsent(tmp_path):
-    import socket
-
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+def test_connection_refused_is_reported_as_unsent(refused_connection):
     with pytest.raises(EvalPlatformError) as error:
-        EvalPlatform(f"http://127.0.0.1:{port}/eval").submit(
-            {"eval_set": "s", "version": "v", "model": "m", "agent_engine": "opencode"})
+        EvalPlatform(refused_connection).submit(_spec())
     assert error.value.unsent and "可能未知" not in str(error.value)
+
+
+def test_mock_platform_lifecycle_and_wrapped_reads(eval_endpoint):
+    clock = [0.0]
+    with eval_endpoint(speed=2, clock=lambda: clock[0], faults="wrapped") as (url, mock):
+        client = EvalPlatform(url)
+        assert len(client.suites()) == 9 and sum(row["task_count"] for row in client.suites()) == 1499
+        assert len(client.versions()) == 4 and len(client.runs()) == 20
+        assert len(client.tasks(_SUITE)) == 4
+        assert _mock_response(url, "/api/eval-sets?fault=empty") == (200, {"items": []})
+        assert _mock_response(url, "/api/versions?wrap=data")[1]["data"] == client.versions()
+        assert _mock_response(url, "/api/runs?wrap=results")[1]["results"] == client.runs()
+        assert _mock_response(url, "/api/runs?fault=401")[0] == 401
+        assert _mock_response(url, "/api/runs?fault=302")[0] == 302
+
+        selected = [task["short_id"] for task in client.tasks(_SUITE)[:3]]
+        receipt = client.submit(_spec(tasks=selected))
+        run = client.runs()[0]
+        assert run["id"] == receipt["id"] and mock.run_posts == 1
+        evaluation = run["evaluation_id"]
+        assert client.run(evaluation)["status"] == "queued" and client.attempts(evaluation) == []
+        clock[0] = 1
+        assert client.run(evaluation)["status"] == "running"
+        clock[0] = 3
+        assert client.run(evaluation)["status"] == "judging"
+        clock[0] = 4.5
+        assert client.run(evaluation)["status"] == "done"
+        assert [row["resolved"] for row in client.attempts(evaluation)] == [True, False, None]
+        assert client.attempts(evaluation)[2]["status"] == "error"
+        assert [event["event_type"] for event in client.events(evaluation)] == ["queued", "running", "judging", "done"]
+
+
+def test_model_suggestions_and_version_defaults_use_recent_runs_and_filter_by_engine():
+    from ases.eval_catalog import catalog_defaults
+
+    versions = [
+        {"label": "oc-new", "id": 10, "engine": "opencode", "created_at": "2026-11-03T12:00:00Z"},
+        {"label": "cc-new", "id": 11, "engine": "cc", "created_at": "2026-11-03T12:00:00Z"},
+        {"label": "oc-old", "id": 1, "engine": "opencode", "created_at": "2026-11-01"},
+        {"label": "cc-old", "id": 2, "engine": "claude-code", "created_at": "2026-11-01"},
+    ]
+    history = [
+        {"model": "shared", "created_at": "2026-12-04"},
+        {"id": 101, "model": "newly-used", "agent_engine": "opencode", "created_at": "2026-12-05T18:00:00+08:00",
+         "version": {"id": 1, "label": "oc-old"}},
+        {"model": "alpha", "agent_engine": "opencode", "created_at": "2026-12-05T01:00:00Z"},
+        {"model": "anthropic", "agent_engine": "claude-code", "created_at": "2026-12-06", "version_id": 2},
+        {"model": "newly-used", "agent_engine": "opencode", "created_at": "2026-12-02"},
+        {"model": "unrelated", "agent_engine": "pi", "created_at": "2026-12-07"},
+    ]
+    defaults = catalog_defaults(versions, [*history, history[1]], ["alpha", "offline"])
+    oc, cc = (defaults["models"][engine] for engine in ("opencode", "claude-code"))
+    assert oc == [
+        {"id": "newly-used", "run_count": 2, "last_used": "2026-12-05", "local": False},
+        {"id": "alpha", "run_count": 1, "last_used": "2026-12-05", "local": True},
+        {"id": "shared", "run_count": 1, "last_used": "2026-12-04", "local": False},
+        {"id": "offline", "run_count": 0, "last_used": None, "local": True},
+    ]
+    assert [row["id"] for row in cc] == ["anthropic", "shared", "alpha", "offline"]
+    assert defaults["default_versions"] == {"opencode": "oc-old", "claude-code": "cc-old"}
+    assert catalog_defaults(versions, [], [])["default_versions"] == {"opencode": "oc-new", "claude-code": "cc-new"}
+
+
+def test_portal_catalog_includes_models_from_configured_profiles(eval_endpoint, serve_portal, tmp_path, portal_config_root):
+    model_file = tmp_path / "demo-models.json"
+    profile = {"model": "test-local-model", "base_url": "http://127.0.0.1:1/v1",
+               "context_window": 32_000, "free": True}
+    model_file.write_text(json.dumps({"profiles": {"local": profile}}), encoding="utf-8")
+    with eval_endpoint() as (url, _), serve_portal(eval_platform=EvalPlatform(url), models_file=model_file) as request:
+        catalog = request("GET", "/api/eval/catalog")[1]
+        for engine in ("opencode", "claude-code"):
+            assert catalog["models"][engine][0]["run_count"] > 0
+            assert catalog["models"][engine][-1] == {
+                "id": "test-local-model", "local": True, "run_count": 0, "last_used": None,
+            }
+
+
+def test_recent_runs_reads_at_most_three_pages(monkeypatch):
+    from ases.eval_platform import RUNS_PAGE_SIZE
+
+    client = EvalPlatform("http://127.0.0.1")
+    pages = []
+
+    def runs(*, page):
+        pages.append(page)
+        return [{"id": page * RUNS_PAGE_SIZE + index} for index in range(RUNS_PAGE_SIZE)]
+
+    monkeypatch.setattr(client, "runs", runs)
+    assert len(client.recent_runs()) == 3 * RUNS_PAGE_SIZE
+    assert pages == [1, 2, 3]

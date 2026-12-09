@@ -214,11 +214,15 @@ def atomic_replace(source: os.PathLike[str] | str, dest: os.PathLike[str] | str)
             time.sleep(0.025 * (attempt + 1))
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
     staged = None
     try:
-        with NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=path.parent, delete=False) as stream:
+        prefix = f".{path.name}." if mode is not None else None
+        with NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=path.parent, prefix=prefix,
+                                delete=False) as stream:
             staged = Path(stream.name)
+            if mode is not None and not WINDOWS:
+                os.fchmod(stream.fileno(), mode)
             stream.write(text)
         atomic_replace(staged, path)
     finally:

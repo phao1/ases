@@ -7,73 +7,240 @@ function mountEvalPlatform(request, choose) {
   const refreshCatalog = byId('eval-load-catalog');
   const loadTasks = byId('eval-load-tasks');
   const taskList = byId('eval-task-list');
-  let catalog, retrySubmission;
-  let loading = false, submitting = false;
+  const connection = byId('eval-connection');
+  const settingsForm = byId('eval-connection-form');
+  const settingsFields = settingsForm.elements;
+  const feedback = byId('eval-connection-feedback');
+  const steps = byId('eval-connection-steps');
+  const testConnection = byId('eval-test-connection');
+  const saveConnection = byId('eval-save-connection');
+  let catalog, settings, retrySubmission, settingAction;
+  let loading = false, loadingSettings = false, submitting = false;
   const split = value => value.trim().split(/[,，\s]+/).filter(Boolean);
-  const validId = value => Number.isSafeInteger(value) && value > 0;
   const selection = () => fields.eval_set.value;
+  const selectedModel = () => fields.model_choice.value || fields.model.value.trim();
 
   function updateButtons() {
-    start.disabled = loading || submitting || !catalog || !selection() || !fields.version.value;
-    loadTasks.disabled = !selection() || loading;
+    const saving = settingAction === 'save';
+    start.disabled = saving || loading || submitting || !catalog || !selection() || !fields.version.value || !selectedModel();
+    loadTasks.disabled = saving || !selection() || loading;
+    refreshCatalog.disabled = saving || loading;
+    testConnection.disabled = Boolean(settingAction);
+    saveConnection.disabled = Boolean(settingAction) || loading || submitting;
   }
 
-  function updateVersions() {
-    const engine = fields.agent_engine.value;
-    const versions = (catalog?.versions ?? []).filter(row => row.label &&
-      (!row.engine || (row.engine === 'cc' ? 'claude-code' : row.engine) === engine));
-    const previous = fields.version.value;
-    selectOptions(fields.version, [['', '请选择版本'], ...versions.map(row =>
-      [row.label, row.alias ? `${row.label} · ${row.alias}` : row.label])], previous);
-    const hint = byId('eval-version-hint');
-    hint.hidden = !catalog || versions.length > 0;
-    hint.textContent = '平台暂无这个引擎的已登记版本。请先在平台的「被测版本」中登记。';
+  function updateManualModel() {
+    const manual = !fields.model_choice.value;
+    byId('eval-manual-model').hidden = !manual;
+    fields.model.disabled = !manual;
+    fields.model.required = manual;
     updateButtons();
+  }
+
+  function updateProgramsAndModels(keepSelection = false) {
+    if (!catalog) return;
+    const engine = fields.agent_engine.value;
+    const versions = catalog.versions.filter(row => {
+      const name = typeof row.engine === 'string' ? row.engine.toLowerCase() : '';
+      return !name || (name === 'cc' ? 'claude-code' : name) === engine;
+    });
+    const version = keepSelection && versions.some(row => row.label === fields.version.value)
+      ? fields.version.value : catalog.default_versions[engine];
+    selectOptions(fields.version, versions.map(row =>
+      [row.label, row.alias ? `${row.label} · ${row.alias}` : row.label]), version);
+    fields.version.hidden = !versions.length;
+    byId('eval-version-hint').hidden = versions.length > 0;
+
+    const models = catalog.models[engine];
+    const oldModel = fields.model_choice.value;
+    const previous = keepSelection && (!oldModel || models.some(row => row.id === oldModel)) ? oldModel : undefined;
+    const choices = models.map(row => {
+      const recent = row.last_used ? `最近 ${row.last_used}` : '最近使用日期未知';
+      const uses = row.run_count ? [`用过 ${row.run_count} 次`, recent] : [];
+      return [row.id, [row.id, ...uses, row.local && '本机配置'].filter(Boolean).join(' · ')];
+    });
+    selectOptions(fields.model_choice, [...choices, ['', '手动填写…']], previous);
+    updateManualModel();
+  }
+
+  function clearTasks() {
+    fields.tasks.value = '';
+    taskList.replaceChildren();
+    taskList.hidden = true;
+  }
+
+  function showFeedback(message) {
+    feedback.textContent = message;
+    feedback.hidden = !message;
+  }
+
+  function updateCredential() {
+    const auth = settingsFields.auth.value;
+    const input = settingsFields.credential;
+    input.disabled = auth === 'none';
+    const reuse = settings?.source === 'local' && settings.has_credential && auth === settings.auth
+      && settings.base_url === settingsFields.base_url.value;
+    input.placeholder = input.disabled ? '' : reuse ? '已保存，可留空沿用'
+      : auth === 'cookie' ? '粘贴完整的 Cookie' : '粘贴平台发给你的凭据';
+    if (input.disabled) input.value = '';
+  }
+
+  function showSettings(saved) {
+    settings = saved;
+    connection.hidden = false;
+    connection.open = !saved.configured;
+    settingsFields.base_url.value = saved.base_url;
+    settingsFields.auth.value = saved.auth;
+    settingsFields.ca_file.value = saved.ca_file;
+    settingsFields.credential.value = '';
+    const sources = {
+      local: '当前使用本机保存的设置。',
+      environment: '当前使用环境变量中的设置。环境变量优先于本机保存的设置。',
+      startup: '当前使用启动门户时指定的设置。启动设置优先于本机保存的设置。',
+    };
+    const source = byId('eval-connection-source');
+    source.textContent = sources[saved.source] ?? '';
+    source.hidden = !source.textContent;
+    refreshCatalog.hidden = !saved.configured;
+    status.textContent = saved.issue || (saved.configured ? '' : '评测平台尚未连接。');
+    updateCredential();
+  }
+
+  async function loadSettings() {
+    if (loadingSettings) return;
+    loadingSettings = true;
+    status.textContent = '正在读取连接设置。';
+    try {
+      showSettings(await request('/api/eval/settings'));
+      if (settings.configured) await loadCatalog();
+    } catch (error) {
+      if (error.status === 403) {
+        settings = {configured: true};
+        refreshCatalog.hidden = false;
+        await loadCatalog();
+      } else {
+        status.textContent = launchErrorText(error);
+        refreshCatalog.hidden = false;
+      }
+    } finally {
+      loadingSettings = false;
+    }
   }
 
   async function loadCatalog() {
     if (loading) return;
-    loading = refreshCatalog.disabled = true;
+    const keepSelection = Boolean(catalog) && !form.hidden;
+    loading = true;
+    taskList.hidden = true;
     updateButtons();
-    status.textContent = '正在读取平台评测集和被测版本。';
+    status.textContent = '正在读取平台评测集和智能体程序。';
     try {
       catalog = await request('/api/eval/catalog');
-      selectOptions(fields.eval_set, [['', '请选择评测集'], ...catalog.suites.filter(row => row.slug).map(row =>
-        [row.slug, [row.name ?? row.slug, row.slug, row.task_count == null ? null : `${row.task_count} 题`]
-          .filter((value, index, all) => value && all.indexOf(value) === index).join(' · ')])], selection());
-      byId('eval-model-ids').replaceChildren(...(catalog.model_ids ?? []).map(id => {
-        const item = element('option');
-        item.value = id;
-        return item;
-      }));
-      updateVersions();
-      status.textContent = `已读取 ${catalog.suites.length} 套平台评测集。`;
+      const suites = catalog.suites.filter(row => typeof row.slug === 'string' && row.slug);
+      if (!suites.length) {
+        status.textContent = '平台返回了 0 套评测集。请在平台添加评测集后刷新。';
+        form.hidden = true;
+        clearTasks();
+        return;
+      }
+      const selected = suites.some(row => row.slug === selection()) ? selection() : undefined;
+      selectOptions(fields.eval_set, suites.map(row => [row.slug,
+        [row.name || row.slug, row.task_count == null ? null : `${row.task_count} 题`].filter(Boolean).join(' · ')]), selected);
+      if (!selected) clearTasks();
+      updateProgramsAndModels(keepSelection);
+      form.hidden = false;
+      status.textContent = `已读取 ${suites.length} 套平台评测集。`;
+      if (catalog.history_issue) status.textContent += ` 读不到历史运行。可以选本机配置的大模型或手动填写。`;
     } catch (error) {
+      catalog = undefined;
+      form.hidden = true;
+      if (settings && !connection.hidden) connection.open = true;
       status.textContent = launchErrorText(error);
     } finally {
-      loading = refreshCatalog.disabled = false;
+      loading = false;
       updateButtons();
     }
   }
 
-  refreshCatalog.addEventListener('click', loadCatalog);
-  fields.agent_engine.addEventListener('change', updateVersions);
+  async function sendSettings(save) {
+    if (settingAction || !settingsForm.reportValidity()) return;
+    const data = Object.fromEntries(['base_url', 'auth', 'credential', 'ca_file']
+      .map(name => [name, settingsFields[name].value]));
+    settingAction = save ? 'save' : 'test';
+    updateButtons();
+    for (const field of settingsFields) field.readOnly = true;
+    settingsFields.auth.disabled = true;
+    if (!save) steps.hidden = true;
+    showFeedback(save ? '正在保存连接设置。' : '正在测试连接。');
+    try {
+      if (save) {
+        const saved = await request('/api/eval/settings', data);
+        if (settings?.base_url !== saved.base_url) {
+          catalog = undefined;
+          retrySubmission = undefined;
+          fields.eval_set.replaceChildren();
+          fields.model.value = '';
+          clearTasks();
+        }
+        showSettings(saved);
+        showFeedback(saved.source === 'local' ? '连接设置已保存。' : '本机设置已保存。当前仍使用优先的启动设置。');
+        if (saved.configured) await loadCatalog();
+      } else {
+        const result = await request('/api/eval/settings/test', data);
+        steps.replaceChildren(...result.steps.map(step => {
+          const row = element('li');
+          row.dataset.step = step.id;
+          row.dataset.ok = String(step.ok);
+          row.append(element('strong', step.ok ? '通过' : '未通过', step.ok ? 'check-pass' : 'check-fail'),
+            ` · ${step.label} · ${step.reason}`);
+          return row;
+        }));
+        showFeedback('');
+        steps.hidden = false;
+      }
+    } catch (error) {
+      showFeedback(launchErrorText(error));
+    } finally {
+      for (const field of settingsFields) field.readOnly = false;
+      settingsFields.auth.disabled = false;
+      settingAction = undefined;
+      updateButtons();
+    }
+  }
+
+  testConnection.addEventListener('click', () => sendSettings(false));
+  settingsForm.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!saveConnection.disabled) sendSettings(true);
+  });
+  settingsFields.auth.addEventListener('change', () => {
+    settingsFields.credential.value = '';
+    updateCredential();
+  });
+  settingsForm.addEventListener('input', () => {
+    updateCredential();
+    showFeedback('');
+    steps.hidden = true;
+  });
+  refreshCatalog.addEventListener('click', () => settings ? loadCatalog() : loadSettings());
+  fields.agent_engine.addEventListener('change', () => updateProgramsAndModels());
   fields.version.addEventListener('change', updateButtons);
+  fields.model_choice.addEventListener('change', updateManualModel);
+  fields.model.addEventListener('input', updateButtons);
   fields.eval_set.addEventListener('change', () => {
-    fields.tasks.value = '';
-    taskList.replaceChildren();
-    taskList.hidden = true;
+    clearTasks();
     updateButtons();
   });
   loadTasks.addEventListener('click', async () => {
     const suite = selection();
+    const source = catalog;
     taskList.hidden = false;
     taskList.textContent = '正在读取题目编号。';
     try {
       const {short_ids: ids} = await request('/api/eval/tasks?' + new URLSearchParams({suite}));
-      if (suite !== selection()) return;
+      if (suite !== selection() || source !== catalog) return;
       if (!ids.length) {
-        taskList.textContent = '平台未返回 short_id。可手动填写或留空跑整套。';
+        taskList.textContent = '平台未返回题目编号。可手动填写或留空跑整套。';
         return;
       }
       const label = element('label', `从 ${ids.length} 个题目编号中选择`);
@@ -86,7 +253,7 @@ function mountEvalPlatform(request, choose) {
       label.append(select);
       taskList.replaceChildren(label);
     } catch (error) {
-      if (suite === selection()) taskList.textContent = launchErrorText(error);
+      if (suite === selection() && source === catalog) taskList.textContent = launchErrorText(error);
     }
   });
 
@@ -97,12 +264,12 @@ function mountEvalPlatform(request, choose) {
     updateButtons();
     showLaunchError('eval-submit-error');
     try {
-      const rounds = split(fields.repeats.value);
-      if (!rounds.length || rounds.some(value => !/^\d+$/.test(value) || !validId(Number(value)))) {
-        throw new Error('轮次序号须为正整数，用逗号分隔，例如 1,2,3。');
+      const rounds = fields.repeats.valueAsNumber;
+      if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) {
+        throw new Error('重复跑几轮须填写 1 到 10 的整数。');
       }
       const data = {agent_engine: fields.agent_engine.value, source: 'eval-platform', suite: selection(), version: fields.version.value,
-                    model: fields.model.value.trim(), variant: fields.variant.value, repeats: rounds.map(Number),
+                    model: selectedModel(), variant: fields.variant.value, repeats: Array.from({length: rounds}, (_, index) => index + 1),
                     tasks: split(fields.tasks.value), start_judge: fields.start_judge.checked};
       if (fields.label.value.trim()) data.label = fields.label.value.trim();
       const key = JSON.stringify(data);
@@ -123,21 +290,22 @@ function mountEvalPlatform(request, choose) {
 
   return visible => {
     panel.hidden = !visible;
-    if (visible && !catalog) loadCatalog();
+    if (visible && !settings) loadSettings();
   };
 }
 
 function evalStatus(value) {
   const labels = {queued: '排队中', confirming: '核对派发回执', collecting: '收取逐题结果中', running: '运行中', judging: '判题中',
-    agent_done: '引擎执行结束', done: '已完成', partial: '部分完成', failed: '失败', aborted: '已中止'};
+    agent_done: '智能体已做完题', done: '已完成', partial: '部分完成', failed: '失败', aborted: '已中止', error: '出错'};
   return labels[value] ?? value ?? '—';
 }
 
 function drawEvalTask(job) {
   byId('eval-job-title').textContent = job.title;
+  const engine = {opencode: 'OpenCode', 'claude-code': 'Claude Code'}[job.spec.agent_engine];
   byId('eval-job-status').textContent = [
-    evalStatus(job.status), job.spec.eval_set, job.spec.agent_engine, job.spec.version, job.spec.model,
-  ].join(' · ');
+    evalStatus(job.status), job.spec.eval_set, engine, job.spec.version, job.spec.model,
+  ].filter(Boolean).join(' · ');
   showLaunchError('eval-job-error', job.can_sync || job.finished_at ? '' : '请恢复该任务原来的平台地址以继续同步。');
   const link = byId('eval-job-report');
   link.hidden = false;
@@ -168,9 +336,11 @@ function drawEvalTask(job) {
     if (round.events.length) {
       const events = element('ul');
       for (const event of round.events) {
-        const message = [event.created_at ?? event.ts, event.event_type ?? event.type ?? event.kind,
-          event.message ?? event.detail].filter(value => typeof value === 'string' || typeof value === 'number');
-        events.append(element('li', message.join(' · ') || JSON.stringify(event)));
+        const timestamp = event.created_at ?? event.ts;
+        const date = new Date(typeof timestamp === 'number' ? timestamp * 1000 : timestamp);
+        const detail = event.message ?? event.detail;
+        const message = typeof detail === 'string' && detail ? detail : evalStatus(event.event_type ?? event.type ?? event.kind);
+        events.append(element('li', Number.isNaN(date.valueOf()) ? message : `${date.toLocaleString('zh-CN')} · ${message}`));
       }
       section.append(events);
     } else if (!round.events_error) section.append(element('p', '平台尚未返回事件。'));

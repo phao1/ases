@@ -10,7 +10,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import time
 from uuid import uuid4
 
@@ -29,7 +29,12 @@ class EvalTasks:
     """One instance per host service. The database survives shutdown and platform outages."""
 
     def __init__(self, database: Path, client: EvalPlatform | None) -> None:
-        self.database, self.client = database, client
+        self.database = database
+        self._client_lock = Lock()
+        self._clients: dict[str, EvalPlatform] = {}
+        self._client = client
+        if client is not None:
+            self._clients[client.base_url] = client
         self._wake, self._stop = Event(), Event()
         self._worker: Thread | None = None
         with self._db() as db:
@@ -60,10 +65,33 @@ class EvalTasks:
             db.close()
 
     def start(self) -> None:
-        if self.client is not None and self._worker is None:
+        if self._worker is None:
             self._stop.clear()
             self._worker = Thread(target=self._work, name="ases-eval-tasks", daemon=True)
             self._worker.start()
+
+    @property
+    def client(self) -> EvalPlatform | None:
+        with self._client_lock:
+            return self._client
+
+    def client_for(self, endpoint: str) -> EvalPlatform | None:
+        with self._client_lock:
+            return self._clients.get(endpoint)
+
+    def set_client(self, client: EvalPlatform | None, *, previous: dict[str, EvalPlatform] | None = None) -> None:
+        """Use the new connection for submissions and keep serving jobs on their original endpoints."""
+        with self._client_lock:
+            clients = self._clients.copy() if previous is None else previous.copy()
+            if client is not None:
+                clients[client.base_url] = client
+            self._clients, self._client = clients, client
+        self._wake.set()
+
+    def pending_endpoints(self) -> set[str]:
+        with self._db() as db:
+            return {row[0] for row in db.execute("""SELECT DISTINCT endpoint FROM jobs JOIN rounds ON job=jobs.id
+                                                    WHERE rounds.due IS NOT NULL""")}
 
     def close(self) -> None:
         self._stop.set()
@@ -84,9 +112,10 @@ class EvalTasks:
 
     def submit(self, data: dict, *, request_id: str | None = None) -> str:
         """Commit before dispatch. Repeating the same request ID returns the original job."""
-        if self.client is None:
-            raise EvalPlatformError("请在任务服务配置 ASES_EVAL_BASE_URL。", status=503)
-        spec = self.client.submission(data)
+        client = self.client
+        if client is None:
+            raise EvalPlatformError("评测平台尚未连接。请先在门户保存连接设置。", status=503)
+        spec = client.submission(data)
         job = uuid4().hex if request_id is None else request_id
         if not isinstance(job, str) or not re.fullmatch(r"[0-9a-f]{32}", job):
             raise EvalPlatformError("request_id 须为 32 位小写十六进制任务编号。")
@@ -94,10 +123,10 @@ class EvalTasks:
         now = time()
         with self._db() as db:
             inserted = db.execute("INSERT OR IGNORE INTO jobs(id,endpoint,spec,created) VALUES(?,?,?,?)",
-                                  (job, self.client.base_url, encoded, now)).rowcount
+                                  (job, client.base_url, encoded, now)).rowcount
             if not inserted:
                 existing = db.execute("SELECT endpoint, spec FROM jobs WHERE id=?", (job,)).fetchone()
-                if tuple(existing) != (self.client.base_url, encoded):
+                if tuple(existing) != (client.base_url, encoded):
                     raise EvalPlatformError("该 request_id 已用于其他任务参数。", status=409)
                 return job
             prefix = spec.get("label", "ases")
@@ -108,14 +137,17 @@ class EvalTasks:
 
     def sync_once(self) -> bool:
         """Advance one due round. Hosts may call this from their scheduler instead of start()."""
-        if self.client is None:
+        with self._client_lock:
+            clients = self._clients
+        if not clients:
             return False
+        placeholders = ",".join("?" for _ in clients)
         ticket = uuid4().hex
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT rounds.*, jobs.spec FROM rounds JOIN jobs ON job=jobs.id
-                                WHERE due<=? AND endpoint=? ORDER BY due LIMIT 1""",
-                             (time(), self.client.base_url)).fetchone()
+            row = db.execute(f"""SELECT rounds.*, jobs.spec, jobs.endpoint FROM rounds JOIN jobs ON job=jobs.id
+                                 WHERE due<=? AND endpoint IN ({placeholders}) ORDER BY due LIMIT 1""",
+                             (time(), *clients)).fetchone()
             if row is None:
                 return False
             # A crash after this commit can only trigger a lookup, never a second POST.
@@ -124,7 +156,7 @@ class EvalTasks:
                        (ticket, time() + 120, row["job"], row["rep"]))
         updates = {"due": time() + _POLL, "error": ""}
         try:
-            updates.update(self._advance(row, self.client))
+            updates.update(self._advance(row, clients[row["endpoint"]]))
         except EvalPlatformError as exc:
             updates.update(error=str(exc), due=time() + 30)
             if row["phase"] == "queued":
@@ -156,7 +188,7 @@ class EvalTasks:
                 if matches and type(eid) is int and 0 < eid < 2**63:
                     return {"registration": run.get("id"), "evaluation": eid, "phase": "active", "due": time(),
                             "page": 1, "waiting": None}
-            message = "等待平台返回可查询的 evaluation_id，正在按派发记录核对。"
+            message = "正在核对派发记录，等待平台返回评测编号。"
             if len(rows) == RUNS_PAGE_SIZE:
                 return {"page": page + 1, "due": time() + 1, "error": message}
             waiting = row["waiting"] or time()
@@ -170,7 +202,7 @@ class EvalTasks:
         detail = client.run(eid)
         status = detail.get("status")
         if not isinstance(status, str) or not status:
-            raise EvalPlatformError("运行详情缺少 status，稍后重新读取。")
+            raise EvalPlatformError("运行详情缺少状态，稍后重新读取。")
         encoded = json.dumps(detail, ensure_ascii=False)
         terminal = status in _FINAL or status == "agent_done" and not spec.get("start_judge", True)
         if (not terminal and encoded == row["detail"] and row["synced"] is not None
@@ -238,7 +270,8 @@ class EvalTasks:
             rounds = list(db.execute("SELECT * FROM rounds WHERE job=? ORDER BY rep", (job_id,)))
         result = self._summary(job, rounds)
         result["spec"] = json.loads(job["spec"])
-        result["can_sync"] = self.client is not None and self.client.base_url == job["endpoint"]
+        with self._client_lock:
+            result["can_sync"] = job["endpoint"] in self._clients
         result["rounds"] = [{"rep": r["rep"], "label": r["label"], "status": r["status"], "phase": r["phase"],
                              "registration_id": r["registration"], "evaluation_id": r["evaluation"],
                              "synced_at": r["synced"], "error": r["error"], "events_error": r["events_error"],

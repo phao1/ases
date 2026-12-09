@@ -1,6 +1,8 @@
 .env
 .env.*
 models.local.json
+eval-platform.json
+.eval-platform.json.*
 .tools/
 .venv/
 __pycache__/

@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import ssl
+from collections.abc import Callable, Iterator
 from http.client import HTTPException
 from pathlib import Path
 from typing import BinaryIO
@@ -19,14 +20,23 @@ from ases.privacy import SecretRedactor
 ENGINES = ("opencode", "claude-code")
 RUNS_PAGE_SIZE = 50
 _MAX_JSON_BYTES = 16 * 1024 * 1024
+_LOGIN_REDIRECTS = {301, 302, 303, 307, 308}
+_LOGIN_HINT = "平台要求单点登录跳转，请改用 token 或 Cookie。"
+_CREDENTIAL_KEYS = {
+    "authorization", "cookie", "set_cookie", "token", "access_token", "refresh_token", "id_token",
+    "bearer_token", "api_key", "password", "credential", "credentials",
+}
 
 
 class EvalPlatformError(ValueError):
-    def __init__(self, message: str, *, status: int | None = None, unsent: bool = False) -> None:
+    def __init__(self, message: str, *, status: int | None = None, unsent: bool = False,
+                 http_status: int | None = None, field: str | None = None) -> None:
         super().__init__(message)
         self.status = status
         # True only when the request provably never reached the platform (no connection was made).
         self.unsent = unsent
+        self.http_status = http_status
+        self.field = field
 
 
 class _KeepEndpoint(HTTPRedirectHandler):
@@ -67,45 +77,103 @@ def _detail(raw: bytes) -> str:
                 fields = ".".join(str(x) for x in location if isinstance(x, (str, int))) if isinstance(location, list) else ""
                 lines.append(f"{fields} {item['msg']}".strip())
         detail = "。".join(lines)
-    return " ".join(detail.split())[:400] if isinstance(detail, str) else ""
+    return detail if isinstance(detail, str) else ""
+
+
+def platform_url(address: str) -> str:
+    try:
+        url = parse_base_url(address.strip())
+    except ValueError:
+        raise EvalPlatformError("请填写有效的 HTTP 或 HTTPS 平台地址。", field="base_url") from None
+    path = url.path.rstrip("/")
+    while suffix := next((suffix for suffix in ("/docs", "/openapi.json", "/api") if path.endswith(suffix)), None):
+        path = path.removesuffix(suffix).rstrip("/")
+    return urlunsplit((url.scheme, url.netloc, path or "/eval", "", ""))
+
+
+def eval_environment(base_url: str | None = None) -> dict[str, str]:
+    return {"base_url": os.environ.get("ASES_EVAL_BASE_URL", "") if base_url is None else base_url,
+            "token": os.environ.get("ASES_EVAL_TOKEN", ""), "cookie": os.environ.get("ASES_EVAL_COOKIE", ""),
+            "ca_file": os.environ.get("ASES_EVAL_CA_FILE", "")}
+
+
+def _shape_parts(value: object) -> Iterator[str]:
+    if isinstance(value, dict):
+        yield "{"
+        for index, (key, item) in enumerate(value.items()):
+            if index:
+                yield ", "
+            yield json.dumps(key[:200], ensure_ascii=False)
+            if isinstance(item, (dict, list)):
+                yield ": "
+                yield from _shape_parts(item)
+        yield "}"
+    elif isinstance(value, list):
+        yield "["
+        for index, item in enumerate(value):
+            if index:
+                yield ", "
+            yield from _shape_parts(item)
+        yield "]"
+    else:
+        yield "…"
+
+
+def _shape(value: object) -> str:
+    preview = ""
+    for piece in _shape_parts(value):
+        preview += piece[:200 - len(preview)]
+        if len(preview) >= 200:
+            break
+    return preview
+
+
+def _nonempty_field(row: dict, key: str) -> bool:
+    value = row.get(key)
+    return isinstance(value, str) and bool(value.strip())
 
 
 class EvalPlatform:
-    def __init__(self, base_url: str, *, token: str = "", cookie: str = "", ca_file: str = "") -> None:
-        try:
-            url = parse_base_url(base_url.strip())
-        except ValueError:
-            raise EvalPlatformError("评测平台地址必须是有效的 HTTP 或 HTTPS URL。") from None
-        path = url.path.rstrip("/")
-        for suffix in ("/docs", "/openapi.json", "/api"):
-            if path.endswith(suffix):
-                path = path.removesuffix(suffix)
-                break
-        self.base_url = urlunsplit((url.scheme, url.netloc, path or "/eval", "", ""))
+    def __init__(self, base_url: str, *, token: str = "", cookie: str = "", ca_file: str = "",
+                 timeout_s: float = 30) -> None:
+        self.base_url = platform_url(base_url)
+        self.ca_file, self.timeout_s = ca_file, timeout_s
         self._headers = {"Accept": "application/json"}
         if token and cookie:
-            raise EvalPlatformError("请只配置 ASES_EVAL_TOKEN 或 ASES_EVAL_COOKIE 中的一种鉴权方式。")
+            raise EvalPlatformError("请只配置 ASES_EVAL_TOKEN 或 ASES_EVAL_COOKIE 中的一种鉴权方式。", field="auth")
         credential = token or cookie
         if credential and any(ord(c) < 32 or ord(c) > 126 for c in credential):
-            raise EvalPlatformError("评测平台鉴权配置包含无效字符。")
+            raise EvalPlatformError("请检查鉴权凭据，去掉换行或其他无效字符。", field="credential")
         if token:
             self._headers["Authorization"] = f"Bearer {token}"
         if cookie:
             self._headers["Cookie"] = cookie
-        self._redact = SecretRedactor(credential)
+        cookie_values = (value.strip().strip('"') for entry in cookie.split(";")
+                         if (value := entry.partition("=")[2]))
+        self._redact = SecretRedactor(credential, secrets=cookie_values)
         try:
             context = ssl.create_default_context(cafile=ca_file or None)
         except (OSError, ValueError):
-            raise EvalPlatformError("无法加载评测平台的 CA 证书。请检查 ASES_EVAL_CA_FILE。") from None
+            raise EvalPlatformError("无法读取 CA 证书。请检查文件路径，确认证书为 PEM 格式。", field="ca_file") from None
         self._opener = build_opener(_KeepEndpoint(), HTTPSHandler(context=context))
+
+    def _public_json(self, data: object) -> object:
+        if isinstance(data, dict):
+            return {self._redact.text(key): "[REDACTED]" if key.lower().replace("-", "_") in _CREDENTIAL_KEYS
+                    else self._public_json(value) for key, value in data.items()}
+        if isinstance(data, list):
+            return [self._public_json(value) for value in data]
+        return self._redact.text(data) if isinstance(data, str) else data
+
+    def public_settings(self) -> dict:
+        auth = "bearer" if "Authorization" in self._headers else "cookie" if "Cookie" in self._headers else "none"
+        return {"base_url": self._redact.text(self.base_url), "ca_file": self._redact.text(self.ca_file),
+                "auth": auth, "has_credential": auth != "none"}
 
     @classmethod
     def from_env(cls, base_url: str | None = None) -> EvalPlatform | None:
-        address = base_url if base_url is not None else os.environ.get("ASES_EVAL_BASE_URL", "")
-        if not address.strip():
-            return None
-        return cls(address, token=os.environ.get("ASES_EVAL_TOKEN", ""), cookie=os.environ.get("ASES_EVAL_COOKIE", ""),
-                   ca_file=os.environ.get("ASES_EVAL_CA_FILE", ""))
+        settings = eval_environment(base_url)
+        return cls(**settings) if settings["base_url"].strip() else None
 
     def _request(self, path: str, *, payload: dict | None = None, file: BinaryIO | None = None,
                  headers: dict[str, str] | None = None) -> object:
@@ -117,33 +185,45 @@ class EvalPlatform:
             request.add_header("Content-Type", "application/json")
         unknown = " 发起结果可能未知，请先查看平台记录再重试。" if body is not None else ""
         try:
-            with self._opener.open(request, timeout=120 if file is not None else 30) as response:
+            with self._opener.open(request, timeout=120 if file is not None else self.timeout_s) as response:
+                http_status = response.status
                 raw = response.read(_MAX_JSON_BYTES + 1)
         except HTTPError as exc:
             with exc:
-                try:
-                    detail = _detail(exc.read(8_192))
-                except (HTTPException, OSError):
-                    detail = ""
-            if exc.code in {301, 302, 303, 307, 308, 401, 403}:
-                hint = "请检查平台地址、内网访问和鉴权配置。"
-            else:
-                hint = self._redact.text(detail) or "请检查评测平台返回的状态。"
+                if exc.code in _LOGIN_REDIRECTS:
+                    hint = _LOGIN_HINT
+                elif exc.code in {401, 403}:
+                    hint = "请检查鉴权配置，确认凭据有效且有访问权限。"
+                else:
+                    try:
+                        detail = " ".join(self._redact.text(_detail(exc.read(8_192))).split())[:400]
+                    except (HTTPException, OSError):
+                        detail = ""
+                    hint = detail or "请检查评测平台返回的状态。"
             raise EvalPlatformError(f"评测平台返回 HTTP {exc.code}。{hint}" + (unknown if exc.code >= 500 else ""),
-                                    status=exc.code) from None
+                                    status=exc.code, http_status=exc.code) from None
         except (HTTPException, OSError) as exc:
             reason = exc.reason if isinstance(exc, URLError) else exc
             certificate = isinstance(reason, ssl.SSLCertVerificationError)
-            hint = ("证书校验失败。请检查平台证书或 ASES_EVAL_CA_FILE。" if certificate
-                    else "无法连接评测平台。请检查接口地址和公司内网连接。")
+            if isinstance(reason, socket.gaierror):
+                hint = "找不到平台域名。请检查地址拼写，并确认已连接公司内网。"
+            elif isinstance(reason, ConnectionRefusedError):
+                hint = "平台拒绝连接。请检查端口，确认评测平台已启动。"
+            elif isinstance(reason, ssl.SSLError):
+                hint = "平台的安全连接失败。请检查 HTTPS 地址和 CA 证书。"
+            elif isinstance(reason, TimeoutError):
+                hint = "连接平台超时。请确认网络可用、平台地址正确后重试。"
+            else:
+                hint = "无法连接评测平台。请检查平台地址和公司内网连接。"
             unsent = certificate or isinstance(reason, (ConnectionRefusedError, socket.gaierror))
             raise EvalPlatformError(hint + ("" if unsent else unknown), status=502, unsent=unsent) from None
         if len(raw) > _MAX_JSON_BYTES:
-            raise EvalPlatformError("平台响应超过 16 MB。" + unknown, status=502)
+            raise EvalPlatformError("平台响应超过 16 MB。" + unknown, status=502, http_status=http_status)
         try:
-            return self._redact.json(json.loads(raw))
+            return self._public_json(json.loads(raw))
         except (ValueError, UnicodeError, RecursionError):
-            raise EvalPlatformError("平台没有返回有效的 JSON。请检查是否进入了登录页。" + unknown, status=502) from None
+            raise EvalPlatformError("平台没有返回有效的 JSON。请检查地址是否打开了登录页。" + unknown,
+                                    status=502, http_status=http_status) from None
 
     def _object(self, path: str, **kwargs) -> dict:
         value = self._request(path, **kwargs)
@@ -151,20 +231,26 @@ class EvalPlatform:
             raise EvalPlatformError("评测平台返回的记录格式不兼容。", status=502)
         return value
 
-    def _rows(self, path: str) -> list[dict]:
+    def _rows(self, path: str, *, valid_row: Callable[[dict], bool] | None = None) -> list[dict]:
         value = self._request(path)
-        if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
-            raise EvalPlatformError("评测平台返回的列表格式不兼容。", status=502)
-        return value
+        rows = value
+        if isinstance(value, dict):
+            rows = next((value[key] for key in ("items", "data", "results") if isinstance(value.get(key), list)), None)
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or valid_row is not None and not valid_row(row)
+                                              for row in rows):
+            shape = _shape(value)
+            raise EvalPlatformError(f"平台返回了无法识别的列表格式。字段结构为 {shape}。请核对平台地址或联系平台管理员。",
+                                    status=502, http_status=200)
+        return rows
 
     def suites(self) -> list[dict]:
-        return self._rows("/api/eval-sets")
+        return self._rows("/api/eval-sets", valid_row=lambda row: _nonempty_field(row, "slug"))
 
     def tasks(self, suite: str) -> list[dict]:
         return self._rows(f"/api/eval-sets/{_path_segment(suite, '评测集')}/tasks")
 
     def versions(self) -> list[dict]:
-        return self._rows("/api/versions?limit=1000")
+        return self._rows("/api/versions?limit=1000", valid_row=lambda row: _nonempty_field(row, "label"))
 
     def register_version(self, label: str, engine: str, *, commit_sha: str | None = None) -> dict:
         if engine not in ENGINES:
@@ -190,7 +276,8 @@ class EvalPlatform:
                           "start_judge"}:
             raise EvalPlatformError("评测提交包含未知字段。")
         payload = {key: _required_text(data.get(key), label) for key, label in
-                   (("eval_set", "评测集"), ("version", "版本"), ("model", "平台模型 ID"), ("agent_engine", "执行引擎"))}
+                   (("eval_set", "评测集"), ("version", "平台上的智能体程序"), ("model", "大模型名称"),
+                    ("agent_engine", "智能体类型"))}
         if payload["agent_engine"] not in ENGINES:
             raise EvalPlatformError("请选择 OpenCode 或 Claude Code 执行引擎。")
         for key, label in (("variant", "变体"), ("label", "运行标签")):
@@ -229,7 +316,17 @@ class EvalPlatform:
         query = {"page": page, "limit": RUNS_PAGE_SIZE}
         if suite is not None:
             query["eval_set"] = _required_text(suite, "评测集")
-        return self._rows("/api/runs?" + urlencode(query))
+        return self._rows("/api/runs?" + urlencode(query),
+                          valid_row=lambda row: bool(row.keys() & {"id", "evaluation_id", "model"}))
+
+    def recent_runs(self) -> list[dict]:
+        history = []
+        for page in range(1, 4):
+            rows = self.runs(page=page)
+            history.extend(rows)
+            if len(rows) < RUNS_PAGE_SIZE:
+                break
+        return history
 
     def run(self, evaluation_id: int) -> dict:
         return self._object(f"/api/runs/{_evaluation_id(evaluation_id)}")

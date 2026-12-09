@@ -27,7 +27,9 @@ from ases.batch import ACTIVE, BatchJob, BatchSpec, batch_state, interrupt_batch
 from ases.batch_progress import markdown as batch_markdown, records
 from ases.compare import CompareRuntime, CompareSpec, ComparisonJob, estimate
 from ases.compare.report import add_charts, group_view
+from ases.eval_catalog import catalog_defaults
 from ases.eval_platform import EvalPlatform, EvalPlatformError
+from ases.eval_settings import EvalConnection
 from ases.eval_tasks import EvalTasks
 from ases.ledger import Ledger
 from ases.portal_options import PortalOptions, discover_models
@@ -299,6 +301,8 @@ def _batch_archive(path: Path) -> bytes:
 
 
 class PortalServer(ThreadingHTTPServer):
+    eval_connection: EvalConnection
+
     def server_close(self) -> None:
         try:
             if hasattr(self, "jobs"):
@@ -314,7 +318,7 @@ class _IPv6PortalServer(PortalServer):
 def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | None = None,
                 batches_dir: Path | None = None, max_usd: float = 3, allow_remote: bool = False,
                 runtime: CompareRuntime | None = None, models_file: Path | None = None,
-                eval_platform: EvalPlatform | None = None) -> PortalServer:
+                eval_platform: EvalPlatform | None = None, eval_base_url: str | None = None) -> PortalServer:
     local = _loopback(host)
     if not local and not allow_remote:
         raise ValueError("Use a loopback bind address or pass --allow-remote")
@@ -484,22 +488,38 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
         def _eval_client(self, *, catalog: bool = False) -> EvalPlatform:
             if not local and not catalog:
                 raise _RequestError(403, "请通过本机门户访问评测平台。")
-            if eval_platform is None:
-                raise _RequestError(503, "请在 ASES 任务服务设置 ASES_EVAL_BASE_URL，然后重启该服务。")
-            return eval_platform
+            connection = server.eval_connection
+            client = connection.tasks.client
+            if client is None:
+                raise _RequestError(503, connection.public()["issue"] or "评测平台尚未连接。请先在门户保存连接设置。")
+            return client
+
+        def _local_eval_settings(self) -> EvalConnection:
+            if not local or not _loopback(self.client_address[0]):
+                raise _RequestError(403, "请在运行门户的电脑上设置评测平台。")
+            return server.eval_connection
 
         def _get_eval(self, path: str, query: str) -> None:
-            client = self._eval_client(catalog=path in {"/api/eval/catalog", "/api/eval/tasks"})
             fields = parse_qs(query, keep_blank_values=True, max_num_fields=2)
             if any(len(values) != 1 for values in fields.values()):
                 raise _RequestError(400, "评测平台查询参数不能重复。")
+            if path == "/api/eval/settings" and not fields:
+                self._json(200, self._local_eval_settings().public())
+                return
+            client = self._eval_client(catalog=path in {"/api/eval/catalog", "/api/eval/tasks"})
             if path == "/api/eval/catalog" and not fields:
-                self._json(200, {"suites": [{k: row[k] for k in ("slug", "name", "task_count") if k in row}
-                                             for row in client.suites()], "versions": [
-                    {key: row[key] for key in ("label", "alias", "engine", "file_size") if key in row}
-                    for row in client.versions()
-                ], "model_ids": sorted({profile.model for source in options.model_configs.values()
-                                        for profile in source.profiles.values()})})
+                suites = [{key: row[key] for key in ("slug", "name", "task_count") if key in row}
+                          for row in client.suites()]
+                versions = client.versions() if suites else []
+                local_models = {profile.model for name, source in options.model_configs.items() if name != "example"
+                                for profile in source.profiles.values() if not profile.builtin}
+                history, issue = [], {}
+                if suites:
+                    try:
+                        history = client.recent_runs()
+                    except EvalPlatformError as exc:
+                        issue["history_issue"] = str(exc)
+                self._json(200, {"suites": suites, **catalog_defaults(versions, history, local_models), **issue})
             elif path == "/api/eval/tasks" and fields.keys() == {"suite"}:
                 tasks = client.tasks(fields["suite"][0])
                 self._json(200, {"short_ids": [row["short_id"] for row in tasks if isinstance(row.get("short_id"), str)]})
@@ -541,15 +561,17 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
             elif path == "/api/batches":
                 data = self._body()
                 if data.get("source") == "eval-platform":
-                    if server.jobs.eval_tasks is None:
-                        raise _RequestError(503, "请在任务服务配置 ASES_EVAL_BASE_URL。")
                     data.pop("source")
                     data["eval_set"] = data.pop("suite", None)
                     request_id = data.pop("request_id", None)
-                    job_id = server.jobs.eval_tasks.submit(data, request_id=request_id)
+                    job_id = server.eval_connection.submit(data, request_id=request_id)
                 else:
                     job_id = server.jobs.submit_batch(data)
                 self._json(202, {"id": job_id})
+            elif path in {"/api/eval/settings", "/api/eval/settings/test"}:
+                connection = self._local_eval_settings()
+                data = self._body()
+                self._json(200, connection.test(data) if path.endswith("/test") else connection.save(data))
             elif path == "/api/eval/runs":
                 client = self._eval_client()
                 self._json(202, client.submit(self._body()))
@@ -586,10 +608,11 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
     try:
         comparisons = jobs_dir or config.RUNS_DIR / "portal-jobs"
         server.jobs = JobQueue(comparisons, batches_dir or comparisons.parent / "portal-batches", options, max_usd)
-        database = comparisons / "eval-tasks.sqlite3"
-        if eval_platform is not None or database.is_file():
-            server.jobs.eval_tasks = EvalTasks(database, eval_platform)
-            server.jobs.eval_tasks.start()
+        tasks = EvalTasks(server.jobs.path / "eval-tasks.sqlite3", None)
+        server.jobs.eval_tasks = tasks
+        server.eval_connection = EvalConnection(server.jobs.path / "eval-platform.json", tasks,
+                                                base_url=eval_base_url, client=eval_platform)
+        tasks.start()
     except BaseException:
         server.server_close()
         raise
