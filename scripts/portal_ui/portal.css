@@ -422,7 +422,14 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 
 .design-section { margin-top: 1.5rem; }
 .design-section > h3 { margin: 0 0 .65rem; }
-.design-overview, .design-milestones, .design-findings, .design-next { display: grid; gap: .65rem; }
+.design-overview, .design-metrics, .design-milestones, .design-findings, .design-next { display: grid; gap: .65rem; }
+.design-metrics { grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); }
+.design-card.north-star { grid-column: 1 / -1; border-color: var(--electric); }
+.north-star-badge {
+  display: inline-block; margin-inline-end: .45rem; padding: .1rem .4rem; border-radius: .3rem;
+  background: var(--accent-track); color: var(--electric); font-size: .74rem; font-weight: 650; vertical-align: .08rem;
+}
+.metric-notes { margin-top: .75rem; }
 .design-overview { grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); }
 .design-milestones, .design-findings, .design-next { grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); }
 .design-card h4 { margin: 0 0 .35rem; font-size: .98rem; }

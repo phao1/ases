@@ -16,9 +16,10 @@ TABS = (
 STATUS = {"done": "已实现", "partial": "部分实现", "todo": "尚未实现"}
 VERIFICATION = {"verified": "已有实验证据", "implemented": "已实现，待实验验证", "partial": "部分实现", "todo": "尚未实现"}
 DESIGN_SECTIONS = (
-    ("overview", "总体设计"), ("milestones", "已完成里程碑"), ("findings", "结论与局限"), ("next", "下一步计划"),
+    ("overview", "总体设计"), ("metrics", "关键指标"), ("milestones", "已完成里程碑"), ("findings", "结论与局限"), ("next", "下一步计划"),
 )
 PLAN_FIELDS = (("goal", "目标"), ("method", "做法"), ("acceptance", "验收标准"), ("dependency", "依赖"))
+METRIC_FIELDS = (("how", "怎么算"), ("now", "现在"), ("pass", "合格线"), ("goal", "远期目标"))
 ICONS = {
     "entry": "M3 12h15m-6-6 6 6-6 6m8-14h1v16h-1",
     "gateway": "M12 3 4 6v5c0 5 3.2 8.8 8 10 4.8-1.2 8-5 8-10V6L12 3Zm-3 9 2 2 4-5",
@@ -234,17 +235,24 @@ def design_html(chapter: dict, glossary: dict) -> str:
     for key, title in DESIGN_SECTIONS:
         items = []
         for item in chapter[key]:
-            if key == "next":
+            if key in {"next", "metrics"}:
+                fields = PLAN_FIELDS if key == "next" else METRIC_FIELDS
                 detail = '<dl>' + "".join(f"<dt>{label}</dt><dd>{escape(item[field])}</dd>"
-                                          for field, label in PLAN_FIELDS) + '</dl>'
+                                          for field, label in fields) + '</dl>'
             else:
                 detail = f'<p>{escape(item["text"])}</p>'
             if commands := item.get("commands"):
                 detail += '<pre><code>' + escape("\n".join(commands)) + '</code></pre>'
-            items.append(f'<article class="card design-card"><h4>{escape(item["title"])}</h4>'
-                         f'{detail}{evidence_links(item)}</article>')
+            star = item.get("north_star") is True
+            badge = '<span class="north-star-badge">北极星</span>' if star else ""
+            items.append(f'<article class="card design-card{" north-star" if star else ""}"><h4>{badge}'
+                         f'{escape(item["title"])}</h4>{detail}{evidence_links(item)}</article>')
+        notes = ""
+        if key == "metrics" and chapter.get("metric_notes"):
+            notes = ('<ul class="snapshot-notes metric-notes">'
+                     + "".join(f"<li>{escape(note)}</li>" for note in chapter["metric_notes"]) + "</ul>")
         sections.append(f'<section class="design-section"><h3>{title}</h3><div class="design-{key}">'
-                        f'{"".join(items)}</div></section>')
+                        f'{"".join(items)}</div>{notes}</section>')
     notes = "".join(f"<li>{escape(note)}</li>" for note in chapter["snapshot"])
     return (f'<div class="chapter-title"><h2>{escape(chapter["title"])}</h2>'
             f'<p>{repository_link("docs/08-ASES总体设计与路线.md", "阅读设计原文")}</p></div>'
@@ -297,8 +305,11 @@ def design_markdown(chapter: dict, content: dict | None = None) -> str:
         lines.extend(("", f"## {title}"))
         for item in chapter[key]:
             lines.extend(("", f'### {item["title"]}', ""))
-            if key == "next":
-                lines.extend(f'- **{label}**　{item[field]}' for field, label in PLAN_FIELDS)
+            if key in {"next", "metrics"}:
+                fields = PLAN_FIELDS if key == "next" else METRIC_FIELDS
+                if item.get("north_star") is True:
+                    lines.extend(("**北极星指标**", ""))
+                lines.extend(f'- **{label}**　{item[field]}' for field, label in fields)
             else:
                 lines.append(item["text"])
             if commands := item.get("commands"):
@@ -309,6 +320,8 @@ def design_markdown(chapter: dict, content: dict | None = None) -> str:
                 href = path.relative_to("docs") if path.is_relative_to("docs") else PurePosixPath("..") / path
                 links.append(f'[{evidence["text"]}]({quote(href.as_posix())})')
             lines.extend(("", " · ".join(links)))
+        if key == "metrics" and chapter.get("metric_notes"):
+            lines.extend(("", *(f"- {note}" for note in chapter["metric_notes"])))
     lines.extend(("", "## 门户快照", "", *(f"- {note}" for note in chapter["snapshot"]), ""))
     return "\n".join(lines)
 
