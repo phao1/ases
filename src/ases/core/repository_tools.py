@@ -16,15 +16,15 @@ Use these tools for source, documentation, and configuration outside the Python 
 """
 
 
-def list_paths(root: Path, prefix: str = "", page: int = 1) -> str:
-    paths = [path.as_posix() for path in repo_files(root) if path.as_posix().startswith(prefix)]
+def list_paths(root: Path, prefix: str = "", page: int = 1, *, omit: tuple[Path, ...] = ()) -> str:
+    paths = [path.as_posix() for path in repo_files(root, omit=omit) if path.as_posix().startswith(prefix)]
     page = max(1, page)
     start = (page - 1) * 80
     return f"Files matching {prefix!r}: {len(paths)} (page {page})\n" + "\n".join(paths[start:start + 80])
 
 
-def read_file(root: Path, name: str, start: int, end: int, limit: int) -> str:
-    path = repo_path(root, name)
+def read_file(root: Path, name: str, start: int, end: int, limit: int, *, omit: tuple[Path, ...] = ()) -> str:
+    path = repo_path(root, name, omit=omit)
     if path is None or not path.is_file():
         return f"No readable repository file: {name!r}"
     start = max(1, start)

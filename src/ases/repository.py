@@ -29,7 +29,7 @@ def excluded(name: str) -> bool:
             or folded.startswith((".env.", ".eval-platform.json.")))
 
 
-def repo_path(root: Path, name: str) -> Path | None:
+def repo_path(root: Path, name: str, *, omit: tuple[Path, ...] = ()) -> Path | None:
     relative = repo_relative(name)
     if relative is None or any(excluded(part) for part in relative.parts):
         return None
@@ -38,7 +38,8 @@ def repo_path(root: Path, name: str) -> Path | None:
         path = (root / relative).resolve()
     except (OSError, RuntimeError, ValueError):
         return None
-    if path.is_relative_to(root) and not any(excluded(part) for part in path.relative_to(root).parts):
+    if (path.is_relative_to(root) and not any(excluded(part) for part in path.relative_to(root).parts)
+            and not any(path.is_relative_to(private) for private in omit)):
         return path
     return None
 

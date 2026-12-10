@@ -16,3 +16,4 @@ scratch/
 .pytest_cache/
 *.egg-info/
 .codex/out/
+dist/

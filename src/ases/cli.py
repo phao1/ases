@@ -119,7 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         subparser = subparsers.add_parser(name, help=help_text)
         add_args(subparser)
         subparser.set_defaults(handler=handler)
-    from ases import cli_archive, cli_compare, cli_doctor, cli_eval, cli_models, cli_solve
+    from ases import cli_archive, cli_compare, cli_doctor, cli_eval, cli_models, cli_solve, eval_agent
     from ases.bench import ablation, cli_bench, cli_formal, cli_run, fidelity, suites
     cli_bench.register(subparsers)
     cli_run.register(subparsers)
@@ -133,6 +133,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cli_doctor.register(subparsers)
     cli_archive.register(subparsers)
     cli_eval.register(subparsers)
+    eval_agent.register(subparsers, "agent")
     args = parser.parse_args(argv)
     try:
         return args.handler(args) or 0

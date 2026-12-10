@@ -1,0 +1,8 @@
+**
+!pyproject.toml
+!src/
+!src/ases/
+!src/ases/**/
+!src/ases/**/*.py
+!src/ases/agents/window-guard.ts
+**/__pycache__

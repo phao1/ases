@@ -180,11 +180,24 @@ class EvalTasks:
                     "status": receipt.get("status") or "queued", "due": time()}
         if row["phase"] == "confirm":
             page = row["page"]
+            registration = row["registration"]
+            if registration is not None and page == 1:
+                # Current runners accept the receipt id directly. Older deployments give
+                # registrations and evaluations separate id spaces, which can overlap.
+                try:
+                    detail = client.run(registration)
+                except EvalPlatformError as exc:
+                    if exc.http_status not in {404, 422}:
+                        raise
+                else:
+                    eid = detail.get("evaluation_id", registration)
+                    if detail.get("label") == row["label"] and type(eid) is int and 0 < eid < 2**63:
+                        return {"evaluation": eid, "phase": "active", "due": time(), "waiting": None}
             rows = client.runs(suite=spec["eval_set"], page=page)
             for run in rows:
                 matches = (run.get("id") == row["registration"] if row["registration"] is not None
                            else run.get("label") == row["label"])
-                eid = run.get("evaluation_id")
+                eid = run.get("evaluation_id", run.get("id"))
                 if matches and type(eid) is int and 0 < eid < 2**63:
                     return {"registration": run.get("id"), "evaluation": eid, "phase": "active", "due": time(),
                             "page": 1, "waiting": None}

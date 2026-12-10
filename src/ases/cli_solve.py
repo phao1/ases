@@ -19,7 +19,7 @@ from uuid import uuid4
 from ases import config, platform, tokens
 from ases.agents.pi import LocalPiRunner
 from ases.bench.runners import infra_error
-from ases.bench.schema import Task
+from ases.bench.schema import QA_TYPES, Task
 from ases.core import index_cache, orchestrator
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import PROTOCOLS
@@ -119,25 +119,25 @@ def _save_session(path: Path, turns: list[Turn]) -> None:
         platform.atomic_replace(staged, path)
 
 
-def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path, *,
-           profile: ModelProfile, key: str | None, redact: SecretRedactor, ledger: Ledger,
-           run_id: str, emit: Callable[[dict], None]) -> orchestrator.SolveOutcome:
+def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
+                    techniques: Techniques, max_calls: int, profile: ModelProfile, key: str | None,
+                    redact: SecretRedactor, ledger: Ledger, run_id: str, emit: Callable[[dict], None],
+                    pi_bin: str | None = None, node_bin: str = "node") -> orchestrator.SolveOutcome:
     recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact.text)
-    index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=args.window,
-                                      profile=args.index_profile, omit=profile.private_paths())
+    selected = techniques.for_run(multi_agent=True, qa=task.type in QA_TYPES)
+    index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=window,
+                                      profile=selected.index, omit=profile.private_paths())
     with make_server(0, key, ledger, math.inf, profile=profile) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             port = server.server_port
             llm = ProxyClient(port=port, model=profile.model, timeout_s=profile.client_timeout_s)
-            pi = LocalPiRunner(args.pi_bin, args.node_bin, port=port, runs_dir=state_dir / "pi",
-                               profile=profile, redact=redact)
-            options = {"protocol": "v2", "state_dir": state_dir} if args.protocol == "v2" else {}
-            if args.tech or args.techniques.split != "auto" or args.protocol == "v2" and args.index_profile == "knowledge":
-                options.update(techniques=args.techniques, max_calls=args.max_calls)
-            return orchestrator.solve(task, workdir, llm=llm, pi=pi, run_id=run_id, window=args.window,
-                                      index=index, on_event=emit, standalone=True, recorder=recorder, **options)
+            pi = (LocalPiRunner(pi_bin, node_bin, port=port, runs_dir=state_dir / "pi",
+                                profile=profile, redact=redact) if pi_bin else None)
+            return orchestrator.solve(task, workdir, llm=llm, pi=pi, run_id=run_id, window=window,
+                                      index=index, on_event=emit, standalone=True, recorder=recorder,
+                                      techniques=techniques, state_dir=state_dir, max_calls=max_calls)
         finally:
             server.shutdown()
             thread.join()
@@ -204,8 +204,10 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
             ledger.set_run_caps(run_id, budget.c_task_caps(0))
             outcome = exc = None
             try:
-                outcome = _solve(args, task, workdir, state_dir, profile=profile, key=key, redact=redact,
-                                 ledger=ledger, run_id=run_id, emit=emit)
+                outcome = solve_workspace(task, workdir, state_dir, window=args.window, techniques=args.techniques,
+                                          max_calls=args.max_calls, profile=profile, key=key, redact=redact,
+                                          ledger=ledger, run_id=run_id, emit=emit, pi_bin=args.pi_bin,
+                                          node_bin=args.node_bin)
             except Exception as error:
                 exc = error
             entries = ledger.entries(run_id, family=True, since=attempt)

@@ -9,10 +9,10 @@ import ssl
 from collections.abc import Callable, Iterator
 from http.client import HTTPException
 from pathlib import Path
-from typing import BinaryIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlunsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from uuid import uuid4
 
 from ases.models import parse_base_url
 from ases.privacy import SecretRedactor
@@ -88,7 +88,9 @@ def platform_url(address: str) -> str:
     path = url.path.rstrip("/")
     while suffix := next((suffix for suffix in ("/docs", "/openapi.json", "/api") if path.endswith(suffix)), None):
         path = path.removesuffix(suffix).rstrip("/")
-    return urlunsplit((url.scheme, url.netloc, path or "/eval", "", ""))
+    if not path and url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        path = "/eval"
+    return urlunsplit((url.scheme, url.netloc, path, "", ""))
 
 
 def eval_environment(base_url: str | None = None) -> dict[str, str]:
@@ -175,7 +177,7 @@ class EvalPlatform:
         settings = eval_environment(base_url)
         return cls(**settings) if settings["base_url"].strip() else None
 
-    def _request(self, path: str, *, payload: dict | None = None, file: BinaryIO | None = None,
+    def _request(self, path: str, *, payload: dict | None = None, file: Iterator[bytes] | None = None,
                  headers: dict[str, str] | None = None) -> object:
         body = file
         if payload is not None:
@@ -252,12 +254,15 @@ class EvalPlatform:
     def versions(self) -> list[dict]:
         return self._rows("/api/versions?limit=1000", valid_row=lambda row: _nonempty_field(row, "label"))
 
-    def register_version(self, label: str, engine: str, *, commit_sha: str | None = None) -> dict:
+    def register_version(self, label: str, engine: str, *, commit_sha: str | None = None,
+                         notes: str | None = None) -> dict:
         if engine not in ENGINES:
             raise EvalPlatformError("请选择平台支持的 OpenCode 或 Claude Code 引擎。")
         data = {"label": _required_text(label, "版本标签"), "engine": engine}
         if commit_sha is not None:
             data["commit_sha"] = _required_text(commit_sha, "提交哈希")
+        if notes is not None:
+            data["notes"] = _required_text(notes, "版本说明")
         return self._object("/api/versions", payload=data)
 
     def upload_binary(self, version: str, path: Path) -> dict:
@@ -266,21 +271,32 @@ class EvalPlatform:
             raise EvalPlatformError("请指定要上传的二进制文件。")
         with path.open("rb") as file:
             name = quote(path.name)
-            headers = {"Content-Type": "application/octet-stream", "Content-Length": str(os.fstat(file.fileno()).st_size),
-                       "Content-Disposition": f'attachment; filename="{name}"; filename*=UTF-8\'\'{name}'}
-            return self._object(f"/api/versions/{ref}/artifacts", file=file, headers=headers)
+            boundary = uuid4().hex
+            begin = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+                     'Content-Type: application/octet-stream\r\n\r\n').encode("ascii")
+            end = f"\r\n--{boundary}--\r\n".encode("ascii")
+            length = len(begin) + os.fstat(file.fileno()).st_size + len(end)
+
+            def chunks() -> Iterator[bytes]:
+                yield begin
+                while block := file.read(1024 * 1024):
+                    yield block
+                yield end
+
+            headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(length)}
+            return self._object(f"/api/versions/{ref}/artifacts", file=chunks(), headers=headers)
 
     @staticmethod
     def submission(data: dict) -> dict:
         if data.keys() - {"eval_set", "version", "model", "agent_engine", "variant", "repeats", "tasks", "label",
-                          "start_judge"}:
+                          "start_judge", "kind", "remark"}:
             raise EvalPlatformError("评测提交包含未知字段。")
         payload = {key: _required_text(data.get(key), label) for key, label in
                    (("eval_set", "评测集"), ("version", "平台上的智能体程序"), ("model", "大模型名称"),
                     ("agent_engine", "智能体类型"))}
         if payload["agent_engine"] not in ENGINES:
             raise EvalPlatformError("请选择 OpenCode 或 Claude Code 执行引擎。")
-        for key, label in (("variant", "变体"), ("label", "运行标签")):
+        for key, label in (("variant", "变体"), ("label", "运行标签"), ("kind", "评测类型"), ("remark", "备注")):
             if key in data:
                 payload[key] = _required_text(data[key], label)
         repeats = data.get("repeats", [1])

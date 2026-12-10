@@ -3,6 +3,7 @@ import json
 import os
 import stat
 from contextlib import contextmanager
+from hashlib import sha256
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
@@ -265,21 +266,42 @@ def test_client_does_not_follow_platform_redirects_or_expose_credentials(eval_en
             client.tasks("../../versions")
 
 
-def test_cli_register_upload_and_submit_on_demo_platform(eval_endpoint, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("direct", [False, True])
+def test_cli_register_upload_and_submit_on_demo_platform(eval_endpoint, tmp_path, monkeypatch, capsys, direct):
     binary = tmp_path / "opencode-fixture"
-    binary.write_bytes(b"fixture program")
+    content = bytes(range(256)) * 4097
+    binary.write_bytes(content)
     with eval_endpoint() as (url, mock):
+        post = mock._post
+
+        def require_multipart(path, raw, content_type):
+            if path.endswith("/artifacts"):
+                assert content_type.startswith("multipart/form-data;")
+                assert b'form-data; name="file"' in raw[:256]
+            return post(path, raw, content_type)
+
+        monkeypatch.setattr(mock, "_post", require_multipart)
+        if direct:
+            url = url.removesuffix("/eval")
+            assert EvalPlatform(url).base_url == url
         monkeypatch.setenv("ASES_EVAL_BASE_URL", url)
-        assert cli.main(["eval", "register-version", "test-opencode", "--engine", "opencode"]) == 0
-        assert cli.main(["eval", "upload-binary", "test-opencode", str(binary), "--confirm-upload"]) == 0
-        assert mock.versions[-1]["file_size"] == len(binary.read_bytes())
-        capsys.readouterr()
+        assert cli.main(["eval", "register-version", "test-opencode", "--engine", "opencode", "--notes", "test"]) == 0
+        version = json.loads(capsys.readouterr().out)
+        assert version["notes"] == "test"
+        with pytest.raises(EvalPlatformError, match="上传"):
+            EvalPlatform(url).submit(_spec(version="test-opencode"))
+        assert cli.main(["eval", "upload-binary", str(version["id"]), str(binary), "--confirm-upload"]) == 0
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["bytes"] == len(content) and receipt["sha256"] == sha256(content).hexdigest()
         assert cli.main(["eval", "submit", "--suite", _SUITE, "--version", "test-opencode",
-                         "--engine", "opencode", "--model", "deepseek-v3.2"]) == 0
+                         "--engine", "opencode", "--model", "myai/deepseek-v3.2", "--kind", "tuning",
+                         "--remark", "single task", "--task", _TASK]) == 0
         receipt = json.loads(capsys.readouterr().out)
         assert receipt["status"] == "queued"
         assert "evaluation_id" not in receipt
-        assert mock.runs[9000 + receipt["id"]].spec["repeat_index"] == 1
+        spec = mock.runs[9000 + receipt["id"]].spec
+        assert (spec["repeat_index"], spec["model"], spec["kind"], spec["remark"]) == (
+            1, "myai/deepseek-v3.2", "tuning", "single task")
 
 
 def test_mock_server_cli_uses_explicit_options(monkeypatch):
@@ -483,6 +505,34 @@ class _FakePlatform:
 
     def __init__(self):
         self.posts, self.reads = [], 0
+
+
+@pytest.mark.parametrize("separate_ids", [False, True])
+def test_receipt_id_can_address_a_run_without_confusing_overlapping_ids(tmp_path, separate_ids):
+    class Platform(_FakePlatform):
+        def submit(self, data):
+            self.posts.append(data)
+            return {"id": 17}
+
+        def run(self, eid):
+            label = "another run" if separate_ids and eid == 17 else self.posts[0]["label"]
+            return {"label": label, "status": "done", "task_count": 1}
+
+        def runs(self, *, suite, page):
+            assert separate_ids
+            return [{"id": 17, "evaluation_id": 81, "label": self.posts[0]["label"]}]
+
+        def attempts(self, eid):
+            assert eid == (81 if separate_ids else 17)
+            return [{"resolved": True}]
+
+        def events(self, eid):
+            return []
+
+    tasks = eval_tasks.EvalTasks(tmp_path / "tasks.sqlite3", Platform())
+    job = tasks.submit(_spec())
+    assert tasks.sync_once() and tasks.sync_once() and tasks.sync_once()
+    assert tasks.get(job)["status"] == "done"
 
 
 def test_unsent_dispatch_is_retried_and_a_lost_dispatch_ends_with_an_actionable_error(tmp_path, monkeypatch):

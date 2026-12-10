@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser
-from hashlib import sha256
+from hashlib import md5, sha256
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socket import AF_INET6
@@ -100,7 +100,7 @@ class MockEvalPlatform:
                       for slug, _, _, prefix in _SUITES}
         self.versions = [{"id": index, "label": label, "engine": engine,
                           "created_at": (_SEED_DATE - timedelta(days=5 - index)).isoformat(),
-                          **({"file_size": 12_288_000} if engine == "opencode" else {})}
+                          "file_size": 12_288_000}
                          for index, (label, engine) in enumerate(_VERSIONS, 1)]
         self.runs: dict[int, MockRun] = {}
         self.run_posts = 0
@@ -166,7 +166,8 @@ class MockEvalPlatform:
                 return 404, {"detail": "智能体版本不存在"}
             binary = _artifact(raw, content_type)
             version.update(file_size=len(binary), file_sha256=sha256(binary).hexdigest())
-            return 201, version
+            return 201, {"sha256": version["file_sha256"], "md5": md5(binary, usedforsecurity=False).hexdigest(),
+                         "bytes": len(binary)}
         if path not in {"/api/versions", "/api/runs"}:
             return 404, {"detail": "接口不存在"}
         data = json.loads(raw)
@@ -197,6 +198,8 @@ class MockEvalPlatform:
         version = self._version(data.get("version"))
         if version is None or data.get("agent_engine", version["engine"]) != version["engine"]:
             raise ValueError
+        if not version.get("file_size"):
+            return 422, {"detail": "请先上传此版本的二进制文件"}
         ids = [row["short_id"] for row in self.tasks[suite]]
         subset, repeats = data.get("tasks") or ids, data.get("repeats", [1])
         if (not isinstance(subset, list) or any(short_id not in ids for short_id in subset)
@@ -208,7 +211,8 @@ class MockEvalPlatform:
             spec = {"eval_set": suite, "label": data.get("label") or f"demo-{reg}", "model": model,
                     "version_id": version["id"], "version_label": version["label"], "agent_engine": version["engine"],
                     "tasks_subset": subset, "repeat_index": rep, "start_judge": data.get("start_judge", True),
-                    "variant": data.get("variant", "new")}
+                    "variant": data.get("variant", "new"), "kind": data.get("kind", "tuning"),
+                    "remark": data.get("remark")}
             run = MockRun(reg, spec, datetime.now(timezone.utc), self.clock())
             self.runs[run.evaluation] = run
             if receipt is None:
@@ -235,7 +239,7 @@ class MockEvalPlatform:
                 faults = state.faults | set(query.get("fault", [""])[0].split(","))
                 path = url.path.removeprefix("/eval")
                 with state._lock:
-                    if url.path != "/eval" and not url.path.startswith("/eval/"):
+                    if url.path != "/eval" and not url.path.startswith(("/eval/", "/api/")):
                         self._send(404, {"detail": "请使用 /eval"})
                         return
                     if self.command == "POST" and path == "/api/runs":

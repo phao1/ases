@@ -25,6 +25,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     version.add_argument("label")
     version.add_argument("--engine", choices=ENGINES, required=True)
     version.add_argument("--commit-sha")
+    version.add_argument("--notes")
     upload = commands.add_parser("upload-binary", help="upload a binary to a registered version")
     upload.add_argument("version")
     upload.add_argument("file", type=Path)
@@ -38,6 +39,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     submit.add_argument("--repeat", type=int, action="append", help="repeat index, can be passed more than once")
     submit.add_argument("--task", action="append", help="task short_id, can be passed more than once")
     submit.add_argument("--label")
+    submit.add_argument("--kind")
+    submit.add_argument("--remark")
     submit.add_argument("--no-judge", action="store_true")
     runs = commands.add_parser("runs", help="list recent platform runs")
     runs.add_argument("--suite")
@@ -66,14 +69,15 @@ def _run(args: argparse.Namespace) -> None:
         case "versions":
             result = client.versions()
         case "register-version":
-            result = client.register_version(args.label, args.engine, commit_sha=args.commit_sha)
+            result = client.register_version(args.label, args.engine, commit_sha=args.commit_sha, notes=args.notes)
         case "upload-binary":
             result = client.upload_binary(args.version, args.file)
         case "submit":
             data = {"eval_set": args.suite, "version": args.version, "agent_engine": args.engine,
                     "model": args.model, "start_judge": not args.no_judge}
             for name, value in (("variant", args.variant), ("repeats", args.repeat),
-                                ("tasks", args.task), ("label", args.label)):
+                                ("tasks", args.task), ("label", args.label), ("kind", args.kind),
+                                ("remark", args.remark)):
                 if value is not None:
                     data[name] = value
             result = client.submit(data)

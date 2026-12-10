@@ -236,7 +236,7 @@ Cite evidence by address: path:L10-42, path#heading/sub-heading, sym:pkg.mod.fun
 def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
             paged_regions: bool = False, user_task: bool = False, knowledge: bool = False,
             protocol: ProtocolVersion = "v1", consulting: bool = True, verifying: bool = True,
-            hierarchy: bool = True, file_tools: bool = False, java: bool = False) -> str:
+            hierarchy: bool = True, file_tools: bool = False, java: bool = False, can_delegate: bool = True) -> str:
     """`multi_agent=False` is the C1 ablation: same tools and loop, no helper agents."""
     role = ("You are the orchestrator of ASES, answering questions about a Python repository."
             if kind == "qa" else
@@ -255,7 +255,7 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
         region_tools += LIST_REGIONS_TOOL
     tools_text = (QA_TOOLS if kind == "qa" else EDIT_TOOLS).replace(
         "{ask_region}", region_tools).replace(
-        "{delegate}", DELEGATE_TOOL if multi_agent else "")
+        "{delegate}", DELEGATE_TOOL if multi_agent and can_delegate else "")
     if kind == "qa" and multi_agent and not knowledge:
         guidance = SWEEP_AUDIT_GUIDANCE if sweeping else AUDIT_GUIDANCE
         if not verifying:
@@ -533,9 +533,10 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         page, source = resolve_page(workdir, address, **options)
         return ToolResult.source(source, page) if source is not None else page.text
     if (user_task or file_tools) and action.action in {"list_files", "read_file"}:
+        omit = context.omit if context is not None else view.omit if view else idx.omit
         try:
             if action.action == "list_files":
-                return repository_tools.list_paths(workdir, str(a.get("prefix", "")), int(a.get("page", 1)))
+                return repository_tools.list_paths(workdir, str(a.get("prefix", "")), int(a.get("page", 1)), omit=omit)
             name, start = str(a.get("file", "")), int(a.get("start_line", 1))
             end = int(a.get("end_line", start + 79))
             if view is not None and is_log(name):
@@ -545,7 +546,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                     return context.read("read", {"address": str(address)}, g, budget)
                 page, source = resolve_page(workdir, address, max_tokens=budget, graph=g, omit=view.omit)
                 return ToolResult.source(source, page) if source is not None else page.text
-            return repository_tools.read_file(workdir, name, start, end, idx.budgets.obs_max)
+            return repository_tools.read_file(workdir, name, start, end, idx.budgets.obs_max, omit=omit)
         except (TypeError, ValueError, OverflowError):
             return "Provide integer line numbers or a page number."
     if action.action == "read_symbol":
@@ -962,7 +963,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     system = _system("edit", multi_agent, user_task=user_task, knowledge=idx.knowledge is not None,
                      protocol=techniques.protocol, consulting=techniques.consult == "on",
                      verifying=techniques.verify == "on", hierarchy=not flat, paged_regions=flat,
-                     java=_has_java(idx.graph, workdir))
+                     java=_has_java(idx.graph, workdir), can_delegate=pi is not None)
     if idx.knowledge is not None and idx.knowledge.graph.kinds:
         system += STRUCTURED_ADDRESSES
     workers = 0
@@ -1006,7 +1007,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             last_ok, out = run_tests()
         elif action.action == "replace":
             file = str(a.get("file", ""))
-            path = repo_path(workdir, file) if context is not None else None
+            path = repo_path(workdir, file, omit=context.omit) if context is not None else None
             old, new = str(a.get("old", "")), str(a.get("new", ""))
             if context is not None and path is None:
                 out = "replace failed: invalid path"
@@ -1023,7 +1024,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 if changed or (edited and idx.knowledge is None):
                     refresh_changed(paths if changed and old != new else set())
         elif action.action == "create_file" and user_task:
-            path = repo_path(workdir, str(a.get("file", "")))
+            path = repo_path(workdir, str(a.get("file", "")), omit=context.omit if context else idx.omit)
             if path is None or path.exists() or not isinstance(a.get("content"), str):
                 out = "Provide a new relative file path and text content."
             else:
@@ -1036,7 +1037,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         elif action.action == "delegate" and multi_agent:
             workers += 1
             file = str(a.get("file", ""))
-            path = repo_path(workdir, file) if context is not None else None
+            path = repo_path(workdir, file, omit=context.omit) if context is not None else None
             paths: set[str] = set()
             if context is not None and path is None:
                 out, changed = "delegate failed: invalid path", False
