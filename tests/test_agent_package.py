@@ -1,10 +1,12 @@
 import hashlib
+import io
 import subprocess
 import sys
+import zipfile
 
 import pytest
 
-from ases import agent_package
+from ases import abilities, agent_package
 
 
 @pytest.fixture
@@ -41,6 +43,37 @@ def test_same_sources_give_the_same_program_on_any_checkout(tree, tmp_path):
     assert agent_package.build(tmp_path / "a", **tree).path.read_bytes() != b"damaged"
     (tree["sources"] / "__init__.py").write_bytes(b"VALUE = 42\n")
     assert agent_package.build(tmp_path / "a", **tree).label != first.label
+
+
+def test_explicit_all_abilities_preserve_legacy_archive_and_other_packages_are_canonical(tree, tmp_path):
+    legacy = io.BytesIO()
+    with zipfile.ZipFile(legacy, "w", zipfile.ZIP_STORED) as archive:
+        for name, data in (("ases/__init__.py", b"VALUE = 41\n"), ("ases/core/__init__.py", b"")):
+            entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            entry.create_system, entry.external_attr = 3, 0o644 << 16
+            archive.writestr(entry, data)
+    all_on = agent_package.build(tmp_path / "all", abilities=abilities.ALL[::-1], **tree)
+    assert all_on.path.read_bytes() == tree["runtime"].read_bytes() + legacy.getvalue()
+    assert all_on.sha256 == agent_package.build(tmp_path / "default", **tree).sha256
+
+    ablated = agent_package.build(tmp_path / "partial", abilities=["board", "map"], **tree)
+    assert ablated.label != all_on.label
+    assert ablated.sha256 == agent_package.build(tmp_path / "canonical", abilities=["map", "board"], **tree).sha256
+    with zipfile.ZipFile(ablated.path) as archive:
+        assert archive.namelist()[-1] == "ases/agent_config.json"
+        assert archive.read("ases/agent_config.json") == b'{"abilities":["map","board"]}'
+    cmd = ("import pkgutil, sys; sys.path.insert(0, sys.argv[1]); "
+           "sys.stdout.buffer.write(pkgutil.get_data('ases', 'agent_config.json'))")
+    result = subprocess.run([sys.executable, "-I", "-c", cmd, str(ablated.path)], capture_output=True, check=True)
+    assert result.stdout == b'{"abilities":["map","board"]}'
+
+
+@pytest.mark.parametrize("selected, message", [(["unknown"], "无法识别"), (["map", "map"], "重复"),
+                                               (["overview", "map"], "knowledge"), (["verify"], "board"),
+                                               (["consult", "experts", "map"], "board"), (["recursive", "board"], "map")])
+def test_abilities_validate_ids_and_prerequisites(selected, message):
+    with pytest.raises(ValueError, match=message):
+        abilities.validate(selected)
 
 
 def test_missing_or_changed_runtime_is_refused(tree, tmp_path):

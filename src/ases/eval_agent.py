@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import pkgutil
 import re
 import signal
 import sys
@@ -16,18 +17,17 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from ases import __version__, cli_eval, config, platform
+from ases import __version__, abilities, cli_eval, config, platform
 from ases.bench.schema import Task
 from ases.cli_solve import solve_workspace
 from ases.core.bash import run_bash
 from ases.core.orchestrator import EditOptions, PromptOverflow
 from ases.core.protocol import Action
-from ases.core.techniques import Techniques
 from ases.eval_stream import EvalStream
-from ases.eval_tools import EvalToolClient, ToolExchange, prompt_window
+from ases.eval_tools import EvalToolClient, ToolExchange, prompt_window, tools_for
 from ases.eval_transport import attempt_transport
 from ases.gateway.client import BudgetExhausted
-from ases.ledger import Ledger
+from ases.ledger import Ledger, summarize
 from ases.models import ModelProfile, completion_base_url
 from ases.privacy import SecretRedactor
 
@@ -113,6 +113,26 @@ def _attempt_secrets(*values: str | None) -> tuple[str, ...]:
                  if value and len(value) >= 12 and value.strip("/ ").casefold().replace("_", "-") not in _PLACEHOLDERS)
 
 
+def _package_abilities() -> tuple[str, ...]:
+    try:
+        raw = pkgutil.get_data(__package__, abilities.CONFIG_FILE)
+    except FileNotFoundError:
+        return abilities.ALL
+    except OSError as exc:
+        if exc.errno == 0:  # zipimport uses errno 0 for an absent entry
+            return abilities.ALL
+        raise ValueError("无法读取打包的能力设置。请重新打包 ASES。") from None
+    if raw is None:
+        return abilities.ALL
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError("打包的能力设置格式有误。请重新打包 ASES。") from None
+    if not isinstance(data, dict) or data.keys() != {"abilities"} or not isinstance(data["abilities"], list):
+        raise ValueError("打包的能力设置格式有误。请重新打包 ASES。")
+    return abilities.validate(data["abilities"])
+
+
 class _Output:
     def __init__(self, json_lines: bool) -> None:
         self.json_lines = json_lines
@@ -134,15 +154,15 @@ class _Output:
     def start(self, cwd: Path, model: str) -> None:
         self.part("step-start")
 
-    def finish(self, text: str, totals: dict, *, error: bool = False, subtype: str | None = None) -> None:
+    def finish(self, text: str, totals: dict, *, ases: dict, error: bool = False, subtype: str | None = None) -> None:
         if error:
             if self.json_lines:
                 self.event("error", error={"name": "UnknownError", "data": {"message": text}})
             return
         self.part("text", text=text)
-        self.part("step-finish", reason="stop", cost=totals["cost_usd"],
-                  tokens={"input": totals["cache_miss"], "output": totals["completion_tokens"], "reasoning": 0,
-                          "cache": {"read": totals["cache_hit"], "write": 0}})
+        self.part("step-finish", reason="stop", cost=totals.get("cost_usd", 0),
+                  tokens={"input": totals.get("cache_miss", 0), "output": totals.get("completion_tokens", 0),
+                          "reasoning": 0, "cache": {"read": totals.get("cache_hit", 0), "write": 0}})
 
 
 class _AttemptTerminated(BaseException):
@@ -173,9 +193,21 @@ def _run(args: argparse.Namespace) -> int:
     injected_secrets = _attempt_secrets(os.environ.get("OPENAI_API_KEY"), os.environ.get("ANTHROPIC_AUTH_TOKEN"))
     output.redact = SecretRedactor(None, secrets=injected_secrets)
     usage = {}
+    calls = {"main": 0, "expert": 0, "consult": 0}
+    telemetry = {"abilities": [], "regions": None, "calls": calls, "splits": 0}
+
+    def regions(count: int) -> None:
+        telemetry["regions"] = count
+
+    def split() -> None:
+        telemetry["splits"] += 1
+
     terminated = False
     previous = signal.signal(signal.SIGTERM, _terminate) if threading.current_thread() is threading.main_thread() else None
     try:
+        selected = _package_abilities()
+        telemetry["abilities"] = list(selected)
+        exchange.tools = tools_for(selected)
         workdir = args.dir.resolve()
         if not workdir.is_dir():
             raise ValueError("Task workdir must be a directory")
@@ -202,29 +234,39 @@ def _run(args: argparse.Namespace) -> int:
                 exchange.observed(redact.text(result))
 
         output.start(workdir, selection.route)
-        window = prompt_window(profile.context_window)
+        window = prompt_window(profile.context_window, exchange.tools)
         if window <= 0:
             raise PromptOverflow("Model context window is too small for the 16384-token output allowance and tools")
         bash = partial(run_bash, private_values=tuple(value for value in (key, profile.base_url) if value),
                        redact=redact.text)
+        names = {action: name for name, action in exchange.actions.items()} if selected != abilities.ALL else None
+        edit = EditOptions(tool_mode=True, bash=bash, defer_index=True, show_map="map" in selected,
+                           tool_names=names, on_split=split)
         with TemporaryDirectory(prefix="ases-eval-") as temp:
             state_dir = Path(temp)
             ledger = Ledger(state_dir / "ledger.jsonl")
             ledger.set_run_caps(run_id, (MAX_CALLS, None))
             try:
                 result = solve_workspace(task, workdir, state_dir, window=window,
-                                         techniques=Techniques(index="knowledge", protocol="v2"),
+                                         techniques=abilities.techniques(selected), multi_agent="experts" in selected,
                                          max_steps=MAX_STEPS, max_calls=MAX_CALLS, profile=profile, key=key, redact=redact,
                                          ledger=ledger, run_id=run_id, emit=activity,
                                          upstream=attempt_transport(profile, anthropic=selection.anthropic,
                                                                     original_model=selection.route, max_calls=MAX_CALLS),
                                          client_factory=partial(EvalToolClient, exchange=exchange,
                                                                 context_window=profile.context_window),
-                                         on_action=on_action, edit_options=EditOptions(tool_mode=True, bash=bash,
-                                                                                     defer_index=True),
+                                         on_action=on_action, edit_options=edit,
+                                         on_region_count=regions if "map" in selected else None,
                                          reply_redactor=SecretRedactor(None, secrets=secrets))
             finally:
-                usage = ledger.summary(run_id, family=True)
+                try:
+                    entries = ledger.entries(run_id, family=True)
+                    usage = summarize(entries)
+                    for entry in entries:
+                        role = str(entry.get("run_id", "")).partition(".")[2] or "main"
+                        calls[role] = calls.get(role, 0) + 1
+                except Exception:
+                    pass  # The ledger is diagnostic. It must not hide the outcome of the attempt.
             if error := result.meta.get("error"):
                 if error == "step limit":
                     raise _MaxTurns("Step limit reached")
@@ -233,7 +275,7 @@ def _run(args: argparse.Namespace) -> int:
                 raise ValueError(str(error))
         if previous is not None:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        output.finish(redact.text(result.answer_text), usage)
+        output.finish(redact.text(result.answer_text), usage, ases=telemetry)
         return 0
     except (Exception, _AttemptTerminated) as exc:
         if previous is not None:
@@ -241,7 +283,7 @@ def _run(args: argparse.Namespace) -> int:
         terminated = isinstance(exc, _AttemptTerminated)
         message = output.redact.text(str(exc) or type(exc).__name__)
         subtype = "error_max_turns" if isinstance(exc, (_MaxTurns, BudgetExhausted)) else "error_during_execution"
-        output.finish(message, usage, error=True, subtype=subtype)
+        output.finish(message, usage, ases=telemetry, error=True, subtype=subtype)
         print(f"ases-agent: {message}", file=sys.stderr, flush=True)
         return 128 + signal.SIGTERM if terminated else 1
     finally:

@@ -14,7 +14,7 @@ from threading import Event, Lock, Thread
 from time import time
 from uuid import uuid4
 
-from ases import agent_package
+from ases import abilities, agent_package, eval_ablation, eval_observability
 from ases.eval_platform import RUNS_PAGE_SIZE, EvalPlatform, EvalPlatformError
 from ases.eval_program import ensure_version
 
@@ -27,6 +27,55 @@ _CONFIRM_TIMEOUT = 15 * 60  # full scans of the run list without a match before 
 _LATE_RESULTS_TIMEOUT = 10 * 60  # how long a finished run may keep missing per-task results
 _CLAIM_LEASE = 120
 _UPLOAD_LEASE = 900
+_TRACE_RETRY = (60, 120, 240, 480)
+
+
+def _encode(data: object) -> str:
+    return json.dumps(data, sort_keys=True, ensure_ascii=False)
+
+
+def _enabled(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise EvalPlatformError("能力设置必须是列表。")
+    try:
+        return abilities.validate(value)
+    except ValueError as exc:
+        raise EvalPlatformError(str(exc)) from None
+
+
+def _submission(data: dict, client: EvalPlatform) -> tuple[list[tuple[dict, tuple[str, ...] | None]], dict | None]:
+    if data.get("program") != "ases":
+        if data.keys() & {"program", "arms", "abilities"}:
+            raise EvalPlatformError("只有评测 ASES 时才能选择能力或创建消融对比。")
+        return [(client.submission(data), None)], None
+    if "version" in data or data.get("agent_engine", "opencode") != "opencode":
+        raise EvalPlatformError("评测 ASES 时使用 OpenCode，程序版本由门户自动生成。")
+    base = {key: value for key, value in data.items() if key not in {"program", "abilities", "arms"}}
+    shared = client.submission({"agent_engine": "opencode", **base}, version_required=False)
+    if "arms" not in data:
+        return [(shared, _enabled(data["abilities"]) if "abilities" in data else abilities.ALL)], None
+    arms = data["arms"]
+    if "abilities" in data or not isinstance(arms, list) or not 2 <= len(arms) <= 12:
+        raise EvalPlatformError("消融对比需要填写 2 至 12 组，请在各组内选择能力或平台版本。")
+    members, distinct = [], set()
+    for arm in arms:
+        if isinstance(arm, dict) and arm.keys() == {"abilities"}:
+            selected = _enabled(arm["abilities"])
+            spec = shared.copy()
+            key = ("ases", selected)
+        elif isinstance(arm, dict) and arm.keys() == {"version", "agent_engine"}:
+            selected = None
+            spec = client.submission({**shared, **arm})
+            key = (spec["agent_engine"], spec["version"])
+        else:
+            raise EvalPlatformError("每组请选择一套 ASES 能力，或填写平台版本及其运行方式。")
+        if key in distinct:
+            raise EvalPlatformError("消融对比的各组设置必须不同。")
+        distinct.add(key)
+        if spec["agent_engine"] == "claude-code":
+            spec["model"] = spec["model"].removeprefix("myai/")
+        members.append((spec, selected))
+    return members, shared
 
 
 class EvalTasks:
@@ -56,18 +105,32 @@ class EvalTasks:
                     synced REAL, finished REAL, waiting REAL, PRIMARY KEY (job, rep)
                 );
                 CREATE INDEX IF NOT EXISTS eval_due ON rounds(due);
+                CREATE TABLE IF NOT EXISTS ablation_groups (
+                    id TEXT PRIMARY KEY, endpoint TEXT NOT NULL, spec TEXT NOT NULL, created REAL NOT NULL,
+                    request TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS traces (
+                    job TEXT NOT NULL, rep INTEGER NOT NULL, attempt TEXT NOT NULL, summary TEXT,
+                    due REAL, ticket TEXT, failures INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (job, rep, attempt)
+                );
+                CREATE INDEX IF NOT EXISTS eval_trace_due ON traces(due);
                 CREATE TABLE IF NOT EXISTS confirmed_uploads (
                     endpoint TEXT NOT NULL, sha256 TEXT NOT NULL, version_ref TEXT NOT NULL,
                     PRIMARY KEY (endpoint, sha256)
                 );
             """)
             db.execute("BEGIN IMMEDIATE")
-            if "waiting" not in {column[1] for column in db.execute("PRAGMA table_info(rounds)")}:
-                db.execute("ALTER TABLE rounds ADD COLUMN waiting REAL")
+            round_columns = {column[1] for column in db.execute("PRAGMA table_info(rounds)")}
+            for column, kind in (("waiting", "REAL"), ("abort_attempted", "INTEGER"), ("abort_error", "TEXT")):
+                if column not in round_columns:
+                    db.execute(f"ALTER TABLE rounds ADD COLUMN {column} {kind}")
             job_columns = {column[1] for column in db.execute("PRAGMA table_info(jobs)")}
-            for column in ("request", "package_file", "package_sha256"):
+            for column, kind in (("request", "TEXT"), ("package_file", "TEXT"), ("package_sha256", "TEXT"),
+                                 ("group_id", "TEXT"), ("arm_index", "INTEGER"), ("abilities", "TEXT"),
+                                 ("stop_requested", "REAL")):
                 if column not in job_columns:
-                    db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
+                    db.execute(f"ALTER TABLE jobs ADD COLUMN {column} {kind}")
+            db.execute("CREATE INDEX IF NOT EXISTS eval_members ON jobs(group_id,arm_index)")
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
@@ -84,6 +147,7 @@ class EvalTasks:
             with self._db() as db:
                 # An upload interrupted by a restart continues now instead of after its lease.
                 db.execute("UPDATE rounds SET due=?, ticket=NULL WHERE phase='upload' AND due IS NOT NULL", (time(),))
+                db.execute("UPDATE traces SET due=?, ticket=NULL WHERE ticket IS NOT NULL", (time(),))
             self._stop.clear()
             self._worker = Thread(target=self._work, name="ases-eval-tasks", daemon=True)
             self._worker.start()
@@ -106,10 +170,12 @@ class EvalTasks:
             self._clients, self._client = clients, client
         self._wake.set()
 
-    def pending_endpoints(self) -> set[str]:
+    def pending_endpoints(self, *, include_finished: bool = False) -> set[str]:
         with self._db() as db:
-            return {row[0] for row in db.execute("""SELECT DISTINCT endpoint FROM jobs JOIN rounds ON job=jobs.id
-                                                    WHERE rounds.due IS NOT NULL""")}
+            return {row[0] for row in db.execute("""SELECT DISTINCT endpoint FROM jobs JOIN rounds ON rounds.job=jobs.id
+                       WHERE rounds.due IS NOT NULL OR (? AND rounds.evaluation IS NOT NULL)
+                       OR EXISTS (SELECT 1 FROM traces WHERE traces.job=jobs.id AND traces.due IS NOT NULL)""",
+                                                 (include_finished,))}
 
     def close(self) -> None:
         self._stop.set()
@@ -135,51 +201,59 @@ class EvalTasks:
             raise EvalPlatformError("评测平台尚未连接。请先在门户保存连接设置。", status=503)
         job = uuid4().hex if request_id is None else request_id
         if not isinstance(job, str) or not re.fullmatch(r"[0-9a-f]{32}", job):
-            raise EvalPlatformError("request_id 须为 32 位小写十六进制任务编号。")
-        request = None
-        if "program" in data:
-            if data["program"] != "ases":
-                raise EvalPlatformError("评测程序须选择 ASES 或平台上的已有程序。")
-            if "version" in data or data.get("agent_engine") != "opencode":
-                raise EvalPlatformError("评测 ASES 时须使用 OpenCode，程序版本由门户自动生成。")
-            spec = client.submission({key: value for key, value in data.items() if key != "program"},
-                                     version_required=False)
-            request = json.dumps(data, sort_keys=True, ensure_ascii=False)
-        else:
-            spec = client.submission(data)
+            raise EvalPlatformError("请求编号须由 32 位数字或小写字母 a 至 f 组成。")
+        members, shared = _submission(data, client)
+        request = _encode(data) if data.get("program") == "ases" else None
         with self._db() as db:
             # Serialize building and cleanup with job creation, including retries through another process.
             db.execute("BEGIN IMMEDIATE")
-            existing = db.execute("SELECT endpoint, spec, request FROM jobs WHERE id=?", (job,)).fetchone()
+            existing = db.execute("""SELECT endpoint, spec, request, group_id FROM jobs WHERE id=?
+                                   UNION ALL SELECT endpoint, spec, request, NULL FROM ablation_groups WHERE id=?""",
+                                  (job, job)).fetchone()
             if existing is not None:
                 original = existing["request"] if existing["request"] is not None else existing["spec"]
-                received = request if request is not None else json.dumps(spec, sort_keys=True, ensure_ascii=False)
-                if existing["endpoint"] != client.base_url or original != received:
-                    raise EvalPlatformError("该 request_id 已用于其他任务参数。", status=409)
+                received = request if request is not None else _encode(members[0][0])
+                if existing["group_id"] is not None or existing["endpoint"] != client.base_url or original != received:
+                    raise EvalPlatformError("该请求编号已用于其他任务设置。", status=409)
                 return job
-            package = None
-            if request is not None:
-                try:
-                    package = agent_package.build(self._package_dir)
-                except ValueError as exc:
-                    raise EvalPlatformError(str(exc), status=422) from None
-                except OSError:
-                    raise EvalPlatformError("无法保存 ASES 打包文件。请检查任务目录的写入权限和磁盘空间。", status=500) from None
-                spec["version"] = package.label
+            try:
+                packages = [self._build(selected) if selected is not None else None for _, selected in members]
+            except EvalPlatformError:
+                self._clean_packages(db)
+                raise
             now = time()
-            encoded = json.dumps(spec, sort_keys=True, ensure_ascii=False)
-            db.execute("""INSERT INTO jobs(id,endpoint,spec,created,request,package_file,package_sha256)
-                          VALUES(?,?,?,?,?,?,?)""",
-                       (job, client.base_url, encoded, now, request,
-                        package.path.name if package else None, package.sha256 if package else None))
-            phase, status = ("upload", "uploading") if package else ("queued", "queued")
-            prefix = spec.get("label", "ases")
-            db.executemany("INSERT INTO rounds(job,rep,label,phase,status,due) VALUES(?,?,?,?,?,?)",
-                           [(job, rep, f"{prefix}-{job}-r{rep}", phase, status, now) for rep in spec["repeats"]])
-            if package:
+            if shared is not None:
+                db.execute("INSERT INTO ablation_groups(id,endpoint,spec,created,request) VALUES(?,?,?,?,?)",
+                           (job, client.base_url, _encode(shared), now, request))
+            for index, ((spec, selected), package) in enumerate(zip(members, packages, strict=True)):
+                member_id = uuid4().hex if shared is not None else job
+                if package is not None:
+                    spec["version"] = package.label
+                db.execute("""INSERT INTO jobs(id,endpoint,spec,created,request,package_file,package_sha256,
+                                               group_id,arm_index,abilities) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                           (member_id, client.base_url, _encode(spec), now, request if shared is None else None,
+                            package.path.name if package else None, package.sha256 if package else None,
+                            job if shared is not None else None, index if shared is not None else None,
+                            _encode(selected) if selected is not None else None))
+                phase, status = ("upload", "uploading") if package else ("queued", "queued")
+                prefix = spec.get("label", "ases")
+                db.executemany("INSERT INTO rounds(job,rep,label,phase,status,due) VALUES(?,?,?,?,?,?)",
+                               [(member_id, rep, f"{prefix}-{member_id}-r{rep}", phase, status, now)
+                                for rep in spec["repeats"]])
+            if any(packages):
                 self._clean_packages(db)
         self._wake.set()
         return job
+
+    def _build(self, selected: tuple[str, ...]) -> agent_package.AgentPackage:
+        try:
+            if selected == abilities.ALL:
+                return agent_package.build(self._package_dir)
+            return agent_package.build(self._package_dir, abilities=selected)
+        except ValueError as exc:
+            raise EvalPlatformError(str(exc), status=422) from None
+        except OSError:
+            raise EvalPlatformError("无法保存 ASES 打包文件。请检查任务目录的写入权限和磁盘空间。", status=500) from None
 
     def _clean_packages(self, db: sqlite3.Connection) -> None:
         rows = db.execute("""SELECT package_file, MAX(due IS NOT NULL) AS pending
@@ -194,7 +268,7 @@ class EvalTasks:
                 _LOG.warning("Could not remove unused ASES package %s", path.name)
 
     def sync_once(self) -> bool:
-        """Advance one due round. Hosts may call this from their scheduler instead of start()."""
+        """Advance one due round, or fetch a trace when no round needs work."""
         with self._client_lock:
             clients = self._clients
         if not clients:
@@ -205,21 +279,40 @@ class EvalTasks:
             db.execute("BEGIN IMMEDIATE")
             now = time()
             # A live upload claim also covers other rounds using the same package on this endpoint.
-            row = db.execute(f"""SELECT rounds.*, jobs.spec, jobs.endpoint, jobs.package_file, jobs.package_sha256
+            row = db.execute(f"""SELECT rounds.*, jobs.spec, jobs.endpoint, jobs.package_file, jobs.package_sha256,
+                                       jobs.stop_requested
                                  FROM rounds JOIN jobs ON rounds.job=jobs.id
                                  WHERE rounds.due<=? AND jobs.endpoint IN ({placeholders})
                                    AND (rounds.phase!='upload' OR NOT EXISTS (
                                        SELECT 1 FROM rounds AS claimed JOIN jobs AS owner ON claimed.job=owner.id
                                        WHERE claimed.phase='upload' AND claimed.ticket IS NOT NULL AND claimed.due>?
                                          AND owner.endpoint=jobs.endpoint AND owner.package_sha256=jobs.package_sha256
-                                   )) ORDER BY rounds.due LIMIT 1""", (now, *clients, now)).fetchone()
+                                   ))
+                                   AND (rounds.phase!='queued' OR jobs.group_id IS NULL OR NOT EXISTS (
+                                       SELECT 1 FROM rounds AS prior JOIN jobs AS arm ON prior.job=arm.id
+                                       WHERE arm.group_id=jobs.group_id AND prior.registration IS NULL
+                                         AND prior.evaluation IS NULL AND prior.phase IN ('queued','upload','confirm')
+                                         AND (prior.rep < rounds.rep OR prior.rep=rounds.rep AND arm.arm_index < jobs.arm_index)
+                                   )) ORDER BY rounds.due, rounds.rowid LIMIT 1""", (now, *clients, now)).fetchone()
             if row is None:
-                return False
-            # Run dispatches switch to confirmation before POST. Uploads can resume after the lease expires.
-            lease = _UPLOAD_LEASE if row["phase"] == "upload" else _CLAIM_LEASE
-            db.execute("""UPDATE rounds SET ticket=?, due=?, phase=CASE WHEN phase='queued'
-                          THEN 'confirm' ELSE phase END WHERE job=? AND rep=?""",
-                       (ticket, now + lease, row["job"], row["rep"]))
+                trace = db.execute(f"""SELECT traces.*, jobs.endpoint, rounds.evaluation FROM traces
+                                       JOIN jobs ON traces.job=jobs.id JOIN rounds
+                                         ON rounds.job=traces.job AND rounds.rep=traces.rep
+                                       WHERE traces.due<=? AND jobs.endpoint IN ({placeholders})
+                                       ORDER BY traces.due, traces.rowid LIMIT 1""", (now, *clients)).fetchone()
+                if trace is None:
+                    return False
+                db.execute("UPDATE traces SET ticket=?, due=? WHERE job=? AND rep=? AND attempt=?",
+                           (ticket, now + _CLAIM_LEASE, trace["job"], trace["rep"], trace["attempt"]))
+            else:
+                # Stop can close queued/uploading rounds, but a claimed POST must first be reconciled.
+                lease = _UPLOAD_LEASE if row["phase"] == "upload" else _CLAIM_LEASE
+                db.execute("""UPDATE rounds SET ticket=?, due=?, phase=CASE WHEN phase='queued'
+                              THEN 'confirm' ELSE phase END WHERE job=? AND rep=?""",
+                           (ticket, now + lease, row["job"], row["rep"]))
+        if row is None:
+            self._fetch_trace(trace, clients[trace["endpoint"]], ticket)
+            return True
         updates = {"due": time() + _POLL, "error": ""}
         try:
             updates.update(self._advance(row, clients[row["endpoint"]]))
@@ -235,10 +328,38 @@ class EvalTasks:
             elif row["phase"] == "upload" and rejected and exc.status not in {408, 409, 429}:
                 updates.update(phase="rejected", status="failed", finished=time(), due=None)
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            stopping = db.execute("SELECT stop_requested FROM jobs WHERE id=?", (row["job"],)).fetchone()[0] is not None
+            phase = updates.get("phase", "confirm" if row["phase"] == "queued" else row["phase"])
+            if stopping and phase in {"queued", "rejected"}:
+                updates.update(phase="complete", status="aborted", finished=time(), due=None, error="")
+            elif (stopping and not (row["abort_attempted"] or updates.get("abort_attempted"))
+                  and updates.get("evaluation", row["evaluation"]) is not None):
+                updates.update(phase="active", due=time(), finished=None)
             fields = ", ".join(f"{name}=?" for name in updates)
-            db.execute(f"UPDATE rounds SET {fields}, ticket=NULL WHERE job=? AND rep=? AND ticket=?",
-                       (*updates.values(), row["job"], row["rep"], ticket))
+            saved = db.execute(f"UPDATE rounds SET {fields}, ticket=NULL WHERE job=? AND rep=? AND ticket=?",
+                               (*updates.values(), row["job"], row["rep"], ticket))
+            if saved.rowcount and updates.get("phase") == "complete" and "attempts" in updates:
+                db.executemany("INSERT OR IGNORE INTO traces(job,rep,attempt,due) VALUES(?,?,?,?)",
+                               [(row["job"], row["rep"], aid, time()) for attempt in json.loads(updates["attempts"])
+                                if (aid := eval_observability.attempt_id(attempt)) is not None])
         return True
+
+    def _fetch_trace(self, row: sqlite3.Row, client: EvalPlatform, ticket: str) -> None:
+        summary = None
+        try:
+            trace = eval_observability.trace(client, row["evaluation"], row["attempt"], full=True)
+            stats = trace["summary"]
+            if trace["events_total"] or any(stats[key] is not None for key in ("turns", "failed", "ases", "input_tokens")):
+                summary = _encode(stats)
+        except EvalPlatformError:
+            pass  # The platform may publish the log after the run has finished.
+        failures = row["failures"] + int(summary is None)
+        due = time() + _TRACE_RETRY[failures - 1] if summary is None and failures <= len(_TRACE_RETRY) else None
+        with self._db() as db:
+            db.execute("""UPDATE traces SET summary=?, due=?, failures=?, ticket=NULL
+                          WHERE job=? AND rep=? AND attempt=? AND ticket=?""",
+                       (summary, due, failures, row["job"], row["rep"], row["attempt"], ticket))
 
     def _upload(self, client: EvalPlatform, package: agent_package.AgentPackage) -> None:
         with self._db() as db:
@@ -295,6 +416,14 @@ class EvalTasks:
                                                   "请在平台核对；确认没有这条运行后重新下发。"}
             return {"page": 1, "due": time() + 15, "waiting": waiting, "error": message}
         eid = row["evaluation"]
+        if row["stop_requested"] is not None and not row["abort_attempted"]:
+            abort_error = ""
+            try:
+                client.abort(eid)
+            except EvalPlatformError as exc:
+                abort_error = (f"平台没有接受停止请求（{exc.http_status}）。请在平台查看运行状态。"
+                               if exc.http_status else "暂时无法通知平台停止评测。请在平台查看运行状态。")
+            return {"abort_attempted": 1, "abort_error": abort_error, "due": time()}
         detail = client.run(eid)
         status = detail.get("status")
         if not isinstance(status, str) or not status:
@@ -330,8 +459,7 @@ class EvalTasks:
         return updates
 
     @staticmethod
-    def _summary(job: sqlite3.Row, rounds: list[sqlite3.Row]) -> dict:
-        spec = json.loads(job["spec"])
+    def _round_status(rounds: list[sqlite3.Row]) -> dict:
         finished = all(r["phase"] in _ENDED for r in rounds)
         statuses = {r["status"] for r in rounds}
         if finished:
@@ -346,36 +474,116 @@ class EvalTasks:
             status = "collecting"
         else:
             status = "judging" if "judging" in statuses else "running"
-        version = f"ASES（{spec['version']}）" if job["package_sha256"] else spec["version"]
-        return {"id": job["id"], "kind": "eval", "title": spec.get("label") or " · ".join((spec["eval_set"], version, spec["model"])),
-                "created_at": job["created"], "finished_at": max(r["finished"] for r in rounds) if finished else None,
-                "status": status}
+        return {"finished_at": max((r["finished"] for r in rounds if r["finished"] is not None), default=None)
+                if finished else None, "status": status}
+
+    @classmethod
+    def _summary(cls, job: sqlite3.Row, rounds: list[sqlite3.Row], *, group: bool = False) -> dict:
+        spec = json.loads(job["spec"])
+        if group:
+            title = f"能力对比 · {spec['eval_set']} · {spec['model']}"
+        else:
+            version = f"ASES（{spec['version']}）" if job["package_sha256"] else spec["version"]
+            title = " · ".join((spec["eval_set"], version, spec["model"]))
+        return {"id": job["id"], "kind": "ablation" if group else "eval", "title": spec.get("label") or title,
+                "created_at": job["created"], **cls._round_status(rounds)}
 
     def history(self) -> list[dict]:
         with self._db() as db:
             db.execute("BEGIN")
             grouped = defaultdict(list)
-            for row in db.execute("SELECT job, phase, status, finished FROM rounds"):
-                grouped[row["job"]].append(row)
-            jobs = db.execute("SELECT * FROM jobs ORDER BY created DESC")
-            return [self._summary(job, grouped[job["id"]]) for job in jobs]
+            for row in db.execute("""SELECT job, phase, status, finished, group_id FROM rounds JOIN jobs ON rounds.job=jobs.id"""):
+                grouped[row["group_id"] or row["job"]].append(row)
+            jobs = [self._summary(job, grouped[job["id"]]) for job in db.execute("SELECT * FROM jobs WHERE group_id IS NULL")]
+            groups = [self._summary(group, grouped[group["id"]], group=True) for group in db.execute("SELECT * FROM ablation_groups")]
+            return sorted([*jobs, *groups], key=lambda entry: entry["created_at"], reverse=True)
+
+    def stop(self, job_id: str) -> str:
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            members = "SELECT id FROM jobs WHERE (id=? OR group_id=?)"
+            refs = (job_id, job_id)
+            if db.execute(members, refs).fetchone() is None:
+                raise EvalPlatformError("找不到要停止的评测任务。", status=404)
+            now = time()
+            db.execute(f"""UPDATE rounds SET phase='complete',status='aborted',finished=?,due=NULL,ticket=NULL,error=''
+                          WHERE job IN ({members}) AND phase IN ('queued','upload')""", (now, *refs))
+            # A claimed round holds the lease until it records the receipt or finishes polling.
+            db.execute(f"""UPDATE rounds SET due=MIN(due,?) WHERE job IN ({members} AND stop_requested IS NULL)
+                           AND phase IN ('active','confirm') AND ticket IS NULL AND abort_attempted IS NULL""",
+                       (now, *refs))
+            db.execute("UPDATE jobs SET stop_requested=? WHERE (id=? OR group_id=?) AND stop_requested IS NULL",
+                       (now, *refs))
+            rounds = list(db.execute(f"SELECT phase,status,finished FROM rounds WHERE job IN ({members})", refs))
+        self._wake.set()
+        return self._round_status(rounds)["status"]
+
+    def round_connection(self, job_id: str, rep: int) -> tuple[EvalPlatform, int]:
+        with self._db() as db:
+            row = db.execute("""SELECT jobs.endpoint, rounds.evaluation FROM jobs JOIN rounds ON rounds.job=jobs.id
+                                WHERE jobs.id=? AND rounds.rep=?""", (job_id, rep)).fetchone()
+        if row is None or row["evaluation"] is None:
+            raise EvalPlatformError("这轮评测还没有可查看的平台记录。", status=404)
+        client = self.client_for(row["endpoint"])
+        if client is None:
+            raise EvalPlatformError("无法连接这轮评测所在的平台，请检查连接设置。", status=503)
+        return client, row["evaluation"]
+
+    @staticmethod
+    def _rounds_view(rounds: list[sqlite3.Row]) -> list[dict]:
+        return [{"rep": r["rep"], "label": r["label"], "status": r["status"], "phase": r["phase"],
+                 "registration_id": r["registration"], "evaluation_id": r["evaluation"],
+                 "synced_at": r["synced"], "error": " ".join(filter(None, (r["error"], r["abort_error"]))),
+                 "events_error": r["events_error"], "run": json.loads(r["detail"]),
+                 "attempts": json.loads(r["attempts"]), "events": json.loads(r["events"])} for r in rounds]
+
+    def _group_view(self, db: sqlite3.Connection, group: sqlite3.Row) -> dict:
+        members = list(db.execute("SELECT * FROM jobs WHERE group_id=? ORDER BY arm_index", (group["id"],)))
+        rounds = defaultdict(list)
+        for row in db.execute("""SELECT rounds.* FROM rounds JOIN jobs ON rounds.job=jobs.id WHERE group_id=?
+                                 ORDER BY rep""", (group["id"],)):
+            rounds[row["job"]].append(row)
+        traces = defaultdict(dict)
+        for row in db.execute("""SELECT traces.* FROM traces JOIN jobs ON traces.job=jobs.id
+                                 WHERE group_id=? AND summary IS NOT NULL""", (group["id"],)):
+            traces[row["job"]][row["rep"], row["attempt"]] = json.loads(row["summary"])
+        result = self._summary(group, [row for rows in rounds.values() for row in rows], group=True)
+        spec = json.loads(group["spec"])
+        result["spec"] = {key: spec[key] for key in ("eval_set", "model", "tasks", "repeats") if key in spec}
+        result["spec"].update(start_judge=spec.get("start_judge", True), program="ases")
+        result["can_sync"] = self.client_for(group["endpoint"]) is not None
+        arms, tasks = [], []
+        for member in members:
+            ident, index = member["id"], member["arm_index"]
+            rows = self._rounds_view(rounds[ident])
+            stats, uses, by_task = eval_ablation.arm_totals(rows, traces[ident])
+            arms.append({"index": index, "id": ident, "abilities": json.loads(member["abilities"]) if member["abilities"] else None,
+                         "version": json.loads(member["spec"])["version"], "status": self._round_status(rounds[ident])["status"],
+                         "errors": list(dict.fromkeys(row["error"] for row in rows if row["error"])),
+                         "rounds": [{key: row[key] for key in ("rep", "status", "evaluation_id")} for row in rows],
+                         "stats": stats, "uses": uses, "versus": eval_ablation.versus(tasks[0], by_task) if tasks else None})
+            tasks.append(by_task)
+        result.update(arms=arms, tasks=eval_ablation.task_cells(spec.get("tasks", []), tasks))
+        return result
 
     def get(self, job_id: str) -> dict:
         with self._db() as db:
             db.execute("BEGIN")
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if job is None:
-                raise FileNotFoundError(job_id)
+                group = db.execute("SELECT * FROM ablation_groups WHERE id=?", (job_id,)).fetchone()
+                if group is None:
+                    raise FileNotFoundError(job_id)
+                return self._group_view(db, group)
             rounds = list(db.execute("SELECT * FROM rounds WHERE job=? ORDER BY rep", (job_id,)))
         result = self._summary(job, rounds)
         result["spec"] = json.loads(job["spec"])
         if job["package_sha256"] is not None:
             result["spec"].update(program="ases", sha256=job["package_sha256"])
-        with self._client_lock:
-            result["can_sync"] = job["endpoint"] in self._clients
-        result["rounds"] = [{"rep": r["rep"], "label": r["label"], "status": r["status"], "phase": r["phase"],
-                             "registration_id": r["registration"], "evaluation_id": r["evaluation"],
-                             "synced_at": r["synced"], "error": r["error"], "events_error": r["events_error"],
-                             "run": json.loads(r["detail"]), "attempts": json.loads(r["attempts"]),
-                             "events": json.loads(r["events"])} for r in rounds]
+        if job["group_id"] is not None:
+            result["group"] = job["group_id"]
+        if job["group_id"] is not None or job["package_sha256"] is not None:
+            result["spec"]["abilities"] = json.loads(job["abilities"]) if job["abilities"] is not None else None
+        result["can_sync"] = self.client_for(job["endpoint"]) is not None
+        result["rounds"] = self._rounds_view(rounds)
         return result

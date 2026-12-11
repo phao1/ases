@@ -7,19 +7,23 @@ import json
 import math
 import re
 import time
+import zipfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser
 from hashlib import md5, sha256
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from socket import AF_INET6
 from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from ases import abilities
 from ases.eval_platform import ENGINES
+from ases.eval_tools import tools_for
 
 _SUITES = (
     ("swe-bench-pro-v2-python", "SWE-Bench Pro V2", 237, "pro-v2-py"),
@@ -30,7 +34,7 @@ _SUITES = (
     ("deepswe", "DeepSWE（Datacurve）", 113, "deepswe"),
     ("vibench-v1", "ViBench v1（Replit）", 24, "vibench"),
     ("zero2repo", "Zero2Repo（OpenEdgeHQ）", 43, "zero2repo"),
-    ("perf-acceptance", "性能纵队验收", 29, "perf"),
+    ("perf-acceptance", "性能纵队验收", 12, "perf"),
 )
 _VERSIONS = (
     ("opencode-1.14.1", "opencode"),
@@ -44,8 +48,9 @@ _MODELS = {
 }
 _GATEWAY_MODELS = (*_MODELS["opencode"], *_MODELS["claude-code"], "gateway-demo-model")
 _TASKS_ROUTE = re.compile(r"/api/eval-sets/([^/]+)/tasks")
-_RUN_ROUTE = re.compile(r"/api/runs/([1-9][0-9]*)(?:/(attempts|events))?")
+_RUN_ROUTE = re.compile(r"/api/runs/([1-9][0-9]*)(?:/(attempts|events|log))?")
 _ARTIFACT_ROUTE = re.compile(r"/api/versions/([^/]+)/artifacts")
+_OBSERVATION_ROUTE = re.compile(r"/api/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)/(artifacts|model-io|rounds|tests)(?:/([^/]+))?")
 _WRAPPERS = {"items", "data", "results"}
 _MAX_BODY = 64 * 1024 * 1024
 _SEED_DATE = datetime(2026, 12, 8, 9, tzinfo=timezone.utc)
@@ -59,28 +64,41 @@ class MockRun:
     spec: dict
     created_at: datetime
     tick: float | None = None
+    abilities: tuple[str, ...] | None = None
+    aborted: float | None = None
 
     @property
     def evaluation(self) -> int:
         return 9000 + self.registration
 
     def view(self, elapsed: float) -> tuple[dict, list[dict], list[dict]]:
-        stage = sum(elapsed >= delay for delay in (2, 6, 9))
+        stage = sum((elapsed if self.aborted is None else self.aborted) >= delay for delay in (2, 6, 9))
         judge = self.spec.get("start_judge", True)
         stages = _STAGES if judge else (*_STAGES[:2], ("agent_done", "智能体已做完题。"))
         stage = min(stage, len(stages) - 1)
-        status = stages[stage][0]
+        status = stages[stage][0] if self.aborted is None else "aborted"
         events = [{"created_at": (self.created_at + timedelta(seconds=offset)).isoformat(),
                    "event_type": name, "message": message} for offset, (name, message) in enumerate(stages[:stage + 1])]
+        if self.aborted is not None:
+            events.append({"created_at": (self.created_at + timedelta(seconds=self.aborted)).isoformat(),
+                           "event_type": "aborted", "message": "评测已停止。"})
         ids = self.spec["tasks_subset"]
         attempts = []
         if stage >= 2:
             for index, short_id in enumerate(ids):
                 outcome = (index + self.spec["repeat_index"] - 1) % 3
                 error = outcome == 2 and status == "done"
-                attempts.append({"short_id": short_id, "task": {"short_id": short_id},
-                                 "status": "error" if error else status,
-                                 "resolved": outcome == 0 if status == "done" and not error else None,
+                needed = 1 + sha256(short_id.encode()).digest()[0] % len(abilities.ALL)
+                no_patch = (status == "done" and outcome == 0 and self.abilities is not None
+                            and needed > 4 + len(self.abilities) // 2)
+                started = self.created_at + timedelta(seconds=2 + index)
+                terminal = status in ("done", "agent_done", "aborted")
+                finished = started + timedelta(seconds=35 + index % 5 * 12)
+                attempts.append({"id": self.evaluation * 10_000 + index + 1,
+                                 "short_id": short_id, "task": {"short_id": short_id},
+                                 "status": "error" if error else "failed" if no_patch else status,
+                                 "resolved": outcome == 0 if status == "done" and not (error or no_patch) else None,
+                                 "started_at": started.isoformat(), "finished_at": finished.isoformat() if terminal else None,
                                  **({"error": "模拟执行错误"} if error else {})})
         run = {**self.spec, "id": self.registration, "evaluation_id": self.evaluation, "status": status,
                "created_at": self.created_at.isoformat(), "task_count": len(ids),
@@ -101,12 +119,15 @@ class MockEvalPlatform:
         self.tasks = {slug: [{"short_id": f"{prefix}-{number:02}"} for number in range(1, 5)]
                       for slug, _, _, prefix in _SUITES}
         self.tasks["perf-acceptance"].append({"short_id": "expr-try-catch-errors"})
+        self.tasks["perf-acceptance"].extend({"short_id": f"perf-{number:02}"} for number in range(5, 12))
         self.versions = [{"id": index, "label": label, "engine": engine,
                           "created_at": (_SEED_DATE - timedelta(days=5 - index)).isoformat(),
                           "file_size": 12_288_000}
                          for index, (label, engine) in enumerate(_VERSIONS, 1)]
         self.runs: dict[int, MockRun] = {}
         self.uploads: dict[int, bytes] = {}
+        self.version_abilities: dict[int, tuple[str, ...] | None] = {}
+        self.log_reads: dict[int, int] = {}
         self.run_posts = 0
         self.upload_posts = 0
         if "no-versions" in self.faults:
@@ -169,8 +190,62 @@ class MockEvalPlatform:
                 detail, attempts, events = self._view(run)
                 if match[2] == "events":
                     return 200, events[-_number(query, "limit", 50, maximum=200):]
+                if match[2] == "log":
+                    tail = _number(query, "tail", 100, maximum=200)
+                    return 200, "\n".join(f"{event['created_at']}  {event['message']}" for event in events[-tail:]) + "\n"
                 return 200, attempts if match[2] == "attempts" else detail
+        if match := _OBSERVATION_ROUTE.fullmatch(path):
+            run, aid = self.runs.get(int(match[1])), int(match[2])
+            if run is not None:
+                attempt = next((row for row in self._view(run)[1] if row["id"] == aid), None)
+                if attempt is not None:
+                    return self._observe(run, attempt, match[3], match[4], query)
         return 404, {"detail": "找不到这条评测记录或接口"}
+
+    def _observe(self, run: MockRun, attempt: dict, kind: str, name: str | None,
+                 query: dict[str, list[str]]) -> tuple[int, object]:
+        if kind == "artifacts":
+            aid = attempt["id"]
+            artifacts = _attempt_artifacts(run, attempt)
+            if name is None:
+                return 200, [{"id": aid * 10 + index, "kind": artifact_kind, "name": filename,
+                              "bytes": len(content.encode()), "historical": False}
+                             for index, (artifact_kind, filename, content) in enumerate(artifacts, 1)]
+            for index, (artifact_kind, _, content) in enumerate(artifacts, 1):
+                if name == str(aid * 10 + index):
+                    late = "late-logs" in self.faults or "late-logs" in query.get("fault", [""])[0].split(",")
+                    if artifact_kind == "agent_log" and late:
+                        self.log_reads[aid] = self.log_reads.get(aid, 0) + 1
+                        if self.log_reads[aid] <= 2:
+                            return 404, {"detail": "答题日志尚未生成"}
+                    return 200, content
+        elif kind == "tests" and name is None:
+            return 200, _test_rows(attempt)
+        elif kind == "rounds" and name is None:
+            return 200, _model_rounds(run, attempt)
+        elif kind == "model-io":
+            if name is None:
+                return 200, ["turns.json", "turns-incremental.json"]
+            if unquote(name) in {"turns.json", "turns-incremental.json"}:
+                turns = _model_rounds(run, attempt)
+                if unquote(name) == "turns-incremental.json":
+                    turns = [{**turn, "request": {**turn["request"], "messages": turn["request"]["messages"][-1:]}}
+                             if index else turn for index, turn in enumerate(turns)]
+                return 200, {"turns": turns}
+        return 404, {"detail": "找不到这份答题记录"}
+
+    def _patch(self, path: str, raw: bytes) -> tuple[int, dict]:
+        match = _RUN_ROUTE.fullmatch(path)
+        if not match or match[2] is not None or (run := self.runs.get(int(match[1]))) is None:
+            return 404, {"detail": "找不到要停止的评测"}
+        if json.loads(raw) != {"status": "aborted"}:
+            raise ValueError
+        if run.aborted is None:
+            if self._view(run)[0]["status"] in ("done", "agent_done"):
+                return 409, {"detail": "这轮评测已经结束"}
+            run = replace(run, aborted=(self.clock() - run.tick) * self.speed)
+            self.runs[run.evaluation] = run
+        return 200, {"id": run.registration, "evaluation_id": run.evaluation, "status": "aborted"}
 
     def _post(self, path: str, raw: bytes, content_type: str) -> tuple[int, dict]:
         if match := _ARTIFACT_ROUTE.fullmatch(path):
@@ -179,6 +254,7 @@ class MockEvalPlatform:
                 return 404, {"detail": "智能体版本不存在"}
             binary = _artifact(raw, content_type)
             self.uploads[version["id"]] = binary
+            self.version_abilities[version["id"]] = _uploaded_abilities(binary)
             self.upload_posts += 1
             version.update(file_size=len(binary), file_sha256=sha256(binary).hexdigest())
             return 201, {"sha256": version["file_sha256"], "md5": md5(binary, usedforsecurity=False).hexdigest(),
@@ -229,7 +305,7 @@ class MockEvalPlatform:
                     "tasks_subset": subset, "repeat_index": rep, "start_judge": data.get("start_judge", True),
                     "variant": data.get("variant", "new"), "kind": data.get("kind", "tuning"),
                     "remark": data.get("remark")}
-            run = MockRun(reg, spec, datetime.now(timezone.utc), self.clock())
+            run = MockRun(reg, spec, datetime.now(timezone.utc), self.clock(), self.version_abilities.get(version["id"]))
             self.runs[run.evaluation] = run
             if receipt is None:
                 receipt = {"id": reg, "label": spec["label"], "status": "queued"}
@@ -247,6 +323,9 @@ class MockEvalPlatform:
                 self._handle()
 
             def do_POST(self) -> None:
+                self._handle()
+
+            def do_PATCH(self) -> None:
                 self._handle()
 
             def _handle(self) -> None:
@@ -276,16 +355,19 @@ class MockEvalPlatform:
                             if not 0 <= length <= _MAX_BODY:
                                 self._send(413, {"detail": "模拟平台收到的请求内容过大"})
                                 return
-                            status, result = state._post(path, self.rfile.read(length), self.headers.get("Content-Type", ""))
+                            raw = self.rfile.read(length)
+                            status, result = (state._patch(path, raw) if self.command == "PATCH"
+                                              else state._post(path, raw, self.headers.get("Content-Type", "")))
                     except (ValueError, RecursionError):
                         status, result = 422, {"detail": "请检查发送给模拟平台的参数"}
                     wrapper = query.get("wrap", ["items" if "wrapped" in faults else ""])[0]
                     self._send(status, {wrapper: result} if wrapper in _WRAPPERS and isinstance(result, list) else result)
 
             def _send(self, status: int, data: object, *, location: str = "") -> None:
-                body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+                body = (data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, allow_nan=False)).encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                mime = "text/plain" if isinstance(data, str) else "application/json"
+                self.send_header("Content-Type", f"{mime}; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 if location:
                     self.send_header("Location", location)
@@ -296,6 +378,102 @@ class MockEvalPlatform:
                     pass
 
         return Handler
+
+
+def _uploaded_abilities(binary: bytes) -> tuple[str, ...] | None:
+    try:
+        with zipfile.ZipFile(BytesIO(binary)) as archive:
+            try:
+                info = archive.getinfo(f"ases/{abilities.CONFIG_FILE}")
+            except KeyError:
+                return abilities.ALL if "ases/eval_agent.py" in archive.namelist() else None
+            if info.file_size > 4_096:
+                return None
+            config = json.loads(archive.read(info))
+            if isinstance(config, dict) and isinstance(config.get("abilities"), list):
+                return abilities.validate(config["abilities"])
+    except (zipfile.BadZipFile, ValueError, OSError, RecursionError, RuntimeError, NotImplementedError):
+        pass
+    return None
+
+
+def _agent_log(run: MockRun, attempt: dict) -> str:
+    selected = run.abilities or ()
+    names = [schema["function"]["name"] for schema in tools_for(selected).values()]
+    advanced = {
+        "map": ("read_symbol", {"symbol": "engine.parse"}, "engine.py:20 parse(expression)"),
+        "knowledge": ("read", {"address": "docs/parser.md#errors"}, "Report the original token position."),
+        "experts": ("ask_region", {"region": "r0", "question": "Where is the position lost?"}, "See engine.py:L20-24"),
+        "overview": ("expand", {"node": "root"}, "r0 · Parser, tokenizer and error handling"),
+        "board": ("board", {"op": "note", "text": "The error loses its position."}, "Board: c000001 [proposed]"),
+        "verify": ("board", {"op": "verify", "id": "c000001", "reason": "Stored at engine.py:22"}, "Board: c000001 [verified]"),
+        "consult": ("consult", {"question": "Check related parser errors"}, "The fallback preserves the position."),
+    }
+    available = [advanced[ability] for ability in selected if ability in advanced]
+    offset = attempt["id"] % len(available) if available else 0
+    # Rotate the optional calls across tasks so individual trajectories stay small.
+    calls = [("Grep", {"pattern": "parse", "path": "src"}, "src/engine.py:20: def parse(expression):"),
+             ("Bash", {"command": "python -m pytest -q"}, "退出码 1\nAssertionError: wrong error position"),
+             *(available[offset:] + available[:offset])[:4],
+             ("Edit", {"file": "src/engine.py", "old": "return error()", "new": "return error(position=position)"},
+              "replace applied to src/engine.py"),
+             ("done", {"summary": "保留解析错误的原始位置。"}, "保留解析错误的原始位置。")]
+
+    def message(role: str, block: dict) -> dict:
+        return {"type": role, "message": {"role": role, "content": [block]}}
+
+    events = [{"type": "system", "subtype": "init", "cwd": "/app", "model": run.spec["model"], "tools": names},
+              message("assistant", {"type": "thinking", "thinking": "先定位解析失败，再用测试核对修改。"})]
+    for index, (tool, args, result) in enumerate(calls, 1):
+        ident = f"toolu_{index}"
+        events.extend((message("assistant", {"type": "tool_use", "id": ident, "name": tool, "input": args}),
+                       message("user", {"type": "tool_result", "tool_use_id": ident, "content": result,
+                                        "is_error": tool == "Bash"})))
+    failed = attempt["status"] in ("error", "aborted")
+    events.extend((message("assistant", {"type": "text", "text": "已检查解析路径和相关测试。"}), {
+        "type": "result", "subtype": "error_during_execution" if failed else "success", "is_error": failed,
+        "result": "已检查解析路径和相关测试。", "num_turns": len(calls), "duration_ms": 35_000,
+        "usage": {"input_tokens": 1520, "output_tokens": 284, "cache_read_input_tokens": 400},
+        "ases": {"abilities": selected, "regions": 16 if "map" in selected else None,
+                 "calls": {"main": len(calls), "expert": sum(tool == "ask_region" for tool, _, _ in calls),
+                           "consult": 2 * sum(tool == "consult" for tool, _, _ in calls)},
+                 "splits": int("recursive" in selected and any(tool == "ask_region" for tool, _, _ in calls))},
+    }))
+    return "\n".join(json.dumps(event, ensure_ascii=False) for event in events) + "\n"
+
+
+def _test_rows(attempt: dict) -> list[dict]:
+    resolved = attempt["resolved"]
+    if resolved is None:
+        return []
+    return [{"nodeid": "tests/test_parser.py::test_error_position", "outcome": "passed" if resolved else "failed",
+             "passed": resolved}, {"name": "tests/test_parser.py::test_empty_input", "status": "passed", "ok": True}]
+
+
+def _attempt_artifacts(run: MockRun, attempt: dict) -> list[tuple[str, str, str]]:
+    artifacts = [("agent_log", "agent.log", _agent_log(run, attempt))]
+    if attempt["status"] not in ("failed", "aborted"):
+        patch = ("diff --git a/src/engine.py b/src/engine.py\n--- a/src/engine.py\n+++ b/src/engine.py\n"
+                 "@@ -20,2 +20,2 @@\n def parse(expression):\n-    return error()\n+    return error(position=position)\n")
+        artifacts.append(("patch", "changes.patch", patch))
+    if tests := _test_rows(attempt):
+        stdout = "\n".join(f"{row.get('nodeid', row.get('name'))} {row.get('outcome', row.get('status'))}" for row in tests)
+        artifacts.extend((("test_stdout", "tests.log", stdout + "\n"), ("grade", "grade.json",
+                           json.dumps({"resolved": attempt["resolved"], "tests": tests}, ensure_ascii=False, indent=2))))
+    return artifacts
+
+
+def _model_rounds(run: MockRun, attempt: dict) -> list[dict]:
+    messages = [{"role": "system", "content": "Edit the task repository and verify the result."},
+                {"role": "user", "content": f"修复 {attempt['short_id']} 对应的行为。"}]
+    rounds = []
+    for index, response in enumerate(("先检查解析函数。", "已找到错误位置。", "编辑完成并运行了测试。"), 1):
+        answer = {"role": "assistant", "content": response}
+        rounds.append({"index": index, "request": {"model": run.spec["model"], "messages": messages.copy(),
+                       "headers": {"Authorization": "Bearer synthetic-log-fixture"}},
+                       "response": {"choices": [{"message": answer}], "usage": {"total_tokens": 480 + index * 30}}})
+        messages.extend((answer, {"role": "user", "content": "请结合最新的文件和测试输出继续。"}))
+    return rounds
 
 
 def _number(query: dict[str, list[str]], key: str, default: int, *, maximum: int | None = None) -> int:

@@ -11,6 +11,15 @@ _JSON_STRING = re.compile(rb'"(?>[^"\\\r\n]+|\\.)*"')
 
 
 _MIN_HEADER_SECRET = 8
+# Match credentials in text, JSON strings (including nested escaped requests), and header pairs. Bare names such as
+# token or password are left alone: they are ordinary variables in the code and patches people read here.
+_CREDENTIAL_FIELD = re.compile(
+    r'''(?P<field>(?<![\w-])(?:(?:[a-z0-9]+[-_])*(?:api[-_]?key|auth[-_]?token)|'''
+    r'''(?:proxy[-_])?authorization|(?:set[-_])?cookie|(?:access|refresh|bearer)[-_]?token)(?P<key_quote>\\?["'])?[ \t]*(?:[:=]|(?(key_quote),|(?!)))[ \t]*)'''
+    r'''(?:(?P<escaped>\\["'])(?:(?!(?P=escaped))[^\r\n])*+(?P<escaped_end>(?P=escaped))?'''
+    r'''|(?P<quote>["'])(?:(?!(?P=quote))[^\\\r\n]|\\[^\r\n])*+(?P<quote_end>(?P=quote))?'''
+    r'''|(?:Bearer[ \t]+|Basic[ \t]+)?[^\s"',;{}\[\]<>]+)''', re.IGNORECASE | re.ASCII,
+)
 
 
 def _loopback(host: str) -> bool:
@@ -25,7 +34,7 @@ def _loopback(host: str) -> bool:
 class SecretRedactor:
     def __init__(self, key: str | None, *, base_url: str | None = None,
                  header_values: Iterable[str] = (), secrets: Iterable[str] = (),
-                 replacement: str = "[REDACTED]") -> None:
+                 replacement: str = "[REDACTED]", credential_fields: bool = False) -> None:
         literals = set()
         # Short header values ("1", "search") are routing hints; replacing them would corrupt ordinary text.
         for secret in (key, *secrets, *(value for value in header_values if len(value) >= _MIN_HEADER_SECRET)):
@@ -40,19 +49,41 @@ class SecretRedactor:
             if not _loopback(host):
                 values = [base_url.rstrip("/"), endpoint.netloc if endpoint.port else "", host if "." in host or ":" in host else ""]
                 patterns.extend(r"(?i:(?<![\w.-])" + re.escape(value) + r"(?![\w-]))" for value in values if value)
-        for value in sorted(literals, key=lambda text: (-len(text), text)):
+        self._literals = tuple(sorted(literals, key=lambda text: (-len(text), text)))
+        for value in self._literals:
             escaped = re.escape(value)
             patterns.append(r"(?<!\w)" + escaped + r"(?!\w)" if len(value) < 4 else escaped)
         self._sensitive = re.compile("|".join(patterns)) if patterns else None
         self._replacement = replacement
+        self._credential_fields = credential_fields
 
     def text(self, value: str) -> str:
-        return self._sensitive.sub(lambda _: self._replacement, value) if self._sensitive is not None else value
+        if self._sensitive is not None:
+            value = self._sensitive.sub(lambda _: self._replacement, value)
+        return _CREDENTIAL_FIELD.sub(self._field, value) if self._credential_fields else value
 
-    def bytes(self, value: bytes) -> bytes:
-        if self._sensitive is None:
+    def _field(self, match: re.Match[str]) -> str:
+        opening = match["escaped"] or match["quote"] or ""
+        closing = match["escaped_end"] or match["quote_end"] or ""
+        if not opening and (key_quote := match["key_quote"]):
+            opening = closing = key_quote
+        return match["field"] + opening + self._replacement + closing
+
+    def bytes(self, value: bytes, *, truncated: bool = False) -> bytes:
+        if self._sensitive is None and not self._credential_fields:
             return value
-        return self.text(value.decode("utf-8", errors="surrogateescape")).encode("utf-8", errors="surrogateescape")
+        text = value.decode("utf-8", errors="surrogateescape")
+        if truncated:
+            # The read limit may land in the middle of a known credential.
+            hidden = 0
+            for secret in self._literals:
+                for width in range(min(len(text), len(secret) - 1), hidden, -1):
+                    if secret.startswith(text[-width:]):
+                        hidden = width
+                        break
+            if hidden:
+                text = text[:-hidden] + self._replacement
+        return self.text(text).encode("utf-8", errors="surrogateescape")
 
     def structured_bytes(self, value: bytes) -> bytes:
         """Redact JSON strings in JSON or SSE without changing framing or numeric usage."""

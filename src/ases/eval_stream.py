@@ -6,7 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ases.core.protocol import Action
-from ases.eval_tools import ACTIONS, TOOLS, ToolExchange
+from ases.eval_tools import ToolExchange
 from ases.privacy import SecretRedactor
 
 
@@ -26,7 +26,7 @@ class EvalStream:
 
     def start(self, cwd: Path, model: str) -> None:
         self.model = model
-        self._line("system", subtype="init", cwd=str(cwd), model=model, tools=list(ACTIONS))
+        self._line("system", subtype="init", cwd=str(cwd), model=model, tools=list(self.exchange.actions))
 
     def _assistant(self, block: dict, reason: str) -> None:
         self._line("assistant", parent_tool_use_id=None, message={"id": "msg_" + uuid4().hex, "type": "message",
@@ -43,12 +43,13 @@ class EvalStream:
             if not self.exchange.call and action.action in {"done", "prose", "invalid"}:
                 return
             self.pending = self.exchange.call.get("id") or "toolu_" + uuid4().hex
-            name = TOOLS[action.action]["function"]["name"] if action.action in TOOLS else action.action
+            schema = self.exchange.tools.get(action.action)
+            name = schema["function"]["name"] if schema else action.action
             self._assistant({"type": "tool_use", "id": self.pending, "name": name, "input": action.args}, "tool_use")
         elif self.pending:
             self._tool_result(result)
 
-    def finish(self, text: str, totals: dict, *, error: bool = False, subtype: str | None = None) -> None:
+    def finish(self, text: str, totals: dict, *, ases: dict, error: bool = False, subtype: str | None = None) -> None:
         if self.pending:
             self._tool_result(text, error=True)
         if not error:
@@ -60,4 +61,4 @@ class EvalStream:
                    usage={"input_tokens": totals.get("cache_miss", 0) - totals.get("cache_write", 0),
                           "output_tokens": totals.get("completion_tokens", 0),
                           "cache_read_input_tokens": totals.get("cache_hit", 0),
-                          "cache_creation_input_tokens": totals.get("cache_write", 0)})
+                          "cache_creation_input_tokens": totals.get("cache_write", 0)}, ases=ases)

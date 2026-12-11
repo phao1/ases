@@ -17,10 +17,10 @@ from queue import Queue
 from tempfile import TemporaryDirectory
 from threading import Lock, Thread
 from time import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
-from ases import config
+from ases import abilities, config, eval_observability
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
 from ases.agents.kernels import KernelUnavailable
 from ases.batch import ACTIVE, BatchJob, BatchSpec, batch_state, interrupt_batch, saved_progress, status_view
@@ -39,6 +39,8 @@ _JOB_ID = r"[0-9a-f]{32}"
 _ROUTE = re.compile(rf"/api/jobs/({_JOB_ID})(?:/(report|report\.md|cancel))?")
 _BATCH_ROUTE = re.compile(rf"/api/batches/({_JOB_ID})(?:/(report|report\.md|export|cancel|resume|retry))?")
 _EVAL_RUN_ROUTE = re.compile(r"/api/eval/runs/([1-9][0-9]{0,18})(/attempts)?")
+_EVAL_JOB_ROUTE = re.compile(rf"/api/eval/jobs/({_JOB_ID})/([1-9][0-9]{{0,18}})/(.+)")
+_EVAL_STOP_ROUTE = re.compile(rf"/api/jobs/({_JOB_ID})/stop")
 _MAX_REQUEST = 65_536
 
 
@@ -347,7 +349,8 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
 
         def _send(self, status: int, body: bytes, mime: str, *, filename: str | None = None) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", mime if mime == "application/zip" else f"{mime}; charset=utf-8")
+            self.send_header("Content-Type", mime if mime in {"application/zip", "application/octet-stream"}
+                             else f"{mime}; charset=utf-8")
             if filename is not None:
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.send_header("Content-Length", str(len(body)))
@@ -500,11 +503,17 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
             return server.eval_connection
 
         def _get_eval(self, path: str, query: str) -> None:
-            fields = parse_qs(query, keep_blank_values=True, max_num_fields=2)
+            try:
+                fields = parse_qs(query, keep_blank_values=True, max_num_fields=2)
+            except ValueError:
+                raise _RequestError(400, "评测平台查询参数过多。") from None
             if any(len(values) != 1 for values in fields.values()):
                 raise _RequestError(400, "评测平台查询参数不能重复。")
             if path == "/api/eval/settings" and not fields:
                 self._json(200, self._local_eval_settings().public())
+                return
+            if match := _EVAL_JOB_ROUTE.fullmatch(path):
+                self._get_eval_job(match[1], int(match[2]), match[3], fields)
                 return
             client = self._eval_client(catalog=path in {"/api/eval/catalog", "/api/eval/tasks"})
             if path == "/api/eval/catalog" and not fields:
@@ -521,7 +530,8 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                         issue["history_issue"] = str(exc)
                     gateway_models = client.models()
                 catalog = catalog_defaults(versions, history, local_models, gateway_models=gateway_models)
-                self._json(200, {"suites": suites, **catalog, **issue})
+                self._json(200, {"suites": suites, **catalog, **issue,
+                                 "abilities": [{"id": name, "needs": list(needs)} for name, needs in abilities.NEEDS.items()]})
             elif path == "/api/eval/tasks" and fields.keys() == {"suite"}:
                 tasks = client.tasks(fields["suite"][0])
                 self._json(200, {"short_ids": [row["short_id"] for row in tasks if isinstance(row.get("short_id"), str)]})
@@ -536,6 +546,47 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     self._json(200, {"run": client.run(evaluation_id)})
             else:
                 raise _RequestError(400, "评测平台查询参数或路径有误。")
+
+        def _get_eval_job(self, job_id: str, rep: int, route: str, fields: dict[str, list[str]]) -> None:
+            if not local or not _loopback(self.client_address[0]):
+                raise _RequestError(403, "请通过本机门户查看评测记录。")
+            if fields and fields != {"download": ["1"]}:
+                raise _RequestError(400, "下载参数有误，请使用页面上的下载按钮。")
+            if rep >= 2**63:
+                raise _RequestError(400, "评测轮次编号有误。")
+            download = bool(fields)
+            client, eid = server.eval_connection.tasks.round_connection(job_id, rep)
+            try:
+                parts = [unquote(segment, errors="strict") for segment in route.split("/")]
+            except UnicodeError:
+                raise _RequestError(400, "评测记录的地址有误。") from None
+            if parts == ["log"]:
+                content, filename = client.run_log(eid, download=download), f"run-{eid}.log"
+            elif len(parts) >= 2 and parts[0] == "attempts":
+                aid = parts[1]
+                match parts[2:]:
+                    case [] if not download:
+                        self._json(200, eval_observability.attempt(client, eid, aid))
+                        return
+                    case ["trace"] if not download:
+                        self._json(200, eval_observability.trace(client, eid, aid))
+                        return
+                    case ["artifacts", artifact]:
+                        content, filename = client.artifact(eid, aid, artifact, download=download), "artifact.txt"
+                    case ["model-io", name]:
+                        content = client.model_io_file(eid, aid, name, download=download)
+                        filename = re.sub(r"[^A-Za-z0-9_.-]", "_", name).strip(".-_")[:100] or "model-io.txt"
+                    case ["rounds"]:
+                        content, filename = client.rounds(eid, aid, download=download), "rounds.json"
+                    case _:
+                        raise _RequestError(400, "答题记录的地址有误。")
+            else:
+                raise _RequestError(400, "评测记录的地址有误。")
+            if download:
+                public = options.redact.bytes(redactor.bytes(content.data))
+                self._send(200, public, "application/octet-stream", filename=filename)
+            else:
+                self._json(200, content.preview())
 
         def _get_batch(self, job_id: str, artifact: str | None) -> None:
             if artifact is None:
@@ -577,6 +628,13 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
             elif path == "/api/eval/runs":
                 client = self._eval_client()
                 self._json(202, client.submit(self._body()))
+            elif match := _EVAL_STOP_ROUTE.fullmatch(path):
+                if not local or not _loopback(self.client_address[0]):
+                    raise _RequestError(403, "请通过本机门户停止评测任务。")
+                if self._body(optional=True):
+                    raise _RequestError(400, "停止评测无需额外设置。")
+                status = server.eval_connection.tasks.stop(match[1])
+                self._json(200, {"id": match[1], "status": status})
             elif path == "/api/models/test":
                 body = self._body()
                 if body.keys() - {"name", "model_config"} or not isinstance(body.get("name"), str):

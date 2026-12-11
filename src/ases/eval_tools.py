@@ -1,9 +1,11 @@
 """Expose ASES edit actions as functions and keep one tool exchange for the next turn."""
 
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from ases import tokens
+from ases.abilities import ALL
 from ases.gateway.chat import estimate_prompt
 from ases.gateway.client import ChatResult, ContextOverflow, LLMError, ProxyClient, ReplyTruncated
 
@@ -63,13 +65,42 @@ TOOLS = {
                   ["summary"], summary="string"),
 }
 ACTIONS = {schema["function"]["name"]: action for action, schema in TOOLS.items()}
+_LIST_REGIONS = _tool("list_regions", "List the files and region IDs on one page of the repository directory.",
+                      [], page="integer")
+_TOOL_ABILITIES = {"ask_region": "experts", "consult": "consult", "board": "board", "expand": "overview",
+                   "read_symbol": "map", "callers": "map", "impact": "map", "read": "knowledge"}
 
 
-def prompt_window(context_window: int) -> int:
+def tools_for(abilities: Sequence[str]) -> dict[str, dict]:
+    if tuple(abilities) == ALL:
+        return TOOLS
+    selected = {action: schema for action, schema in TOOLS.items()
+                if action not in _TOOL_ABILITIES or _TOOL_ABILITIES[action] in abilities}
+    if "map" in abilities and "overview" not in abilities:
+        selected["list_regions"] = _LIST_REGIONS
+    if "experts" in abilities and "recursive" not in abilities:
+        schema = selected["ask_region"]
+        selected["ask_region"] = {**schema, "function": {**schema["function"], "description":
+            "Ask a read-only expert about a region. Large regions may be covered only in part. Check the original source."}}
+    if "verify" not in abilities and "board" in selected:
+        selected["board"] = _tool("board", "Query the shared board or add a claim.", ["op"],
+                                  op={"type": "string", "enum": ["query", "note"]}, filter="string",
+                                  page="integer", id="string", reason="string", text="string", addresses=_STRINGS,
+                                  item="string", polarity={"type": "string", "enum": ["positive", "negative"]})
+    if "consult" in selected and "overview" not in abilities:
+        scope = "Region ID, docs, config or code." if "knowledge" in abilities else "Code region ID or code."
+        rounds = {**_CONSULT_ROUNDS, "items": {**_CONSULT_ROUNDS["items"], "properties": {
+            **_CONSULT_ROUNDS["items"]["properties"], "scope": {"type": "string", "description": scope}}}}
+        selected["consult"] = _tool("consult", "Pass findings between expert rounds.",
+                                    ["question"], question="string", rounds=rounds)
+    return selected
+
+
+def prompt_window(context_window: int, tools: Mapping[str, dict] = TOOLS) -> int:
     """Reserve output, schemas, request framing and a bounded budget for recent tool history."""
     available = context_window - MAX_OUTPUT
     replay = min(_REPLAY_RESERVE, available // 4)
-    return available - replay - estimate_prompt({"tools": list(TOOLS.values())}) - _CONTEXT_MARGIN
+    return available - replay - estimate_prompt({"tools": list(tools.values())}) - _CONTEXT_MARGIN
 
 
 def _skipped(count: int) -> str:
@@ -83,6 +114,11 @@ class ToolExchange:
     assistant: dict = field(default_factory=dict)
     previous: list[dict] = field(default_factory=list)
     skipped_calls: int = 0
+    tools: Mapping[str, dict] = field(default_factory=lambda: TOOLS)
+
+    @property
+    def actions(self) -> dict[str, str]:
+        return {schema["function"]["name"]: action for action, schema in self.tools.items()}
 
     @property
     def notice(self) -> str:
@@ -103,7 +139,7 @@ def _invalid(reason: str) -> ChatResult:
     return ChatResult(json.dumps({"action": "invalid", "args": {"error": reason}}))
 
 
-def _first_call(call: object) -> tuple[str, str, dict]:
+def _first_call(call: object, actions: Mapping[str, str] = ACTIONS) -> tuple[str, str, dict]:
     if not isinstance(call, dict):
         raise ValueError("Expected a tool call with a function and ID")
     function, ident = call.get("function"), call.get("id")
@@ -112,7 +148,7 @@ def _first_call(call: object) -> tuple[str, str, dict]:
     if not isinstance(function, dict):
         raise ValueError("Tool call is missing a function")
     name, arguments = function.get("name"), function.get("arguments")
-    if not isinstance(name, str) or name not in ACTIONS:
+    if not isinstance(name, str) or name not in actions:
         raise ValueError("Unknown tool name")
     if not isinstance(arguments, str):
         raise ValueError("Tool arguments must be a JSON object")
@@ -129,6 +165,7 @@ class EvalToolClient(ProxyClient):
     def __init__(self, *, exchange: ToolExchange, context_window: int, model: str, port: int, timeout_s: float):
         super().__init__(model=model, port=port, timeout_s=timeout_s)
         self.exchange = exchange
+        self.actions = exchange.actions
         self.context_window = context_window
 
     def complete(self, body: dict, *, run_id: str, window: int) -> ChatResult:
@@ -153,7 +190,7 @@ class EvalToolClient(ProxyClient):
         if run_id != self.exchange.run_id:
             return self._expert_chat(messages, run_id=run_id, window=window,
                                      json_mode=json_mode, temperature=temperature)
-        body = {"model": self.model, "messages": [*messages, *self.exchange.previous], "tools": list(TOOLS.values()),
+        body = {"model": self.model, "messages": [*messages, *self.exchange.previous], "tools": list(self.exchange.tools.values()),
                 "parallel_tool_calls": False, "max_tokens": MAX_OUTPUT, "temperature": temperature, "stream": False}
         try:
             result = self.complete(body, run_id=run_id, window=window)
@@ -177,12 +214,15 @@ class EvalToolClient(ProxyClient):
             return _invalid("Expected a list of tool calls")
         skipped = len(calls) - 1
         try:
-            ident, name, args = _first_call(calls[0])
+            ident, name, args = _first_call(calls[0], self.actions)
+            if (name == "board" and self.exchange.tools["board"] is not TOOLS["board"]
+                    and args.get("op") in ("verify", "refute")):
+                raise ValueError("Board review is disabled for this run")
         except ValueError as exc:
             return _invalid(str(exc) + _skipped(skipped))
         try:
             arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
-            result.text = json.dumps({"action": ACTIONS[name], "scratchpad": args.pop("scratchpad", ""), "args": args})
+            result.text = json.dumps({"action": self.actions[name], "scratchpad": args.pop("scratchpad", ""), "args": args})
         except (ValueError, RecursionError):
             return _invalid("Malformed or truncated JSON in tool arguments" + _skipped(skipped))
         self.exchange.call = {"type": "function", "id": ident, "function": {"name": name, "arguments": arguments}}

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ases import agent_package
+from ases import abilities, agent_package
 from ases.eval_platform import ENGINES, EvalPlatform, EvalPlatformError
 from ases.eval_program import ensure_version
 from ases.platform import atomic_replace
@@ -39,6 +39,9 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     package.add_argument("--out", type=Path, required=True)
     submit = commands.add_parser("submit", help="submit a platform evaluation")
     run_ases = commands.add_parser("run-ases", help="package, upload and evaluate the current ASES code")
+    for configurable in (package, run_ases):
+        configurable.add_argument("--abilities", type=_abilities, metavar="a,b,c",
+                                  help="以逗号分隔的能力列表，留空字符串关闭全部能力，省略则开启全部。")
     for run in (submit, run_ases):
         run.add_argument("--suite", required=True)
         run.add_argument("--model", required=True)
@@ -61,6 +64,18 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     command.set_defaults(handler=_run)
 
 
+def _abilities(value: str) -> tuple[str, ...]:
+    try:
+        return abilities.validate([part.strip() for part in value.split(",")] if value.strip() else [])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _build(directory: Path, args: argparse.Namespace) -> agent_package.AgentPackage:
+    return (agent_package.build(directory) if args.abilities is None
+            else agent_package.build(directory, abilities=args.abilities))
+
+
 def _run(args: argparse.Namespace) -> None:
     if args.eval_command == "mock-server":
         from ases.eval_mock import serve
@@ -71,7 +86,7 @@ def _run(args: argparse.Namespace) -> None:
     if args.eval_command == "package":
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".ases-package-", dir=args.out.parent) as directory:
-            package = agent_package.build(Path(directory))
+            package = _build(Path(directory), args)
             atomic_replace(package.path, args.out)
         print(json.dumps({"label": package.label, "sha256": package.sha256}, indent=2))
         return
@@ -105,7 +120,7 @@ def _run(args: argparse.Namespace) -> None:
 
                 progress("正在打包 ASES…")
                 with TemporaryDirectory(prefix="ases-package-") as directory:
-                    package = agent_package.build(Path(directory))
+                    package = _build(Path(directory), args)
                     ensure_version(client, package, progress=progress)
                 data["version"] = package.label
                 progress(f"正在下发评测任务（{package.label}）…")
