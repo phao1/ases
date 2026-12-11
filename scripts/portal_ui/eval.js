@@ -44,10 +44,14 @@ function mountEvalPlatform(request, choose) {
       const name = typeof row.engine === 'string' ? row.engine.toLowerCase() : '';
       return !name || (name === 'cc' ? 'claude-code' : name) === engine;
     });
-    const version = keepSelection && versions.some(row => row.label === fields.version.value)
-      ? fields.version.value : catalog.default_versions[engine];
-    selectOptions(fields.version, versions.map(row =>
-      [row.label, row.alias ? `${row.label} · ${row.alias}` : row.label]), version);
+    const version = keepSelection && versions.some(row => row.label === fields.version.value && !row.binary_missing)
+      ? fields.version.value : catalog.default_versions[engine] ?? '';
+    const programs = versions.map(row => {
+      const label = row.alias ? `${row.label} · ${row.alias}` : row.label;
+      return [row.label, row.binary_missing ? `${label}（未上传程序）` : label];
+    });
+    if (programs.length && !version) programs.unshift(['', '请选择程序']);
+    selectOptions(fields.version, programs, version);
     fields.version.hidden = !versions.length;
     byId('eval-version-hint').hidden = versions.length > 0;
 
@@ -150,7 +154,7 @@ function mountEvalPlatform(request, choose) {
       updateProgramsAndModels(keepSelection);
       form.hidden = false;
       status.textContent = `已读取 ${suites.length} 套平台评测集。`;
-      if (catalog.history_issue) status.textContent += ` 读不到历史运行。可以选本机配置的大模型或手动填写。`;
+      if (catalog.history_issue) status.textContent += ' 暂时读不到评测记录，仍可选择或手动填写模型。';
     } catch (error) {
       catalog = undefined;
       form.hidden = true;

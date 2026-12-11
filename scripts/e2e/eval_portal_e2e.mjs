@@ -18,7 +18,7 @@ const children = [];
 const checks = [
   ['A', 'Fresh portal shows connection settings'],
   ['B', 'Refused address, rejected credential, successful test and save'],
-  ['C', 'Nine suites, engine defaults, model suggestions and manual entry'],
+  ['C', 'ASES instructions, program upload status, and model suggestions for both engines'],
   ['D', 'One task in history and exactly two remote POSTs'],
   ['E', 'Results collected with page closed, events and JSON download'],
   ['F', 'Connection, task and results survive portal restart'],
@@ -323,23 +323,50 @@ async function main() {
     });
 
     await check(2, async () => {
+      for (const engine of ['opencode', 'claude-code']) {
+        const response = await fetch(mock + '/api/versions', {
+          method: 'POST',
+          headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
+          body: JSON.stringify({label: engine + '-unuploaded', engine}),
+          signal: AbortSignal.timeout(3000),
+        });
+        assert.equal(response.status, 201);
+      }
+      await page.click('#eval-load-catalog');
+      await page.wait(() => [...document.querySelectorAll('#eval-platform-form [name="version"] option')]
+        .some(option => option.value === 'opencode-unuploaded'), 'the refreshed version list');
+      const notice = await page.evaluate(() => document.querySelector('.eval-notice').textContent.trim());
+      const sentences = notice.split('。').map(sentence => sentence.trim()).filter(Boolean);
+      assert.equal(sentences.length, 2);
+      assert.match(sentences[0], /平台.*运行.*选择.*程序/);
+      assert.match(sentences[1], /ASES.*OpenCode.*已上传的 ases-….*原版 OpenCode.*同一个模型.*同样的题目/);
+
       const choices = () => page.evaluate(() => {
         const form = document.querySelector('#eval-platform-form').elements;
-        return {suites: form.eval_set.length, versions: [...form.version.options].map(option => option.value),
-          version: form.version.value, model: form.model_choice.value, labels: [...form.model_choice.options].map(o => o.textContent)};
+        const options = select => Object.fromEntries([...select.options].map(option => [option.value, option.textContent]));
+        return {suites: form.eval_set.length, versions: options(form.version), version: form.version.value,
+          models: options(form.model_choice), model: form.model_choice.value};
       });
       const oc = await choices();
       assert.equal(oc.suites, 9);
       assert.equal(oc.version, 'opencode-1.14.1');
-      assert.equal(oc.model, 'deepseek-v3.2');
-      assert(oc.labels.some(label => /qwen3-coder · 用过 \d+ 次 · 最近 \d{4}-\d{2}-\d{2}/.test(label)));
-      assert(oc.labels.includes('local-demo-model · 本机配置'));
+      assert.equal(oc.versions[oc.version], oc.version);
+      assert.equal(oc.versions['opencode-unuploaded'], 'opencode-unuploaded（未上传程序）');
+      assert.equal(oc.model, 'myai/deepseek-v3.2');
+      assert.match(oc.models['myai/qwen3-coder'], /qwen3-coder · 用过 \d+ 次 · 最近 \d{4}-\d{2}-\d{2}/);
+      assert.equal(oc.models['myai/gateway-demo-model'], 'myai/gateway-demo-model');
+      assert.equal(oc.models['local-demo-model'], 'local-demo-model · 本机配置');
+      assert.deepEqual(Object.keys(oc.models).slice(-3), ['myai/gateway-demo-model', 'local-demo-model', '']);
       await page.fill(formSelector('agent_engine'), 'claude-code');
       const cc = await choices();
       assert.equal(cc.version, 'claude-code-2.1.3');
+      assert.equal(cc.versions[cc.version], cc.version);
+      assert.equal(cc.versions['claude-code-unuploaded'], 'claude-code-unuploaded（未上传程序）');
       assert.equal(cc.model, 'claude-sonnet-4-5');
-      assert(cc.versions.length && cc.versions.every(version => version.startsWith('claude-code-')));
-      assert(!cc.labels.some(label => label.includes('qwen3-coder')));
+      assert(Object.keys(cc.versions).every(version => version.startsWith('claude-code-')));
+      assert.equal(cc.models['gateway-demo-model'], 'gateway-demo-model');
+      assert(Object.keys(cc.models).every(model => !model.startsWith('myai/')));
+      assert.deepEqual(Object.keys(cc.models).slice(-3), ['gateway-demo-model', 'local-demo-model', '']);
       await page.fill(formSelector('model_choice'), '');
       await page.fill(formSelector('model'), 'claude-opus-4-5');
       assert(await page.evaluate(() => document.querySelector('#eval-manual-model input').value === 'claude-opus-4-5'));

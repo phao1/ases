@@ -4,7 +4,10 @@ import os
 import stat
 from contextlib import contextmanager
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler
+from io import BytesIO
 from time import monotonic, sleep
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 import pytest
@@ -94,6 +97,14 @@ def test_platform_portal_catalog_submit_and_attempts(eval_endpoint, serve_portal
         code, catalog = request("GET", "/api/eval/catalog")
         assert code == 200 and catalog["suites"] == mock.suites
         assert len(catalog["versions"]) == 4 and _CREDENTIAL not in json.dumps(catalog)
+        for engine, history_model, gateway_model in (
+            ("opencode", "myai/deepseek-v3.2", "myai/gateway-demo-model"),
+            ("claude-code", "claude-sonnet-4-5", "gateway-demo-model"),
+        ):
+            suggestions = catalog["models"][engine]
+            assert suggestions[0]["id"] == history_model and suggestions[0]["run_count"] > 0
+            assert [row["id"] for row in suggestions].count(history_model) == 1
+            assert suggestions[-1] == {"id": gateway_model, "run_count": 0, "last_used": None, "local": False}
         assert request("GET", f"/api/eval/tasks?suite={_SUITE}") == (
             200, {"short_ids": [task["short_id"] for task in mock.tasks[_SUITE]]}
         )
@@ -114,6 +125,65 @@ def test_platform_portal_catalog_submit_and_attempts(eval_endpoint, serve_portal
         assert request("GET", f"/api/eval/runs/{evaluation}/attempts")[1]["attempts"][0]["resolved"]
         status, body = request("POST", "/api/eval/runs", _spec(model="missing"), authorized=True)
         assert status == 422 and "body.model unknown model" in body["error"]
+
+
+def test_gateway_models_are_suggested_without_history(eval_endpoint, serve_portal, portal_config_root):
+    with eval_endpoint(auth_token=_CREDENTIAL) as (url, mock):
+        mock.runs.clear()
+        client = EvalPlatform(url.removesuffix("/eval"), cookie=f"eval_token={_CREDENTIAL}")
+        assert client.models()[0] == "deepseek-v3.2"
+        with serve_portal(eval_platform=client) as request:
+            status, catalog = request("GET", "/api/eval/catalog")
+        assert status == 200 and "history_issue" not in catalog
+        opencode = catalog["models"]["opencode"]
+        claude = catalog["models"]["claude-code"]
+        assert claude[0]["id"] == "deepseek-v3.2"
+        assert [row["id"] for row in opencode] == [f'myai/{row["id"]}' for row in claude]
+        assert all(row["run_count"] == 0 and not row["local"] for row in [*opencode, *claude])
+
+
+@pytest.mark.parametrize("fault", ["404", "timeout", "non-json", "wrong-shape"])
+def test_gateway_unavailable_does_not_break_catalog(eval_endpoint, serve_portal, monkeypatch, fault):
+    with eval_endpoint() as (url, mock):
+        client = EvalPlatform(url.removesuffix("/eval") if fault == "404" else url)
+        original = client._opener.open
+        timeouts = []
+
+        def open_request(request, *, timeout):
+            if urlsplit(request.full_url).path != "/llm/v1/models":
+                return original(request, timeout=timeout)
+            timeouts.append(timeout)
+            if fault == "404":
+                raise HTTPError(request.full_url, 404, "Not Found", {}, BytesIO())
+            if fault == "timeout":
+                raise URLError(TimeoutError())
+            response = BytesIO(b"<html>" if fault == "non-json" else b'{"data": null}')
+            response.status = 200
+            return response
+
+        monkeypatch.setattr(client._opener, "open", open_request)
+        with serve_portal(eval_platform=client) as request:
+            status, catalog = request("GET", "/api/eval/catalog")
+        assert status == 200 and catalog["suites"] == mock.suites
+        assert len(timeouts) == 1 and 0 < timeouts[0] <= 5
+        assert catalog["models"]["opencode"][0]["id"] == "myai/deepseek-v3.2"
+        assert catalog["models"]["claude-code"][0]["id"] == "claude-sonnet-4-5"
+        assert set(catalog) == {"suites", "models", "default_versions", "model_ids", "versions"}
+
+
+def test_gateway_models_do_not_follow_cross_origin_redirects(eval_endpoint, loopback_http):
+    with eval_endpoint() as (other_url, _):
+        class Redirect(BaseHTTPRequestHandler):
+            def do_GET(self):
+                assert self.path == "/llm/v1/models"
+                assert self.headers["Authorization"] == f"Bearer {_CREDENTIAL}"
+                self.send_response_only(302)
+                self.send_header("Location", other_url.removesuffix("/eval") + "/llm/v1/models")
+                self.end_headers()
+
+        with loopback_http(Redirect) as port:
+            client = EvalPlatform(f"http://127.0.0.1:{port}/eval", token=_CREDENTIAL)
+            assert client.models() == []
 
 
 def test_disabled_platform_does_not_affect_portal(serve_portal):
@@ -440,6 +510,42 @@ def test_dispatch_rejection_records_the_upstream_field_and_never_reposts(eval_en
         assert mock.run_posts == 1
 
 
+@pytest.mark.parametrize("engine", ["opencode", "claude-code"])
+def test_missing_program_rejection_reaches_portal_task_detail(eval_endpoint, serve_portal, engine):
+    with eval_endpoint() as (url, mock):
+        client = EvalPlatform(url)
+        version = client.register_version("pending-upload", engine)
+        assert version["file_size"] is None
+        with serve_portal(eval_platform=client) as request:
+            status, catalog = request("GET", "/api/eval/catalog")
+            pending = next(row for row in catalog["versions"] if row["label"] == version["label"])
+            assert status == 200 and pending["binary_missing"]
+            assert catalog["default_versions"][engine] != version["label"]
+
+            model = "myai/deepseek-v3.2" if engine == "opencode" else "claude-sonnet-4-5"
+            status, receipt = request("POST", "/api/batches",
+                                      _portal_spec(version=version["label"], agent_engine=engine, model=model),
+                                      authorized=True)
+            assert status == 202
+            path = "/api/jobs/" + receipt["id"]
+            _wait_for(lambda: request("GET", path)[1]["finished_at"])
+            status, job = request("GET", path)
+            assert status == 200 and job["status"] == "failed"
+            assert job["rounds"][0]["error"] == "评测平台返回 HTTP 422。请先上传这个版本的程序"
+            assert mock.run_posts == 1
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_submit_auth_error_preserves_redacted_platform_detail(eval_endpoint, monkeypatch, status):
+    with eval_endpoint() as (url, mock):
+        monkeypatch.setattr(mock, "_post", lambda *_: (status, {"detail": f"此凭据无权提交：{_CREDENTIAL}"}))
+        with pytest.raises(EvalPlatformError) as error:
+            EvalPlatform(url, token=_CREDENTIAL).submit(_spec())
+        assert error.value.status == status
+        assert "请检查鉴权配置" in str(error.value) and "此凭据无权提交" in str(error.value)
+        assert _CREDENTIAL not in str(error.value)
+
+
 def test_running_job_keeps_last_results_on_outage_and_only_resumes_on_original_platform(tmp_path, monkeypatch):
     from ases import eval_tasks
 
@@ -762,6 +868,31 @@ def test_model_suggestions_and_version_defaults_use_recent_runs_and_filter_by_en
     assert catalog_defaults(versions, [], [])["default_versions"] == {"opencode": "oc-new", "claude-code": "cc-new"}
 
 
+@pytest.mark.parametrize("engine", ["opencode", "claude-code"])
+def test_version_defaults_skip_explicitly_missing_programs(engine):
+    from ases.eval_catalog import catalog_defaults
+
+    versions = [{"label": "uploaded", "file_size": 120, "file_path": "/platform/program"},
+                {"label": "unknown"},
+                {"label": "empty-artifacts", "artifacts": []},
+                {"label": "empty-artifact", "artifact": None},
+                {"label": "no-file", "file_size": None},
+                {"label": "no-path", "file_path": ""},
+                {"label": "zero-size", "file_size": 0}]
+    versions = [{**row, "engine": engine, "id": index} for index, row in enumerate(versions, 1)]
+    history = [{"version": "zero-size"}, {"version_id": 6}, {"version_id": 1}]
+    catalog = catalog_defaults(versions, history, [])
+    assert catalog["default_versions"] == {engine: "uploaded"}
+    assert catalog_defaults(versions, history[:2], [])["default_versions"] == {engine: "unknown"}
+    assert catalog_defaults(versions[2:], history, [])["default_versions"] == {}
+    for row in catalog["versions"]:
+        if row["label"] in {"uploaded", "unknown"}:
+            assert "binary_missing" not in row
+        else:
+            assert row["binary_missing"] is True
+        assert "file_path" not in row
+
+
 def test_portal_catalog_includes_models_from_configured_profiles(eval_endpoint, serve_portal, tmp_path, portal_config_root):
     model_file = tmp_path / "demo-models.json"
     profile = {"model": "test-local-model", "base_url": "http://127.0.0.1:1/v1",
@@ -771,6 +902,8 @@ def test_portal_catalog_includes_models_from_configured_profiles(eval_endpoint, 
         catalog = request("GET", "/api/eval/catalog")[1]
         for engine in ("opencode", "claude-code"):
             assert catalog["models"][engine][0]["run_count"] > 0
+            gateway = "myai/gateway-demo-model" if engine == "opencode" else "gateway-demo-model"
+            assert catalog["models"][engine][-2]["id"] == gateway
             assert catalog["models"][engine][-1] == {
                 "id": "test-local-model", "local": True, "run_count": 0, "last_used": None,
             }
@@ -789,3 +922,12 @@ def test_recent_runs_reads_at_most_three_pages(monkeypatch):
     monkeypatch.setattr(client, "runs", runs)
     assert len(client.recent_runs()) == 3 * RUNS_PAGE_SIZE
     assert pages == [1, 2, 3]
+
+
+def test_one_filled_upload_field_counts_as_an_uploaded_program():
+    from ases.eval_catalog import catalog_defaults
+
+    rows = [{"label": "hash-only", "engine": "opencode", "file_size": None, "file_path": None, "file_sha256": "ab12"}]
+    catalog = catalog_defaults(rows, [], [])
+    assert catalog["default_versions"] == {"opencode": "hash-only"}
+    assert "binary_missing" not in catalog["versions"][0]

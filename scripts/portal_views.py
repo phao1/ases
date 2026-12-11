@@ -504,8 +504,8 @@ def batch_job() -> str:
 def eval_platform_form() -> str:
     return """
     <section id="launch-platform-eval" class="card launch-form" aria-label="公司评测集任务设置" hidden>
-      <p class="eval-notice">这里下发的任务由平台自带的 OpenCode / Claude Code 做题，评的是平台上的智能体，不包含 ASES 的方法。
-        要在公司评测集上评 ASES，还需要平台提供接入方式，正在对接。</p>
+      <p class="eval-notice">平台会运行你选择的程序。
+        要评测 ASES，请选 OpenCode 和已上传的 ases-… 版本，再选原版 OpenCode 的版本，用同一个模型做同样的题目来比较。</p>
       <div class="eval-catalog-head">
         <div><p id="eval-platform-status" role="status"></p>
           <p class="note" id="eval-connection-source" hidden></p></div>
