@@ -42,6 +42,7 @@ _MODELS = {
     "opencode": ("deepseek-v3.2", "qwen3-coder", "gpt-5.1-codex"),
     "claude-code": ("claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"),
 }
+_GATEWAY_MODELS = (*_MODELS["opencode"], *_MODELS["claude-code"], "gateway-demo-model")
 _TASKS_ROUTE = re.compile(r"/api/eval-sets/([^/]+)/tasks")
 _RUN_ROUTE = re.compile(r"/api/runs/([1-9][0-9]*)(?:/(attempts|events))?")
 _ARTIFACT_ROUTE = re.compile(r"/api/versions/([^/]+)/artifacts")
@@ -111,8 +112,11 @@ class MockEvalPlatform:
             engine = ENGINES[index % 2]
             version = self.versions[(index % 2) * 2 + (index < 12)]
             suite = self.suites[index % len(self.suites)]["slug"]
+            model = _MODELS[engine][(index // 2) % 3]
+            if engine == "opencode":
+                model = f"myai/{model}"
             spec = {"eval_set": suite, "label": f"demo-{index + 1}", "agent_engine": engine,
-                    "model": _MODELS[engine][(index // 2) % 3], "version_id": version["id"],
+                    "model": model, "version_id": version["id"],
                     "version_label": version["label"], "repeat_index": 1,
                     "tasks_subset": [row["short_id"] for row in self.tasks[suite]]}
             run = MockRun(index + 1, spec, _SEED_DATE + timedelta(hours=index))
@@ -137,6 +141,8 @@ class MockEvalPlatform:
     def _get(self, path: str, query: dict[str, list[str]], *, empty: bool) -> tuple[int, object]:
         if path in {"", "/", "/_mock/status"}:
             return 200, {"ready": True, "run_posts": self.run_posts}
+        if path == "/llm/v1/models":
+            return 200, {"data": [{"id": model} for model in _GATEWAY_MODELS]}
         if path == "/api/eval-sets":
             return 200, [] if empty else self.suites
         if match := _TASKS_ROUTE.fullmatch(path):
@@ -181,7 +187,8 @@ class MockEvalPlatform:
                 return 409, {"detail": "此版本已登记"}
             record = {key: data[key] for key in ("label", "alias", "commit_sha", "binary_version", "notes")
                       if key in data}
-            record.update(id=len(self.versions) + 1, engine=engine, created_at=datetime.now(timezone.utc).isoformat())
+            record.update(id=len(self.versions) + 1, engine=engine, file_size=None,
+                          created_at=datetime.now(timezone.utc).isoformat())
             self.versions.append(record)
             return 201, record
         return self._submit(data)
@@ -199,7 +206,7 @@ class MockEvalPlatform:
         if version is None or data.get("agent_engine", version["engine"]) != version["engine"]:
             raise ValueError
         if not version.get("file_size"):
-            return 422, {"detail": "请先上传此版本的二进制文件"}
+            return 422, {"detail": "请先上传这个版本的程序"}
         ids = [row["short_id"] for row in self.tasks[suite]]
         subset, repeats = data.get("tasks") or ids, data.get("repeats", [1])
         if (not isinstance(subset, list) or any(short_id not in ids for short_id in subset)
@@ -237,9 +244,11 @@ class MockEvalPlatform:
                 url = urlsplit(self.path)
                 query = parse_qs(url.query)
                 faults = state.faults | set(query.get("fault", [""])[0].split(","))
-                path = url.path.removeprefix("/eval")
+                path = url.path
                 with state._lock:
-                    if url.path != "/eval" and not url.path.startswith(("/eval/", "/api/")):
+                    if path in {"/eval", "/eval/", "/eval/_mock/status"} or path.startswith("/eval/api/"):
+                        path = path.removeprefix("/eval")
+                    elif path != "/llm/v1/models" and not path.startswith("/api/"):
                         self._send(404, {"detail": "请使用 /eval"})
                         return
                     if self.command == "POST" and path == "/api/runs":

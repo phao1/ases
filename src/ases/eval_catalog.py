@@ -1,4 +1,4 @@
-"""Choose model suggestions and default programs from recent platform runs."""
+"""Choose model suggestions and default programs for platform evaluations."""
 
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from ases.eval_platform import ENGINES
 
 _NO_DATE = datetime.min.replace(tzinfo=timezone.utc)
+_ARTIFACT_FIELDS = ("file_path", "file_sha256", "artifact", "artifact_path", "artifacts")
 
 
 def _date(value: object) -> datetime:
@@ -37,11 +38,26 @@ def _recent_versions(run: dict) -> tuple[object, object]:
     return run.get("version_label") or version, run.get("version_id")
 
 
-def catalog_defaults(versions: list[dict], history: list[dict], local_models: Iterable[str]) -> dict:
+def _binary_missing(row: dict) -> bool:
+    """True when the platform reports upload fields and every one of them is empty."""
+    values = [row[key] for key in ("file_size", *_ARTIFACT_FIELDS) if key in row]
+    return bool(values) and not any(value.strip() if isinstance(value, str) else value for value in values)
+
+
+def catalog_defaults(versions: list[dict], history: list[dict], local_models: Iterable[str], *,
+                     gateway_models: Iterable[str] = ()) -> dict:
     versions = sorted(
         (row for row in versions if isinstance(row.get("label"), str) and row["label"].strip()),
         key=lambda row: (_date(row.get("created_at")), row["id"] if type(row.get("id")) is int else 0), reverse=True,
     )
+    programs, eligible = [], []
+    for row in versions:
+        program = {key: row[key] for key in ("label", "alias", "engine", "file_size") if key in row}
+        if _binary_missing(row):
+            program["binary_missing"] = True
+        else:
+            eligible.append(row)
+        programs.append(program)
     runs = []
     seen = set()
     for row in sorted(history, key=_used_at, reverse=True):
@@ -53,9 +69,10 @@ def catalog_defaults(versions: list[dict], history: list[dict], local_models: It
             seen.add(key)
         runs.append(row)
     local = sorted(set(local_models))
+    gateway = tuple(gateway_models)
     models, defaults = {}, {}
     for engine in ENGINES:
-        available = [row for row in versions if engine_name(row.get("engine")) in {"", engine}]
+        available = [row for row in eligible if engine_name(row.get("engine")) in {"", engine}]
         by_label = {row["label"] for row in available}
         by_id = {row["id"]: row["label"] for row in available if type(row.get("id")) is int}
         suggestions: dict[str, dict] = {}
@@ -75,9 +92,10 @@ def catalog_defaults(versions: list[dict], history: list[dict], local_models: It
             suggestion["run_count"] += 1
         if available:
             defaults.setdefault(engine, available[0]["label"])
+        for model_id in gateway:
+            model = f"myai/{model_id}" if engine == "opencode" else model_id
+            suggestions.setdefault(model, {"id": model, "run_count": 0, "last_used": None, "local": False})
         for model in local:
             suggestions.setdefault(model, {"id": model, "run_count": 0, "last_used": None, "local": True})
         models[engine] = list(suggestions.values())
-    return {"models": models, "default_versions": defaults, "model_ids": local,
-            "versions": [{key: row[key] for key in ("label", "alias", "engine", "file_size") if key in row}
-                         for row in versions]}
+    return {"models": models, "default_versions": defaults, "model_ids": local, "versions": programs}

@@ -513,13 +513,15 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 versions = client.versions() if suites else []
                 local_models = {profile.model for name, source in options.model_configs.items() if name != "example"
                                 for profile in source.profiles.values() if not profile.builtin}
-                history, issue = [], {}
+                history, gateway_models, issue = [], [], {}
                 if suites:
                     try:
                         history = client.recent_runs()
                     except EvalPlatformError as exc:
                         issue["history_issue"] = str(exc)
-                self._json(200, {"suites": suites, **catalog_defaults(versions, history, local_models), **issue})
+                    gateway_models = client.models()
+                catalog = catalog_defaults(versions, history, local_models, gateway_models=gateway_models)
+                self._json(200, {"suites": suites, **catalog, **issue})
             elif path == "/api/eval/tasks" and fields.keys() == {"suite"}:
                 tasks = client.tasks(fields["suite"][0])
                 self._json(200, {"short_ids": [row["short_id"] for row in tasks if isinstance(row.get("short_id"), str)]})

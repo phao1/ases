@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 from uuid import uuid4
 
@@ -19,6 +19,7 @@ from ases.privacy import SecretRedactor
 
 ENGINES = ("opencode", "claude-code")
 RUNS_PAGE_SIZE = 50
+_MODELS_TIMEOUT_S = 2
 _MAX_JSON_BYTES = 16 * 1024 * 1024
 _LOGIN_REDIRECTS = {301, 302, 303, 307, 308}
 _LOGIN_HINT = "平台要求单点登录跳转，请改用 token 或 Cookie。"
@@ -178,30 +179,34 @@ class EvalPlatform:
         return cls(**settings) if settings["base_url"].strip() else None
 
     def _request(self, path: str, *, payload: dict | None = None, file: Iterator[bytes] | None = None,
-                 headers: dict[str, str] | None = None) -> object:
+                 headers: dict[str, str] | None = None, from_origin: bool = False,
+                 timeout_s: float | None = None) -> object:
         body = file
         if payload is not None:
             body = json.dumps(payload).encode("utf-8")
-        request = Request(self.base_url + path, data=body, headers={**self._headers, **(headers or {})})
+        url = urlsplit(self.base_url)._replace(path=path).geturl() if from_origin else self.base_url + path
+        request = Request(url, data=body, headers={**self._headers, **(headers or {})})
         if payload is not None:
             request.add_header("Content-Type", "application/json")
         unknown = " 发起结果可能未知，请先查看平台记录再重试。" if body is not None else ""
+        if timeout_s is None:
+            timeout_s = 120 if file is not None else self.timeout_s
         try:
-            with self._opener.open(request, timeout=120 if file is not None else self.timeout_s) as response:
+            with self._opener.open(request, timeout=timeout_s) as response:
                 http_status = response.status
                 raw = response.read(_MAX_JSON_BYTES + 1)
         except HTTPError as exc:
             with exc:
                 if exc.code in _LOGIN_REDIRECTS:
                     hint = _LOGIN_HINT
-                elif exc.code in {401, 403}:
-                    hint = "请检查鉴权配置，确认凭据有效且有访问权限。"
                 else:
                     try:
                         detail = " ".join(self._redact.text(_detail(exc.read(8_192))).split())[:400]
                     except (HTTPException, OSError):
                         detail = ""
                     hint = detail or "请检查评测平台返回的状态。"
+                    if exc.code in {401, 403}:
+                        hint = f"请检查鉴权配置，确认凭据有效且有访问权限。{detail}"
             raise EvalPlatformError(f"评测平台返回 HTTP {exc.code}。{hint}" + (unknown if exc.code >= 500 else ""),
                                     status=exc.code, http_status=exc.code) from None
         except (HTTPException, OSError) as exc:
@@ -253,6 +258,17 @@ class EvalPlatform:
 
     def versions(self) -> list[dict]:
         return self._rows("/api/versions?limit=1000", valid_row=lambda row: _nonempty_field(row, "label"))
+
+    def models(self) -> list[str]:
+        """Read the optional model list from the gateway on the platform's origin."""
+        try:
+            data = self._object("/llm/v1/models", from_origin=True, timeout_s=min(self.timeout_s, _MODELS_TIMEOUT_S))
+        except EvalPlatformError:
+            return []
+        rows = data.get("data")
+        if not isinstance(rows, list):
+            return []
+        return [row["id"].strip() for row in rows if isinstance(row, dict) and _nonempty_field(row, "id")]
 
     def register_version(self, label: str, engine: str, *, commit_sha: str | None = None,
                          notes: str | None = None) -> dict:
