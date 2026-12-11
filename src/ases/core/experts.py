@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -183,7 +184,7 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
                run_id: str, window: int, for_sweep: bool = False,
                recorder: HandoffRecorder | None = None, step: int = 0,
                protocol: ProtocolVersion = "v1", request_limit: int = 3, verify: bool = True,
-               recursive: bool = False) -> str | RegionAnswer:
+               recursive: bool = False, on_split: Callable[[], None] | None = None) -> str | RegionAnswer:
     region = next((r for r in idx.regions if r.id == region_id), None)
     if region is None:
         known = ", ".join(r.id for r in idx.regions)
@@ -194,7 +195,7 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         from ases.core.sweep import expert_concurrency
 
         calls = account(llm, Budget().c_task_caps(len(idx.regions))[0])
-        message = plan.ask(calls, expert_concurrency(), reserve=int(isinstance(llm, CallBudget)))
+        message = plan.ask(calls, expert_concurrency(), reserve=int(isinstance(llm, CallBudget)), on_split=on_split)
         return split_answer(message, protocol, for_sweep=for_sweep, verify=verify)
     if protocol == "v2":
         try:

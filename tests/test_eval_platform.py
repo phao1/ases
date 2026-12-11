@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from ases import cli, eval_tasks
+from ases import abilities, cli, eval_platform, eval_tasks
 from ases.eval_mock import MockEvalPlatform
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 
@@ -168,7 +168,8 @@ def test_gateway_unavailable_does_not_break_catalog(eval_endpoint, serve_portal,
         assert len(timeouts) == 1 and 0 < timeouts[0] <= 5
         assert catalog["models"]["opencode"][0]["id"] == "myai/deepseek-v3.2"
         assert catalog["models"]["claude-code"][0]["id"] == "claude-sonnet-4-5"
-        assert set(catalog) == {"suites", "models", "default_versions", "model_ids", "versions"}
+        assert set(catalog) == {"suites", "models", "default_versions", "model_ids", "versions", "abilities"}
+        assert catalog["abilities"] == [{"id": name, "needs": list(needs)} for name, needs in abilities.NEEDS.items()]
 
 
 def test_gateway_models_do_not_follow_cross_origin_redirects(eval_endpoint, loopback_http):
@@ -439,6 +440,9 @@ def test_in_flight_job_keeps_its_original_connection_across_swap_and_restart(eva
             _wait_for(lambda: request("GET", original_path)[1]["finished_at"])
             _wait_for(lambda: request("GET", f"/api/jobs/{replacement_id}")[1]["finished_at"])
             assert request("GET", original_path)[1]["rounds"][0]["events"][-1]["event_type"] == "done"
+            aid = request("GET", original_path)[1]["rounds"][0]["attempts"][0]["id"]
+            observation = f"/api/eval/jobs/{original_id}/1/attempts/{aid}"
+            assert request("GET", observation + "/trace")[1]["source"] == "agent_log"
             assert old.run_posts == new.run_posts == 1
 
 
@@ -811,7 +815,9 @@ def test_mock_platform_lifecycle_and_wrapped_reads(eval_endpoint):
     clock = [0.0]
     with eval_endpoint(speed=2, clock=lambda: clock[0], faults="wrapped") as (url, mock):
         client = EvalPlatform(url)
-        assert len(client.suites()) == 9 and sum(row["task_count"] for row in client.suites()) == 1499
+        assert len(client.suites()) == 9 and sum(row["task_count"] for row in client.suites()) == 1482
+        perf = {row["short_id"] for row in client.tasks("perf-acceptance")}
+        assert len(perf) == 12 and {"perf-01", "perf-02", "perf-03", "perf-04", "expr-try-catch-errors"} <= perf
         assert len(client.versions()) == 4 and len(client.runs()) == 20
         assert len(client.tasks(_SUITE)) == 4
         assert _mock_response(url, "/api/eval-sets?fault=empty") == (200, {"items": []})
@@ -835,6 +841,121 @@ def test_mock_platform_lifecycle_and_wrapped_reads(eval_endpoint):
         assert [row["resolved"] for row in client.attempts(evaluation)] == [True, False, None]
         assert client.attempts(evaluation)[2]["status"] == "error"
         assert [event["event_type"] for event in client.events(evaluation)] == ["queued", "running", "judging", "done"]
+
+
+def test_content_limits_path_segments_and_literal_and_pattern_redaction(monkeypatch):
+    assert eval_platform.PREVIEW_BYTES == 2 * 1024**2 and eval_platform.DOWNLOAD_BYTES == 64 * 1024**2
+    head = b"Authorization: Bearer synthetic-model-fixture\napi_key='synthetic-key-fixture'\n"
+    preview_limit = len(head) + 8
+    monkeypatch.setattr(eval_platform, "PREVIEW_BYTES", preview_limit)
+    monkeypatch.setattr(eval_platform, "DOWNLOAD_BYTES", 160)
+    client = EvalPlatform("http://127.0.0.1", token=_CREDENTIAL)
+    raw = head + _CREDENTIAL.encode() + b"\n" + b"a" * 100
+    calls = []
+
+    class Response(BytesIO):
+        def read(self, limit):
+            calls.append(limit)
+            return super().read(limit)
+
+    def open_request(request, **kwargs):
+        calls.append(urlsplit(request.full_url).path)
+        response = Response(raw)
+        response.status, response.headers = 200, {"Content-Length": str(len(raw))}
+        return response
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+    preview = client.artifact(1, 2, 3)
+    download = client.model_io_file(1, 2, "turns space.json", download=True)
+    assert calls == ["/api/runs/1/attempts/2/artifacts/3", preview_limit + 1,
+                     "/api/runs/1/attempts/2/model-io/turns%20space.json", 161]
+    assert all(row.clipped and row.size == len(raw) and b"synthetic" not in row.data for row in (preview, download))
+    assert _CREDENTIAL[:8] not in preview.text and preview.text.count("[REDACTED]") == 3
+    assert _CREDENTIAL.encode() not in download.data and download.text.count("[REDACTED]") == 3
+    for value in ("", "..", "nested/file", "nested\\file", "%2fetc", "new\nline", True, {}):
+        with pytest.raises(EvalPlatformError):
+            client.artifact(1, value, 3)
+        with pytest.raises(EvalPlatformError):
+            client.model_io_file(1, 2, value)
+    assert len(calls) == 4
+
+
+def test_portal_attempt_log_metadata_previews_download_and_partial_failure(eval_endpoint, serve_portal, monkeypatch):
+    monkeypatch.setattr(eval_tasks, "_POLL", .02)
+    with eval_endpoint(speed=200) as (url, mock), serve_portal(eval_platform=EvalPlatform(url)) as request:
+        code, received = request("POST", "/api/batches", _portal_spec(tasks=["pro-v2-py-01"]), authorized=True)
+        assert code == 202
+        ident = received["id"]
+        job_path = f"/api/jobs/{ident}"
+        _wait_for(lambda: request("GET", job_path)[1]["finished_at"])
+        snapshot = request("GET", job_path)[1]
+        round_path = f"/api/eval/jobs/{ident}/1"
+        aid = snapshot["rounds"][0]["attempts"][0]["id"]
+        assert type(aid) is int and snapshot["rounds"][0]["attempts"][0]["started_at"]
+        attempt_path = f"{round_path}/attempts/{aid}"
+        code, log = request("GET", round_path + "/log")
+        assert code == 200 and "判题完成" in log["text"] and log["bytes"] == len(log["text"].encode())
+        code, metadata = request("GET", attempt_path)
+        assert code == 200 and metadata["issues"] == {}
+        assert set(metadata["model_io"]) == {"turns.json", "turns-incremental.json"}
+        assert metadata["tests"][0] == {"name": "tests/test_parser.py::test_error_position", "status": "passed", "passed": True}
+        artifacts = {row["kind"]: row for row in metadata["artifacts"]}
+        assert set(artifacts) == {"patch", "agent_log", "test_stdout", "grade"}
+        assert all(type(row["bytes"]) is int and not row["historical"] for row in artifacts.values())
+        code, trace = request("GET", attempt_path + "/trace")
+        assert code == 200 and trace["source"] == "agent_log" and trace["summary"]["errors"] == 1
+        assert trace["summary"]["ases"]["calls"]["main"] == trace["summary"]["turns"]
+        patch_path = attempt_path + f"/artifacts/{artifacts['patch']['id']}"
+        assert request("GET", patch_path)[1]["text"].startswith("diff --git")
+        for ending in ("model-io/turns.json", "model-io/turns-incremental.json", "rounds"):
+            path = f"{attempt_path}/{ending}"
+            code, preview = request("GET", path)
+            assert code == 200 and "Authorization" in preview["text"] and "[REDACTED]" in preview["text"]
+            assert "synthetic-log-fixture" not in preview["text"] and not preview["clipped"]
+            code, body, headers = request("GET", path + "?download=1", include_headers=True)
+            assert code == 200 and "[REDACTED]" in body and "synthetic-log-fixture" not in body
+            assert headers["X-Content-Type-Options"] == "nosniff" and headers["Content-Type"] == "application/octet-stream"
+            assert headers["Content-Disposition"].startswith('attachment; filename="')
+        assert request("GET", round_path + "/log?download=1")[0] == request("GET", patch_path + "?download=1")[0] == 200
+        code, missing = request("GET", round_path + "/attempts/1/trace")
+        assert code == 404 and "日志" in missing["error"]
+        assert request("GET", f"{attempt_path}/model-io/%2e%2e")[0] == 400
+
+        observe = mock._observe
+
+        def partial(run, attempt, kind, name, query):
+            if kind == "tests":
+                return 503, {"detail": "暂时无法读取测试"}
+            if kind == "model-io" and name is None:
+                return 200, {"files": [{"filename": "turns.json"}, None, {}, {"name": "../other"}]}
+            return observe(run, attempt, kind, name, query)
+
+        monkeypatch.setattr(mock, "_observe", partial)
+        code, partial_metadata = request("GET", attempt_path)
+        assert code == 200 and partial_metadata["tests"] is None and set(partial_metadata["issues"]) == {"tests"}
+        assert partial_metadata["artifacts"] == metadata["artifacts"] and partial_metadata["model_io"] == ["turns.json"]
+
+
+def test_portal_group_and_member_routes_and_stop(eval_endpoint, serve_portal, monkeypatch):
+    monkeypatch.setattr(eval_tasks, "_POLL", .02)
+    with eval_endpoint(clock=lambda: 0) as (url, mock), serve_portal(eval_platform=EvalPlatform(url)) as request:
+        group = "f" * 32
+        spec = {"source": "eval-platform", "suite": _SUITE, "program": "ases", "model": "myai/example",
+                "request_id": group, "label": "消融示例", "arms": [{"version": _VERSION, "agent_engine": "opencode"},
+                {"version": "opencode-1.14.2", "agent_engine": "opencode"}]}
+        assert request("POST", "/api/batches", spec, authorized=True) == (202, {"id": group})
+        assert request("POST", "/api/batches", spec, authorized=True) == (202, {"id": group})
+        path = f"/api/jobs/{group}"
+        _wait_for(lambda: all(arm["rounds"][0]["evaluation_id"] for arm in request("GET", path)[1]["arms"]))
+        code, snapshot = request("GET", path)
+        assert code == 200 and snapshot["kind"] == "ablation" and snapshot["title"] == "消融示例"
+        assert [row["id"] for row in request("GET", "/api/jobs")[1]["jobs"]] == [group]
+        member_id = snapshot["arms"][0]["id"]
+        assert request("GET", f"/api/jobs/{member_id}")[1]["group"] == group
+        assert request("POST", path + "/stop")[0] == 403
+        assert request("POST", path + "/stop", authorized=True)[0] == 200
+        _wait_for(lambda: request("GET", path)[1]["status"] == "aborted")
+        assert all(arm["status"] == "aborted" for arm in request("GET", path)[1]["arms"]) and mock.run_posts == 2
 
 
 def test_model_suggestions_and_version_defaults_use_recent_runs_and_filter_by_engine():

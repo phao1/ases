@@ -420,6 +420,26 @@ def functions(contract: Contract) -> None:
         require(run.value() == "value = 2\n", "Legacy JSON action did not work")
 
 
+def packaged_abilities(contract: Contract) -> None:
+    with TemporaryDirectory(prefix="ases-agent-abilities-") as directory:
+        binary = Path(directory) / "ases-agent"
+        subprocess.run([sys.executable, "-m", "ases.eval_agent", "eval", "package", "--out", str(binary),
+                        "--abilities", "board"],
+                       cwd=ROOT, env={"PATH": os.environ.get("PATH", os.defpath), "PYTHONPATH": str(ROOT / "src")},
+                       check=True, capture_output=True)
+        with Contract(binary).run(scripted(invoke("ask_region", region="r0", question="Find the source"),
+                                           invoke("board", op="query"), invoke("Edit", **EDIT), done())) as run:
+            body = run.bodies[0]
+            names = [schema["function"]["name"] for schema in body["tools"]]
+            require(set(names) == {"Read", "Edit", "Write", "LS", "Grep", "Bash", "board", "done"},
+                    "The package still offers disabled tools")
+            require(names == run.events[0]["tools"], "Init tools differ from the request schemas")
+            require("Repository map" not in user(body) and "Unknown tool name" in user(run.bodies[1]),
+                    "The package exposed a disabled tool or the repository map")
+            require(run.result["ases"]["abilities"] == ["board"] and run.value() == "value = 2\n",
+                    "The packaged ability settings are missing from the result")
+
+
 def no_change(contract: Contract) -> None:
     with contract.run(scripted(done("First"), done("No patch available"))) as run:
         require(len(run.requests) == 2 and "No files have changed" in user(run.bodies[1]), "Missing first done refusal")
@@ -469,6 +489,7 @@ CHECKS = [
     ("Bash tests, edits, environment and timeout", bash), ("Restore library path before git", library_path),
     ("Model routing and Anthropic translation", model_ids), ("Placeholder and credential redaction", redaction),
     ("Absolute checkout paths", absolute_paths), ("Function protocol and scratchpad", functions),
+    ("Ability settings in the packaged executable", packaged_abilities),
     ("One refusal to finish without edits", no_change), ("Lazy index and immediate board invalidation", lazy_index),
     ("CA warnings, UTF-8, proxy and repeated SIGTERM", runtime), ("Both launch shapes and dash-leading prompts", launch_arguments),
 ]

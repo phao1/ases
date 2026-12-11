@@ -5,17 +5,20 @@ import signal
 import socket
 from contextlib import nullcontext
 from dataclasses import replace
+from itertools import repeat
 from urllib.error import HTTPError
 from unittest.mock import Mock
 
 import pytest
 
-from ases import cli, cli_solve, eval_agent, eval_tools, eval_transport, platform
+from ases import abilities, cli, cli_solve, eval_agent, eval_tools, eval_transport, platform
 from ases.bench.schema import Task
 from ases.core import orchestrator
+from ases.core.bash import BashResult
 from ases.core.techniques import Techniques
 from ases.gateway.chat import estimate_prompt
 from ases.gateway.client import ContextOverflow, FakeClient
+from ases.index.partition import Region
 
 
 @pytest.fixture(autouse=True)
@@ -150,6 +153,8 @@ def test_runner_argv_stream_and_tool_exchange(tmp_path, monkeypatch, capsys, fai
     assert last["usage"] == {"input_tokens": 10 * turns, "output_tokens": 4 * turns,
                              "cache_read_input_tokens": 3 * turns, "cache_creation_input_tokens": 0}
     assert last["duration_api_ms"] == 250 * turns and "fixture-only" not in stdout + stderr
+    assert last["ases"] == {"abilities": list(abilities.ALL), "regions": 1,
+                            "calls": {"main": turns, "expert": 0, "consult": 0}, "splits": 0}
     assert "/internal/attempt" not in stdout + stderr
 
 
@@ -389,6 +394,118 @@ def test_function_prompt_scratchpad_and_legacy_json(mock_attempt):
             and event["message"]["stop_reason"] == "tool_use"]
     results = [event["message"]["content"][0] for event in events if event["type"] == "user"]
     assert [use["id"] for use in uses] == [result["tool_use_id"] for result in results]
+
+
+_PLAIN_TOOLS = {"Read", "Write", "Edit", "Bash", "LS", "Grep", "done"}
+_SWITCH_TOOLS = {"map": {"read_symbol", "callers", "impact"}, "knowledge": {"read"}, "experts": {"ask_region"},
+                 "overview": {"expand"}, "board": {"board"}, "consult": {"consult"}}
+
+
+@pytest.mark.parametrize("disabled", abilities.ALL)
+def test_ablated_edit_tool_schemas_prompt_and_execution(disabled, mock_attempt, tmp_path, monkeypatch):
+    enabled = []
+    for ability, needs in abilities.NEEDS.items():
+        if ability != disabled and set(needs) <= set(enabled):
+            enabled.append(ability)
+    baseline, _, _ = mock_attempt([_edit(), _done()])
+    (tmp_path / "value.py").write_text("value = 1\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Notes\nExample documentation.\n", encoding="utf-8")
+    monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: json.dumps({"abilities": enabled}).encode())
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *_, **__: BashResult("Bash exit code 0"))
+    expected = _PLAIN_TOOLS.union(*(_SWITCH_TOOLS[name] for name in enabled if name in _SWITCH_TOOLS))
+    if "map" in enabled and "overview" not in enabled:
+        expected.add("list_regions")
+    helpers = _reply(text='{"kind":"finding","claims":[],"requests":[]}')
+    exploratory = {
+        "LS": _function("LS"), "Grep": _function("Grep", pattern="value"),
+        "Read": _function("Read", file="value.py", start_line=1, end_line=1),
+        "Bash": _function("Bash", command="true"), "read_symbol": _function("read_symbol", symbol="value.value"),
+        "callers": _function("callers", symbol="value.value"), "impact": _function("impact", symbol="value.value"),
+        "read": _function("read", address="README.md#notes"), "expand": _function("expand", node="root"),
+        "list_regions": _function("list_regions", page=1),
+        "ask_region": _function("ask_region", region="r0", question="Describe the code"),
+        "consult": _function("consult", question="Describe the code", rounds=[{"scope": "r0", "ask": "Check value"}]),
+        "board": _function("board", op="query"),
+    }
+    replies = []
+    rejected = sorted(set(eval_tools.ACTIONS) - expected)
+    if rejected:
+        replies.append(_function(rejected[0]))
+        replies.append(_reply(text=json.dumps({"action": eval_tools.ACTIONS[rejected[0]], "args": {}})))
+    for name, reply in exploratory.items():
+        if name in expected:
+            replies.append(reply)
+            if name in {"ask_region", "consult"}:
+                replies.append(helpers)
+    replies.extend((_function("Write", file="new.txt", content="A new file."), _edit(), _done()))
+    requests, events, _ = mock_attempt(replies)
+    first = requests[0]
+    system, user = (message["content"] for message in first["messages"])
+    schemas = {row["function"]["name"]: row["function"] for row in first["tools"]}
+    assert set(schemas) == expected and events[0]["tools"] == list(schemas)
+    assert all(not re.search(rf"\b{tool}\b", system) for tool in rejected)
+    assert system != baseline[0]["messages"][0]["content"]
+    assert first["tools"] != baseline[0]["tools"]
+    assert ("# Repository map" in user) is ("map" in enabled)
+    assert ("documents and configuration" in system) is ("knowledge" in enabled)
+    assert ("the orchestrator" in system) is ("experts" in enabled)
+    assert ("# BOARD" in user) is ("board" in enabled)
+    if disabled == "verify":
+        schema = schemas["board"]
+        assert schema["parameters"]["properties"]["op"]["enum"] == ["query", "note"]
+        assert "verify" not in schema["description"] and "refute" not in schema["description"]
+    if rejected:
+        assert all("Unknown tool name" in _user(body) for body in requests[1:3])
+    executed = [event["message"]["content"][0] for event in events if event["type"] in {"assistant", "user"}]
+    assert {block["name"] for block in executed if block["type"] == "tool_use"} == expected
+    assert all("unknown action" not in block["content"].lower() for block in executed if block["type"] == "tool_result")
+    assert events[-1]["ases"]["abilities"] == enabled and (tmp_path / "value.py").read_text() == "value = 2\n"
+
+
+def test_plain_read_supports_board_review_without_map(mock_attempt, monkeypatch):
+    monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: b'{"abilities":["board","verify"]}')
+    _, events, _ = mock_attempt([_function("board", op="note", text="Initial value", addresses=["value.py:L1-1"]),
+                                 _function("Read", file="value.py", start_line=1, end_line=1),
+                                 _function("board", op="verify", id="c000001", reason="The source shows 1"), _edit(), _done()])
+    results = [event["message"]["content"][0]["content"] for event in events if event["type"] == "user"]
+    assert any("[verified]" in result for result in results)
+
+
+@pytest.mark.parametrize("recursive", [True, False])
+def test_result_counts_actual_recursive_edit_splits_and_expert_calls(recursive, mock_attempt, tmp_path, monkeypatch):
+    monkeypatch.setattr(eval_agent.config, "SMALL_WINDOW", 32_000)
+    enabled = [ability for ability in abilities.ALL if recursive or ability != "recursive"]
+    monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: json.dumps({"abilities": enabled}).encode())
+    files = [f"part{i}.py" for i in range(5)]
+    for name in files:
+        (tmp_path / name).write_text("# This source is longer than the region window allows.\n" * 350, encoding="utf-8")
+    load = cli_solve.index_cache.load_or_build
+
+    def regions(*args, **kwargs):
+        idx = load(*args, **kwargs)
+        idx.regions = [Region("r0", files, 50_000), *(Region(f"r{i}", [], 0) for i in range(1, 13))]
+        return idx
+
+    monkeypatch.setattr(cli_solve.index_cache, "load_or_build", regions)
+    main = iter([_function("ask_region", region="r0", question="Read the source"), _edit(), _done()])
+    requests, events, _ = mock_attempt(repeat(lambda body: next(main) if "tools" in body else
+                                               _reply(text='{"kind":"finding","claims":[],"requests":[]}')))
+    telemetry = events[-1]["ases"]
+    assert telemetry["regions"] == 13 and telemetry["splits"] == int(recursive)
+    expert = sum("tools" not in body for body in requests)
+    assert telemetry["calls"] == {"main": 3, "expert": expert, "consult": 0}
+    assert (expert > 1) is recursive
+
+
+@pytest.mark.parametrize("configuration", [b"{", b'{"abilities":null}', b'{"abilities":["verify"]}'])
+def test_bad_baked_configuration_exits_with_clear_result(tmp_path, monkeypatch, capsys, configuration):
+    monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: configuration)
+    assert eval_agent.main(["run", "--dir", str(tmp_path), "-m", "myai/model", "Fix it"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["type"] == "result" and result["is_error"]
+    assert "能力" in result["result"] and result["ases"] == {
+        "abilities": [], "regions": None, "calls": {"main": 0, "expert": 0, "consult": 0}, "splits": 0,
+    }
 
 
 def test_write_with_invalid_text_leaves_no_file_and_can_be_retried(mock_attempt, tmp_path):

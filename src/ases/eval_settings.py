@@ -101,7 +101,7 @@ class EvalConnection:
             self._saved = EvalSettings.parse(data)
             if not isinstance(previous, list):
                 raise ValueError
-            pending = tasks.pending_endpoints()
+            pending = tasks.pending_endpoints(include_finished=True)
             for row in previous:
                 settings = EvalSettings.parse(row)
                 if settings.base_url in pending:
@@ -173,7 +173,7 @@ class EvalConnection:
             settings = EvalSettings.parse(data, self._saved)
             client = settings.client()
             previous = self._previous.copy()
-            pending = self.tasks.pending_endpoints()
+            pending = self.tasks.pending_endpoints(include_finished=True)
             if self._saved and self._saved.base_url in pending:
                 previous[self._saved.base_url] = self._saved
             previous = {address: value for address, value in previous.items()

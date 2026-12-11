@@ -1,0 +1,280 @@
+"""Parse the two agent log formats into a bounded timeline and full counts."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter, deque
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from math import isfinite
+
+_ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
+_LINES = re.compile(r"[^\r\n]+")
+_TEXT_LIMIT = 4_000
+_INPUT_LIMIT = 2_000
+_ABILITY = {"read_symbol": "map", "callers": "map", "impact": "map", "read": "knowledge",
+            "ask_region": "experts", "expand": "overview", "board": "board", "consult": "consult"}
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI.sub("", text)
+
+
+def _clean(text: str) -> str:
+    return strip_ansi(text).encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _number(value: object) -> int | float | None:
+    if type(value) in (int, float) and 0 <= value < 2**63:
+        return value
+    return None
+
+
+def _float(value: str) -> float | None:
+    number = float(value)
+    return number if isfinite(number) else None
+
+
+def _records(text: str) -> Iterator[dict]:
+    decoder = json.JSONDecoder(parse_constant=lambda _: None, parse_float=_float)
+    end = 0
+    for match in _LINES.finditer(text):
+        if match.start() < end:
+            continue
+        line = match[0].lstrip()
+        if not line or line[0] not in "{[":
+            continue
+        try:
+            value, end = decoder.raw_decode(text, match.end() - len(line))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict):
+            yield value
+        elif isinstance(value, list):
+            yield from (event for event in value if isinstance(event, dict))
+
+
+def _text(value: object) -> str:
+    if isinstance(value, str):
+        return _clean(value)
+    if value is None:
+        return ""
+    if isinstance(value, list) and all(isinstance(item, dict) and isinstance(item.get("text"), str) for item in value):
+        return "\n".join(_clean(item["text"]) for item in value)
+    try:
+        return _clean(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    except (ValueError, RecursionError):
+        return ""
+
+
+def _telemetry(value: dict) -> dict:
+    result = {key: value[key] for key in ("splits", "regions") if key in value and
+              (type(value[key]) is int and _number(value[key]) is not None or key == "regions" and value[key] is None)}
+    if isinstance(names := value.get("abilities"), list):
+        result["abilities"] = [_clean(name)[:_INPUT_LIMIT] for name in names if isinstance(name, str)]
+    if isinstance(calls := value.get("calls"), dict):
+        result["calls"] = {_clean(role)[:_INPUT_LIMIT]: count for role, count in calls.items()
+                           if type(count) is int and _number(count) is not None}
+    return result
+
+
+def _input_value(value: object) -> tuple[object, bool]:
+    if isinstance(value, str):
+        text = _clean(value)
+        return text[:_INPUT_LIMIT], len(text) > _INPUT_LIMIT
+    try:
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (ValueError, RecursionError):
+        return "", True
+    if len(text) > _INPUT_LIMIT:
+        return _clean(text[:_INPUT_LIMIT]), True
+    if (safe := _clean(text)) != text:
+        return json.loads(safe), False
+    return value, False
+
+
+def _reviewed(event: dict) -> bool:
+    return event["tool"] == "board" and event["input"].get("op") in ("verify", "refute")
+
+
+@dataclass
+class _Trace:
+    first: list[dict] = field(default_factory=list)
+    last: deque[dict] = field(default_factory=lambda: deque(maxlen=100))
+    tool_events: dict[str, dict] = field(default_factory=dict)
+    tools: Counter[str] = field(default_factory=Counter)
+    abilities: Counter[str] = field(default_factory=Counter)
+    usage: dict[str, int | float] = field(default_factory=dict)
+    messages: set[str] = field(default_factory=set)
+    total: int = 0
+    errors: int = 0
+    turns: int = 0
+    steps: int = 0
+    clipped: bool = False
+    started: int | float | None = None
+    finished: int | float | None = None
+    result: dict = field(default_factory=dict)
+    failed: bool | None = None
+
+    def add(self, kind: str, **fields: object) -> dict:
+        self.total += 1
+        event = {"n": self.total, "kind": kind, **fields}
+        (self.first if self.total <= 300 else self.last).append(event)
+        return event
+
+    def say(self, kind: str, value: object) -> None:
+        if isinstance(value, str) and value:
+            text = _clean(value)
+            self.clipped |= len(text) > _TEXT_LIMIT
+            self.add(kind, text=text[:_TEXT_LIMIT])
+
+    def tool(self, name: object, ident: object, args: object) -> dict | None:
+        prior = self.tool_events.get(ident) if isinstance(ident, str) else None
+        if prior is None and (not isinstance(name, str) or not name):
+            return None
+        fields, clipped = {}, False
+        if isinstance(args, dict):
+            for key, value in args.items():
+                public, truncated = _input_value(value)
+                clipped |= truncated
+                fields[_clean(key)[:_INPUT_LIMIT]] = public
+        self.clipped |= clipped
+        if prior is not None:
+            if fields:
+                reviewed = _reviewed(prior)
+                prior.update(input=fields, clipped=prior["clipped"] or clipped)
+                self.abilities["verify"] += int(_reviewed(prior)) - int(reviewed)
+            return prior
+        name = _clean(name)[:_INPUT_LIMIT]
+        event = self.add("tool", tool=name, input=fields, result="", error=False, pending=True, clipped=clipped)
+        self.tools[name] += 1
+        if ability := _ABILITY.get(name):
+            self.abilities[ability] += 1
+        if _reviewed(event):
+            self.abilities["verify"] += 1
+        if isinstance(ident, str) and ident:
+            self.tool_events[ident] = event
+        return event
+
+    def tool_result(self, event: dict | None, value: object, *, error: bool) -> None:
+        if event is None:
+            return
+        text = _text(value)
+        clipped = len(text) > _TEXT_LIMIT
+        self.errors += int(error) - int(event["error"])
+        self.clipped |= clipped
+        event.update(result=text[:_TEXT_LIMIT], error=error, pending=False, clipped=event["clipped"] or clipped)
+
+    def block(self, block: dict) -> None:
+        kind = block.get("type")
+        if kind == "text":
+            self.say("say", block.get("text"))
+        elif kind in ("thinking", "reasoning"):
+            self.say("think", block.get("thinking", block.get("text")))
+        elif kind == "tool_use":
+            self.tool(block.get("name"), block.get("id"), block.get("input"))
+        elif kind == "tool_result":
+            ident = block.get("tool_use_id")
+            event = self.tool_events.get(ident) if isinstance(ident, str) else None
+            self.tool_result(event, block.get("content"), error=block.get("is_error") in (True, 1))
+
+    def add_usage(self, fields: dict[str, int | float]) -> None:
+        for key, value in fields.items():
+            self.usage[key] = self.usage.get(key, 0) + value
+
+    def cc_message(self, kind: str, message: dict) -> None:
+        content = message.get("content")
+        if kind == "assistant":
+            ident = message.get("id")
+            if not isinstance(ident, str) or ident not in self.messages:
+                self.turns += 1
+                self.add_usage(_cc_usage(message.get("usage")))
+                if isinstance(ident, str):
+                    self.messages.add(ident)
+            if isinstance(content, str):
+                self.say("say", content)
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and (kind == "assistant" or block.get("type") == "tool_result"):
+                    self.block(block)
+
+    def opencode(self, kind: object, part: dict) -> None:
+        if kind in ("tool_use", "tool_result") or part.get("type") in ("tool", "tool_use", "tool_result"):
+            state = part.get("state")
+            state = state if isinstance(state, dict) else part
+            ident = part.get("callID", part.get("tool_use_id", part.get("id")))
+            event = self.tool(part.get("tool", part.get("name")), ident,
+                              state.get("input", part.get("input")))
+            status = state.get("status")
+            error = status in ("error", "failed") or bool(state.get("error") or state.get("is_error"))
+            if (error or status == "completed" or kind == "tool_result"
+                    or status not in ("pending", "running") and state.keys() & {"output", "result"}):
+                output = state.get("output", state.get("result", state.get("content")))
+                detail = state.get("error")
+                self.tool_result(event, detail if isinstance(detail, (str, dict)) and detail else output, error=error)
+        elif kind in ("text", "reasoning", "thinking") or part.get("type") in ("text", "reasoning", "thinking"):
+            self.say("say" if kind == "text" or part.get("type") == "text" else "think", part.get("text", part.get("thinking")))
+        elif kind in ("step_finish", "step-finish") or part.get("type") == "step-finish":
+            self.steps += 1
+            usage = part.get("tokens")
+            if isinstance(usage, dict):
+                cache = usage.get("cache")
+                values = {"input_tokens": usage.get("input"), "output_tokens": usage.get("output"),
+                          "cached_tokens": cache.get("read") if isinstance(cache, dict) else None}
+                self.add_usage({key: n for key, value in values.items() if (n := _number(value)) is not None})
+            if self.failed is None and part.get("reason") == "stop":
+                self.failed = False
+
+    def record(self, record: dict) -> None:
+        kind = record.get("type")
+        if (timestamp := _number(record.get("timestamp"))) is not None:
+            self.started = timestamp if self.started is None else min(self.started, timestamp)
+            self.finished = timestamp if self.finished is None else max(self.finished, timestamp)
+        if kind == "result":
+            self.result = record
+        elif kind in ("assistant", "user") and isinstance(message := record.get("message"), dict):
+            self.cc_message(kind, message)
+        elif kind == "error":
+            self.failed = True
+        elif isinstance(part := record.get("part"), dict):
+            self.opencode(kind, part)
+        else:
+            self.block(record)
+
+    def snapshot(self) -> dict:
+        ases = _telemetry(value) if isinstance(value := self.result.get("ases"), dict) else None
+        if ases and ases.get("splits", 0):
+            self.abilities["recursive"] = ases["splits"]
+        turns = _number(n) if type(n := self.result.get("num_turns")) is int else None
+        millis = _number(self.result.get("duration_ms"))
+        seconds = (millis / 1000 if millis is not None else
+                   (self.finished - self.started) / 1000 if self.started is not None and self.finished is not None else None)
+        failed = self.result.get("is_error")
+        if type(failed) is not bool:
+            subtype = self.result.get("subtype")
+            failed = (False if subtype == "success" else True if isinstance(subtype, str) and subtype.startswith("error")
+                      else self.failed)
+        usage = self.usage | _cc_usage(self.result.get("usage"))
+        return {"events": [*self.first, *self.last], "events_total": self.total,
+                "clipped": self.clipped or self.total > 400,
+                "summary": {"turns": turns if turns is not None else self.steps or self.turns or None,
+                            "tools": dict(self.tools), "errors": self.errors,
+                            **{key: usage.get(key) for key in ("input_tokens", "output_tokens", "cached_tokens")},
+                            "seconds": seconds, "failed": failed,
+                            "abilities": {key: value for key, value in self.abilities.items() if value > 0}, "ases": ases}}
+
+
+def _cc_usage(value: object) -> dict[str, int | float]:
+    if not isinstance(value, dict):
+        return {}
+    fields = {"input_tokens": value.get("input_tokens"), "output_tokens": value.get("output_tokens"),
+              "cached_tokens": value.get("cache_read_input_tokens", value.get("cached_tokens"))}
+    return {key: n for key, item in fields.items() if (n := _number(item)) is not None}
+
+
+def parse(text: str) -> dict:
+    trace = _Trace()
+    for record in _records(strip_ansi(text)):
+        trace.record(record)
+    return trace.snapshot()

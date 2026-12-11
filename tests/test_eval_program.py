@@ -10,7 +10,7 @@ from urllib.request import Request
 
 import pytest
 
-from ases import agent_package, cli, eval_tasks
+from ases import abilities, agent_package, cli, eval_tasks
 from ases.eval_mock import MockEvalPlatform
 from ases.eval_platform import EvalPlatform, EvalPlatformError, platform_url
 from ases.eval_tasks import EvalTasks
@@ -41,10 +41,12 @@ class PlatformStub:
         path = url.path.removeprefix("/eval")
         self.calls.append((request.get_method(), path, timeout))
         status, body = self.respond(path, parse_qs(url.query), request)
-        response = BytesIO(json.dumps(body).encode())
+        raw = (body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)).encode()
+        response = BytesIO(raw)
         if status >= 400:
             raise HTTPError(request.full_url, status, "Fixture response", {}, response)
         response.status = status
+        response.headers = {"Content-Length": str(len(raw))}
         return response
 
     def respond(self, path: str, query: dict, request: Request) -> tuple[int, object]:
@@ -54,6 +56,8 @@ class PlatformStub:
                 body = [{key: value for key, value in row.items() if key != "file_sha256"} for row in body]
             return status, body
         raw = request.data if isinstance(request.data, bytes) else b"".join(request.data)
+        if request.get_method() == "PATCH":
+            return self.mock._patch(path, raw)
         if path == "/api/runs":
             self.run_payloads.append(json.loads(raw))
         status, body = self.mock._post(path, raw, request.get_header("Content-type"))
@@ -81,8 +85,9 @@ def packages(tmp_path, monkeypatch):
     builds = []
     build = agent_package.build
 
-    def small_build(directory):
-        package = build(directory, runtime=runtime, runtime_sha256=sha256(program).hexdigest(), sources=sources)
+    def small_build(directory, *, abilities=None):
+        package = build(directory, runtime=runtime, runtime_sha256=sha256(program).hexdigest(), sources=sources,
+                        abilities=abilities)
         builds.append(package)
         return package
 
@@ -90,8 +95,8 @@ def packages(tmp_path, monkeypatch):
     return source, builds
 
 
-def _settle(tasks):
-    for _ in range(30):
+def _settle(tasks, limit=30):
+    for _ in range(limit):
         if not tasks.sync_once():
             return
     pytest.fail("Unexpected repeated synchronization at the same time")
@@ -379,6 +384,187 @@ def test_cli_package_is_offline_and_run_ases_prints_progress(tmp_path, platform,
     assert platform.run_payloads == [{"version": packaged["label"], "agent_engine": "opencode", "eval_set": _SUITE,
                                       "model": "myai/deepseek-v3.2", "tasks": [_TASK, "pro-v2-py-02"], "repeats": [3],
                                       "label": "对照", "start_judge": True, "variant": "baseline"}]
+
+
+def test_cli_abilities_apply_to_package_and_run_ases(tmp_path, platform, packages, monkeypatch, capsys):
+    output = tmp_path / "agent"
+    assert cli.main(["eval", "package", "--out", str(output), "--abilities", "board,map"]) == 0
+    label = json.loads(capsys.readouterr().out)["label"]
+    with zipfile.ZipFile(output) as archive:
+        assert json.loads(archive.read("ases/agent_config.json")) == {"abilities": ["map", "board"]}
+    monkeypatch.setattr(EvalPlatform, "from_env", lambda _: platform.client)
+    assert cli.main(["eval", "run-ases", "--suite", _SUITE, "--model", "myai/model", "--abilities", "map,board"]) == 0
+    assert platform.run_payloads[0]["version"] == label
+    assert platform.mock.version_abilities == {1: ("map", "board")}
+
+
+def test_group_dispatches_in_round_order_and_reports_member_statistics(tmp_path, platform, packages):
+    (packages[0].parent / "eval_agent.py").touch()
+    platform.mock.versions.append({"id": 1, "label": "cc-fixture", "engine": "claude-code", "file_size": 1})
+    data = {"program": "ases", "eval_set": "perf-acceptance", "model": "myai/fixture-model", "repeats": [1, 2],
+            "arms": [{"abilities": list(abilities.ALL)}, {"abilities": []},
+                     {"version": "cc-fixture", "agent_engine": "claude-code"}]}
+    path = tmp_path / "eval.sqlite3"
+    tasks = EvalTasks(path, platform.client)
+    group = tasks.submit(data, request_id="a" * 32)
+    first = tasks.get(group)
+    assert first["title"] == "能力对比 · perf-acceptance · myai/fixture-model"
+    assert first["kind"] == "ablation" and first["status"] == "uploading" and first["can_sync"]
+    assert first["spec"] == {"program": "ases", "eval_set": "perf-acceptance", "model": "myai/fixture-model",
+                             "repeats": [1, 2], "start_judge": True}
+    tasks = EvalTasks(path, platform.client)
+    assert tasks.submit(data, request_id=group) == group and len(packages[1]) == 2
+    member_ids = [arm["id"] for arm in first["arms"]]
+    for ident, enabled in zip(member_ids, (list(abilities.ALL), [], None), strict=True):
+        job = tasks.get(ident)
+        assert job["group"] == group and job["spec"]["abilities"] == enabled
+    assert [job["id"] for job in tasks.history()] == [group]
+
+    _settle(tasks)
+    assert [(row["repeats"][0], row["label"].split("-")[-2]) for row in platform.run_payloads] == [
+        (rep, ident) for rep in [1, 2] for ident in member_ids]
+    assert [row["model"] for row in platform.run_payloads[:3]] == ["myai/fixture-model", "myai/fixture-model", "fixture-model"]
+    assert platform.mock.upload_posts == 2
+    platform.now += 15
+    _settle(tasks, limit=120)
+    group_result = tasks.get(group)
+    reference, partial, external = group_result["arms"]
+    assert group_result["status"] == "done" and group_result["finished_at"] and len(group_result["tasks"]) == 12
+    assert reference["stats"] == {"runs": 24, "graded": 16, "passed": 8, "broken": 8, "pass_rate": .5,
+                                   "tokens_per_run": 1804, "tool_calls_per_run": 8, "seconds_per_run": 56}
+    assert partial["stats"]["pass_rate"] < reference["stats"]["pass_rate"]
+    assert reference["versus"] is None and partial["versus"]["worse"] > 0 and external["versus"]["delta"] == 0
+    assert all(arm["uses"]["traced"] == 24 for arm in group_result["arms"])
+    assert reference["uses"]["abilities"]["experts"]["calls"] > 0
+    assert partial["uses"]["abilities"]["experts"] == {"runs": 0, "calls": 0}
+    assert all(len(row["cells"]) == 3 for row in group_result["tasks"])
+
+
+@pytest.mark.parametrize("overrides", [
+    {"arms": [{"abilities": []}]}, {"arms": [{"abilities": []}] * 13},
+    {"arms": [{"abilities": ["map", "board"]}, {"abilities": ["board", "map"]}]},
+    {"arms": [{"abilities": []}, {"abilities": ["recursive"]}]},
+    {"arms": [{"abilities": []}, {"version": "x", "agent_engine": "y"}]},
+    {"arms": [{"abilities": []}, {"version": "x"}]}, {"abilities": None}, {"version": "x"},
+])
+def test_group_submission_validates_all_arms_before_building(tmp_path, platform, packages, overrides):
+    tasks = EvalTasks(tmp_path / "eval.sqlite3", platform.client)
+    with pytest.raises(EvalPlatformError):
+        tasks.submit(_submission(**{"arms": [{"abilities": ["map"]}, {"abilities": []}], **overrides}))
+    assert tasks.history() == [] and not packages[1]
+
+
+def test_a_failed_arm_build_creates_no_group_or_members(tmp_path, platform, packages, monkeypatch):
+    build = agent_package.build
+
+    def build_one(directory, *, abilities=None):
+        if abilities == ():
+            raise ValueError("无法打包该组。")
+        return build(directory, abilities=abilities)
+
+    monkeypatch.setattr(agent_package, "build", build_one)
+    tasks = EvalTasks(tmp_path / "eval.sqlite3", platform.client)
+    data = _submission(arms=[{"abilities": ["map"]}, {"abilities": []}])
+    with pytest.raises(EvalPlatformError, match="无法打包"):
+        tasks.submit(data)
+    assert not tasks.history() and not list((tmp_path / "agent-packages").iterdir()) and not tasks.sync_once()
+
+
+def test_stop_group_closes_undispatched_rounds_and_is_idempotent(tmp_path, platform, packages):
+    tasks = EvalTasks(tmp_path / "eval.sqlite3", platform.client)
+    group = tasks.submit(_submission(repeats=[1, 2], arms=[{"abilities": []}, {"abilities": ["map"]}]))
+    assert tasks.sync_once()  # The first package has uploaded, but no dispatch has been claimed.
+    assert tasks.stop(group) == tasks.stop(group) == "aborted"
+    assert not tasks.sync_once() and platform.run_payloads == []
+    assert all(round_["status"] == "aborted" for arm in tasks.get(group)["arms"] for round_ in arm["rounds"])
+
+
+def test_stop_waits_for_concurrently_claimed_dispatch_to_be_confirmed(tmp_path, monkeypatch):
+    p = PlatformStub(faults="")
+    monkeypatch.setattr(eval_tasks, "time", lambda: p.now)
+    path = tmp_path / "eval.sqlite3"
+    tasks = EvalTasks(path, p.client)
+    other = EvalTasks(path, p.client)
+    job = tasks.submit({"eval_set": _SUITE, "model": "myai/model", "agent_engine": "opencode",
+                        "version": "opencode-1.14.1", "tasks": [_TASK], "repeats": [1, 2]})
+    respond = p.respond
+
+    def stop_during_post(path, query, request):
+        if path == "/api/runs" and request.get_method() == "POST":
+            assert other.stop(job) == "confirming"
+            assert other.get(job)["rounds"][1]["status"] == "aborted"
+            assert not other.sync_once()
+        return respond(path, query, request)
+
+    monkeypatch.setattr(p, "respond", stop_during_post)
+    assert tasks.sync_once() and tasks.get(job)["rounds"][0]["phase"] == "confirm"
+    tasks = EvalTasks(path, p.client)
+    _settle(tasks)
+    assert tasks.stop(job) == "aborted" and not tasks.sync_once()
+    assert len(p.run_payloads) == 1 and sum(method == "PATCH" for method, _, _ in p.calls) == 1
+
+
+def test_refused_abort_remains_in_round_error_while_polling_continues(tmp_path, platform, packages, monkeypatch):
+    tasks = EvalTasks(tmp_path / "eval.sqlite3", platform.client)
+    job = tasks.submit(_submission())
+    _settle(tasks)
+    monkeypatch.setattr(platform.mock, "_patch", lambda *_: (409, {"detail": "已经停止"}))
+    tasks.stop(job)
+    _settle(tasks)
+    error = tasks.get(job)["rounds"][0]["error"]
+    assert "平台没有接受停止请求" in error and tasks.get(job)["finished_at"] is None
+    platform.now += 15
+    _settle(tasks)
+    snapshot = tasks.get(job)
+    assert snapshot["status"] == "done" and snapshot["rounds"][0]["error"] == error
+    assert tasks.stop(job) == "done" and not tasks.sync_once()
+
+
+@pytest.mark.parametrize("never_ready", [False, True])
+def test_trace_retries_are_durable_low_priority_and_stop_after_five_reads(tmp_path, platform, packages, monkeypatch, never_ready):
+    platform.mock.faults.add("late-logs")
+    if never_ready:
+        observe = platform.mock._observe
+
+        def late(run, attempt, kind, name, query):
+            if kind == "artifacts" and name is not None:
+                platform.mock.log_reads[attempt["id"]] = platform.mock.log_reads.get(attempt["id"], 0) + 1
+                return 404, {"detail": "答题日志尚未生成"}
+            return observe(run, attempt, kind, name, query)
+
+        monkeypatch.setattr(platform.mock, "_observe", late)
+    path = tmp_path / "eval.sqlite3"
+    tasks = EvalTasks(path, platform.client)
+    job = tasks.submit(_submission(abilities=[]))
+    _settle(tasks)
+    platform.now += 15
+    _settle(tasks)
+    round_, = tasks.get(job)["rounds"]
+    aid = round_["attempts"][0]["id"]
+    assert round_["status"] == "done" and platform.mock.log_reads == {aid: 1}
+    tasks = EvalTasks(path, platform.client)
+    for expected, delay in enumerate((60, 120, 240, 480) if never_ready else (60, 120), 2):
+        platform.now += delay - 1
+        assert not tasks.sync_once()
+        platform.now += 1
+        if expected == 2:
+            another = tasks.submit(_submission(abilities=["map"]))
+            assert tasks.sync_once() and tasks.get(another)["rounds"][0]["phase"] == "queued"
+            assert platform.mock.log_reads[aid] == 1
+            tasks.stop(another)
+        assert tasks.sync_once() and platform.mock.log_reads[aid] == expected
+        assert not tasks.sync_once()
+        tasks = EvalTasks(path, platform.client)
+    with sqlite3.connect(path) as db:
+        summary, due, failures = db.execute("SELECT summary,due,failures FROM traces WHERE job=?", (job,)).fetchone()
+    assert due is None
+    if never_ready:
+        assert summary is None and failures == 5
+    else:
+        assert failures == 2 and json.loads(summary)["tools"]["Bash"] == 1
+        assert "AssertionError" not in summary and "engine.py" not in summary
+    platform.now += 1000
+    assert not tasks.sync_once()
 
 
 @pytest.mark.parametrize("page", ["", "/", "/eval", "/eval/", "/eval/docs", "/eval/redoc#section/intro", "/eval/runs/12?tab=log",

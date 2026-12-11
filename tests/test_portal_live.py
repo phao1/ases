@@ -50,7 +50,7 @@ def serve_portal(loopback_http, monkeypatch, tmp_path):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01})
             thread.start()
 
-            def request(method, path, data=None, *, authorized=False, headers=None):
+            def request(method, path, data=None, *, authorized=False, headers=None, include_headers=False):
                 headers = dict(headers or {})
                 if isinstance(data, dict):
                     data = json.dumps(data)
@@ -67,7 +67,7 @@ def serve_portal(loopback_http, monkeypatch, tmp_path):
                         raw = raw.decode()
                     if mime.startswith("application/json"):
                         raw = json.loads(raw)
-                    return response.status, raw
+                    return (response.status, raw, response.headers) if include_headers else (response.status, raw)
                 finally:
                     conn.close()
 

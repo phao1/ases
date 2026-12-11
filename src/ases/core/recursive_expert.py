@@ -151,7 +151,8 @@ class SplitExpert:
         return replace(combined, claims=_unique([*findings, *remaining]),
                        requests=list(dict.fromkeys([*requests, *merged.requests])))
 
-    def ask(self, calls: CallBudget, concurrency: int, *, reserve: int) -> ContextMessage:
+    def ask(self, calls: CallBudget, concurrency: int, *, reserve: int,
+            on_split: Callable[[], None] | None = None) -> ContextMessage:
         calls.split = True
         concurrency = min(concurrency, MAX_FAN_OUT)
         room = self.window - self.output - 300 - tokens.estimate(self.system) - tokens.estimate(self.question_text)
@@ -177,6 +178,8 @@ class SplitExpert:
                 return started, exc
 
         if leaves:
+            if on_split is not None:
+                on_split()
             with ThreadPoolExecutor(max_workers=min(concurrency, len(leaves))) as pool:
                 for offset in range(0, len(leaves), concurrency):
                     batch = list(enumerate(leaves[offset:offset + concurrency], offset))

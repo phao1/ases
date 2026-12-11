@@ -26,6 +26,7 @@ from ases.core.messages import PROTOCOLS
 from ases.core.techniques import SPLIT_MODES, Techniques
 from ases.gateway.client import BudgetExhausted, ContextOverflow, ProxyClient
 from ases.gateway.proxy import Upstream, make_server
+from ases.index import codegraph
 from ases.knowledge import PROFILES
 from ases.ledger import Ledger
 from ases.model_options import add_model_args, profile_from_args
@@ -126,11 +127,16 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
                     client_factory: Callable[..., ProxyClient] | None = None,
                     on_action: orchestrator.ActionObserver | None = None, max_steps: int | None = None,
                     edit_options: orchestrator.EditOptions = orchestrator.EditOptions(),
-                    reply_redactor: SecretRedactor | None = None) -> orchestrator.SolveOutcome:
+                    reply_redactor: SecretRedactor | None = None, multi_agent: bool = True,
+                    on_region_count: Callable[[int], None] | None = None) -> orchestrator.SolveOutcome:
     recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact.text)
-    selected = techniques.for_run(multi_agent=True, qa=task.type in QA_TYPES)
-    index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=window,
-                                      profile=selected.index, omit=profile.private_paths())
+    selected = techniques.for_run(multi_agent=multi_agent, qa=task.type in QA_TYPES)
+    omit = profile.private_paths()
+    if edit_options.show_map:
+        index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=window,
+                                          profile=selected.index, omit=omit)
+    else:
+        index = orchestrator.Index(codegraph.CodeGraph(workdir), "", [], orchestrator.Budgets.for_window(window), omit=omit)
     redactors = {"redactor": redact, "reply_redactor": reply_redactor} if reply_redactor is not None else {}
     with make_server(0, key, ledger, math.inf, profile=profile, upstream=upstream, **redactors) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -143,7 +149,8 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
             return orchestrator.solve(task, workdir, llm=llm, pi=pi, run_id=run_id, window=window,
                                       index=index, on_event=emit, standalone=True, recorder=recorder,
                                       techniques=techniques, state_dir=state_dir, max_calls=max_calls, on_action=on_action,
-                                      max_steps=max_steps, edit_options=edit_options)
+                                      max_steps=max_steps, edit_options=edit_options, multi_agent=multi_agent,
+                                      on_region_count=on_region_count)
         finally:
             server.shutdown()
             thread.join()

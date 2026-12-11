@@ -8,7 +8,9 @@ import re
 import socket
 import ssl
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from http.client import HTTPException
+from math import isfinite
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -22,6 +24,8 @@ ENGINES = ("opencode", "claude-code")
 RUNS_PAGE_SIZE = 50
 _MODELS_TIMEOUT_S = 2
 _MAX_JSON_BYTES = 16 * 1024 * 1024
+PREVIEW_BYTES = 2 * 1024 * 1024
+DOWNLOAD_BYTES = 64 * 1024 * 1024
 _LOGIN_REDIRECTS = {301, 302, 303, 307, 308}
 _LOGIN_HINT = "平台要求单点登录跳转，请改用 token 或 Cookie。"
 _CREDENTIAL_KEYS = {
@@ -46,6 +50,20 @@ class KeepEndpoint(HTTPRedirectHandler):
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class EvalContent:
+    data: bytes
+    size: int | None
+    clipped: bool
+
+    @property
+    def text(self) -> str:
+        return self.data.decode("utf-8", errors="replace")
+
+    def preview(self) -> dict:
+        return {"text": self.text, "bytes": self.size, "clipped": self.clipped}
+
+
 def _required_text(value: object, field: str) -> str:
     if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
         raise EvalPlatformError(f"请填写有效的{field}。")
@@ -63,6 +81,16 @@ def _evaluation_id(value: int) -> int:
     if type(value) is not int or value < 1:
         raise EvalPlatformError("请填写正整数的 evaluation_id。")
     return value
+
+
+def observation_segment(value: object, field: str) -> str:
+    """Validate a platform-supplied ID or filename before using it in a URL."""
+    if type(value) is int and value > 0:
+        return str(value)
+    if (not isinstance(value, str) or value in {"", ".", ".."} or value != value.strip() or len(value) > 255
+            or any(c in "/\\%" or ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in value)):
+        raise EvalPlatformError(f"{field}有误，请从平台返回的清单中选择。")
+    return quote(value, safe="")
 
 
 def _detail(raw: bytes) -> str:
@@ -157,7 +185,7 @@ class EvalPlatform:
             self._headers["Cookie"] = cookie
         cookie_values = (value.strip().strip('"') for entry in cookie.split(";")
                          if (value := entry.partition("=")[2]))
-        self._redact = SecretRedactor(credential, secrets=cookie_values)
+        self._redact = SecretRedactor(credential, secrets=cookie_values, credential_fields=True)
         try:
             context = ssl.create_default_context(cafile=ca_file or None)
         except (OSError, ValueError):
@@ -166,11 +194,35 @@ class EvalPlatform:
 
     def _public_json(self, data: object) -> object:
         if isinstance(data, dict):
-            return {self._redact.text(key): "[REDACTED]" if key.lower().replace("-", "_") in _CREDENTIAL_KEYS
-                    else self._public_json(value) for key, value in data.items()}
+            header = any(isinstance(data.get(field), str) and self._credential_key(data[field])
+                         for field in ("key", "name"))
+            return {self._redact.text(key): "[REDACTED]" if self._credential_key(key) or header and key == "value"
+                    else self._public_json(value)
+                    for key, value in data.items() if not any(0xD800 <= ord(c) <= 0xDFFF for c in key)}
         if isinstance(data, list):
+            if len(data) == 2 and isinstance(data[0], str) and self._credential_key(data[0]):
+                return [self._public_json(data[0]), "[REDACTED]"]
             return [self._public_json(value) for value in data]
-        return self._redact.text(data) if isinstance(data, str) else data
+        if isinstance(data, str):
+            return self._redact.text(data).encode("utf-8", errors="replace").decode("utf-8")
+        return None if type(data) is float and not isfinite(data) else data
+
+    @staticmethod
+    def _credential_key(key: str) -> bool:
+        name = key.lower().replace("-", "_")
+        return (name in _CREDENTIAL_KEYS or name.endswith(("_api_key", "_auth_token", "apikey"))
+                or name in {"proxy_authorization", "accesstoken", "refreshtoken", "idtoken"})
+
+    def _public_content(self, raw: bytes, *, clipped: bool) -> bytes:
+        if not clipped and raw.lstrip().startswith((b"{", b"[")):
+            try:
+                value = json.loads(raw)
+                public = self._public_json(value)
+                if public != value:
+                    return json.dumps(public, ensure_ascii=False, allow_nan=False).encode()
+            except (ValueError, RecursionError):
+                pass  # Logs and patches can contain arbitrary text, including incomplete JSON objects.
+        return self._redact.bytes(raw, truncated=clipped)
 
     def public_settings(self) -> dict:
         auth = "bearer" if "Authorization" in self._headers else "cookie" if "Cookie" in self._headers else "none"
@@ -184,12 +236,13 @@ class EvalPlatform:
 
     def _request(self, path: str, *, payload: dict | None = None, file: Iterator[bytes] | None = None,
                  headers: dict[str, str] | None = None, from_origin: bool = False,
-                 timeout_s: float | None = None) -> object:
+                 timeout_s: float | None = None, method: str | None = None,
+                 max_bytes: int = _MAX_JSON_BYTES, content: bool = False, allow_empty: bool = False) -> object:
         body = file
         if payload is not None:
             body = json.dumps(payload).encode("utf-8")
         url = urlsplit(self.base_url)._replace(path=path).geturl() if from_origin else self.base_url + path
-        request = Request(url, data=body, headers={**self._headers, **(headers or {})})
+        request = Request(url, data=body, headers={**self._headers, **(headers or {})}, method=method)
         if payload is not None:
             request.add_header("Content-Type", "application/json")
         unknown = " 发起结果可能未知，请先查看平台记录再重试。" if path == "/api/runs" and payload is not None else ""
@@ -198,7 +251,8 @@ class EvalPlatform:
         try:
             with self._opener.open(request, timeout=timeout_s) as response:
                 http_status = response.status
-                raw = response.read(_MAX_JSON_BYTES + 1)
+                raw = response.read(max_bytes + 1)
+                length = getattr(response, "headers", {}).get("Content-Length") if content else None
         except HTTPError as exc:
             with exc:
                 if exc.code in _LOGIN_REDIRECTS:
@@ -228,8 +282,16 @@ class EvalPlatform:
                 hint = "无法连接评测平台。请检查平台地址和公司内网连接。"
             unsent = certificate or isinstance(reason, (ConnectionRefusedError, socket.gaierror))
             raise EvalPlatformError(hint + ("" if unsent else unknown), status=502, unsent=unsent) from None
-        if len(raw) > _MAX_JSON_BYTES:
-            raise EvalPlatformError("平台响应超过 16 MB。" + unknown, status=502, http_status=http_status)
+        clipped = len(raw) > max_bytes
+        if content:
+            size = int(length) if isinstance(length, str) and re.fullmatch(r"[0-9]{1,19}", length) else None
+            size = max(size or 0, len(raw)) if size is not None or not clipped else None
+            return EvalContent(self._public_content(raw[:max_bytes], clipped=clipped), size, clipped)
+        if clipped:
+            raise EvalPlatformError(f"平台响应超过 {max_bytes // (1024 * 1024)} MB。" + unknown,
+                                    status=502, http_status=http_status)
+        if allow_empty and not raw.strip():
+            return {}
         try:
             return self._public_json(json.loads(raw))
         except (ValueError, UnicodeError, RecursionError):
@@ -373,3 +435,60 @@ class EvalPlatform:
 
     def events(self, evaluation_id: int) -> list[dict]:
         return self._rows(f"/api/runs/{_evaluation_id(evaluation_id)}/events?limit=50")
+
+    @staticmethod
+    def _attempt_path(evaluation_id: int, attempt_id: object) -> str:
+        return f"/api/runs/{_evaluation_id(evaluation_id)}/attempts/{observation_segment(attempt_id, '答题记录编号')}"
+
+    def _read_observation(self, path: str, **kwargs) -> object:
+        try:
+            return self._request(path, **kwargs)
+        except EvalPlatformError as exc:
+            if exc.status == 404:
+                message = "平台还没有这份记录，请稍后再看。"
+            elif exc.status in {301, 302, 303, 307, 308, 401, 403}:
+                message = "平台拒绝读取这份记录，请检查连接设置。"
+            else:
+                message = "暂时无法读取这份记录，请稍后重试。"
+            raise EvalPlatformError(message, status=exc.status, http_status=exc.http_status, unsent=exc.unsent) from None
+
+    def _observability_rows(self, path: str, *keys: str) -> list:
+        rows = self._read_observation(path, max_bytes=PREVIEW_BYTES)
+        if isinstance(rows, dict):
+            rows = next((rows[key] for key in (*keys, "items", "data", "results") if isinstance(rows.get(key), list)), None)
+        if not isinstance(rows, list):
+            raise EvalPlatformError("无法读取平台返回的清单。", status=502)
+        return rows
+
+    def _content(self, path: str, *, download: bool) -> EvalContent:
+        return self._read_observation(path, content=True, headers={"Accept": "*/*", "Accept-Encoding": "identity"},
+                                      max_bytes=DOWNLOAD_BYTES if download else PREVIEW_BYTES)
+
+    def artifacts(self, evaluation_id: int, attempt_id: object) -> list[dict]:
+        return [row for row in self._observability_rows(self._attempt_path(evaluation_id, attempt_id) + "/artifacts",
+                                                       "artifacts") if isinstance(row, dict)]
+
+    def artifact(self, evaluation_id: int, attempt_id: object, artifact_id: object, *, download: bool = False) -> EvalContent:
+        ident = observation_segment(artifact_id, "产物编号")
+        return self._content(f"{self._attempt_path(evaluation_id, attempt_id)}/artifacts/{ident}", download=download)
+
+    def model_io(self, evaluation_id: int, attempt_id: object) -> list:
+        return self._observability_rows(self._attempt_path(evaluation_id, attempt_id) + "/model-io", "files", "model_io")
+
+    def model_io_file(self, evaluation_id: int, attempt_id: object, name: str, *, download: bool = False) -> EvalContent:
+        file = observation_segment(name, "文件名")
+        return self._content(f"{self._attempt_path(evaluation_id, attempt_id)}/model-io/{file}", download=download)
+
+    def rounds(self, evaluation_id: int, attempt_id: object, *, download: bool = False) -> EvalContent:
+        return self._content(self._attempt_path(evaluation_id, attempt_id) + "/rounds", download=download)
+
+    def tests(self, evaluation_id: int, attempt_id: object) -> list[dict]:
+        return [row for row in self._observability_rows(self._attempt_path(evaluation_id, attempt_id) + "/tests", "tests")
+                if isinstance(row, dict)]
+
+    def run_log(self, evaluation_id: int, *, download: bool = False) -> EvalContent:
+        return self._content(f"/api/runs/{_evaluation_id(evaluation_id)}/log", download=download)
+
+    def abort(self, evaluation_id: int) -> dict:
+        return self._object(f"/api/runs/{_evaluation_id(evaluation_id)}", payload={"status": "aborted"},
+                            method="PATCH", allow_empty=True, max_bytes=PREVIEW_BYTES)
