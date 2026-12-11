@@ -8,3 +8,4 @@
 *.gif binary
 *.ico binary
 *.exe binary
+runtime/ases-runtime-linux-x86_64 binary

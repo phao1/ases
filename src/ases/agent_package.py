@@ -1,0 +1,71 @@
+"""Package the current ASES sources as the Linux program that the evaluation platform runs.
+
+The program is a prebuilt Linux Python runtime with a zip of the sources appended, so it can be made on
+any operating system without Docker or a compiler. The same sources always give the same bytes.
+"""
+
+import hashlib
+import io
+import os
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from ases import config
+from ases.platform import atomic_replace
+
+RUNTIME = config.REPO_ROOT / "runtime" / "ases-runtime-linux-x86_64"
+RUNTIME_SHA256 = "49012b502620d9d83eb6f2249fa1948aa4ca27817a06315819f1943f7b817218"
+_SOURCES = Path(__file__).resolve().parent
+_ZIP_DATE = (1980, 1, 1, 0, 0, 0)
+
+
+@dataclass(frozen=True)
+class AgentPackage:
+    path: Path
+    sha256: str
+
+    @property
+    def label(self) -> str:
+        """The platform version name. It identifies the exact program."""
+        return f"ases-{self.sha256[:12]}"
+
+
+def _archive(sources: Path) -> bytes:
+    files = sorted((path.relative_to(sources.parent).as_posix(), path) for path in sources.rglob("*.py")
+                   if "__pycache__" not in path.parts)
+    buffer = io.BytesIO()
+    # Stored, not deflated: compressed bytes depend on the zlib build, which would change the checksum.
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+        for name, path in files:
+            entry = zipfile.ZipInfo(name, _ZIP_DATE)
+            entry.create_system, entry.external_attr = 3, 0o644 << 16
+            archive.writestr(entry, path.read_bytes().replace(b"\r\n", b"\n"))
+    return buffer.getvalue()
+
+
+def build(directory: Path, *, runtime: Path = RUNTIME, runtime_sha256: str = RUNTIME_SHA256,
+          sources: Path = _SOURCES) -> AgentPackage:
+    """Write the program to `directory` and return it. An identical earlier package is reused."""
+    try:
+        program = runtime.read_bytes()
+    except OSError:
+        raise ValueError(f"找不到 ASES 的 Linux 运行环境 {runtime}。请从 ASES 代码仓库目录启动，并更新到最新代码。") from None
+    if hashlib.sha256(program).hexdigest() != runtime_sha256:
+        raise ValueError(f"ASES 的 Linux 运行环境 {runtime} 内容不完整。请重新下载代码。")
+    program += _archive(sources)
+    digest = hashlib.sha256(program).hexdigest()
+    directory.mkdir(parents=True, exist_ok=True)
+    package = AgentPackage(directory / f"ases-agent-{digest[:12]}", digest)
+    if package.path.is_file() and hashlib.sha256(package.path.read_bytes()).hexdigest() == digest:
+        return package
+    with NamedTemporaryFile(dir=directory, prefix=".ases-agent-", delete=False) as stream:
+        staged = Path(stream.name)
+        stream.write(program)
+    try:
+        os.chmod(staged, 0o755)
+        atomic_replace(staged, package.path)
+    finally:
+        staged.unlink(missing_ok=True)
+    return package
