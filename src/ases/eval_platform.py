@@ -188,7 +188,7 @@ class EvalPlatform:
         request = Request(url, data=body, headers={**self._headers, **(headers or {})})
         if payload is not None:
             request.add_header("Content-Type", "application/json")
-        unknown = " 发起结果可能未知，请先查看平台记录再重试。" if body is not None else ""
+        unknown = " 发起结果可能未知，请先查看平台记录再重试。" if path == "/api/runs" and payload is not None else ""
         if timeout_s is None:
             timeout_s = 120 if file is not None else self.timeout_s
         try:
@@ -284,7 +284,7 @@ class EvalPlatform:
     def upload_binary(self, version: str, path: Path) -> dict:
         ref = _path_segment(version, "版本")
         if not path.is_file():
-            raise EvalPlatformError("请指定要上传的二进制文件。")
+            raise EvalPlatformError("找不到要上传的程序文件。", status=422)
         with path.open("rb") as file:
             name = quote(path.name)
             boundary = uuid4().hex
@@ -303,13 +303,14 @@ class EvalPlatform:
             return self._object(f"/api/versions/{ref}/artifacts", file=chunks(), headers=headers)
 
     @staticmethod
-    def submission(data: dict) -> dict:
+    def submission(data: dict, *, version_required: bool = True) -> dict:
         if data.keys() - {"eval_set", "version", "model", "agent_engine", "variant", "repeats", "tasks", "label",
                           "start_judge", "kind", "remark"}:
             raise EvalPlatformError("评测提交包含未知字段。")
         payload = {key: _required_text(data.get(key), label) for key, label in
-                   (("eval_set", "评测集"), ("version", "平台上的智能体程序"), ("model", "大模型名称"),
-                    ("agent_engine", "智能体类型"))}
+                   (("eval_set", "评测集"), ("model", "大模型名称"), ("agent_engine", "智能体类型"))}
+        if version_required or "version" in data:
+            payload["version"] = _required_text(data.get("version"), "平台上的智能体程序")
         if payload["agent_engine"] not in ENGINES:
             raise EvalPlatformError("请选择 OpenCode 或 Claude Code 执行引擎。")
         for key, label in (("variant", "变体"), ("label", "运行标签"), ("kind", "评测类型"), ("remark", "备注")):

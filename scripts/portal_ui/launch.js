@@ -454,6 +454,7 @@ function mountLaunch() {
     if (kind === 'eval') {
       byId('eval-job-title').textContent = '公司评测任务';
       byId('eval-job-status').textContent = '正在读取任务';
+      byId('eval-job-progress').hidden = true;
       byId('eval-job-rounds').replaceChildren();
       byId('eval-job-report').hidden = true;
       showLaunchError('eval-job-error');

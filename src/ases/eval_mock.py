@@ -78,7 +78,8 @@ class MockRun:
             for index, short_id in enumerate(ids):
                 outcome = (index + self.spec["repeat_index"] - 1) % 3
                 error = outcome == 2 and status == "done"
-                attempts.append({"short_id": short_id, "status": "error" if error else status,
+                attempts.append({"short_id": short_id, "task": {"short_id": short_id},
+                                 "status": "error" if error else status,
                                  "resolved": outcome == 0 if status == "done" and not error else None,
                                  **({"error": "模拟执行错误"} if error else {})})
         run = {**self.spec, "id": self.registration, "evaluation_id": self.evaluation, "status": status,
@@ -104,8 +105,13 @@ class MockEvalPlatform:
                           "file_size": 12_288_000}
                          for index, (label, engine) in enumerate(_VERSIONS, 1)]
         self.runs: dict[int, MockRun] = {}
+        self.uploads: dict[int, bytes] = {}
         self.run_posts = 0
-        self._seed_history()
+        self.upload_posts = 0
+        if "no-versions" in self.faults:
+            self.versions.clear()
+        else:
+            self._seed_history()
 
     def _seed_history(self) -> None:
         for index in range(20):
@@ -140,7 +146,7 @@ class MockEvalPlatform:
 
     def _get(self, path: str, query: dict[str, list[str]], *, empty: bool) -> tuple[int, object]:
         if path in {"", "/", "/_mock/status"}:
-            return 200, {"ready": True, "run_posts": self.run_posts}
+            return 200, {"ready": True, "run_posts": self.run_posts, "upload_posts": self.upload_posts}
         if path == "/llm/v1/models":
             return 200, {"data": [{"id": model} for model in _GATEWAY_MODELS]}
         if path == "/api/eval-sets":
@@ -171,6 +177,8 @@ class MockEvalPlatform:
             if version is None:
                 return 404, {"detail": "智能体版本不存在"}
             binary = _artifact(raw, content_type)
+            self.uploads[version["id"]] = binary
+            self.upload_posts += 1
             version.update(file_size=len(binary), file_sha256=sha256(binary).hexdigest())
             return 201, {"sha256": version["file_sha256"], "md5": md5(binary, usedforsecurity=False).hexdigest(),
                          "bytes": len(binary)}

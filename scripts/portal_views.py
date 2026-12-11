@@ -504,8 +504,7 @@ def batch_job() -> str:
 def eval_platform_form() -> str:
     return """
     <section id="launch-platform-eval" class="card launch-form" aria-label="公司评测集任务设置" hidden>
-      <p class="eval-notice">平台会运行你选择的程序。
-        要评测 ASES，请选 OpenCode 和已上传的 ases-… 版本，再选原版 OpenCode 的版本，用同一个模型做同样的题目来比较。</p>
+      <p class="eval-notice">选 ASES 会把当前代码自动打包上传，再开始评测；想对比时，再选平台上已有的原版 OpenCode 跑同样的题。</p>
       <div class="eval-catalog-head">
         <div><p id="eval-platform-status" role="status"></p>
           <p class="note" id="eval-connection-source" hidden></p></div>
@@ -531,13 +530,17 @@ def eval_platform_form() -> str:
         </form>
       </details>
       <form id="eval-platform-form" class="launch-form" hidden>
+        <fieldset class="launch-groups"><legend>评测谁</legend><div class="launch-choice-row">
+          <label><input type="radio" name="program" value="ases" checked> ASES（自动打包上传当前代码）</label>
+          <label><input type="radio" name="program" value="platform"> 平台上已有的程序</label>
+        </div></fieldset>
         <div class="launch-fields">
           <label><span>评测集</span><select name="eval_set" required></select></label>
-          <label><span>智能体类型</span><select name="agent_engine" required>
+          <label id="eval-engine-field" hidden><span>智能体类型</span><select name="agent_engine" required disabled>
             <option value="opencode">OpenCode</option>
             <option value="claude-code">Claude Code</option>
           </select></label>
-          <label><span>平台上的智能体程序</span><select name="version" required aria-describedby="eval-version-help eval-version-hint"></select>
+          <label id="eval-program-field" hidden><span>平台上的智能体程序</span><select name="version" required disabled aria-describedby="eval-version-help eval-version-hint"></select>
             <span class="note" id="eval-version-help">平台用它来做题（OpenCode 或 Claude Code 的某个版本）。</span>
             <span class="note" id="eval-version-hint" hidden>平台还没有登记这种智能体的程序。请先在平台登记。</span>
           </label>
@@ -564,7 +567,7 @@ def eval_platform_form() -> str:
             <label class="check-control"><input type="checkbox" name="start_judge" checked> 自动判题</label>
           </div>
         </details>
-        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>下发评测任务</button></div>
+        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>打包上传并开始评测</button></div>
         <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
       </form>
     </section>
@@ -695,6 +698,7 @@ def launch(glossary: dict) -> str:
       <div class="launch-job-head"><h3 id="eval-job-title">公司评测任务</h3>
         <a id="eval-job-report" download="eval-results.json" hidden>下载评测结果 JSON</a></div>
       <p id="eval-job-status" role="status"></p>
+      <ol id="eval-job-progress" aria-label="评测进度" hidden></ol>
       <p id="eval-job-error" class="launch-error" role="alert" hidden></p>
       <div id="eval-job-rounds"></div>
     </section>

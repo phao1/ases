@@ -14,7 +14,9 @@ from threading import Event, Lock, Thread
 from time import time
 from uuid import uuid4
 
+from ases import agent_package
 from ases.eval_platform import RUNS_PAGE_SIZE, EvalPlatform, EvalPlatformError
+from ases.eval_program import ensure_version
 
 _LOG = logging.getLogger(__name__)
 _FINAL = {"done", "partial", "failed", "aborted"}
@@ -23,6 +25,8 @@ _POLL = 15  # seconds between run-detail reads while a round is active
 _REFRESH = 60  # re-read attempts and events at least this often, or whenever the run detail changes
 _CONFIRM_TIMEOUT = 15 * 60  # full scans of the run list without a match before a dispatch is declared lost
 _LATE_RESULTS_TIMEOUT = 10 * 60  # how long a finished run may keep missing per-task results
+_CLAIM_LEASE = 120
+_UPLOAD_LEASE = 900
 
 
 class EvalTasks:
@@ -30,6 +34,7 @@ class EvalTasks:
 
     def __init__(self, database: Path, client: EvalPlatform | None) -> None:
         self.database = database
+        self._package_dir = database.parent / "agent-packages"
         self._client_lock = Lock()
         self._clients: dict[str, EvalPlatform] = {}
         self._client = client
@@ -40,7 +45,8 @@ class EvalTasks:
         with self._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY, endpoint TEXT NOT NULL, spec TEXT NOT NULL, created REAL NOT NULL
+                    id TEXT PRIMARY KEY, endpoint TEXT NOT NULL, spec TEXT NOT NULL, created REAL NOT NULL,
+                    request TEXT, package_file TEXT, package_sha256 TEXT
                 );
                 CREATE TABLE IF NOT EXISTS rounds (
                     job TEXT NOT NULL, rep INTEGER NOT NULL, label TEXT NOT NULL, phase TEXT NOT NULL,
@@ -50,9 +56,18 @@ class EvalTasks:
                     synced REAL, finished REAL, waiting REAL, PRIMARY KEY (job, rep)
                 );
                 CREATE INDEX IF NOT EXISTS eval_due ON rounds(due);
+                CREATE TABLE IF NOT EXISTS confirmed_uploads (
+                    endpoint TEXT NOT NULL, sha256 TEXT NOT NULL, version_ref TEXT NOT NULL,
+                    PRIMARY KEY (endpoint, sha256)
+                );
             """)
+            db.execute("BEGIN IMMEDIATE")
             if "waiting" not in {column[1] for column in db.execute("PRAGMA table_info(rounds)")}:
                 db.execute("ALTER TABLE rounds ADD COLUMN waiting REAL")
+            job_columns = {column[1] for column in db.execute("PRAGMA table_info(jobs)")}
+            for column in ("request", "package_file", "package_sha256"):
+                if column not in job_columns:
+                    db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
@@ -115,25 +130,65 @@ class EvalTasks:
         client = self.client
         if client is None:
             raise EvalPlatformError("评测平台尚未连接。请先在门户保存连接设置。", status=503)
-        spec = client.submission(data)
         job = uuid4().hex if request_id is None else request_id
         if not isinstance(job, str) or not re.fullmatch(r"[0-9a-f]{32}", job):
             raise EvalPlatformError("request_id 须为 32 位小写十六进制任务编号。")
-        encoded = json.dumps(spec, sort_keys=True, ensure_ascii=False)
-        now = time()
+        request = None
+        if "program" in data:
+            if data["program"] != "ases":
+                raise EvalPlatformError("评测程序须选择 ASES 或平台上的已有程序。")
+            if "version" in data or data.get("agent_engine") != "opencode":
+                raise EvalPlatformError("评测 ASES 时须使用 OpenCode，程序版本由门户自动生成。")
+            spec = client.submission({key: value for key, value in data.items() if key != "program"},
+                                     version_required=False)
+            request = json.dumps(data, sort_keys=True, ensure_ascii=False)
+        else:
+            spec = client.submission(data)
         with self._db() as db:
-            inserted = db.execute("INSERT OR IGNORE INTO jobs(id,endpoint,spec,created) VALUES(?,?,?,?)",
-                                  (job, client.base_url, encoded, now)).rowcount
-            if not inserted:
-                existing = db.execute("SELECT endpoint, spec FROM jobs WHERE id=?", (job,)).fetchone()
-                if tuple(existing) != (client.base_url, encoded):
+            # Serialize building and cleanup with job creation, including retries through another process.
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT endpoint, spec, request FROM jobs WHERE id=?", (job,)).fetchone()
+            if existing is not None:
+                original = existing["request"] if existing["request"] is not None else existing["spec"]
+                received = request if request is not None else json.dumps(spec, sort_keys=True, ensure_ascii=False)
+                if existing["endpoint"] != client.base_url or original != received:
                     raise EvalPlatformError("该 request_id 已用于其他任务参数。", status=409)
                 return job
+            package = None
+            if request is not None:
+                try:
+                    package = agent_package.build(self._package_dir)
+                except ValueError as exc:
+                    raise EvalPlatformError(str(exc), status=422) from None
+                except OSError:
+                    raise EvalPlatformError("无法保存 ASES 打包文件。请检查任务目录的写入权限和磁盘空间。", status=500) from None
+                spec["version"] = package.label
+            now = time()
+            encoded = json.dumps(spec, sort_keys=True, ensure_ascii=False)
+            db.execute("""INSERT INTO jobs(id,endpoint,spec,created,request,package_file,package_sha256)
+                          VALUES(?,?,?,?,?,?,?)""",
+                       (job, client.base_url, encoded, now, request,
+                        package.path.name if package else None, package.sha256 if package else None))
+            phase, status = ("upload", "uploading") if package else ("queued", "queued")
             prefix = spec.get("label", "ases")
-            db.executemany("INSERT INTO rounds(job,rep,label,phase,status,due) VALUES(?,?,?,'queued','queued',?)",
-                           [(job, rep, f"{prefix}-{job}-r{rep}", now) for rep in spec["repeats"]])
+            db.executemany("INSERT INTO rounds(job,rep,label,phase,status,due) VALUES(?,?,?,?,?,?)",
+                           [(job, rep, f"{prefix}-{job}-r{rep}", phase, status, now) for rep in spec["repeats"]])
+            if package:
+                self._clean_packages(db)
         self._wake.set()
         return job
+
+    def _clean_packages(self, db: sqlite3.Connection) -> None:
+        rows = db.execute("""SELECT package_file, MAX(due IS NOT NULL) AS pending
+                             FROM jobs JOIN rounds ON job=jobs.id WHERE package_file IS NOT NULL GROUP BY package_file""")
+        files = {row["package_file"]: row["pending"] for row in rows}
+        for path in self._package_dir.glob("*"):
+            if files.get(path.name) or (path.name not in files and not re.fullmatch(r"ases-agent-[0-9a-f]{12}", path.name)):
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                _LOG.warning("Could not remove unused ASES package %s", path.name)
 
     def sync_once(self) -> bool:
         """Advance one due round. Hosts may call this from their scheduler instead of start()."""
@@ -145,33 +200,58 @@ class EvalTasks:
         ticket = uuid4().hex
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(f"""SELECT rounds.*, jobs.spec, jobs.endpoint FROM rounds JOIN jobs ON job=jobs.id
-                                 WHERE due<=? AND endpoint IN ({placeholders}) ORDER BY due LIMIT 1""",
-                             (time(), *clients)).fetchone()
+            now = time()
+            # A live upload claim also covers other rounds using the same package on this endpoint.
+            row = db.execute(f"""SELECT rounds.*, jobs.spec, jobs.endpoint, jobs.package_file, jobs.package_sha256
+                                 FROM rounds JOIN jobs ON rounds.job=jobs.id
+                                 WHERE rounds.due<=? AND jobs.endpoint IN ({placeholders})
+                                   AND (rounds.phase!='upload' OR NOT EXISTS (
+                                       SELECT 1 FROM rounds AS claimed JOIN jobs AS owner ON claimed.job=owner.id
+                                       WHERE claimed.phase='upload' AND claimed.ticket IS NOT NULL AND claimed.due>?
+                                         AND owner.endpoint=jobs.endpoint AND owner.package_sha256=jobs.package_sha256
+                                   )) ORDER BY rounds.due LIMIT 1""", (now, *clients, now)).fetchone()
             if row is None:
                 return False
-            # A crash after this commit can only trigger a lookup, never a second POST.
+            # Run dispatches switch to confirmation before POST. Uploads can resume after the lease expires.
+            lease = _UPLOAD_LEASE if row["phase"] == "upload" else _CLAIM_LEASE
             db.execute("""UPDATE rounds SET ticket=?, due=?, phase=CASE WHEN phase='queued'
                           THEN 'confirm' ELSE phase END WHERE job=? AND rep=?""",
-                       (ticket, time() + 120, row["job"], row["rep"]))
+                       (ticket, now + lease, row["job"], row["rep"]))
         updates = {"due": time() + _POLL, "error": ""}
         try:
             updates.update(self._advance(row, clients[row["endpoint"]]))
         except EvalPlatformError as exc:
             updates.update(error=str(exc), due=time() + 30)
+            rejected = exc.status is not None and 400 <= exc.status < 500
             if row["phase"] == "queued":
                 if exc.unsent or exc.status in {408, 429}:
                     # The platform provably did not create a run, so the next pass may POST again.
                     updates["phase"] = "queued"
-                elif exc.status and 400 <= exc.status < 500:
+                elif rejected:
                     updates.update(phase="rejected", status="failed", finished=time(), due=None)
+            elif row["phase"] == "upload" and rejected and exc.status not in {408, 409, 429}:
+                updates.update(phase="rejected", status="failed", finished=time(), due=None)
         with self._db() as db:
             fields = ", ".join(f"{name}=?" for name in updates)
-            db.execute(f"UPDATE rounds SET {fields} WHERE job=? AND rep=? AND ticket=?",
+            db.execute(f"UPDATE rounds SET {fields}, ticket=NULL WHERE job=? AND rep=? AND ticket=?",
                        (*updates.values(), row["job"], row["rep"], ticket))
         return True
 
+    def _upload(self, client: EvalPlatform, package: agent_package.AgentPackage) -> None:
+        with self._db() as db:
+            known = db.execute("SELECT version_ref FROM confirmed_uploads WHERE endpoint=? AND sha256=?",
+                               (client.base_url, package.sha256)).fetchone()
+        ref = ensure_version(client, package, confirmed_ref=known[0] if known else None)
+        with self._db() as db:
+            db.execute("""INSERT INTO confirmed_uploads(endpoint,sha256,version_ref) VALUES(?,?,?)
+                          ON CONFLICT(endpoint,sha256) DO UPDATE SET version_ref=excluded.version_ref""",
+                       (client.base_url, package.sha256, ref))
+
     def _advance(self, row: sqlite3.Row, client: EvalPlatform) -> dict:
+        if row["phase"] == "upload":
+            package = agent_package.AgentPackage(self._package_dir / row["package_file"], row["package_sha256"])
+            self._upload(client, package)
+            return {"phase": "queued", "status": "queued", "due": time()}
         spec = json.loads(row["spec"])
         if row["phase"] == "queued":
             receipt = client.submit({**spec, "repeats": [row["rep"]], "label": row["label"]})
@@ -253,6 +333,8 @@ class EvalTasks:
         statuses = {r["status"] for r in rounds}
         if finished:
             status = statuses.pop() if len(statuses) == 1 else "partial"
+        elif any(r["phase"] == "upload" for r in rounds):
+            status = "uploading"
         elif any(r["phase"] == "confirm" for r in rounds):
             status = "confirming"
         elif statuses == {"queued"}:
@@ -261,7 +343,8 @@ class EvalTasks:
             status = "collecting"
         else:
             status = "judging" if "judging" in statuses else "running"
-        return {"id": job["id"], "kind": "eval", "title": spec.get("label") or " · ".join((spec["eval_set"], spec["version"], spec["model"])),
+        version = f"ASES（{spec['version']}）" if job["package_sha256"] else spec["version"]
+        return {"id": job["id"], "kind": "eval", "title": spec.get("label") or " · ".join((spec["eval_set"], version, spec["model"])),
                 "created_at": job["created"], "finished_at": max(r["finished"] for r in rounds) if finished else None,
                 "status": status}
 
@@ -283,6 +366,8 @@ class EvalTasks:
             rounds = list(db.execute("SELECT * FROM rounds WHERE job=? ORDER BY rep", (job_id,)))
         result = self._summary(job, rounds)
         result["spec"] = json.loads(job["spec"])
+        if job["package_sha256"] is not None:
+            result["spec"].update(program="ases", sha256=job["package_sha256"])
         with self._client_lock:
             result["can_sync"] = job["endpoint"] in self._clients
         result["rounds"] = [{"rep": r["rep"], "label": r["label"], "status": r["status"], "phase": r["phase"],

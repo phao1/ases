@@ -14,14 +14,17 @@ const output = join(root, 'runs', 'e2e');
 const chromePath = process.env.CHROMIUM ?? join(homedir(), '.cache/ms-playwright/chromium-1255/chrome-linux64/chrome');
 const python = process.env.PYTHON ?? 'python3';
 const token = randomUUID();
+const mockHeaders = {Authorization: 'Bearer ' + token};
 const children = [];
 const checks = [
   ['A', 'Fresh portal shows connection settings'],
   ['B', 'Refused address, rejected credential, successful test and save'],
-  ['C', 'ASES instructions, program upload status, and model suggestions for both engines'],
+  ['C', 'ASES is the default, with existing programs and model suggestions available'],
   ['D', 'One task in history and exactly two remote POSTs'],
   ['E', 'Results collected with page closed, events and JSON download'],
   ['F', 'Connection, task and results survive portal restart'],
+  ['G', 'ASES starts on a platform with no versions, uploads once, and finishes'],
+  ['H', 'A second ASES launch reuses the uploaded program'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -219,6 +222,32 @@ const localEnv = {...env, PYTHONPATH: join(root, 'src'), PYTHONUTF8: '1', no_pro
 const settingsSelector = name => `#eval-connection-form [name="${name}"]`;
 const formSelector = name => `#eval-platform-form [name="${name}"]`;
 const platformSource = '[name="suite-source"][value="eval-platform"]';
+const asesChoice = `${formSelector('program')}[value="ases"]`;
+const existingChoice = `${formSelector('program')}[value="platform"]`;
+
+async function mockAt(faults = '') {
+  const service = launch(python, ['-m', 'ases', 'eval', 'mock-server', '--port', '0',
+    '--speed', '2', '--auth-token', token], {...localEnv, ASES_EVAL_MOCK_FAULTS: faults});
+  return until(() => {
+    checkAlive(service, 'Demo platform');
+    return service.stdout.match(/ASES mock eval at (http:\/\/127\.0\.0\.1:\d+\/eval)/)?.[1];
+  }, 'the demo platform address');
+}
+
+async function cancelWholeSet(page, count) {
+  const question = await page.evaluate(() => {
+    const confirm = window.confirm;
+    let question;
+    window.confirm = message => { question = message; return false; };
+    try {
+      document.querySelector('#eval-start').click();
+      return question;
+    } finally {
+      window.confirm = confirm;
+    }
+  });
+  assert.equal(question, `确定要跑整套吗？共 ${count} 题`);
+}
 
 async function portalAt(work, port = 0) {
   const service = launch(python, ['-m', 'ases', 'portal', 'serve', '--port', String(port),
@@ -270,19 +299,14 @@ async function check(index, run) {
 async function main() {
   await mkdir(output, {recursive: true});
   const work = await mkdtemp(join(tmpdir(), 'ases-eval-e2e-'));
-  let browser, page, portal, mock, jobId;
+  let browser, page, portal, mock, jobId, asesMock, asesJob;
   try {
     await check(0, async () => {
       await mkdir(join(work, 'downloads'));
       await writeFile(join(work, 'models.json'), JSON.stringify({default: 'offline-demo', profiles: {
         'offline-demo': {model: 'local-demo-model', base_url: 'http://127.0.0.1:1/v1', context_window: 32000, free: true},
       }}));
-      const service = launch(python, ['-m', 'ases', 'eval', 'mock-server', '--port', '0',
-        '--speed', '2', '--auth-token', token], localEnv);
-      mock = await until(() => {
-        checkAlive(service, 'Demo platform');
-        return service.stdout.match(/ASES mock eval at (http:\/\/127\.0\.0\.1:\d+\/eval)/)?.[1];
-      }, 'the demo platform address');
+      mock = await mockAt();
       portal = await portalAt(work);
       browser = await startBrowser(work);
       page = await browser.page(portal.address);
@@ -323,6 +347,11 @@ async function main() {
     });
 
     await check(2, async () => {
+      assert(await page.evaluate(selector => document.querySelector(selector).checked &&
+        document.querySelector('#eval-engine-field').hidden && document.querySelector('#eval-program-field').hidden &&
+        document.querySelector('#eval-start').textContent === '打包上传并开始评测', asesChoice));
+      await page.click(existingChoice);
+      assert(await page.evaluate(() => document.querySelector('#eval-start').textContent === '下发评测任务'));
       for (const engine of ['opencode', 'claude-code']) {
         const response = await fetch(mock + '/api/versions', {
           method: 'POST',
@@ -336,10 +365,7 @@ async function main() {
       await page.wait(() => [...document.querySelectorAll('#eval-platform-form [name="version"] option')]
         .some(option => option.value === 'opencode-unuploaded'), 'the refreshed version list');
       const notice = await page.evaluate(() => document.querySelector('.eval-notice').textContent.trim());
-      const sentences = notice.split('。').map(sentence => sentence.trim()).filter(Boolean);
-      assert.equal(sentences.length, 2);
-      assert.match(sentences[0], /平台.*运行.*选择.*程序/);
-      assert.match(sentences[1], /ASES.*OpenCode.*已上传的 ases-….*原版 OpenCode.*同一个模型.*同样的题目/);
+      assert.equal(notice, '选 ASES 会把当前代码自动打包上传，再开始评测；想对比时，再选平台上已有的原版 OpenCode 跑同样的题。');
 
       const choices = () => page.evaluate(() => {
         const form = document.querySelector('#eval-platform-form').elements;
@@ -367,6 +393,9 @@ async function main() {
       assert.equal(cc.models['gateway-demo-model'], 'gateway-demo-model');
       assert(Object.keys(cc.models).every(model => !model.startsWith('myai/')));
       assert.deepEqual(Object.keys(cc.models).slice(-3), ['gateway-demo-model', 'local-demo-model', '']);
+      await page.click(asesChoice);
+      assert.equal((await choices()).model, 'myai/deepseek-v3.2');
+      await page.click(existingChoice);
       await page.fill(formSelector('model_choice'), '');
       await page.fill(formSelector('model'), 'claude-opus-4-5');
       assert(await page.evaluate(() => document.querySelector('#eval-manual-model input').value === 'claude-opus-4-5'));
@@ -379,6 +408,8 @@ async function main() {
 
     await check(3, async () => {
       await page.fill(formSelector('eval_set'), 'swe-bench-pro-v2-python');
+      await cancelWholeSet(page, 237);
+      assert.equal((await api(mock, '/_mock/status', mockHeaders)).run_posts, 0);
       await page.click('#eval-load-tasks');
       await page.fill('#eval-task-list select', 'pro-v2-py-01');
       await page.click('#eval-platform-form details summary');
@@ -433,6 +464,57 @@ async function main() {
       await page.wait(() => document.querySelectorAll('#eval-job-rounds tbody tr').length === 2, 'results after restart');
       const result = await api(portal.address, '/api/jobs/' + jobId + '/report');
       assert(result.finished_at && result.can_sync && result.rounds.length === 2);
+    });
+
+    await check(6, async () => {
+      asesMock = await mockAt('no-versions');
+      assert.deepEqual(await api(asesMock, '/api/versions', mockHeaders), []);
+      await page.fill(settingsSelector('base_url'), asesMock);
+      await page.fill(settingsSelector('credential'), token);
+      await page.click('#eval-save-connection');
+      await page.wait(() => document.querySelector('#eval-platform-status').textContent.includes('已读取 9 套') &&
+        !document.querySelector('#eval-start').disabled, 'the ASES start button with no platform versions');
+      assert(await page.evaluate(selector => document.querySelector(selector).checked, asesChoice));
+      await page.fill(formSelector('eval_set'), 'swe-bench-pro-v2-python');
+      await cancelWholeSet(page, 237);
+      assert.equal((await api(asesMock, '/_mock/status', mockHeaders)).run_posts, 0);
+      await page.fill(formSelector('tasks'), 'pro-v2-py-01');
+      await page.click('#eval-start');
+      const launch = await until(async () => (await api(portal.address, '/api/jobs')).jobs.find(row => row.id !== jobId),
+        'the ASES job to appear in history');
+      asesJob = await until(async () => {
+        const result = await api(portal.address, '/api/jobs/' + launch.id);
+        return result.finished_at && result;
+      }, 'the ASES job to finish', 45000);
+      assert.equal(asesJob.status, 'done');
+      assert.equal(asesJob.spec.program, 'ases');
+      assert.match(asesJob.spec.version, /^ases-[0-9a-f]{12}$/);
+      const versions = await api(asesMock, '/api/versions', mockHeaders);
+      assert.equal(versions.length, 1);
+      assert.equal(versions[0].label, asesJob.spec.version);
+      assert.equal(versions[0].file_sha256, asesJob.spec.sha256);
+      const counts = await api(asesMock, '/_mock/status', mockHeaders);
+      assert.equal(counts.run_posts, 1);
+      assert.equal(counts.upload_posts, 1);
+      await page.wait(version => document.querySelector('#eval-job-status').textContent.includes(`ASES（${version}）`) &&
+        document.querySelector('#eval-job-progress [aria-current="step"]')?.textContent === '已完成' &&
+        document.querySelector('#eval-job-rounds tbody td')?.textContent === 'pro-v2-py-01',
+        'the ASES program, finished step and task short ID', asesJob.spec.version);
+    });
+
+    await check(7, async () => {
+      await page.click('#eval-start');
+      const launch = await until(async () => (await api(portal.address, '/api/jobs')).jobs
+        .find(row => row.id !== jobId && row.id !== asesJob.id), 'the next ASES job');
+      const result = await until(async () => {
+        const job = await api(portal.address, '/api/jobs/' + launch.id);
+        return job.finished_at && job;
+      }, 'the second ASES job to finish', 45000);
+      assert.equal(result.status, 'done');
+      assert.equal(result.spec.version, asesJob.spec.version);
+      const counts = await api(asesMock, '/_mock/status', mockHeaders);
+      assert.equal(counts.run_posts, 2);
+      assert.equal(counts.upload_posts, 1);
     });
   } finally {
     if (browser) {

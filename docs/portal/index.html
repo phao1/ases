@@ -652,6 +652,9 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 .launch-fields input[type=checkbox] { width: auto; padding: 0; }
 .launch-fields label.check-control { display: flex; align-items: center; }
 .eval-notice { padding: .7rem .85rem; border-radius: .4rem; background: var(--accent-track); }
+#eval-job-progress { display: flex; flex-wrap: wrap; gap: .25rem .55rem; padding: 0; list-style: none; color: var(--secondary-ink); }
+#eval-job-progress li:not(:last-child)::after { content: '→'; margin-inline-start: .55rem; color: var(--secondary-ink); }
+#eval-job-progress [aria-current="step"] { color: var(--ink); font-weight: 700; }
 .eval-catalog-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem; }
 .eval-catalog-head > div { min-width: 0; overflow-wrap: anywhere; }
 .eval-fields label, #eval-platform-form .launch-fields label { align-content: start; }
@@ -1176,8 +1179,7 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
       <p id="launch-error" class="launch-error" role="alert" hidden></p>
     </form>
 <section id="launch-platform-eval" class="card launch-form" aria-label="公司评测集任务设置" hidden>
-      <p class="eval-notice">平台会运行你选择的程序。
-        要评测 ASES，请选 OpenCode 和已上传的 ases-… 版本，再选原版 OpenCode 的版本，用同一个模型做同样的题目来比较。</p>
+      <p class="eval-notice">选 ASES 会把当前代码自动打包上传，再开始评测；想对比时，再选平台上已有的原版 OpenCode 跑同样的题。</p>
       <div class="eval-catalog-head">
         <div><p id="eval-platform-status" role="status"></p>
           <p class="note" id="eval-connection-source" hidden></p></div>
@@ -1203,13 +1205,17 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
         </form>
       </details>
       <form id="eval-platform-form" class="launch-form" hidden>
+        <fieldset class="launch-groups"><legend>评测谁</legend><div class="launch-choice-row">
+          <label><input type="radio" name="program" value="ases" checked> ASES（自动打包上传当前代码）</label>
+          <label><input type="radio" name="program" value="platform"> 平台上已有的程序</label>
+        </div></fieldset>
         <div class="launch-fields">
           <label><span>评测集</span><select name="eval_set" required></select></label>
-          <label><span>智能体类型</span><select name="agent_engine" required>
+          <label id="eval-engine-field" hidden><span>智能体类型</span><select name="agent_engine" required disabled>
             <option value="opencode">OpenCode</option>
             <option value="claude-code">Claude Code</option>
           </select></label>
-          <label><span>平台上的智能体程序</span><select name="version" required aria-describedby="eval-version-help eval-version-hint"></select>
+          <label id="eval-program-field" hidden><span>平台上的智能体程序</span><select name="version" required disabled aria-describedby="eval-version-help eval-version-hint"></select>
             <span class="note" id="eval-version-help">平台用它来做题（OpenCode 或 Claude Code 的某个版本）。</span>
             <span class="note" id="eval-version-hint" hidden>平台还没有登记这种智能体的程序。请先在平台登记。</span>
           </label>
@@ -1236,7 +1242,7 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
             <label class="check-control"><input type="checkbox" name="start_judge" checked> 自动判题</label>
           </div>
         </details>
-        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>下发评测任务</button></div>
+        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>打包上传并开始评测</button></div>
         <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
       </form>
     </section>
@@ -1244,6 +1250,7 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
       <div class="launch-job-head"><h3 id="eval-job-title">公司评测任务</h3>
         <a id="eval-job-report" download="eval-results.json" hidden>下载评测结果 JSON</a></div>
       <p id="eval-job-status" role="status"></p>
+      <ol id="eval-job-progress" aria-label="评测进度" hidden></ol>
       <p id="eval-job-error" class="launch-error" role="alert" hidden></p>
       <div id="eval-job-rounds"></div>
     </section>
@@ -3070,11 +3077,12 @@ function mountEvalPlatform(request, choose) {
   let loading = false, loadingSettings = false, submitting = false;
   const split = value => value.trim().split(/[,，\s]+/).filter(Boolean);
   const selection = () => fields.eval_set.value;
+  const isAses = () => fields.program.value === 'ases';
   const selectedModel = () => fields.model_choice.value || fields.model.value.trim();
 
   function updateButtons() {
     const saving = settingAction === 'save';
-    start.disabled = saving || loading || submitting || !catalog || !selection() || !fields.version.value || !selectedModel();
+    start.disabled = saving || loading || submitting || !catalog || !selection() || (!isAses() && !fields.version.value) || !selectedModel();
     loadTasks.disabled = saving || !selection() || loading;
     refreshCatalog.disabled = saving || loading;
     testConnection.disabled = Boolean(settingAction);
@@ -3091,7 +3099,12 @@ function mountEvalPlatform(request, choose) {
 
   function updateProgramsAndModels(keepSelection = false) {
     if (!catalog) return;
-    const engine = fields.agent_engine.value;
+    const automatic = isAses();
+    const engine = automatic ? 'opencode' : fields.agent_engine.value;
+    byId('eval-engine-field').hidden = automatic;
+    fields.agent_engine.disabled = automatic;
+    byId('eval-program-field').hidden = automatic;
+    start.textContent = automatic ? '打包上传并开始评测' : '下发评测任务';
     const versions = catalog.versions.filter(row => {
       const name = typeof row.engine === 'string' ? row.engine.toLowerCase() : '';
       return !name || (name === 'cc' ? 'claude-code' : name) === engine;
@@ -3105,6 +3118,7 @@ function mountEvalPlatform(request, choose) {
     if (programs.length && !version) programs.unshift(['', '请选择程序']);
     selectOptions(fields.version, programs, version);
     fields.version.hidden = !versions.length;
+    fields.version.disabled = automatic || !versions.length;
     byId('eval-version-hint').hidden = versions.length > 0;
 
     const models = catalog.models[engine];
@@ -3279,6 +3293,7 @@ function mountEvalPlatform(request, choose) {
     steps.hidden = true;
   });
   refreshCatalog.addEventListener('click', () => settings ? loadCatalog() : loadSettings());
+  for (const radio of fields.program) radio.addEventListener('change', () => updateProgramsAndModels());
   fields.agent_engine.addEventListener('change', () => updateProgramsAndModels());
   fields.version.addEventListener('change', updateButtons);
   fields.model_choice.addEventListener('change', updateManualModel);
@@ -3324,10 +3339,17 @@ function mountEvalPlatform(request, choose) {
       if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) {
         throw new Error('重复跑几轮须填写 1 到 10 的整数。');
       }
-      const data = {agent_engine: fields.agent_engine.value, source: 'eval-platform', suite: selection(), version: fields.version.value,
+      const program = isAses() ? {program: 'ases', agent_engine: 'opencode'}
+        : {version: fields.version.value, agent_engine: fields.agent_engine.value};
+      const data = {...program, source: 'eval-platform', suite: selection(),
                     model: selectedModel(), variant: fields.variant.value, repeats: Array.from({length: rounds}, (_, index) => index + 1),
                     tasks: split(fields.tasks.value), start_judge: fields.start_judge.checked};
       if (fields.label.value.trim()) data.label = fields.label.value.trim();
+      if (!data.tasks.length) {
+        const suite = catalog.suites.find(row => row.slug === data.suite);
+        const count = suite.task_count ?? (await request('/api/eval/tasks?' + new URLSearchParams({suite: data.suite}))).short_ids.length;
+        if (!window.confirm(`确定要跑整套吗？共 ${count} 题`)) return;
+      }
       const key = JSON.stringify(data);
       if (key !== retrySubmission?.key) {
         const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -3351,17 +3373,31 @@ function mountEvalPlatform(request, choose) {
 }
 
 function evalStatus(value) {
-  const labels = {queued: '排队中', confirming: '核对派发回执', collecting: '收取逐题结果中', running: '运行中', judging: '判题中',
-    agent_done: '智能体已做完题', done: '已完成', partial: '部分完成', failed: '失败', aborted: '已中止', error: '出错'};
+  const labels = {uploading: '打包上传中', queued: '排队中', confirming: '核对平台是否收到任务', collecting: '等待逐题结果',
+    running: '运行中', judging: '判题中', agent_done: '智能体已做完题', done: '已完成', partial: '部分完成',
+    failed: '失败', aborted: '已中止', error: '出错'};
   return labels[value] ?? value ?? '—';
 }
 
 function drawEvalTask(job) {
   byId('eval-job-title').textContent = job.title;
+  const automatic = job.spec.program === 'ases';
+  const program = automatic ? `ASES（${job.spec.version}）` : job.spec.version;
   const engine = {opencode: 'OpenCode', 'claude-code': 'Claude Code'}[job.spec.agent_engine];
   byId('eval-job-status').textContent = [
-    evalStatus(job.status), job.spec.eval_set, engine, job.spec.version, job.spec.model,
+    evalStatus(job.status), job.spec.eval_set, automatic ? null : engine, program, job.spec.model,
   ].filter(Boolean).join(' · ');
+  const progress = byId('eval-job-progress');
+  progress.hidden = !automatic;
+  if (automatic) {
+    const stages = ['uploading', 'queued', 'running', ...(job.spec.start_judge === false ? ['agent_done'] : ['judging', 'done'])];
+    const current = {confirming: 'queued', collecting: 'judging'}[job.status] ?? job.status;
+    progress.replaceChildren(...stages.map(stage => {
+      const step = element('li', evalStatus(stage));
+      if (stage === current) step.setAttribute('aria-current', 'step');
+      return step;
+    }));
+  }
   showLaunchError('eval-job-error', job.can_sync || job.finished_at ? '' : '请恢复该任务原来的平台地址以继续同步。');
   const link = byId('eval-job-report');
   link.hidden = false;
@@ -3382,7 +3418,7 @@ function drawEvalTask(job) {
     if (round.attempts.length) {
       const wrap = element('div', undefined, 'table-wrap');
       wrap.append(batchTable(['题目', '状态', '判题结果'], round.attempts.map(row => [
-        row.short_id ?? row.task_id ?? row.id ?? '—', evalStatus(row.status),
+        row.task?.short_id || row.task?.name || row.short_id || row.task?.id || row.task_id || row.id || '—', evalStatus(row.status),
         row.resolved === true || row.resolved === 1 ? '通过' : row.resolved === false || row.resolved === 0 ? '未通过' : '—',
       ])));
       section.append(wrap);
@@ -3861,6 +3897,7 @@ function mountLaunch() {
     if (kind === 'eval') {
       byId('eval-job-title').textContent = '公司评测任务';
       byId('eval-job-status').textContent = '正在读取任务';
+      byId('eval-job-progress').hidden = true;
       byId('eval-job-rounds').replaceChildren();
       byId('eval-job-report').hidden = true;
       showLaunchError('eval-job-error');

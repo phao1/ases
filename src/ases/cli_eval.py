@@ -3,9 +3,14 @@
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from ases import agent_package
 from ases.eval_platform import ENGINES, EvalPlatform, EvalPlatformError
+from ases.eval_program import ensure_version
+from ases.platform import atomic_replace
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -30,18 +35,23 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     upload.add_argument("version")
     upload.add_argument("file", type=Path)
     upload.add_argument("--confirm-upload", action="store_true", required=True, help="confirm replacing the version's binary")
+    package = commands.add_parser("package", help="save the current ASES program as a Linux binary")
+    package.add_argument("--out", type=Path, required=True)
     submit = commands.add_parser("submit", help="submit a platform evaluation")
-    submit.add_argument("--suite", required=True)
+    run_ases = commands.add_parser("run-ases", help="package, upload and evaluate the current ASES code")
+    for run in (submit, run_ases):
+        run.add_argument("--suite", required=True)
+        run.add_argument("--model", required=True)
+        run.add_argument("--variant", choices=("new", "baseline"))
+        run.add_argument("--repeat", type=int, action="append", help="repeat index, can be passed more than once")
+        run.add_argument("--task", action="append", help="task short_id, can be passed more than once")
+        run.add_argument("--label")
     submit.add_argument("--version", required=True)
     submit.add_argument("--engine", choices=ENGINES, required=True)
-    submit.add_argument("--model", required=True)
-    submit.add_argument("--variant", choices=("new", "baseline"))
-    submit.add_argument("--repeat", type=int, action="append", help="repeat index, can be passed more than once")
-    submit.add_argument("--task", action="append", help="task short_id, can be passed more than once")
-    submit.add_argument("--label")
     submit.add_argument("--kind")
     submit.add_argument("--remark")
     submit.add_argument("--no-judge", action="store_true")
+    run_ases.set_defaults(engine="opencode", version=None, kind=None, remark=None, no_judge=False)
     runs = commands.add_parser("runs", help="list recent platform runs")
     runs.add_argument("--suite")
     runs.add_argument("--page", type=int, default=1)
@@ -58,6 +68,13 @@ def _run(args: argparse.Namespace) -> None:
         serve(args.host, args.port, speed=args.speed, auth_token=args.auth_token,
               faults=os.environ.get("ASES_EVAL_MOCK_FAULTS", ""))
         return
+    if args.eval_command == "package":
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".ases-package-", dir=args.out.parent) as directory:
+            package = agent_package.build(Path(directory))
+            atomic_replace(package.path, args.out)
+        print(json.dumps({"label": package.label, "sha256": package.sha256}, indent=2))
+        return
     client = EvalPlatform.from_env(args.base_url)
     if client is None:
         raise EvalPlatformError("请设置 ASES_EVAL_BASE_URL 或通过 ases eval --base-url 提供平台地址。")
@@ -72,14 +89,26 @@ def _run(args: argparse.Namespace) -> None:
             result = client.register_version(args.label, args.engine, commit_sha=args.commit_sha, notes=args.notes)
         case "upload-binary":
             result = client.upload_binary(args.version, args.file)
-        case "submit":
-            data = {"eval_set": args.suite, "version": args.version, "agent_engine": args.engine,
-                    "model": args.model, "start_judge": not args.no_judge}
-            for name, value in (("variant", args.variant), ("repeats", args.repeat),
+        case "submit" | "run-ases":
+            data = {"eval_set": args.suite, "agent_engine": args.engine, "model": args.model,
+                    "start_judge": not args.no_judge}
+            for name, value in (("version", args.version), ("variant", args.variant), ("repeats", args.repeat),
                                 ("tasks", args.task), ("label", args.label), ("kind", args.kind),
                                 ("remark", args.remark)):
                 if value is not None:
                     data[name] = value
+            if args.eval_command == "run-ases":
+                data = client.submission(data, version_required=False)
+
+                def progress(message: str) -> None:
+                    print(message, file=sys.stderr, flush=True)
+
+                progress("正在打包 ASES…")
+                with TemporaryDirectory(prefix="ases-package-") as directory:
+                    package = agent_package.build(Path(directory))
+                    ensure_version(client, package, progress=progress)
+                data["version"] = package.label
+                progress(f"正在下发评测任务（{package.label}）…")
             result = client.submit(data)
         case "runs":
             result = client.runs(suite=args.suite, page=args.page)
