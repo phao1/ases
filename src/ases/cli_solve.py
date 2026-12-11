@@ -124,12 +124,15 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
                     redact: SecretRedactor, ledger: Ledger, run_id: str, emit: Callable[[dict], None],
                     pi_bin: str | None = None, node_bin: str = "node", upstream: Upstream | None = None,
                     client_factory: Callable[..., ProxyClient] | None = None,
-                    on_action: orchestrator.ActionObserver | None = None) -> orchestrator.SolveOutcome:
+                    on_action: orchestrator.ActionObserver | None = None, max_steps: int | None = None,
+                    edit_options: orchestrator.EditOptions = orchestrator.EditOptions(),
+                    reply_redactor: SecretRedactor | None = None) -> orchestrator.SolveOutcome:
     recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact.text)
     selected = techniques.for_run(multi_agent=True, qa=task.type in QA_TYPES)
     index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=window,
                                       profile=selected.index, omit=profile.private_paths())
-    with make_server(0, key, ledger, math.inf, profile=profile, upstream=upstream) as server:
+    redactors = {"redactor": redact, "reply_redactor": reply_redactor} if reply_redactor is not None else {}
+    with make_server(0, key, ledger, math.inf, profile=profile, upstream=upstream, **redactors) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
@@ -139,7 +142,8 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
                                 profile=profile, redact=redact) if pi_bin else None)
             return orchestrator.solve(task, workdir, llm=llm, pi=pi, run_id=run_id, window=window,
                                       index=index, on_event=emit, standalone=True, recorder=recorder,
-                                      techniques=techniques, state_dir=state_dir, max_calls=max_calls, on_action=on_action)
+                                      techniques=techniques, state_dir=state_dir, max_calls=max_calls, on_action=on_action,
+                                      max_steps=max_steps, edit_options=edit_options)
         finally:
             server.shutdown()
             thread.join()

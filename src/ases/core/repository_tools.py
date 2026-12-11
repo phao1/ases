@@ -1,11 +1,13 @@
 """Read-only file tools for user repositories, including non-Python projects."""
 
+from dataclasses import replace
 from io import StringIO
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Unpack
 
-from ases import tokens
+from ases import platform, tokens
 from ases.core.grep import DEFAULT_TOKENS, GrepOptions, search
+from ases.core.protocol import Action
 from ases.java_source import read_java
 from ases.repository import repo_files, repo_path
 
@@ -14,6 +16,57 @@ QA_FILE_TOOLS = """\
 - read_file {"file": "relative/path", "start_line": 1, "end_line": 80} -> text with line numbers
 Use these tools for source, documentation, and configuration outside the Python symbol map.
 """
+
+
+def _relative_path(root: Path, value: object, *, grep: bool = False) -> object:
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        return value
+    path = Path(value)
+    if not path.is_relative_to(root) or ".." in path.parts:
+        raise ValueError("Use a path within the task workdir.")
+    name = path.relative_to(root).as_posix()
+    if grep and "/" not in name:
+        name = "./" + name
+    return name + "/" if value.endswith("/") else name
+
+
+def _relative_address(root: Path, value: str) -> str:
+    prefix = ""
+    if value.startswith(("key:", "api:", "table:", "log:")):
+        kind, _, value = value.partition(":")
+        prefix = kind + ":"
+    windows_path = platform.WINDOWS and PureWindowsPath(value).is_absolute()
+    if not value.startswith("/") and not windows_path:
+        return prefix + value
+    if windows_path:
+        value = value.replace("\\", "/")
+    checkout = root.as_posix().rstrip("/") + "/"
+    if value.startswith(checkout) or windows_path and value.casefold().startswith(checkout.casefold()):
+        return prefix + value[len(checkout):]
+    path, separator, suffix = value.partition("#")
+    if not separator:
+        start = 2 if windows_path and value[1:2] == ":" else 0
+        head, separator, suffix = value[start:].partition(":")
+        path = value[:start] + head
+    return prefix + str(_relative_path(root, path)) + separator + suffix
+
+
+def relative_action_paths(root: Path, action: Action) -> Action:
+    args = action.args.copy()
+    if action.action in {"read_file", "create_file", "replace"} and "file" in args:
+        args["file"] = _relative_path(root, args["file"])
+    elif action.action == "list_files" and "prefix" in args:
+        prefix = _relative_path(root, args["prefix"])
+        args["prefix"] = "" if prefix in (".", "./") else prefix
+    elif action.action == "grep":
+        for field in ("path", "exclude"):
+            if field in args:
+                value = args[field]
+                args[field] = ([_relative_path(root, item, grep=True) for item in value] if isinstance(value, list)
+                               else _relative_path(root, value, grep=True))
+    elif action.action == "read" and isinstance(address := args.get("address"), str):
+        args["address"] = _relative_address(root, address)
+    return replace(action, args=args)
 
 
 def list_paths(root: Path, prefix: str = "", page: int = 1, *, omit: tuple[Path, ...] = ()) -> str:

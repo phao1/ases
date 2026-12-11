@@ -234,6 +234,7 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                 upstream_base_url: str | None = None, job_windows: Mapping[str, int] | None = None,
                 cancelled: Event | None = None, on_call: Callable[[dict], None] | None = None,
                 profile: ModelProfile | None = None, estimate_unmetered: bool = False,
+                redactor: SecretRedactor | None = None, reply_redactor: SecretRedactor | None = None,
                 ) -> ThreadingHTTPServer:
     if upstream_base_url is not None:
         if upstream is not None:
@@ -248,8 +249,8 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
     overrides = {name.lower(): (name, value) for name, value in extra_headers.items()
                  if name.lower() not in _PRIVATE_REQUEST_HEADERS}
     endpoint = upstream_base_url or (profile.base_url if profile is not None else None)
-    redact = SecretRedactor(key, base_url=endpoint, header_values=extra_headers.values())
-    redact_secrets = SecretRedactor(key, header_values=extra_headers.values())
+    redact = redactor or SecretRedactor(key, base_url=endpoint, header_values=extra_headers.values())
+    redact_secrets = reply_redactor or SecretRedactor(key, header_values=extra_headers.values())
     custom = profile is not None and not profile.builtin
     max_retries = profile.max_retries if custom else 0
     slots = BoundedSemaphore(profile.max_concurrency) if profile is not None and profile.max_concurrency else None
@@ -281,7 +282,7 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
         yield False
 
     @contextmanager
-    def budget_slot(family: str, caps: tuple[int, float] | None, parallel_lock: LockType | None,
+    def budget_slot(family: str, caps: tuple[int, float | None] | None, parallel_lock: LockType | None,
                     post: bool, priced: bool,
                     ) -> Iterator[tuple[bool, list[dict]]]:
         recorded: list[dict] = []
@@ -291,7 +292,7 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                 usage = ledger.summary(family, family=True, since=ledger.attempt_start(family))
                 calls, usd = caps if caps is not None else limits.c_task_caps(0)
                 exhausted = (usage["n_calls"] + in_flight[family] >= calls
-                             or priced and usage["cost_usd"] >= usd)
+                             or priced and usd is not None and usage["cost_usd"] >= usd)
             reserved = parallel_lock is not None and post and not exhausted
             if reserved:
                 in_flight[family] += 1
@@ -455,7 +456,7 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                             streaming)
 
         def _forward(self, run_id: str, window: int, path: str, *, family: str = "",
-                     caps: tuple[int, float] | None = None, parallel_lock: LockType | None = None) -> None:
+                     caps: tuple[int, float | None] | None = None, parallel_lock: LockType | None = None) -> None:
             ts = time.time()
             started = time.monotonic()
             post = self.command == "POST"

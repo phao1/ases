@@ -1,19 +1,28 @@
 import io
 import json
+import re
 import signal
+import socket
 from contextlib import nullcontext
+from dataclasses import replace
+from urllib.error import HTTPError
 from unittest.mock import Mock
 
 import pytest
 
-from ases import cli, cli_solve, eval_agent, eval_tools, eval_transport
-from ases.gateway.client import FakeClient
+from ases import cli, cli_solve, eval_agent, eval_tools, eval_transport, platform
+from ases.bench.schema import Task
+from ases.core import orchestrator
+from ases.core.techniques import Techniques
+from ases.gateway.chat import estimate_prompt
+from ases.gateway.client import ContextOverflow, FakeClient
 
 
 @pytest.fixture(autouse=True)
 def clean_settings(monkeypatch):
     for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENAI_BASE_URL", "OPENAI_API_KEY",
-                 "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "ASES_MODEL", "ASES_UPSTREAM_BASE_URL"):
+                 "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "ASES_MODEL", "ASES_UPSTREAM_BASE_URL",
+                 "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -23,7 +32,7 @@ def test_opencode_run_applies_edits_without_external_workers(tmp_path, monkeypat
     settings = tmp_path / "provider.json"
     settings.write_text(json.dumps({"provider": {"myai": {"options": {"baseURL": "http://fixture.invalid/v1",
                         "apiKey": "test-credential"}, "models": {"selected": {"id": "upstream-model",
-                        "limit": {"context": 12_000}}}}}}), encoding="utf-8")
+                        "limit": {"context": 32_000, "output": 1_500}}}}}}), encoding="utf-8")
     monkeypatch.setenv("OPENCODE_CONFIG", str(settings))
     monkeypatch.setattr("sys.stdin", io.StringIO("Update the value to 2."))
     monkeypatch.chdir(tmp_path)
@@ -34,7 +43,7 @@ def test_opencode_run_applies_edits_without_external_workers(tmp_path, monkeypat
     gateway = Mock(return_value=nullcontext(Mock(server_port=1)))
     monkeypatch.setattr(cli_solve, "make_server", gateway)
     client = Mock(return_value=fake)
-    monkeypatch.setattr(cli_solve, "ProxyClient", client)
+    monkeypatch.setattr(eval_agent, "EvalToolClient", client)
 
     assert eval_agent.main(["run", "--pure", "--format", "json", "-m", "myai/selected"]) == 0
     stdout, stderr = capsys.readouterr()
@@ -45,11 +54,11 @@ def test_opencode_run_applies_edits_without_external_workers(tmp_path, monkeypat
     assert source.read_text() == "export const value = 2;\n"
     assert set(tmp_path.iterdir()) == {source, settings}
     assert "replace" in stderr and "test-credential" not in stdout + stderr + json.dumps(fake.calls)
-    assert all(c["window"] == 12_000 for c in fake.calls)
+    assert all(c["window"] == eval_tools.prompt_window(32_000) for c in fake.calls)
     assert "Update the value to 2." in json.dumps(fake.calls[0]["messages"])
-    assert "ask_region" in fake.calls[0]["messages"][0]["content"]
-    assert "- delegate" not in fake.calls[0]["messages"][0]["content"]
+    assert "Call exactly one function" in fake.calls[0]["messages"][0]["content"]
     assert client.call_args.kwargs["model"] == "upstream-model"
+    assert client.call_args.kwargs["context_window"] == 32_000
     assert gateway.call_args.kwargs["profile"].base_url == "http://fixture.invalid/v1"
     assert gateway.call_args.args[1] == "test-credential"
 
@@ -58,19 +67,24 @@ def test_inline_provider_and_env_only_routes(monkeypatch):
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"model": "myai/team/model", "provider": {
         "myai": {"options": {"baseURL": "http://proxy.invalid/prefix/v1", "apiKey": "{env:RUNNER_TEST_KEY}"}}}}))
     monkeypatch.setenv("RUNNER_TEST_KEY", "test-only")
-    profile, key, anthropic = eval_agent._model(None)
-    assert (profile.base_url, profile.model, key, anthropic) == ("http://proxy.invalid/prefix/v1", "myai/team/model", "test-only", False)
+    selected = eval_agent._model(None)
+    assert selected.profile.base_url == "http://proxy.invalid/prefix/v1"
+    assert (selected.route, selected.profile.model, selected.key, selected.anthropic) == (
+        "myai/team/model", "team/model", "test-only", False)
     monkeypatch.setenv("OPENAI_BASE_URL", "http://attempt.invalid/route/v1")
-    profile, key, anthropic = eval_agent._model(None)
-    assert (profile.base_url, profile.model, key, anthropic) == ("http://attempt.invalid/route/v1", "myai/team/model", None, False)
+    selected = eval_agent._model(None)
+    assert selected.profile.base_url == "http://attempt.invalid/route/v1"
+    assert (selected.profile.model, selected.key, selected.anthropic) == ("team/model", None, False)
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", "not valid JSON")
     monkeypatch.setenv("ANTHROPIC_MODEL", "myai/default")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://messages.invalid/prefix")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "messages-test")
-    assert eval_agent._model("myai/cli")[0].model == "myai/cli"
+    assert eval_agent._model("myai/cli").profile.model == "cli"
+    assert eval_agent._model("namespace/cli").profile.model == "namespace/cli"
     monkeypatch.delenv("OPENAI_BASE_URL")
-    profile, key, anthropic = eval_agent._model(None)
-    assert (profile.base_url, profile.model, key, anthropic) == ("http://messages.invalid/prefix", "myai/default", "messages-test", True)
+    selected = eval_agent._model(None)
+    assert selected.profile.base_url == "http://messages.invalid/prefix"
+    assert (selected.profile.model, selected.key, selected.anthropic) == ("default", "messages-test", True)
 
 
 def test_missing_proxy_fails_before_solving(tmp_path, capsys):
@@ -115,12 +129,16 @@ def test_runner_argv_stream_and_tool_exchange(tmp_path, monkeypatch, capsys, fai
     stdout, stderr = capsys.readouterr()
     events = [json.loads(line) for line in stdout.splitlines()]
     assert prompt in requests[0]["messages"][1]["content"]
-    assert all(r["model"] == "myai/team/model" and "tools" in r for r in requests)
-    assert set(t["function"]["name"] for t in requests[0]["tools"]) == {"Read", "Edit", "Write", "LS", "Grep"}
+    assert all(r["model"] == "team/model" and r["max_tokens"] == 16_384 for r in requests)
+    assert set(t["function"]["name"] for t in requests[0]["tools"]) == {
+        "Read", "Edit", "Write", "LS", "Grep", "Bash", "read_symbol", "callers", "impact", "read",
+        "expand", "ask_region", "consult", "board", "done",
+    }
     assert source.read_text() == "value = 2\n" and set(tmp_path.iterdir()) == {source}
     assert all(e["session_id"] == events[0]["session_id"] for e in events)
     assert [e["type"] for e in events] == (["system", "assistant", "user"] + ([] if failure else ["assistant"]) + ["result"])
     assert events[0]["cwd"] == str(tmp_path)
+    assert events[0]["model"] == "myai/team/model"
     use = events[1]["message"]["content"][0]
     observed = events[2]["message"]["content"][0]
     assert use["name"] == "Edit" and use["input"]["file"] == "value.py"
@@ -152,11 +170,441 @@ def test_messages_transport_preserves_tool_pairs_and_usage():
                                   "prompt_cache_miss_tokens": 14, "cache_creation_input_tokens": 4}
 
 
-def test_sigterm_finishes_the_stream_and_restores_the_handler(tmp_path, monkeypatch, capsys):
+def test_sigterm_finishes_the_stream_and_ignores_repeated_signals(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OPENAI_BASE_URL", "http://example.invalid/v1")
-    monkeypatch.setattr(eval_agent, "solve_workspace", lambda *args, **kwargs: signal.raise_signal(signal.SIGTERM))
+
+    def during_solve(*args, **kwargs):
+        try:
+            signal.raise_signal(signal.SIGTERM)
+        except Exception:
+            pytest.fail("SIGTERM reached the solver's Exception handler")
+        finally:
+            signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(eval_agent, "solve_workspace", during_solve)
     previous = signal.getsignal(signal.SIGTERM)
-    assert eval_agent.main(["run", "--dir", str(tmp_path), "-m", "myai/test", "Task"]) == 128 + signal.SIGTERM
-    assert signal.getsignal(signal.SIGTERM) == previous
+    try:
+        assert eval_agent.main(["run", "--dir", str(tmp_path), "-m", "myai/test", "Task"]) == 128 + signal.SIGTERM
+        # A repeated request during interpreter shutdown must not replace exit code 143.
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert events[-1]["type"] == "result" and events[-1]["is_error"] and "SIGTERM" in events[-1]["result"]
+
+
+def _call(name, args, ident="tool-1"):
+    return {"id": ident, "type": "function", "function": {"name": name, "arguments": args if isinstance(args, str)
+             else json.dumps(args)}}
+
+
+def _reply(*calls, text=None, finish=None, input_tokens=100):
+    message = {"role": "assistant", "content": text}
+    if calls:
+        message["tool_calls"] = list(calls)
+    return {"choices": [{"message": message, "finish_reason": finish or ("tool_calls" if calls else "stop")}],
+            "usage": {"prompt_tokens": input_tokens, "completion_tokens": 10}}
+
+
+def _function(name, **args):
+    return _reply(_call(name, args))
+
+
+def _edit(**args):
+    return _function("Edit", **({"file": "value.py", "old": "value = 1", "new": "value = 2"} | args))
+
+
+def _done(summary="Finished"):
+    return _function("done", summary=summary)
+
+
+@pytest.fixture
+def mock_attempt(monkeypatch, request, tmp_path, capsys):
+    def no_socket(*args, **kwargs):
+        raise PermissionError("The evaluation agent tests use an in-process gateway")
+
+    monkeypatch.setattr(socket, "socket", no_socket)
+    request.getfixturevalue("loopback_http")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1/mock-attempt/fixture-route/v1")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "value.py").write_text("value = 1\n", encoding="utf-8")
+
+    def run(replies, *, argv=None, status=0, inspect=None, capture=True):
+        requests = []
+        replies = iter(replies)
+
+        def open_request(request, *, timeout):
+            body = json.loads(request.data)
+            requests.append((request, body))
+            if inspect is not None:
+                inspect(len(requests), body)
+            reply = next(replies, (418, {"error": "Unexpected model request"}))
+            if callable(reply):
+                reply = reply(body)
+            code, payload = reply if isinstance(reply, tuple) else (200, reply)
+            encoded = json.dumps(payload).encode()
+            headers = {"Content-Type": "application/json"}
+            if code >= 400:
+                raise HTTPError(request.full_url, code, "Mock failure", headers, io.BytesIO(encoded))
+            response = io.BytesIO(encoded)
+            response.status, response.headers = code, headers
+            return response
+
+        monkeypatch.setattr(eval_transport, "build_opener", lambda *args: Mock(open=open_request))
+        args = argv if argv is not None else ["run", "--model", "myai/model", "Fix value.py"]
+        assert eval_agent.main(args) == status
+        if not capture:
+            return requests
+        stdout, stderr = capsys.readouterr()
+        events = [json.loads(line) for line in stdout.splitlines()]
+        assert events[0]["type"] == "system" and events[0]["subtype"] == "init"
+        assert events[-1]["type"] == "result" and events[-1]["is_error"] is bool(status)
+        assert sum(event["type"] == "result" for event in events) == 1
+        return [body for _, body in requests], events, stderr
+
+    return run
+
+
+def _user(body):
+    return body["messages"][1]["content"]
+
+
+def test_unusable_replies_are_observed_and_only_the_first_valid_call_is_replayed(mock_attempt, tmp_path):
+    replies = [
+        _reply(_call("Edit", {"file": "value.py", "old": "value = 1", "new": "value = 2", "scratchpad": "Plan retained"},
+                     "executed"), _call("Write", {"file": "unwanted.py", "content": "ignored"}, "ignored")),
+        _reply(_call("Write", '{"file":"bad.py","content":', "bad-json")),
+        _reply(_call("Read", "[1, 2]", "not-object")),
+        _reply(_call("Read", {"file": "value.py"}, None)),
+        _reply(_call("unknown", {}, "unknown-name")),
+        _reply(text="", finish="length"),
+        (500, {"error": "temporary failure"}),
+        (507, {"error": "temporary storage failure"}),
+        _function("Read", file="value.py"),
+        _reply(text="It should be fixed."),
+        _reply(text="Fixed value.py and checked its contents."),
+    ]
+    requests, events, _ = mock_attempt(replies)
+    assert len(requests) == len(replies)
+    assert (tmp_path / "value.py").read_text() == "value = 2\n"
+    assert not (tmp_path / "unwanted.py").exists() and not (tmp_path / "bad.py").exists()
+    assistant, observed = requests[1]["messages"][-2:]
+    assert [call["id"] for call in assistant["tool_calls"]] == ["executed"]
+    assert observed["tool_call_id"] == "executed" and "additional tool call(s) were not run" in observed["content"]
+    assert "# SCRATCHPAD (yours, from last turn)\nPlan retained" in _user(requests[-1])
+    for request, issue in zip(requests[2:9], ("Malformed or truncated JSON", "must be a JSON object", "missing an ID",
+                                              "Unknown tool name", "was truncated", "HTTP 500", "HTTP 507"), strict=True):
+        assert issue in _user(request)
+        assert "Call exactly one listed function" in _user(request)
+        assert len(request["messages"]) == 2
+    assert "prose without an action" in _user(requests[-1])
+    assert events[-1]["result"] == "Fixed value.py and checked its contents."
+    assert events[-1]["num_turns"] == len(replies)
+
+
+def test_unusable_limit_with_prose_and_an_unchanged_checkout(mock_attempt, tmp_path):
+    requests, events, _ = mock_attempt([_reply(text="I might be done")] * 9, status=1)
+    assert len(requests) == events[-1]["num_turns"] == 8
+    assert "consecutive unusable" in events[-1]["result"]
+    assert (tmp_path / "value.py").read_text() == "value = 1\n"
+
+
+def test_context_retry_recomposes_and_preserves_the_pair_and_full_gateway_window(mock_attempt, tmp_path):
+    lines = "".join(f'entry_{i} = "quoted\\text" * {i}\n' for i in range(70))
+    (tmp_path / "quoted.py").write_text(lines + "final_line = 42\n")
+    overflow = (400, {"error": {"message": "maximum context length is 100000, requested 100003"}})
+    requests, events, _ = mock_attempt([
+        _function("Read", file="quoted.py"), overflow,
+        lambda body: _function("ask_region", region=re.search(r"\br[0-9a-f]{12}\b", _user(body))[0],
+                               question="Where is value assigned?"),
+        _reply(text='{"kind":"finding","claims":[],"requests":[]}', input_tokens=90_000),
+        _edit(new="value = 2\n" + "# new code line\n" * 420),
+        _done(),
+    ])
+    assert events[-1]["num_turns"] == 4
+    assert all(body["max_tokens"] == 16_384 and estimate_prompt(body) + 16_384 <= 100_000 for body in requests)
+    assert "tools" not in requests[3] and "response_format" in requests[3]
+    assert events[-1]["usage"]["input_tokens"] == 90_400
+    assert "final_line = 42" in _user(requests[1])
+    assert "full result is in the latest Observation" in requests[1]["messages"][-1]["content"]
+    assert requests[1]["messages"][-2:] == requests[2]["messages"][-2:]
+    assert estimate_prompt(requests[2]) < estimate_prompt(requests[1])
+    assert (tmp_path / "value.py").read_text().count("# new code line") == 420
+
+
+def test_overflow_on_the_first_turn_can_shrink_a_small_map(mock_attempt):
+    overflow = (400, {"error": {"code": "context_length_exceeded", "message": "context window exceeded"}})
+    requests, events, _ = mock_attempt([overflow, _edit(), _done()])
+    assert estimate_prompt(requests[1]) < estimate_prompt(requests[0])
+    assert events[-1]["num_turns"] == 2
+
+
+def test_evaluation_step_and_call_limits(mock_attempt, monkeypatch):
+    assert (eval_agent.MAX_STEPS, eval_agent.MAX_CALLS) == (200, 800)
+    read = _function("Read", file="value.py")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(eval_agent, "MAX_STEPS", 3)
+        requests, events, _ = mock_attempt([read] * 4, status=1)
+    assert len(requests) == events[-1]["num_turns"] == 3
+    assert events[-1]["subtype"] == "error_max_turns" and "Step limit" in events[-1]["result"]
+
+    monkeypatch.setattr(eval_agent, "MAX_CALLS", 3)
+    missing = (404, {"error": {"code": "model_not_found", "message": "Unknown model"}})
+    requests, events, _ = mock_attempt([missing, read, read, read], status=1)
+    assert [body["model"] for body in requests] == ["model", "myai/model", "myai/model"]
+    assert events[-1]["subtype"] == "error_max_turns" and events[-1]["num_turns"] == 2
+
+
+def test_evaluation_has_no_dollar_cap(mock_attempt, monkeypatch):
+    read_model = eval_agent._model
+
+    def priced(*args, **kwargs):
+        selected = read_model(*args, **kwargs)
+        return replace(selected, profile=replace(selected.profile, price_input=100_000))
+
+    monkeypatch.setattr(eval_agent, "_model", priced)
+    monkeypatch.setenv("ASES_C_RUN_USD", "0")
+    monkeypatch.setenv("ASES_C_RUN_CALLS", "1")
+    requests, events, _ = mock_attempt([_edit(), _done()])
+    assert len(requests) == 2 and events[-1]["total_cost_usd"] > 0.15
+
+
+def test_function_prompt_scratchpad_and_legacy_json(mock_attempt):
+    requests, events, _ = mock_attempt([
+        _function("Write", file="value.py", content="test", scratchpad="I read the existing file"),
+        _reply(text='{"action":"replace","args":{"file":"value.py","old":"value = 1","new":"value = 2"}}'),
+        _done(),
+    ])
+    system, user = requests[0]["messages"]
+    assert "Call exactly one function" in system["content"] and "Call exactly one function" in user["content"]
+    assert "run_tests" not in system["content"] + user["content"]
+    assert "Reproduce the problem first" in system["content"] and "relevant tests with Bash" in system["content"]
+    for tool in requests[0]["tools"]:
+        schema = tool["function"]["parameters"]
+        assert schema["properties"]["scratchpad"]["type"] == "string" and "scratchpad" not in schema["required"]
+    assert "Use Edit for an existing file" in _user(requests[1])
+    assert "I read the existing file" in _user(requests[2])
+    # Even an accepted done function has a result, followed by the model's final text.
+    uses = [event["message"]["content"][0] for event in events if event["type"] == "assistant"
+            and event["message"]["stop_reason"] == "tool_use"]
+    results = [event["message"]["content"][0] for event in events if event["type"] == "user"]
+    assert [use["id"] for use in uses] == [result["tool_use_id"] for result in results]
+
+
+def test_write_with_invalid_text_leaves_no_file_and_can_be_retried(mock_attempt, tmp_path):
+    requests, _, _ = mock_attempt([_function("Write", file="new.py", content="\udcff"),
+                                   _function("Write", file="new.py", content="data = 1\n"), _done()])
+    assert "Write failed" in _user(requests[1])
+    assert (tmp_path / "new.py").read_text() == "data = 1\n"
+
+
+def test_first_done_without_edits_is_refused(mock_attempt):
+    requests, events, _ = mock_attempt([_done("Nothing required"), _done("No patch is possible")])
+    assert "No files have changed" in _user(requests[1])
+    assert requests[1]["messages"][-1]["role"] == "tool"
+    assert events[-1]["result"] == "No patch is possible"
+
+
+def test_absolute_paths_within_workdir(mock_attempt, tmp_path):
+    value = str(tmp_path / "value.py")
+    new_file = tmp_path / "src" / "new.py"
+    outside = tmp_path.parent / "outside-agent-test.py"
+    parent_reference = str(tmp_path / ".." / outside.name)
+    doc = tmp_path / "README.md"
+    doc.write_text("# Notes\nSome evidence\n")
+    config = tmp_path / "settings.toml"
+    config.write_text("[scope]\nsetting = 23\n")
+    replies = [_function("Read", file=value), _function("LS", prefix=str(tmp_path)),
+               _function("Grep", pattern="value = 1", path=[value]),
+               _function("read", address=value + ":L1-1"), _function("read", address=f"{doc}#notes"),
+               _function("read", address=f"key:{config}#scope.setting"),
+               _function("Write", file=str(outside), content="unwanted"),
+               _function("Read", file=parent_reference), _function("Write", file=str(new_file), content="data = 1\n"),
+               _edit(file=value), _done()]
+    requests, _, _ = mock_attempt(replies)
+    for request, text in zip(requests[1:], ("1: value = 1", "Files matching ''", "1 matches in 1 files", "# value.py:L1-1",
+                                            "Some evidence", "setting = 23", "within the task workdir",
+                                            "within the task workdir", "Created src/new.py", "replace applied"), strict=True):
+        assert text in _user(request)
+    assert new_file.read_text() == "data = 1\n"
+    assert (tmp_path / "value.py").read_text() == "value = 2\n" and not outside.exists()
+
+
+@pytest.mark.parametrize("key,expected", [("EMPTY", "EMPTY"), ("your_api_key_here", "your_api_key_here"),
+                                           ("synthetic-credential-abcdef", "[REDACTED]")])
+def test_reply_redaction_preserves_placeholders(mock_attempt, monkeypatch, tmp_path, key, expected):
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1/test/v1")
+    requests, events, stderr = mock_attempt([_edit(new=f"value = {key}\npath = '/test'"), _done(f"Updated {key}")])
+    assert (tmp_path / "value.py").read_text() == f"value = {expected}\npath = '/test'\n"
+    assert events[-1]["result"] == f"Updated {expected}"
+    if key != expected:
+        assert key not in json.dumps(events) + stderr + json.dumps(requests)
+
+
+@pytest.mark.parametrize("code", [400, 404])
+def test_model_route_fallback_is_remembered(mock_attempt, monkeypatch, code):
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", '{"provider":{"runner":{}}}')
+    requests, events, _ = mock_attempt([
+        (code, {"error": {"message": "Unknown model"}}), _edit(), _done(),
+    ], argv=["run", "--model", "runner/team/model", "Fix"])
+    assert [body["model"] for body in requests] == ["team/model", "runner/team/model", "runner/team/model"]
+    assert events[0]["model"] == "runner/team/model"
+
+
+def test_anthropic_does_not_replay_malformed_calls(mock_attempt, monkeypatch):
+    monkeypatch.delenv("OPENAI_BASE_URL")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1/mock-attempt/fixture-route")
+
+    def reply(name, args, ident=None):
+        block = {"type": "tool_use", "name": name, "input": args}
+        if ident is not None:
+            block["id"] = ident
+        return {"content": [block], "stop_reason": "tool_use", "usage": {"input_tokens": 5, "output_tokens": 2}}
+
+    requests, events, _ = mock_attempt([reply("Read", {"file": "value.py"}),
+                                       reply("Edit", {"file": "value.py", "old": "value = 1", "new": "value = 2"}, "edit1"),
+                                       reply("done", {"summary": "Edited"}, "done1")])
+    assert all(body["model"] == "model" for body in requests)
+    assert len(requests[1]["messages"]) == 1 and "missing an ID" in requests[1]["messages"][0]["content"]
+    assert requests[2]["messages"][-2]["content"][0]["id"] == "edit1"
+    assert requests[2]["messages"][-1]["content"][0]["tool_use_id"] == "edit1"
+    assert events[-1]["usage"]["input_tokens"] == 15
+
+
+@pytest.mark.skipif(platform.WINDOWS, reason="Bash runs in a POSIX process group")
+def test_bash_changes_invalidate_board_immediately_and_refresh_index_on_demand(mock_attempt, monkeypatch, tmp_path):
+    (tmp_path / "value.py").write_text("def value():\n    return 1\n")
+    build = orchestrator.build_index
+    builds = []
+
+    def count(*args, **kwargs):
+        builds.append(1)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "build_index", count)
+    seen = []
+    replies = [_function("board", op="note", text="Initial return", addresses=["sym:value.value"]),
+               _edit(old="return 1", new="return 1\n    pass"),
+               _function("Bash", command="printf 'def added():\\n    return 3\\n' > added.py"),
+               _function("board", op="query", filter="stale"), _function("Read", file="value.py"),
+               _function("read", address="sym:added.added"), _done()]
+    requests, _, _ = mock_attempt(replies, inspect=lambda *args: seen.append(len(builds)))
+    assert seen == [1, 1, 1, 1, 1, 1, 2]
+    assert "[stale" in _user(requests[4])
+    assert "3:     pass" in _user(requests[5])
+    assert "return 3" in _user(requests[6])
+
+
+@pytest.mark.skipif(platform.WINDOWS, reason="Bash runs in a POSIX process group")
+def test_bash_only_edit_completes_and_reproduces_a_failure(mock_attempt, tmp_path):
+    requests, events, _ = mock_attempt([_function("Bash", command="grep -q 'value = 2' value.py"),
+                                       _function("Bash", command="printf 'value = 2\\n' > value.py"),
+                                       _function("Bash", command="grep -q 'value = 2' value.py"), _done()])
+    assert "Bash exit code 1" in _user(requests[1])
+    assert "Changed paths (1): value.py" in _user(requests[2])
+    assert "Bash exit code 0" in _user(requests[3])
+    assert events[-1]["num_turns"] == 4 and (tmp_path / "value.py").read_text() == "value = 2\n"
+
+
+@pytest.mark.parametrize("cc", [False, True])
+def test_single_dash_leading_prompt_and_missing_ca_warnings(mock_attempt, monkeypatch, tmp_path, cc):
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://127.0.0.1/prefix/v1")
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing-ssl"))
+    monkeypatch.setenv("NODE_EXTRA_CA_CERTS", str(tmp_path / "missing-node"))
+    prompt = '-mfoo crashes when value is missing. Preserve "$(quoted)"'
+    argv = (["-p", prompt, "--model", "myai/model", "--dangerously-skip-permissions"] if cc
+            else ["run", "--model", "myai/model", prompt])
+    requests, _, stderr = mock_attempt([_edit(), _done()], argv=argv)
+    assert prompt in _user(requests[0])
+    assert "warning: SSL_CERT_FILE" in stderr and "warning: NODE_EXTRA_CA_CERTS" in stderr
+
+
+def test_unexpected_exception_still_has_result(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "a-synthetic-credential")
+
+    def during_solve(*args, **kwargs):
+        raise TypeError("Unexpected failure with a-synthetic-credential")
+
+    monkeypatch.setattr(eval_agent, "solve_workspace", during_solve)
+    assert eval_agent.main(["run", "--dir", str(tmp_path), "-m", "myai/m", "Fix"]) == 1
+    stdout, stderr = capsys.readouterr()
+    result = json.loads(stdout.splitlines()[-1])
+    assert result["type"] == "result" and result["subtype"] == "error_during_execution"
+    assert result["result"] == "Unexpected failure with [REDACTED]"
+    assert "a-synthetic-credential" not in stdout + stderr
+
+
+def test_stream_forces_utf8_and_escapes_bad_codepoints(mock_attempt, monkeypatch):
+    buffers = [io.BytesIO(), io.BytesIO()]
+    streams = [io.TextIOWrapper(buffer, encoding="latin-1") for buffer in buffers]
+    with monkeypatch.context() as scoped:
+        scoped.setattr("sys.stdout", streams[0])
+        scoped.setattr("sys.stderr", streams[1])
+        mock_attempt([_edit(new="value = 2  # 中文"), _done("已修复\udcff")], capture=False)
+    stdout, stderr = (buffer.getvalue().decode("utf-8") for buffer in buffers)
+    assert json.loads(stdout.splitlines()[-1])["result"] == "已修复\udcff"
+    assert "中文" in stdout and "中文" in stderr
+    assert all(stream.encoding == "utf-8" and stream.errors == "backslashreplace" for stream in streams)
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_default_edit_retains_legacy_prompt_tests_and_eager_index(standalone, tmp_path, monkeypatch):
+    (tmp_path / "value.py").write_text("value = 1\n")
+    fake = FakeClient([
+        '{"action":"bash","args":{"command":"touch forbidden.py"}}',
+        '{"action":"replace","args":{"file":"value.py","old":"1","new":"2"}}',
+        "Done with everything.", "Done with everything.",
+        '{"action":"done","args":{"summary":"Explicit done"}}',
+    ])
+    build = orchestrator.build_index
+    calls = []
+
+    def count(*args, **kwargs):
+        calls.append(len(fake.calls))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "build_index", count)
+    monkeypatch.setattr(orchestrator, "_git", lambda *args: "")
+    outcome = orchestrator.solve(Task("t", "U1", 0, 0, "Fix"), tmp_path, llm=fake, pi=None, run_id="r",
+                                 window=10_000, standalone=standalone,
+                                 techniques=Techniques(index="knowledge", protocol="v2"))
+    assert outcome.answer_text == "Explicit done" and len(fake.calls) == 5
+    assert calls == [0, 2] and not (tmp_path / "forbidden.py").exists()
+    assert all(call["max_tokens"] == 1_500 and call["json_mode"] for call in fake.calls)
+    assert "Reply with exactly ONE JSON object" in fake.calls[0]["messages"][0]["content"]
+    assert "No test command configured." in _user(fake.calls[0])
+    assert "Invalid or unknown action 'bash'" in _user(fake.calls[1])
+
+
+def test_default_overflow_keeps_legacy_handling(tmp_path, monkeypatch):
+    monkeypatch.setattr(orchestrator, "_git", lambda *args: "")
+
+    def overflow(*args):
+        raise ContextOverflow("mock overflow")
+
+    client = FakeClient(responder=overflow)
+    task = Task("t", "U1", 0, 0, "Fix")
+    bench = orchestrator.solve(task, tmp_path, llm=client, pi=None, run_id="r", window=10_000, max_steps=2)
+    assert bench.meta["error"] == "step limit" and len(client.calls) == 2
+    with pytest.raises(ContextOverflow):
+        orchestrator.solve(task, tmp_path, llm=client, pi=None, run_id="r", window=10_000, standalone=True)
+    assert len(client.calls) == 3
+
+
+@pytest.mark.parametrize(("status", "recovered"), [(408, True), (429, True), (500, True), (400, False), (401, False)])
+def test_rate_limits_and_server_errors_do_not_end_the_attempt(monkeypatch, status, recovered):
+    def complete(*args, **kwargs):
+        error = eval_tools.LLMError(f"HTTP {status}")
+        error.status = status
+        raise error
+
+    client = eval_tools.EvalToolClient(exchange=eval_tools.ToolExchange("run"), context_window=100_000, model="m",
+                                       port=1, timeout_s=1)
+    monkeypatch.setattr(client, "complete", complete)
+    if recovered:
+        assert json.loads(client.chat([], run_id="run", window=1).text)["action"] == "invalid"
+    else:
+        with pytest.raises(eval_tools.LLMError):
+            client.chat([], run_id="run", window=1)

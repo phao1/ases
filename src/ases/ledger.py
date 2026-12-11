@@ -16,7 +16,7 @@ class Ledger:
     def _caps_path(self, run_id: str) -> Path:
         return self.path.with_suffix(self.path.suffix + ".caps") / sha256(run_id.encode()).hexdigest()
 
-    def set_run_caps(self, run_id: str, caps: tuple[int, float] | None) -> None:
+    def set_run_caps(self, run_id: str, caps: tuple[int, float | None] | None) -> None:
         """Share a scaled task's effective limits with an in-process or standalone gateway."""
         path = self._caps_path(run_id)
         if caps is None:
@@ -28,7 +28,7 @@ class Ledger:
             staged.write_text(json.dumps(caps, allow_nan=False), encoding="ascii", newline="\n")
             atomic_replace(staged, path)
 
-    def run_caps(self, run_id: str) -> tuple[int, float] | None:
+    def run_caps(self, run_id: str) -> tuple[int, float | None] | None:
         try:
             calls, usd = json.loads(self._caps_path(run_id).read_text(encoding="ascii"))
             return calls, usd

@@ -24,7 +24,7 @@ class BudgetExhausted(RuntimeError):
 
 
 class LLMError(RuntimeError):
-    pass
+    status: int | None = None
 
 
 class ReplyTruncated(LLMError):
@@ -101,7 +101,9 @@ class ProxyClient:
                 raise ContextOverflow(payload) from None
             if budget_error(exc.code, data):
                 raise BudgetExhausted(payload) from None
-            raise LLMError(f"HTTP {exc.code}: {payload[:500]}") from None
+            error = LLMError(f"HTTP {exc.code}: {payload[:500]}")
+            error.status = exc.code
+            raise error from None
 
 
 Responder = Callable[[list[dict]], str]

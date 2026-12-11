@@ -40,21 +40,20 @@ class EvalStream:
     def action(self, action: Action, result: str | None) -> None:
         if result is None:
             self.turns += 1
-            if action.action == "done":
+            if not self.exchange.call and action.action in {"done", "prose", "invalid"}:
                 return
             self.pending = self.exchange.call.get("id") or "toolu_" + uuid4().hex
             name = TOOLS[action.action]["function"]["name"] if action.action in TOOLS else action.action
             self._assistant({"type": "tool_use", "id": self.pending, "name": name, "input": action.args}, "tool_use")
         elif self.pending:
             self._tool_result(result)
-            self.exchange.observed(self.redact.text(result))
 
-    def finish(self, text: str, totals: dict, *, error: bool = False) -> None:
+    def finish(self, text: str, totals: dict, *, error: bool = False, subtype: str | None = None) -> None:
         if self.pending:
             self._tool_result(text, error=True)
         if not error:
             self._assistant({"type": "text", "text": text}, "end_turn")
-        self._line("result", subtype="error_during_execution" if error else "success", is_error=error,
+        self._line("result", subtype=subtype or ("error_during_execution" if error else "success"), is_error=error,
                    result=text, num_turns=self.turns, total_cost_usd=totals.get("cost_usd", 0),
                    duration_ms=round((time.monotonic() - self.started) * 1000),
                    duration_api_ms=round(totals.get("secs", 0) * 1000),

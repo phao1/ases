@@ -9,22 +9,34 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from ases import __version__, cli_eval, config
+from ases import __version__, cli_eval, config, platform
 from ases.bench.schema import Task
 from ases.cli_solve import solve_workspace
+from ases.core.bash import run_bash
+from ases.core.orchestrator import EditOptions, PromptOverflow
+from ases.core.protocol import Action
 from ases.core.techniques import Techniques
 from ases.eval_stream import EvalStream
-from ases.eval_tools import EvalToolClient, ToolExchange
+from ases.eval_tools import EvalToolClient, ToolExchange, prompt_window
 from ases.eval_transport import attempt_transport
+from ases.gateway.client import BudgetExhausted
 from ases.ledger import Ledger
 from ases.models import ModelProfile, completion_base_url
 from ases.privacy import SecretRedactor
+
+MAX_STEPS = 200
+MAX_CALLS = 800
+_PLACEHOLDERS = {"empty", "none", "null", "dummy", "placeholder", "no-key", "not-needed", "not-required",
+                 "dummy-api-key", "test-api-key", "not-a-real-key", "no-api-key-required",
+                 "your-api-key", "your-api-key-here", "your-api-key-goes-here", "your-openai-api-key", "<api-key>",
+                 "sk-your-api-key", "sk-placeholder", "sk-dummy", "sk-not-needed", "sk-no-key-required"}
 
 
 def _object(value: object, field: str) -> dict:
@@ -42,30 +54,43 @@ def _setting(value: object, field: str) -> str:
     return value
 
 
-def _model(route: str | None, *, opencode_alias: bool = False) -> tuple[ModelProfile, str | None, bool]:
+@dataclass(frozen=True)
+class _AttemptModel:
+    profile: ModelProfile
+    route: str
+    key: str | None = field(repr=False)
+    anthropic: bool = False
+
+
+def _model(route: str | None, *, opencode_alias: bool = False) -> _AttemptModel:
     filename = os.environ.get("OPENCODE_CONFIG")
     path = Path(filename).resolve() if filename else None
     route = route or os.environ.get("ANTHROPIC_MODEL")
     openai_base, anthropic_base = os.environ.get("OPENAI_BASE_URL"), os.environ.get("ANTHROPIC_BASE_URL")
     injected = openai_base or anthropic_base
     raw = os.environ.get("OPENCODE_CONFIG_CONTENT")
-    cfg = {}
-    if not (injected and route):
+    try:
         if raw is None and path is not None:
             raw = path.read_text(encoding="utf-8")
         cfg = _object(json.loads(raw) if raw is not None else {}, "OpenCode config")
+    except (OSError, ValueError):
+        if not (injected and route):
+            raise
+        cfg = {}
     route = route or cfg.get("model") or os.environ.get("ASES_MODEL")
     if not isinstance(route, str) or not route.strip():
         raise ValueError("Supply a model with --model provider/model")
-    if injected:
-        anthropic = not openai_base
-        key = os.environ.get("ANTHROPIC_AUTH_TOKEN" if anthropic else "OPENAI_API_KEY")
-        profile = ModelProfile("eval", completion_base_url(injected), route, config.SMALL_WINDOW, _source=path)
-        return profile, key, anthropic
     provider, sep, model = route.partition("/")
     if not sep:
         model, provider = provider, ""
-    providers = _object(cfg.get("provider", {}), "provider")
+    providers = cfg.get("provider", {})
+    upstream_model = model if model and (provider == "myai" or isinstance(providers, dict) and provider in providers) else route
+    if injected:
+        anthropic = not openai_base
+        key = os.environ.get("ANTHROPIC_AUTH_TOKEN" if anthropic else "OPENAI_API_KEY")
+        profile = ModelProfile("eval", completion_base_url(injected), upstream_model, config.SMALL_WINDOW, _source=path)
+        return _AttemptModel(profile, route, key, anthropic)
+    providers = _object(providers, "provider")
     settings = _object(providers.get(provider, {}), "selected provider")
     options = _object(settings.get("options", {}), "provider options")
     models = _object(settings.get("models", {}), "provider models")
@@ -75,11 +100,17 @@ def _model(route: str | None, *, opencode_alias: bool = False) -> tuple[ModelPro
     if not base:
         raise ValueError("Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL")
     context = limits.get("context", config.SMALL_WINDOW)
-    upstream_model = definition.get("id", model) if opencode_alias else route
+    if opencode_alias:
+        upstream_model = definition.get("id", upstream_model)
     profile = ModelProfile("eval", completion_base_url(_setting(base, "baseURL")), upstream_model,
-                           context, max_output=limits.get("output"), _source=path)
+                           context, _source=path)
     key = os.environ.get("OPENAI_API_KEY") or _setting(options.get("apiKey", ""), "apiKey")
-    return profile, key or None, False
+    return _AttemptModel(profile, route, key or None)
+
+
+def _attempt_secrets(*values: str | None) -> tuple[str, ...]:
+    return tuple(value for value in values
+                 if value and len(value) >= 12 and value.strip("/ ").casefold().replace("_", "-") not in _PLACEHOLDERS)
 
 
 class _Output:
@@ -91,7 +122,7 @@ class _Output:
 
     def event(self, kind: str, **fields: object) -> None:
         data = {"type": kind, "timestamp": time.time_ns() // 1_000_000, "sessionID": self.session, **fields}
-        print(json.dumps(data, ensure_ascii=False), flush=True)
+        print(json.dumps(self.redact.json(data), ensure_ascii=False), flush=True)
 
     def part(self, kind: str, **fields: object) -> None:
         if self.json_lines:
@@ -103,7 +134,7 @@ class _Output:
     def start(self, cwd: Path, model: str) -> None:
         self.part("step-start")
 
-    def finish(self, text: str, totals: dict, *, error: bool = False) -> None:
+    def finish(self, text: str, totals: dict, *, error: bool = False, subtype: str | None = None) -> None:
         if error:
             if self.json_lines:
                 self.event("error", error={"name": "UnknownError", "data": {"message": text}})
@@ -114,20 +145,35 @@ class _Output:
                           "cache": {"read": totals["cache_hit"], "write": 0}})
 
 
-class _AttemptTerminated(RuntimeError):
+class _AttemptTerminated(BaseException):
+    pass
+
+
+class _MaxTurns(RuntimeError):
     pass
 
 
 def _terminate(signum: int, frame: object) -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise _AttemptTerminated("Attempt stopped by SIGTERM")
 
 
+def _stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if reconfigure := getattr(stream, "reconfigure", None):
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def _run(args: argparse.Namespace) -> int:
+    _stdio()
     run_id = f"C-eval-{uuid4().hex}-r0"
     exchange = ToolExchange(run_id)
     stream = EvalStream(exchange) if args.format == "stream-json" else None
     output = stream or _Output(args.format == "json")
+    injected_secrets = _attempt_secrets(os.environ.get("OPENAI_API_KEY"), os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+    output.redact = SecretRedactor(None, secrets=injected_secrets)
     usage = {}
+    terminated = False
     previous = signal.signal(signal.SIGTERM, _terminate) if threading.current_thread() is threading.main_thread() else None
     try:
         workdir = args.dir.resolve()
@@ -138,42 +184,69 @@ def _run(args: argparse.Namespace) -> int:
             prompt = sys.stdin.read()
         if not prompt.strip():
             raise ValueError("Supply a task prompt as an argument or on stdin")
-        profile, key, anthropic = _model(args.model, opencode_alias=args.format == "json")
+        selection = _model(args.model, opencode_alias=args.format == "json")
+        profile, key = selection.profile, selection.key
         prefix = urlsplit(profile.base_url).path.removesuffix("/v1").rstrip("/")
-        redact = output.redact = SecretRedactor(key, base_url=profile.base_url, secrets=(prefix,))
+        secrets = (*injected_secrets, *_attempt_secrets(key, prefix))
+        redact = output.redact = SecretRedactor(None, base_url=profile.base_url, secrets=secrets)
         task = Task(output.session, "U1", 0, 0, redact.text(prompt))
-        budget = config.Budget()
 
         def activity(event: dict) -> None:
             if event["type"] == "activity":
                 print(redact.text(f"{event['kind']} {event['detail']}")[:300], file=sys.stderr, flush=True)
 
-        output.start(workdir, profile.model)
+        def on_action(action: Action, result: str | None) -> None:
+            if stream is not None:
+                stream.action(action, None if result is None else result + exchange.notice)
+            if result is not None:
+                exchange.observed(redact.text(result))
+
+        output.start(workdir, selection.route)
+        window = prompt_window(profile.context_window)
+        if window <= 0:
+            raise PromptOverflow("Model context window is too small for the 16384-token output allowance and tools")
+        bash = partial(run_bash, private_values=tuple(value for value in (key, profile.base_url) if value),
+                       redact=redact.text)
         with TemporaryDirectory(prefix="ases-eval-") as temp:
             state_dir = Path(temp)
             ledger = Ledger(state_dir / "ledger.jsonl")
-            ledger.set_run_caps(run_id, budget.c_task_caps(0))
+            ledger.set_run_caps(run_id, (MAX_CALLS, None))
             try:
-                result = solve_workspace(task, workdir, state_dir, window=min(profile.context_window, config.SMALL_WINDOW),
+                result = solve_workspace(task, workdir, state_dir, window=window,
                                          techniques=Techniques(index="knowledge", protocol="v2"),
-                                         max_calls=budget.per_c_run_calls, profile=profile, key=key, redact=redact,
+                                         max_steps=MAX_STEPS, max_calls=MAX_CALLS, profile=profile, key=key, redact=redact,
                                          ledger=ledger, run_id=run_id, emit=activity,
-                                         upstream=attempt_transport(profile, anthropic=anthropic),
-                                         client_factory=partial(EvalToolClient, exchange=exchange) if stream else None,
-                                         on_action=stream.action if stream else None)
+                                         upstream=attempt_transport(profile, anthropic=selection.anthropic,
+                                                                    original_model=selection.route, max_calls=MAX_CALLS),
+                                         client_factory=partial(EvalToolClient, exchange=exchange,
+                                                                context_window=profile.context_window),
+                                         on_action=on_action, edit_options=EditOptions(tool_mode=True, bash=bash,
+                                                                                     defer_index=True),
+                                         reply_redactor=SecretRedactor(None, secrets=secrets))
             finally:
                 usage = ledger.summary(run_id, family=True)
             if error := result.meta.get("error"):
+                if error == "step limit":
+                    raise _MaxTurns("Step limit reached")
+                if error == "budget exhausted":
+                    raise _MaxTurns("Model call limit reached")
                 raise ValueError(str(error))
+        if previous is not None:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         output.finish(redact.text(result.answer_text), usage)
         return 0
-    except (ValueError, OSError, RuntimeError) as exc:
-        message = output.redact.text(str(exc))
-        output.finish(message, usage, error=True)
-        print(f"ases-agent: {message}", file=sys.stderr, flush=True)
-        return 128 + signal.SIGTERM if isinstance(exc, _AttemptTerminated) else 1
-    finally:
+    except (Exception, _AttemptTerminated) as exc:
         if previous is not None:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        terminated = isinstance(exc, _AttemptTerminated)
+        message = output.redact.text(str(exc) or type(exc).__name__)
+        subtype = "error_max_turns" if isinstance(exc, (_MaxTurns, BudgetExhausted)) else "error_during_execution"
+        output.finish(message, usage, error=True, subtype=subtype)
+        print(f"ases-agent: {message}", file=sys.stderr, flush=True)
+        return 128 + signal.SIGTERM if terminated else 1
+    finally:
+        # After a termination request, repeated signals must not replace the exit code while the process closes.
+        if previous is not None and not terminated:
             signal.signal(signal.SIGTERM, previous)
 
 
@@ -184,17 +257,31 @@ def register(subparsers: argparse._SubParsersAction, name: str = "run") -> None:
     run.add_argument("--format", choices=("stream-json", "default", "json"), default="stream-json",
                      help="cc stream-json (platform default), plain text, or OpenCode JSONL")
     run.add_argument("--pure", action="store_true", help="accepted for OpenCode runners; no plugins are loaded")
+    run.add_argument("--dangerously-skip-permissions", action="store_true", help=argparse.SUPPRESS)
     run.add_argument("prompt", nargs="*", help="task text (default: stdin)")
     run.set_defaults(handler=_run)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    if getattr(sys, "frozen", False):
+        platform.restore_library_path(os.environ)
+    _stdio()
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if len(arguments) >= 2 and arguments[0] == "-p":
+        arguments = ["run", *arguments[2:], "--", arguments[1]]
+    elif len(arguments) == 4 and arguments[0] == "run" and arguments[1] in {"-m", "--model"}:
+        arguments.insert(3, "--")
+    elif (len(arguments) >= 4 and arguments[0] == "run" and arguments[-3] in {"-m", "--model"}
+          and arguments[-1].startswith("-") and "--" not in arguments
+          and arguments[-1] not in {"-h", "--help", "--pure", "--dangerously-skip-permissions"}):
+        # The platform passes the entire prompt as one final argv element.
+        arguments.insert(-1, "--")
     parser = argparse.ArgumentParser(prog="ases-agent")
     parser.add_argument("-v", "--version", action="version", version=__version__)
     subparsers = parser.add_subparsers(required=True)
     register(subparsers)
     cli_eval.register(subparsers)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     try:
         return args.handler(args) or 0
     except (OSError, ValueError) as exc:

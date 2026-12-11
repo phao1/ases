@@ -30,6 +30,7 @@ from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task
 from ases.config import Budget
 from ases.core import repository_tools, tools
 from ases.core.answer_review import AUDIT_TYPES, AnswerReview, Disputes
+from ases.core.bash import BashResult
 from ases.core.call_budget import CallBudget, account
 from ases.core.consult import CONSULT_TOOL, consult
 from ases.core.expert_messages import STRUCTURED_ADDRESSES
@@ -45,7 +46,8 @@ from ases.core.region_directory import LIST_REGIONS_TOOL, list_regions, region_d
 from ases.core.review_source import ReviewSource
 from ases.core.sweep import sweep
 from ases.core.techniques import Techniques
-from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient
+from ases.gateway.chat import estimate_prompt
+from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.index import codegraph, partition, repomap
 from ases.java_source import decode_java, normalize_newlines
 from ases.knowledge import IndexProfile, resolve
@@ -60,6 +62,14 @@ from ases.repository import MAX_SOURCE_BYTES, repo_path
 
 MAX_OUTPUT = 1500          # tokens reserved for each orchestrator reply
 ActionObserver = Callable[[Action, str | None], None]
+BashTool = Callable[[Path, dict, int, tuple[Path, ...]], BashResult]
+
+
+@dataclass(frozen=True)
+class EditOptions:
+    tool_mode: bool = False
+    bash: BashTool | None = None
+    defer_index: bool = False
 
 
 class PromptOverflow(ValueError):
@@ -232,12 +242,15 @@ KNOWLEDGE_READ_TOOL = '- read {"address": "path#heading", "page": 1} -> numbered
 ADDRESS_GUIDANCE = """\
 Cite evidence by address: path:L10-42, path#heading/sub-heading, sym:pkg.mod.func, key:path#a.b.c, or path.
 """
+BASH_TEST_GUIDANCE = ("Find and run the relevant tests with Bash. Reproduce the problem first and run the tests "
+                      "again to check the fix before calling done.\n")
 
 
 def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
             paged_regions: bool = False, user_task: bool = False, knowledge: bool = False,
             protocol: ProtocolVersion = "v1", consulting: bool = True, verifying: bool = True,
-            hierarchy: bool = True, file_tools: bool = False, java: bool = False, can_delegate: bool = True) -> str:
+            hierarchy: bool = True, file_tools: bool = False, java: bool = False, can_delegate: bool = True,
+            tool_mode: bool = False, can_bash: bool = False, manual_tests: bool = False) -> str:
     """`multi_agent=False` is the C1 ablation: same tools and loop, no helper agents."""
     role = ("You are the orchestrator of ASES, answering questions about a Python repository."
             if kind == "qa" else
@@ -332,6 +345,22 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
                       .replace("Python semantics: // floors", "// floors")
                       .replace("the Python symbol map", "the symbol map"))
         tools_text += "For a Java method with overloads, use one of the full IDs returned by read_symbol.\n"
+    if tool_mode:
+        rules = rules.split("\nReply with exactly ONE JSON object", 1)[0]
+        rules += ("\nCall exactly one function per turn. Use its scratchpad argument for your updated plan and "
+                  "working notes. Store source-backed facts on the board when available.\n")
+        tools_text = ("Use the supplied function definitions. Browse from the map to an outline, then read the "
+                      "original source. Fix the root cause and keep existing tests passing. Make minimal edits.\n")
+        if knowledge or protocol == "v2":
+            tools_text += ADDRESS_GUIDANCE
+        if manual_tests:
+            tools_text += BASH_TEST_GUIDANCE
+    elif can_bash:
+        tools_text += '- bash {"command": "...", "timeout": 120} -> run a shell command (timeout optional)\n'
+        if manual_tests:
+            tools_text = re.sub(r"^- run_tests .*\n", "", tools_text, flags=re.MULTILINE)
+            tools_text = tools_text.replace("finish (only after run_tests passes)", "finish")
+            tools_text += BASH_TEST_GUIDANCE
     return f"{role}\n\n{rules}\n{tools_text}"
 
 
@@ -347,14 +376,20 @@ class LoopState:
     trace: list[dict] = field(default_factory=list)
 
 
+def _prompt_size(messages: list[dict], *, tool_mode: bool) -> int:
+    return estimate_prompt({"messages": messages}) if tool_mode else sum(tokens.estimate(m["content"]) for m in messages)
+
+
 def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets", *,
-             view: PromptView | None = None, context: ProtocolRun | None = None) -> list[dict]:
+             view: PromptView | None = None, context: ProtocolRun | None = None,
+             tool_mode: bool = False) -> list[dict]:
     """Assemble the prompt under budget: drop old observations, then shrink the map."""
     budget = window - MAX_OUTPUT - 200
     obs = st.observations[-b.obs_keep:]
     the_map = repo_map
     board_budget = min(window // 6, b.obs_max)
     board = context.board.render(board_budget) if context is not None else None
+    instruction = "Call exactly one function." if tool_mode else "Reply with one JSON object."
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this
         # keeps the provider's prefix cache valid from one step to the next.
@@ -362,9 +397,9 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
                 + "".join(f"# Observation {i + 1} (most recent last)\n{o}\n\n" for i, o in enumerate(obs))
                 + (f"# BOARD\n{board.text}\n\n" if board is not None else "")
                 + f"# SCRATCHPAD (yours, from last turn)\n{st.scratchpad or '(empty)'}\n\n"
-                + f"# Step {st.steps + 1}. Reply with one JSON object.")
+                + f"# Step {st.steps + 1}. {instruction}")
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-        if tokens.estimate(system) + tokens.estimate(user) <= budget:
+        if _prompt_size(msgs, tool_mode=tool_mode) <= budget:
             if view is not None:
                 view.observations = obs
                 view.offset = len(st.observations) - len(obs)
@@ -375,8 +410,9 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
             return msgs
         if len(obs) > 1:
             obs = obs[1:]
-        elif len(the_map) > 400:
-            the_map = tokens.truncate_to(the_map, max(100, tokens.estimate(the_map) * 2 // 3),
+        elif len(the_map) > 400 or tool_mode and the_map and not obs:
+            smaller = tokens.estimate(the_map) * 2 // 3
+            the_map = tokens.truncate_to(the_map, smaller if tool_mode else max(100, smaller),
                                          marker="\n[...map truncated]")
         elif obs and tokens.estimate(obs[0]) > 200:
             obs = [tokens.truncate_to(obs[0], max(200, tokens.estimate(obs[0]) // 2))]
@@ -390,16 +426,21 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
 
 
 def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int,
-                stop_on_overflow: bool = False, on_delivered: Callable[[], None] | None = None) -> Action:
+                stop_on_overflow: bool = False, on_delivered: Callable[[], None] | None = None,
+                tool_mode: bool = False) -> Action:
     try:
-        res = llm.chat(msgs, run_id=run_id, window=window, max_tokens=MAX_OUTPUT, json_mode=True)
+        res = llm.chat(msgs, run_id=run_id, window=window, max_tokens=MAX_OUTPUT, json_mode=not tool_mode)
     except ContextOverflow:
         if stop_on_overflow:
             raise
         return Action("invalid", {"error": "context overflow; observations were trimmed"})
     if on_delivered is not None:
         on_delivered()
-    return parse_action(res.text)
+    action = parse_action(res.text)
+    if tool_mode and action.action == "invalid" and not res.text.lstrip().startswith(("{", "[", "```")):
+        if prose := res.text.strip():
+            return Action("prose", {"summary": prose})
+    return action
 
 
 def _remember(st: LoopState, action: Action, b: "Budgets") -> None:
@@ -436,21 +477,30 @@ def _action_event(on_event: Callable[[dict], None] | None, action: Action) -> No
 def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id: str, window: int,
                stop_on_overflow: bool, on_event: Callable[[dict], None] | None,
                handoff: OrchestratorHandoff | None, context: ProtocolRun | None = None,
-               flat_map: str | None = None) -> tuple[Action, PromptView | None]:
+               flat_map: str | None = None, tool_mode: bool = False) -> tuple[Action, PromptView | None]:
     view = PromptView() if handoff is not None or context is not None else None
-    msgs = _compose(system, idx.repo_map if flat_map is None else flat_map, st, window, idx.budgets, view=view,
-                    context=context)
     delivered = None
     if view is not None:
-        started = time.time()
-
         def delivered() -> None:
             if context is not None:
                 context.delivered(view, st.steps, started, graph=idx.graph)
             if handoff is not None:
                 handoff.prompt(view, st.steps, started)
-    action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow,
-                         on_delivered=delivered)
+    retries = 3 if tool_mode and stop_on_overflow else 0
+    compose_window = window
+    while True:
+        msgs = _compose(system, idx.repo_map if flat_map is None else flat_map, st, compose_window,
+                        idx.budgets, view=view, context=context, tool_mode=tool_mode)
+        started = time.time() if view is not None else 0.0
+        try:
+            action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow,
+                                 on_delivered=delivered, tool_mode=tool_mode)
+            break
+        except ContextOverflow:
+            if not retries:
+                raise
+            compose_window = _prompt_size(msgs, tool_mode=tool_mode) * 85 // 100 + MAX_OUTPUT + 200
+            retries -= 1
     _action_event(on_event, action)
     _remember(st, action, idx.budgets)
     if handoff is not None and isinstance(action.scratchpad, str):
@@ -891,19 +941,23 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                recorder: HandoffRecorder | None = None, protocol: ProtocolVersion | None = None,
                state_dir: Path | None = None, techniques: Techniques = Techniques(),
                test_isolation: Isolation | None = None, max_calls: int | None = None,
-               cancelled: Event | None = None, on_action: ActionObserver | None = None) -> SolveOutcome:
+               cancelled: Event | None = None, on_action: ActionObserver | None = None,
+               edit_options: EditOptions = EditOptions()) -> SolveOutcome:
     view = idx.knowledge
     selected = _indexed_techniques(techniques, idx, protocol, multi_agent=multi_agent, qa=False)
     recursive = multi_agent and (selected.recursive == "on" or selected.recursive == "auto"
                                  and selected.automatic_review(len(idx.regions)))
-    if recursive:
+    if recursive or edit_options.tool_mode and max_calls is not None:
         llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
+        if edit_options.tool_mode and max_calls is not None:
+            llm.split = True
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
                               run_check=run_check, recorder=recorder, context=context, techniques=selected,
-                              test_isolation=test_isolation, recursive=recursive, cancelled=cancelled, on_action=on_action)
+                              test_isolation=test_isolation, recursive=recursive, cancelled=cancelled, on_action=on_action,
+                              options=edit_options)
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
     outcome.meta["tools_version"] = TOOLS_VERSION
@@ -911,15 +965,31 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
     return outcome
 
 
+def _uses_index(action: Action, context: ProtocolRun | None) -> bool:
+    if action.action in {"read_symbol", "callers", "impact", "expand", "ask_region", "consult", "delegate", "list_regions"}:
+        return True
+    if action.action == "read":
+        return str(action.args.get("address", "")).startswith("sym:")
+    if action.action == "board" and context is not None and action.args.get("op") == "note":
+        ident = action.args.get("id")
+        prior = context.board.entries.get(ident) if isinstance(ident, str) else None
+        addresses = action.args.get("addresses", prior.addresses if prior else ())
+        return isinstance(addresses, (list, tuple)) and any(str(address).startswith("sym:") for address in addresses)
+    return False
+
+
 def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Kernel | None, run_id: str,
                 window: int, max_steps: int, multi_agent: bool, standalone: bool,
                 on_event: Callable[[dict], None] | None, run_check: Callable[[Path], tools.TestRun] | None,
                 recorder: HandoffRecorder | None, context: ProtocolRun | None,
                 techniques: Techniques, test_isolation: Isolation | None, recursive: bool,
-                cancelled: Event | None, on_action: ActionObserver | None) -> SolveOutcome:
+                cancelled: Event | None, on_action: ActionObserver | None, options: EditOptions) -> SolveOutcome:
     user_task = task.type == "U1"
+    manual_tests = options.bash is not None and run_check is None and (
+        user_task or standalone and task.type != "R4" and not (workdir / "tests").is_dir())
     flat = idx.knowledge is not None and techniques.global_view == "off"
     flat_map = _flat_map(idx) if flat else None
+    dirty_paths: set[str] = set()
 
     def refresh_index() -> None:
         nonlocal flat_map
@@ -964,79 +1034,150 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     system = _system("edit", multi_agent, user_task=user_task, knowledge=idx.knowledge is not None,
                      protocol=techniques.protocol, consulting=techniques.consult == "on",
                      verifying=techniques.verify == "on", hierarchy=not flat, paged_regions=flat,
-                     java=_has_java(idx.graph, workdir), can_delegate=pi is not None)
+                     java=_has_java(idx.graph, workdir), can_delegate=pi is not None,
+                     tool_mode=options.tool_mode, can_bash=options.bash is not None, manual_tests=manual_tests)
     if idx.knowledge is not None and idx.knowledge.graph.kinds:
         system += STRUCTURED_ADDRESSES
     workers = 0
-    last_ok, first = run_tests("initial")
     st = LoopState(task_text=task.prompt)
     handoff = OrchestratorHandoff(recorder) if recorder is not None else None
-    st.observations.append("[run_tests (initial)]\n" + first)
+    last_ok = True
+    if not manual_tests:
+        last_ok, first = run_tests("initial")
+        st.observations.append("[run_tests (initial)]\n" + first)
     edited = False
+    refused_done = previous_prose = False
+    unusable_replies = 0
 
     def refresh_changed(paths: set[str]) -> None:
         try:
-            refresh_index()
+            if options.defer_index:
+                dirty_paths.update(paths)
+            else:
+                refresh_index()
         finally:
-            if context is not None:
-                context.invalidate(paths, idx.graph, step=st.steps)
+            if context is not None and (paths or not options.defer_index):
+                graph = idx.graph
+                if options.defer_index and paths & context.board.dependency_paths():
+                    # File addresses can be checked now. Changed symbol spans need a fresh index.
+                    symbols = {name: symbol for name, symbol in graph.symbols.items() if symbol.file not in paths}
+                    graph = replace(graph, symbols=symbols)
+                context.invalidate(paths, graph, step=st.steps)
 
     while st.steps < max_steps:
         try:
             action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
                                       stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
-                                      flat_map=flat_map)
+                                      flat_map=flat_map, tool_mode=options.tool_mode)
         except BudgetExhausted:
             if not isinstance(llm, CallBudget) or not llm.split:
                 raise
-            return SolveOutcome(st.observations[-1], {"steps": st.steps, "trace": st.trace,
-                                                     "error": "budget exhausted"}, scratchpad=st.scratchpad)
+            partial = st.observations[-1] if st.observations else "Call limit reached."
+            return SolveOutcome(partial, {"steps": st.steps, "trace": st.trace, "error": "budget exhausted"},
+                                scratchpad=st.scratchpad)
+        prose = options.tool_mode and action.action == "prose"
+        if prose and previous_prose and edited:
+            action = Action("done", action.args)
+        previous_prose = prose
         if on_action is not None:
             on_action(action, None)
+        path_error = ""
+        if options.tool_mode or options.bash is not None:
+            try:
+                action = repository_tools.relative_action_paths(workdir, action)
+            except ValueError as exc:
+                path_error = str(exc)
+        if dirty_paths and not path_error and _uses_index(action, context):
+            refresh_index()
+            if context is not None:
+                # Recheck address resolution against the rebuilt graph after immediate source invalidation.
+                context.board.invalidate(dirty_paths, context.reader(idx.graph), step=st.steps)
+            dirty_paths.clear()
         a = action.args
-        if action.action == "done":
-            ok, detail = run_tests("final")
-            if ok and (edited or user_task):
+        unusable = False
+        if path_error:
+            out = path_error
+        elif options.tool_mode and action.action == "done" and not edited and not refused_done:
+            refused_done = True
+            out = "Cannot finish yet. No files have changed. Make the requested changes, or call done again if no patch is possible."
+        elif action.action == "done":
+            ok, detail = (True, "") if manual_tests else run_tests("final")
+            if ok and (edited or user_task or refused_done):
                 if user_task:
                     st.trace.append({"step": st.steps, "action": "done"})
                 summary = str(a.get("summary", "done"))
                 if handoff is not None and view is not None:
                     handoff.finish(view, st.steps, text_claims(summary))
+                if options.tool_mode and on_action is not None:
+                    on_action(action, summary)
                 return SolveOutcome(summary,
                                     {"steps": st.steps + 1, "trace": st.trace}, scratchpad=st.scratchpad)
             out = ("Cannot finish: " + ("tests are failing.\n" + detail if not ok
                                         else "no edit has been made yet."))
         elif action.action == "run_tests":
-            last_ok, out = run_tests()
+            if manual_tests:
+                out = BASH_TEST_GUIDANCE.strip()
+            else:
+                last_ok, out = run_tests()
+        elif action.action == "bash" and options.bash is not None:
+            limit = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
+            omit = context.omit if context is not None else idx.knowledge.omit if idx.knowledge else idx.omit
+            shell = options.bash(workdir, a, limit, omit)
+            out = shell.text
+            if shell.changed:
+                edited = True
+                refresh_changed(set(shell.changed))
         elif action.action == "replace":
             file = str(a.get("file", ""))
-            path = repo_path(workdir, file, omit=context.omit) if context is not None else None
+            checked = context is not None or options.defer_index
+            path = repo_path(workdir, file, omit=context.omit if context is not None else idx.omit) if checked else None
             old, new = str(a.get("old", "")), str(a.get("new", ""))
-            if context is not None and path is None:
+            if checked and path is None:
                 out = "replace failed: invalid path"
             else:
                 paths = {path.relative_to(workdir.resolve()).as_posix()} if path is not None else set()
                 try:
                     out = _apply_replace(workdir, file, old, new, standalone=standalone)
-                except OSError:
-                    if context is not None:
+                except (OSError, UnicodeError) as exc:
+                    if not options.tool_mode and isinstance(exc, UnicodeError):
+                        raise
+                    if context is not None or options.defer_index:
                         refresh_changed(paths)
-                    raise
+                    if not options.tool_mode:
+                        raise
+                    out = f"Edit failed: {exc}"
                 changed = out.startswith("replace applied")
                 edited = edited or changed
                 if changed or (edited and idx.knowledge is None):
                     refresh_changed(paths if changed and old != new else set())
         elif action.action == "create_file" and user_task:
             path = repo_path(workdir, str(a.get("file", "")), omit=context.omit if context else idx.omit)
-            if path is None or path.exists() or not isinstance(a.get("content"), str):
+            if options.tool_mode and path is not None and path.is_file():
+                out = "Write requires a new file. Use Edit for an existing file."
+            elif path is None or path.exists() or not isinstance(a.get("content"), str):
                 out = "Provide a new relative file path and text content."
             else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with path.open("x", encoding="utf-8", newline="\n") as file:
-                    file.write(a["content"])
-                edited = True
-                out = f"Created {path.relative_to(workdir).as_posix()}."
-                refresh_changed({path.relative_to(workdir).as_posix()})
+                name = path.relative_to(workdir).as_posix()
+                created = False
+                try:
+                    if options.tool_mode:
+                        a["content"].encode("utf-8")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("x", encoding="utf-8", newline="\n") as file:
+                        created = True
+                        file.write(a["content"])
+                except (OSError, UnicodeError) as exc:
+                    if not options.tool_mode:
+                        raise
+                    if isinstance(exc, FileExistsError) and path.is_file():
+                        out = "Write requires a new file. Use Edit for an existing file."
+                    else:
+                        out = f"Write failed: {exc}"
+                else:
+                    out = f"Created {name}."
+                if created:
+                    edited = True
+                    refresh_changed({name})
         elif action.action == "delegate" and multi_agent:
             workers += 1
             file = str(a.get("file", ""))
@@ -1057,17 +1198,37 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             edited = edited or bool(paths) or (changed if standalone else bool(_git(workdir, "diff", "--stat").strip()))
             if context is None:
                 refresh_index()
+        elif options.tool_mode and action.action in {"invalid", "prose"}:
+            unusable = True
+            reason = a.get("error", "The reply was prose without an action")
+            out = f"{reason}. Call exactly one listed function per turn. Use done when the task is complete."
         else:
-            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
-                               user_task=user_task, recorder=recorder, step=st.steps, context=context,
-                               techniques=techniques, paged_regions=flat, recursive=recursive)
+            try:
+                out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
+                                   user_task=user_task, recorder=recorder, step=st.steps, context=context,
+                                   techniques=techniques, paged_regions=flat, recursive=recursive)
+            except LLMError as exc:
+                if not options.tool_mode:
+                    raise
+                out = f"Tool model call failed: {exc}"
             if out is None:
+                unusable = True
+                guidance = ("Call exactly one listed function per turn." if options.tool_mode
+                            else "Reply with one JSON object using the listed tools.")
                 out = (f"Invalid or unknown action {action.action!r}: {a.get('error', '')}. "
-                       "Reply with one JSON object using the listed tools.")
-        if on_action is not None:
+                       + guidance)
+        if on_action is not None and not options.tool_mode:
             on_action(action, out.text if isinstance(out, ToolResult) else out)
         _observe(st, action, out, idx.budgets, handoff, context)
+        if on_action is not None and options.tool_mode:
+            on_action(action, st.observations[-1].removeprefix(_observation_head(action)))
         st.steps += 1
+        if options.tool_mode:
+            unusable_replies = unusable_replies + 1 if unusable else 0
+            if unusable_replies == 8:
+                error = f"8 consecutive unusable model replies. Last observation: {out}"
+                return SolveOutcome(error, {"steps": st.steps, "trace": st.trace, "error": error},
+                                    scratchpad=st.scratchpad)
     return SolveOutcome("step limit reached", {"steps": st.steps, "trace": st.trace,
                                                "error": "step limit", "tests_ok": last_ok}, scratchpad=st.scratchpad)
 
@@ -1100,7 +1261,8 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
           profile: IndexProfile | None = None, halo_tokens: int = 0, summaries: bool = False,
           protocol: ProtocolVersion | None = None, state_dir: Path | None = None,
           techniques: Techniques = Techniques(), test_isolation: Isolation | None = None,
-          max_calls: int | None = None, cancelled: Event | None = None, on_action: ActionObserver | None = None) -> SolveOutcome:
+          max_calls: int | None = None, cancelled: Event | None = None, on_action: ActionObserver | None = None,
+          max_steps: int | None = None, edit_options: EditOptions = EditOptions()) -> SolveOutcome:
     selection = techniques.with_aliases(index_profile=profile, protocol=protocol)
     idx = index
     selected = selection.for_run(default_index=idx.profile if idx else "code", multi_agent=multi_agent,
@@ -1122,6 +1284,7 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
                           cards_dir=cards_dir, **index_options)
     if task.type in QA_TYPES:
         out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
+                       max_steps=max_steps,
                        multi_agent=multi_agent, on_event=on_event, stop_on_overflow=standalone,
                        recorder=recorder, techniques=selection, state_dir=state_dir, max_calls=max_calls,
                        on_region_count=on_region_count)
@@ -1131,7 +1294,8 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
                          multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check,
                          recorder=recorder, techniques=selection, state_dir=state_dir, test_isolation=test_isolation,
-                         max_calls=max_calls, cancelled=cancelled, on_action=on_action)
+                         max_calls=max_calls, cancelled=cancelled, on_action=on_action,
+                         max_steps=30 if max_steps is None else max_steps, edit_options=edit_options)
     shown = _flat_map(idx) if idx.knowledge is not None and selected.global_view == "off" else idx.repo_map
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent)
     out.meta.setdefault("regions", len(idx.regions))

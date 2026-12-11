@@ -1,31 +1,79 @@
-"""Expose ASES repository tools to a benchmark's model gateway."""
+"""Expose ASES edit actions as functions and keep one tool exchange for the next turn."""
 
 import json
 from dataclasses import dataclass, field
 
 from ases import tokens
-from ases.gateway.client import ChatResult, LLMError, ProxyClient
+from ases.gateway.chat import estimate_prompt
+from ases.gateway.client import ChatResult, ContextOverflow, LLMError, ProxyClient, ReplyTruncated
+
+MAX_OUTPUT = 16_384
+_REPLAY_RESULT = 512
+_REPLAY_RESERVE = 4_000  # typical call and result; a larger call is handled by recomposing the prompt
+_TRANSIENT = {408, 425, 429}
+_CONTEXT_MARGIN = 1_000
+_RESULT_CONTINUATION = "\n[Tool result truncated. The full result is in the latest Observation.]"
 
 
-def _tool(name: str, description: str, required: list[str], **fields: str) -> dict:
+def _tool(name: str, description: str, required: list[str], **fields: str | dict) -> dict:
+    properties = {key: {"type": value} if isinstance(value, str) else value for key, value in fields.items()}
+    properties["scratchpad"] = {"type": "string", "description": "Updated plan and working notes for the next turn."}
     return {"type": "function", "function": {"name": name, "description": description, "parameters": {
-        "type": "object", "properties": {key: {"type": typ} for key, typ in fields.items()},
-        "required": required, "additionalProperties": False}}}
+        "type": "object", "properties": properties, "required": required, "additionalProperties": False}}}
 
+
+_STRINGS = {"type": "array", "items": {"type": "string"}}
+_GREP_SCOPE = {"anyOf": [{"type": "string"}, _STRINGS], "description": "File, directory, glob, or list of these."}
+_CONSULT_ROUNDS = {"type": "array", "items": {"type": "object", "properties": {
+    "scope": {"type": "string", "description": "Node or region ID, docs, config or code."},
+    "ask": {"type": "string"}}, "required": ["scope", "ask"], "additionalProperties": False}}
 
 TOOLS = {
     "read_file": _tool("Read", "Read numbered lines of a file in the checkout.", ["file"],
                        file="string", start_line="integer", end_line="integer"),
     "replace": _tool("Edit", "Replace one exact and unambiguous text match in a file.", ["file", "old", "new"],
                      file="string", old="string", new="string"),
-    "create_file": _tool("Write", "Create a new text file in the checkout.", ["file", "content"],
+    "create_file": _tool("Write", "Create a new text file. Use Edit for an existing file.", ["file", "content"],
                          file="string", content="string"),
     "list_files": _tool("LS", "List repository paths under an optional prefix.", [],
                         prefix="string", page="integer"),
     "grep": _tool("Grep", "Search repository text for a regular expression.", ["pattern"],
-                  pattern="string", path="string", ignore_case="boolean", page="integer"),
+                  pattern="string", path=_GREP_SCOPE, exclude=_GREP_SCOPE, ignore_case="boolean",
+                  output={"type": "string", "enum": ["lines", "files"]}, page="integer"),
+    "bash": _tool("Bash", "Run a shell command in the checkout. Timeout defaults to 120 seconds, capped at 600.",
+                  ["command"], command="string", timeout="number"),
+    "read_symbol": _tool("read_symbol", "Read exact source, referenced constants and callees for a symbol.",
+                         ["symbol"], symbol="string"),
+    "callers": _tool("callers", "Find direct callers of a symbol.", ["symbol"], symbol="string"),
+    "impact": _tool("impact", "Find transitive callers of a symbol.", ["symbol"], symbol="string"),
+    "read": _tool("read", "Read original source at a file, line range, heading, symbol or key address.",
+                  ["address"], address="string", page="integer"),
+    "expand": _tool("expand", "Browse children and source addresses of a node shown in the map.",
+                    ["node"], node="string", page="integer"),
+    "ask_region": _tool("ask_region", "Ask a read-only expert about a region. Verify findings against the source.",
+                        ["region", "question"], region={"type": "string", "description": "Region ID from the map."},
+                        question="string"),
+    "consult": _tool("consult", "Pass findings between expert rounds. Omit rounds for a cross-repository audit.",
+                     ["question"], question="string", rounds=_CONSULT_ROUNDS),
+    "board": _tool("board", "Query the shared board, add a claim, or verify or refute a claim after reading its evidence.",
+                   ["op"], op={"type": "string", "enum": ["query", "note", "verify", "refute"]}, filter="string",
+                   page="integer", id="string", reason="string", text="string", addresses=_STRINGS,
+                   item="string", polarity={"type": "string", "enum": ["positive", "negative"]}),
+    "done": _tool("done", "Finish the task with a short summary of changes and verification.",
+                  ["summary"], summary="string"),
 }
 ACTIONS = {schema["function"]["name"]: action for action, schema in TOOLS.items()}
+
+
+def prompt_window(context_window: int) -> int:
+    """Reserve output, schemas, request framing and a bounded budget for recent tool history."""
+    available = context_window - MAX_OUTPUT
+    replay = min(_REPLAY_RESERVE, available // 4)
+    return available - replay - estimate_prompt({"tools": list(TOOLS.values())}) - _CONTEXT_MARGIN
+
+
+def _skipped(count: int) -> str:
+    return f"\n{count} additional tool call(s) were not run. Call one function per turn." if count else ""
 
 
 @dataclass
@@ -34,55 +82,114 @@ class ToolExchange:
     call: dict = field(default_factory=dict)
     assistant: dict = field(default_factory=dict)
     previous: list[dict] = field(default_factory=list)
+    skipped_calls: int = 0
+
+    @property
+    def notice(self) -> str:
+        return _skipped(self.skipped_calls)
 
     def observed(self, result: str) -> None:
         if self.call:
-            self.previous = [self.assistant,
-                             {"role": "tool", "tool_call_id": self.call["id"],
-                              "content": tokens.truncate_to(result, 512)}]
+            notice = self.notice
+            content = tokens.truncate_to(result, _REPLAY_RESULT - tokens.estimate(notice),
+                                         marker=_RESULT_CONTINUATION) + notice
+            self.previous = [self.assistant, {"role": "tool", "tool_call_id": self.call["id"], "content": content}]
             self.call = {}
             self.assistant = {}
+            self.skipped_calls = 0
+
+
+def _invalid(reason: str) -> ChatResult:
+    return ChatResult(json.dumps({"action": "invalid", "args": {"error": reason}}))
+
+
+def _first_call(call: object) -> tuple[str, str, dict]:
+    if not isinstance(call, dict):
+        raise ValueError("Expected a tool call with a function and ID")
+    function, ident = call.get("function"), call.get("id")
+    if not isinstance(ident, str) or not ident.strip():
+        raise ValueError("Tool call is missing an ID")
+    if not isinstance(function, dict):
+        raise ValueError("Tool call is missing a function")
+    name, arguments = function.get("name"), function.get("arguments")
+    if not isinstance(name, str) or name not in ACTIONS:
+        raise ValueError("Unknown tool name")
+    if not isinstance(arguments, str):
+        raise ValueError("Tool arguments must be a JSON object")
+    try:
+        args = json.loads(arguments)
+    except (ValueError, RecursionError):
+        raise ValueError("Malformed or truncated JSON in tool arguments") from None
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    return ident, name, args
 
 
 class EvalToolClient(ProxyClient):
-    def __init__(self, *, exchange: ToolExchange, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, *, exchange: ToolExchange, context_window: int, model: str, port: int, timeout_s: float):
+        super().__init__(model=model, port=port, timeout_s=timeout_s)
         self.exchange = exchange
+        self.context_window = context_window
+
+    def complete(self, body: dict, *, run_id: str, window: int) -> ChatResult:
+        # Use the same serialized estimate as the gateway so it never clips the output allowance.
+        if estimate_prompt(body) + MAX_OUTPUT > self.context_window:
+            raise ContextOverflow("Task, tools and replay exceed the available context window")
+        return super().complete(body, run_id=run_id, window=self.context_window)
+
+    def _expert_chat(self, messages: list[dict], *, run_id: str, window: int,
+                     json_mode: bool, temperature: float) -> ChatResult:
+        for attempt in range(2):
+            try:
+                return super().chat(messages, run_id=run_id, window=window, max_tokens=MAX_OUTPUT,
+                                    json_mode=json_mode, temperature=temperature)
+            except LLMError as exc:
+                # Retry the other 5xx responses once. The local gateway handles 502/503/504.
+                if attempt or exc.status is None or not 500 <= exc.status < 600 or exc.status in {502, 503, 504}:
+                    raise
 
     def chat(self, messages: list[dict], *, run_id: str, window: int, max_tokens: int = 1500,
              json_mode: bool = False, temperature: float = 0.0) -> ChatResult:
         if run_id != self.exchange.run_id:
-            return super().chat(messages, run_id=run_id, window=window, max_tokens=max_tokens,
-                                json_mode=json_mode, temperature=temperature)
-        system, *rest = messages
-        instructions = ("\nFor a repository operation, call one matching function. For any other ASES action, "
-                        "including done, reply with the single action JSON object described above.")
-        messages = [{**system, "content": system["content"] + instructions}, *rest, *self.exchange.previous]
+            return self._expert_chat(messages, run_id=run_id, window=window,
+                                     json_mode=json_mode, temperature=temperature)
+        body = {"model": self.model, "messages": [*messages, *self.exchange.previous], "tools": list(TOOLS.values()),
+                "parallel_tool_calls": False, "max_tokens": MAX_OUTPUT, "temperature": temperature, "stream": False}
+        try:
+            result = self.complete(body, run_id=run_id, window=window)
+        except LLMError as exc:
+            self.exchange.previous = []
+            if isinstance(exc, ReplyTruncated):
+                return _invalid("The model reply was truncated at the output limit. Use smaller tool arguments")
+            if exc.status is None:
+                return _invalid(str(exc))
+            if exc.status in _TRANSIENT or 500 <= exc.status < 600:
+                return _invalid(f"The upstream model gateway returned HTTP {exc.status}. Retry the previous action")
+            raise
         self.exchange.previous = []
-        body = {"model": self.model, "messages": messages, "tools": list(TOOLS.values()),
-                "parallel_tool_calls": False, "max_tokens": max_tokens, "temperature": temperature, "stream": False}
-        result = self.complete(body, run_id=run_id, window=window)
         message = result.raw["choices"][0].get("message")
         if not isinstance(message, dict):
-            raise LLMError("Invalid chat completion message")
+            return _invalid("Invalid chat completion message")
         calls = message.get("tool_calls")
-        if not calls:
+        if calls is None or calls == []:
             return result
-        if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
-            raise LLMError("Expected one tool call in this ASES turn")
-        call = calls[0]
-        function = call.get("function")
-        if not isinstance(function, dict) or not isinstance(call.get("id"), str) or not call["id"]:
-            raise LLMError("Model returned an incomplete tool call")
-        name, arguments = function.get("name"), function.get("arguments")
-        if not isinstance(name, str) or name not in ACTIONS or not isinstance(arguments, str):
-            raise LLMError("Model returned an unknown tool or invalid arguments")
-        args = json.loads(arguments)
-        if not isinstance(args, dict):
-            raise LLMError("Tool arguments must be a JSON object")
-        self.exchange.call = {"type": "function", "id": call["id"], "function": {"name": name, "arguments": arguments}}
-        self.exchange.assistant = {"role": "assistant", "content": message.get("content"), "tool_calls": [self.exchange.call]}
-        if "reasoning_content" in message:
-            self.exchange.assistant["reasoning_content"] = message["reasoning_content"]
-        result.text = json.dumps({"action": ACTIONS[name], "args": args})
+        if not isinstance(calls, list):
+            return _invalid("Expected a list of tool calls")
+        skipped = len(calls) - 1
+        try:
+            ident, name, args = _first_call(calls[0])
+        except ValueError as exc:
+            return _invalid(str(exc) + _skipped(skipped))
+        try:
+            arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
+            result.text = json.dumps({"action": ACTIONS[name], "scratchpad": args.pop("scratchpad", ""), "args": args})
+        except (ValueError, RecursionError):
+            return _invalid("Malformed or truncated JSON in tool arguments" + _skipped(skipped))
+        self.exchange.call = {"type": "function", "id": ident, "function": {"name": name, "arguments": arguments}}
+        content = message.get("content")
+        self.exchange.assistant = {"role": "assistant", "content": content if isinstance(content, str) else None,
+                                   "tool_calls": [self.exchange.call]}
+        if isinstance(reasoning := message.get("reasoning_content"), str):
+            self.exchange.assistant["reasoning_content"] = reasoning
+        self.exchange.skipped_calls = skipped
         return result
