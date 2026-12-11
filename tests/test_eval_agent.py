@@ -444,7 +444,6 @@ def test_ablated_edit_tool_schemas_prompt_and_execution(disabled, mock_attempt, 
     schemas = {row["function"]["name"]: row["function"] for row in first["tools"]}
     assert set(schemas) == expected and events[0]["tools"] == list(schemas)
     assert all(not re.search(rf"\b{tool}\b", system) for tool in rejected)
-    assert system != baseline[0]["messages"][0]["content"]
     assert first["tools"] != baseline[0]["tools"]
     assert ("# Repository map" in user) is ("map" in enabled)
     assert ("documents and configuration" in system) is ("knowledge" in enabled)

@@ -25,6 +25,9 @@ const checks = [
   ['F', 'Connection, task and results survive portal restart'],
   ['G', 'ASES starts on a platform with no versions, uploads once, and finishes'],
   ['H', 'A second ASES launch reuses the uploaded program'],
+  ['I', 'Recorded steps, code changes, grading and files of one task'],
+  ['J', 'Ability comparison: choose plans, run them, see which abilities matter'],
+  ['K', 'A comparison can be stopped'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -208,6 +211,11 @@ class Page {
         inside: bounds.left >= 0 && bounds.right <= innerWidth + 1 && bounds.top >= -1 && bounds.bottom <= innerHeight + 1};
     }, selector);
     assert(layout.width <= layout.viewport && layout.inside, `Layout overflow in ${filename}`);
+    const {data} = await this.send('Page.captureScreenshot', {format: 'png'});
+    await writeFile(join(output, filename), Buffer.from(data, 'base64'));
+  }
+
+  async shot(filename) {
     const {data} = await this.send('Page.captureScreenshot', {format: 'png'});
     await writeFile(join(output, filename), Buffer.from(data, 'base64'));
   }
@@ -441,8 +449,9 @@ async function main() {
       await page.click('#tab-launch');
       await page.click(platformSource);
       await page.click('#launch-jobs .launch-history-item');
-      await page.wait(() => document.querySelectorAll('#eval-job-rounds tbody tr').length === 2 &&
+      await page.wait(() => document.querySelectorAll('#eval-job-rounds .eval-results button').length === 2 &&
         document.querySelector('#eval-job-rounds').textContent.includes('判题完成'), 'per-task results and events');
+      assert(await page.evaluate(() => document.querySelector('#launch-new').hidden), 'A chosen task should replace the form');
       await page.click('#eval-job-report');
       const download = await until(() => readFile(join(work, 'downloads', 'eval-results.json'), 'utf8')
         .catch(error => { if (error.code !== 'ENOENT') throw error; }), 'the downloaded JSON report');
@@ -466,13 +475,14 @@ async function main() {
         'the saved connection source');
       assert.equal(await page.evaluate(() => document.querySelector('#eval-connection-form [name="credential"]').value), '');
       await page.click('#launch-jobs .launch-history-item');
-      await page.wait(() => document.querySelectorAll('#eval-job-rounds tbody tr').length === 2, 'results after restart');
+      await page.wait(() => document.querySelectorAll('#eval-job-rounds .eval-results button').length === 2, 'results after restart');
       const result = await api(portal.address, '/api/jobs/' + jobId + '/report');
       assert(result.finished_at && result.can_sync && result.rounds.length === 2);
     });
 
     await check(6, async () => {
       asesMock = await mockAt('no-versions');
+      await page.click('#launch-back');
       assert.deepEqual(await api(asesMock, '/api/versions', mockHeaders), []);
       await page.fill(settingsSelector('base_url'), asesMock);
       await page.fill(settingsSelector('credential'), token);
@@ -504,13 +514,15 @@ async function main() {
       const counts = await api(asesMock, '/_mock/status', mockHeaders);
       assert.equal(counts.run_posts, 1);
       assert.equal(counts.upload_posts, 1);
-      await page.wait(version => document.querySelector('#eval-job-status').textContent.includes(`ASES（${version}）`) &&
-        document.querySelector('#eval-job-progress [aria-current="step"]')?.textContent === '已完成' &&
+      await page.wait(version => document.querySelector('#eval-job-meta').textContent.includes(`ASES（${version}）`) &&
+        document.querySelector('#eval-job-status').textContent === '已完成' &&
+        document.querySelector('#eval-job-progress [aria-current="step"]')?.textContent === '完成' &&
         document.querySelector('#eval-job-rounds tbody tr')?.firstElementChild.textContent === 'pro-v2-py-01',
         'the ASES program, finished step and task short ID', asesJob.spec.version);
     });
 
     await check(7, async () => {
+      await page.click('#launch-back');
       await page.click('#eval-start');
       const launch = await until(async () => (await api(portal.address, '/api/jobs')).jobs
         .find(row => row.id !== jobId && row.id !== asesJob.id), 'the next ASES job');
@@ -523,6 +535,105 @@ async function main() {
       const counts = await api(asesMock, '/_mock/status', mockHeaders);
       assert.equal(counts.run_posts, 2);
       assert.equal(counts.upload_posts, 1);
+    });
+
+    await check(8, async () => {
+      await page.wait(() => document.querySelector('#eval-job-status').textContent === '已完成', 'the finished job');
+      await page.click('#eval-job-rounds .eval-results button');
+      const said = text => page.wait(value => document.querySelector('#eval-drawer-body').textContent.includes(value), text, text);
+      const tab = name => page.evaluate(value => [...document.querySelectorAll('.eval-drawer-tabs button')]
+        .find(button => button.textContent === value).click(), name);
+      await said('运行命令');
+      await said('用到的能力');
+      await page.evaluate(() => document.querySelector('.event-error details').open = true);
+      await said('AssertionError');
+      await page.shot('05-task-steps.png');
+      await page.evaluate(() => document.querySelector('[name="event-filter"][value="ability"]').click());
+      assert(await page.evaluate(() => {
+        const shown = [...document.querySelectorAll('.events .event:not([hidden])')];
+        return shown.length > 0 && shown.every(node => node.dataset.ability);
+      }), 'The filter should leave only ability steps');
+      await tab('改动');
+      await said('error(position=position)');
+      await page.shot('06-task-changes.png');
+      await tab('判题');
+      await said('test_error_position');
+      await page.shot('07-task-grading.png');
+      await tab('全部文件');
+      await said('每次模型请求的原文');
+      await page.evaluate(() => [...document.querySelectorAll('.files > li')]
+        .find(row => row.textContent.includes('每次模型请求的原文')).querySelector('button').click());
+      await said('[REDACTED]');
+      assert(!await page.evaluate(() => document.body.textContent.includes('synthetic-log-fixture')));
+      await page.shot('08-task-files.png');
+      await page.evaluate(() => document.querySelector('#eval-drawer').close());
+    });
+
+    const compare = async preset => {
+      await page.click('#launch-back');
+      await page.click('[name="goal"][value="compare"]');
+      await page.fill(formSelector('eval_set'), 'perf-acceptance');
+      await page.wait(() => document.querySelector('#eval-platform-form [name="task_choice"]').options.length > 10 &&
+        document.querySelector('#eval-platform-form [name="task_choice"]').value === '', 'the whole set as the default');
+      await page.click(`[data-preset="${preset}"]`);
+    };
+    const start = async pattern => {
+      const question = await page.evaluate(() => {
+        let asked;
+        window.confirm = message => { asked = message; return true; };
+        document.querySelector('#eval-start').click();
+        return new Promise(resolve => setTimeout(() => resolve(asked), 500));
+      });
+      assert.match(question, pattern);
+      const listed = await until(async () => (await api(portal.address, '/api/jobs')).jobs
+        .find(row => row.kind === 'ablation' && !row.finished_at), 'the comparison in history', 30000);
+      return listed.id;
+    };
+
+    await check(9, async () => {
+      await compare('off');
+      assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.arms tbody tr')].map(row =>
+        row.querySelector('th span').textContent)), ['全部打开', '关掉「资料目录」', '关掉「收录文档」', '关掉「区域专家」',
+        '关掉「先看全貌」', '关掉「共享白板」', '关掉「交卷前核对」', '关掉「互相提问」', '关掉「大块继续拆」']);
+      await page.screenshot('09-compare-form.png', '#eval-arms-table');
+      await page.click('[data-preset="ends"]');
+      await page.click('#eval-arm-add');
+      assert(await page.evaluate(() => document.querySelector('#eval-start').disabled), 'Two equal plans cannot start');
+      await page.click('[data-arm="2"][data-ability="board"]');
+      await page.wait(() => !document.querySelector('#eval-start').disabled, 'three different plans');
+      const id = await start(/3 种方案各跑 12 题、1 轮，共 36 次/);
+      const result = await until(async () => {
+        const job = await api(portal.address, '/api/jobs/' + id);
+        return job.finished_at && job.arms.every(arm => arm.uses.traced === arm.stats.runs) && job;
+      }, 'the comparison and all its logs', 90000);
+      assert.deepEqual(result.arms.map(arm => arm.abilities.length), [8, 0, 4]);
+      assert.equal(new Set(result.arms.map(arm => arm.version)).size, 3);
+      assert.equal(result.tasks.length, 12);
+      assert(result.arms[0].stats.pass_rate > result.arms[1].stats.pass_rate);
+      assert.equal(result.arms[1].uses.abilities.experts.runs, 0);
+      assert(result.arms[0].uses.abilities.experts.runs > 0);
+      await page.wait(() => document.querySelectorAll('.eval-plans tbody tr').length === 3 &&
+        document.querySelectorAll('.eval-uses tbody tr').length === 3 &&
+        document.querySelector('#eval-job-status').textContent === '已完成', 'the finished comparison on the page');
+      await page.shot('10-comparison.png');
+      await page.click('.eval-plans tbody tr:nth-child(2) button');
+      await page.visible('#eval-job-parent');
+      await page.wait(() => document.querySelector('#eval-job-title').textContent.startsWith('全部关闭'), 'one plan of the comparison');
+      await page.click('#eval-job-parent');
+      await page.wait(() => document.querySelectorAll('.eval-plans tbody tr').length === 3, 'the comparison again');
+      assert.equal((await api(portal.address, '/api/jobs')).jobs.filter(row => row.kind === 'ablation').length, 1);
+    });
+
+    await check(10, async () => {
+      await compare('ends');
+      const id = await start(/2 种方案/);
+      await page.click('#eval-job-stop');
+      const stopped = await until(async () => {
+        const job = await api(portal.address, '/api/jobs/' + id);
+        return job.finished_at && job;
+      }, 'the stopped comparison', 30000);
+      assert.equal(stopped.status, 'aborted');
+      await page.wait(() => document.querySelector('#eval-job-status').textContent === '已停止', 'the stopped status', 12000);
     });
   } finally {
     if (browser) {
