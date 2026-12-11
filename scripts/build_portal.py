@@ -1289,10 +1289,11 @@ def render(data: Snapshot, content: dict, glossary: dict) -> str:
         views.design_html(displayed["design"], glossary), dashboard(data, glossary, plain), views.launch(glossary),
     )
     panels = "\n".join(views.panel(key, chapter) for (key, _), chapter in zip(views.TABS, chapters, strict=True))
-    style = (ASSETS / "portal.css").read_text(encoding="utf-8")
+    style = "\n".join((ASSETS / name).read_text(encoding="utf-8") for name in ("portal.css", "eval.css"))
     script = "\n".join((ASSETS / name).read_text(encoding="utf-8")
                        for name in ("portal.js", "architecture.js", "overview.js", "replay.js", "comparison.js",
-                                    "batch.js", "eval.js", "launch.js", "showcase.js"))
+                                    "batch.js", "eval.js", "eval_arms.js", "eval_job.js", "eval_detail.js",
+                                    "launch.js", "showcase.js"))
     return f'''<!doctype html>
 <html lang="zh-CN" data-theme="auto" data-portal-mode="static">
 <head>

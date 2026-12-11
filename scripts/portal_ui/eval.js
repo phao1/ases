@@ -20,15 +20,35 @@ function mountEvalPlatform(request, choose) {
   const selection = () => fields.eval_set.value;
   const recall = () => { try { return JSON.parse(localStorage.getItem('ases-eval-last')) ?? {}; } catch { return {}; } };
   const remember = value => { try { localStorage.setItem('ases-eval-last', JSON.stringify(value)); } catch { /* private window */ } };
-  const isAses = () => fields.program.value === 'ases';
+  const comparing = () => fields.goal.value === 'compare';
+  const isAses = () => comparing() || fields.program.value === 'ases';
+  const arms = mountEvalArms(byId('eval-arms'), () => updateHint());
   const selectedModel = () => fields.model_choice.value || fields.model.value.trim();
 
   function updateButtons() {
     const saving = settingAction === 'save';
-    start.disabled = saving || loading || submitting || !catalog || !selection() || (!isAses() && !fields.version.value) || !selectedModel();
+    start.disabled = saving || loading || submitting || !catalog || !selection() || (!isAses() && !fields.version.value)
+      || !selectedModel() || (comparing() && !arms.ready());
     refreshCatalog.disabled = saving || loading;
     testConnection.disabled = Boolean(settingAction);
     saveConnection.disabled = Boolean(settingAction) || loading || submitting;
+  }
+
+  function taskCount() {
+    if (fields.task_choice.value === manualTask) return split(fields.tasks.value).length;
+    return fields.task_choice.value ? 1 : catalog?.suites.find(row => row.slug === selection())?.task_count ?? null;
+  }
+
+  function updateHint() {
+    const hint = byId('eval-start-hint');
+    if (comparing()) {
+      const count = taskCount(), rounds = fields.repeats.valueAsNumber || 1, plans = arms.value().length;
+      const total = count ? `，共做 ${number.format(plans * count * rounds)} 次` : '';
+      hint.textContent = `${plans} 种方案 × ${count || '整套'} 题 × ${rounds} 轮${total}。`
+        + (arms.problem() || (count && count < 6 ? '题目少于 6 道，看不出谁好谁坏，建议选整套题。' : ''));
+    } else hint.textContent = '会自动打包当前代码，上传到平台，然后开始评测。';
+    hint.hidden = !isAses();
+    updateButtons();
   }
 
   function updateManualModel() {
@@ -59,9 +79,11 @@ function mountEvalPlatform(request, choose) {
       // Keep what the user chose or typed while the list was loading.
       if (suite !== selection() || fields.task_choice.value !== manualTask || fields.tasks.value || !ids.length) return;
       const saved = recall();
-      const initial = [saved.suite === suite ? saved.task : undefined, firstTask, ids[0]].find(id => ids.includes(id));
+      const initial = comparing() ? ''
+        : [saved.suite === suite ? saved.task : undefined, firstTask, ids[0]].find(id => ids.includes(id));
       selectOptions(fields.task_choice, [whole, manual, ...ids.map(id => [id, id])], initial);
       updateManualTasks();
+      updateHint();
     } catch { /* The task number can still be typed. */ }
   }
 
@@ -72,8 +94,10 @@ function mountEvalPlatform(request, choose) {
     byId('eval-engine-field').hidden = automatic;
     fields.agent_engine.disabled = automatic;
     byId('eval-program-field').hidden = automatic;
-    start.textContent = automatic ? '开始评测 ASES' : '开始评测';
-    byId('eval-start-hint').hidden = !automatic;
+    byId('eval-arms').hidden = !comparing();
+    byId('eval-program-choice').hidden = comparing();
+    start.textContent = comparing() ? '开始比较' : automatic ? '开始评测 ASES' : '开始评测';
+    updateHint();
     const versions = catalog.versions.filter(row => {
       const name = typeof row.engine === 'string' ? row.engine.toLowerCase() : '';
       return !name || (name === 'cc' ? 'claude-code' : name) === engine;
@@ -102,6 +126,7 @@ function mountEvalPlatform(request, choose) {
     });
     selectOptions(fields.model_choice, [...choices, ['', '手动填写…']], previous);
     updateManualModel();
+    arms.catalog(catalog);
   }
 
   function clearTasks() {
@@ -143,6 +168,7 @@ function mountEvalPlatform(request, choose) {
     source.textContent = sources[saved.source] ?? '';
     source.hidden = !source.textContent;
     byId('eval-connection-auth').open = saved.auth !== 'none' || Boolean(saved.ca_file);
+    status.dataset.ok = 'false';
     status.textContent = saved.issue || (saved.configured ? '' : '第一次使用，请先填评测平台的地址。填一次就会记住。');
     updateCredential();
   }
@@ -191,10 +217,12 @@ function mountEvalPlatform(request, choose) {
       }
       updateProgramsAndModels(keepSelection);
       form.hidden = false;
+      status.dataset.ok = 'true';
       status.textContent = `已连接平台，共 ${suites.length} 套评测集。`;
       if (catalog.history_issue) status.textContent += ' 暂时读不到评测记录，仍可选择或手动填写模型。';
     } catch (error) {
       catalog = undefined;
+      status.dataset.ok = 'false';
       form.hidden = true;
       if (settings && !connection.hidden) connection.open = true;
       status.textContent = launchErrorText(error);
@@ -265,6 +293,12 @@ function mountEvalPlatform(request, choose) {
     steps.hidden = true;
   });
   refreshCatalog.addEventListener('click', () => settings ? loadCatalog() : loadSettings());
+  for (const radio of fields.goal) radio.addEventListener('change', () => {
+    if (comparing() && fields.task_choice.options.length > 2) fields.task_choice.value = '';
+    updateManualTasks();
+    updateProgramsAndModels(true);
+  });
+  for (const name of ['repeats', 'tasks']) fields[name].addEventListener('input', updateHint);
   for (const radio of fields.program) radio.addEventListener('change', () => updateProgramsAndModels());
   fields.agent_engine.addEventListener('change', () => updateProgramsAndModels());
   fields.version.addEventListener('change', updateButtons);
@@ -277,6 +311,7 @@ function mountEvalPlatform(request, choose) {
   });
   fields.task_choice.addEventListener('change', () => {
     updateManualTasks();
+    updateHint();
     if (!fields.tasks.disabled) fields.tasks.focus();
   });
 
@@ -289,7 +324,7 @@ function mountEvalPlatform(request, choose) {
     try {
       const rounds = fields.repeats.valueAsNumber;
       if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) {
-        throw new Error('重复跑几轮须填写 1 到 10 的整数。');
+        throw new Error('每题做几轮须填写 1 到 10 的整数。');
       }
       const choice = fields.task_choice.value;
       const chosen = choice === manualTask ? split(fields.tasks.value) : choice ? [choice] : [];
@@ -299,11 +334,15 @@ function mountEvalPlatform(request, choose) {
       const data = {...program, source: 'eval-platform', suite: selection(),
                     model: selectedModel(), variant: fields.variant.value, repeats: Array.from({length: rounds}, (_, index) => index + 1),
                     tasks: chosen, start_judge: fields.start_judge.checked};
+      if (comparing()) data.arms = arms.value();
       if (fields.label.value.trim()) data.label = fields.label.value.trim();
       if (!data.tasks.length) {
         const suite = catalog.suites.find(row => row.slug === data.suite);
         const count = suite.task_count ?? (await request('/api/eval/tasks?' + new URLSearchParams({suite: data.suite}))).short_ids.length;
-        if (!window.confirm(`确定要跑整套吗？共 ${count} 题`)) return;
+        const question = data.arms
+          ? `确定要开始吗？${data.arms.length} 种方案各跑 ${count} 题、${rounds} 轮，共 ${data.arms.length * count * rounds} 次。`
+          : `确定要跑整套吗？共 ${count} 题`;
+        if (!window.confirm(question)) return;
       }
       const key = JSON.stringify(data);
       if (key !== retrySubmission?.key) {
@@ -313,7 +352,7 @@ function mountEvalPlatform(request, choose) {
       const {id} = await request('/api/batches', {...data, request_id: retrySubmission.id});
       retrySubmission = undefined;
       remember({suite: data.suite, task: chosen.length === 1 ? chosen[0] : undefined, model: data.model});
-      choose('eval', id, true);
+      choose(data.arms ? 'ablation' : 'eval', id, true);
     } catch (error) {
       showSubmitError(form, 'eval-submit-error', error);
     } finally {
@@ -326,73 +365,4 @@ function mountEvalPlatform(request, choose) {
     panel.hidden = !visible;
     if (visible && !settings) loadSettings();
   };
-}
-
-function evalStatus(value) {
-  const labels = {uploading: '打包上传中', queued: '排队中', confirming: '核对平台是否收到任务', collecting: '等待逐题结果',
-    running: '运行中', judging: '判题中', agent_done: '智能体已做完题', done: '已完成', partial: '部分完成',
-    failed: '失败', aborted: '已中止', error: '出错'};
-  return labels[value] ?? value ?? '—';
-}
-
-function drawEvalTask(job) {
-  byId('eval-job-title').textContent = job.title;
-  const automatic = job.spec.program === 'ases';
-  const program = automatic ? `ASES（${job.spec.version}）` : job.spec.version;
-  const engine = {opencode: 'OpenCode', 'claude-code': 'Claude Code'}[job.spec.agent_engine];
-  byId('eval-job-status').textContent = [
-    evalStatus(job.status), job.spec.eval_set, automatic ? null : engine, program, job.spec.model,
-  ].filter(Boolean).join(' · ');
-  const progress = byId('eval-job-progress');
-  progress.hidden = !automatic;
-  if (automatic) {
-    const stages = ['uploading', 'queued', 'running', ...(job.spec.start_judge === false ? ['agent_done'] : ['judging', 'done'])];
-    const current = {confirming: 'queued', collecting: 'judging'}[job.status] ?? job.status;
-    progress.replaceChildren(...stages.map(stage => {
-      const step = element('li', evalStatus(stage));
-      if (stage === current) step.setAttribute('aria-current', 'step');
-      return step;
-    }));
-  }
-  showLaunchError('eval-job-error', job.can_sync || job.finished_at ? '' : '请恢复该任务原来的平台地址以继续同步。');
-  const link = byId('eval-job-report');
-  link.hidden = false;
-  link.href = '/api/jobs/' + job.id + '/report';
-  const sections = job.rounds.map(round => {
-    const section = element('section', undefined, 'card');
-    const run = round.run;
-    section.append(element('h4', '第 ' + round.rep + ' 轮 · ' + evalStatus(round.status)));
-    const info = [
-      round.evaluation_id && '平台评测 #' + round.evaluation_id,
-      run.resolved_count != null && '通过 ' + run.resolved_count + ' / ' + (run.task_count ?? '—') + ' 题',
-      run.tokens_total != null && number.format(run.tokens_total) + ' token',
-      run.tool_calls != null && run.tool_calls + ' 次工具调用',
-      round.synced_at && '最近同步 ' + new Date(round.synced_at * 1000).toLocaleString('zh-CN'),
-    ].filter(Boolean);
-    if (info.length) section.append(element('p', info.join(' · ')));
-    if (round.error || run.error) section.append(element('p', [round.error, run.error].filter(Boolean).join(' · '), 'launch-error'));
-    if (round.attempts.length) {
-      const wrap = element('div', undefined, 'table-wrap');
-      wrap.append(batchTable(['题目', '状态', '判题结果'], round.attempts.map(row => [
-        row.task?.short_id || row.task?.name || row.short_id || row.task?.id || row.task_id || row.id || '—', evalStatus(row.status),
-        row.resolved === true || row.resolved === 1 ? '通过' : row.resolved === false || row.resolved === 0 ? '未通过' : '—',
-      ])));
-      section.append(wrap);
-    } else section.append(element('p', '尚未收到逐题结果。'));
-    section.append(element('h5', '执行与判题事件'));
-    if (round.events_error) section.append(element('p', round.events_error, 'launch-error'));
-    if (round.events.length) {
-      const events = element('ul');
-      for (const event of round.events) {
-        const timestamp = event.created_at ?? event.ts;
-        const date = new Date(typeof timestamp === 'number' ? timestamp * 1000 : timestamp);
-        const detail = event.message ?? event.detail;
-        const message = typeof detail === 'string' && detail ? detail : evalStatus(event.event_type ?? event.type ?? event.kind);
-        events.append(element('li', Number.isNaN(date.valueOf()) ? message : `${date.toLocaleString('zh-CN')} · ${message}`));
-      }
-      section.append(events);
-    } else if (!round.events_error) section.append(element('p', '平台尚未返回事件。'));
-    return section;
-  });
-  byId('eval-job-rounds').replaceChildren(...sections);
 }

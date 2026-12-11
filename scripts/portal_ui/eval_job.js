@@ -1,0 +1,356 @@
+// A task on the company platform: one program over some rounds, or a comparison of several plans.
+function evalStatus(value) {
+  const labels = {uploading: '打包上传中', queued: '排队中', confirming: '核对平台是否收到任务', collecting: '等待逐题结果',
+    running: '做题中', judging: '判题中', agent_done: '已做完，没有判题', done: '已完成', partial: '部分完成',
+    failed: '失败', aborted: '已停止', error: '出错'};
+  return labels[value] ?? value ?? '—';
+}
+
+function evalTone(value) {
+  return {done: 'good', agent_done: 'good', partial: 'warn', failed: 'bad', error: 'bad', aborted: 'idle', queued: 'idle'}[value] ?? 'run';
+}
+
+// What happened to one attempt at one task.
+function evalOutcome(row) {
+  if (row.resolved === true || row.resolved === 1) return {tone: 'good', mark: '✓', text: '通过'};
+  if (row.resolved === false || row.resolved === 0) return {tone: 'bad', mark: '✗', text: '没通过'};
+  if (row.status === 'failed') return {tone: 'bad', mark: '✗', text: '没做成'};
+  if (row.status === 'error') return {tone: 'warn', mark: '!', text: '运行出错'};
+  if (row.status === 'aborted') return {tone: 'idle', mark: '–', text: '已停止'};
+  return {tone: evalTone(row.status) === 'good' ? 'idle' : evalTone(row.status), mark: '…', text: evalStatus(row.status)};
+}
+
+const evalTaskName = row => String(row.task?.short_id || row.task?.name || row.short_id || row.task?.id || row.task_id || row.id || '—');
+const evalEngine = value => ({opencode: 'OpenCode', 'claude-code': 'Claude Code'})[value] ?? value;
+const evalPercent = value => value == null ? '—' : `${Math.round(value * 100)}%`;
+const evalCount = value => value == null ? '—' : value >= 1000000 ? `${decimals(value / 1000000, 1)}M`
+  : value >= 10000 ? `${Math.round(value / 1000)}K` : number.format(Math.round(value));
+
+function evalDuration(seconds) {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '—';
+  if (seconds < 60) return `${Math.round(seconds)} 秒`;
+  const minutes = Math.round(seconds / 60);
+  return minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+function evalPill(tone, text, tag = 'span') {
+  const node = element(tag, text, `pill pill-${tone}`);
+  if (tag === 'button') node.type = 'button';
+  return node;
+}
+
+function evalTiles(tiles) {
+  byId('eval-job-tiles').replaceChildren(...tiles.filter(Boolean).map(([label, value, note]) => {
+    const tile = element('div', undefined, 'eval-tile');
+    tile.append(element('span', label), element('strong', value), element('small', note ?? ''));
+    return tile;
+  }));
+}
+
+function evalTable(headings, className) {
+  const wrap = element('div', undefined, 'table-scroll');
+  const table = element('table', undefined, className);
+  const head = element('tr');
+  for (const heading of headings) {
+    const cell = element('th');
+    cell.scope = 'col';
+    cell.append(heading);
+    head.append(cell);
+  }
+  const thead = element('thead'), body = element('tbody');
+  thead.append(head);
+  table.append(thead, body);
+  wrap.append(table);
+  return {wrap, body};
+}
+
+function evalRow(body, heading, cells) {
+  const row = element('tr');
+  const first = element('th');
+  first.scope = 'row';
+  first.append(...[heading].flat());
+  row.append(first, ...cells.map(content => {
+    const cell = element('td');
+    cell.append(...[content].flat());
+    return cell;
+  }));
+  body.append(row);
+}
+
+function evalSection(title, note, ...content) {
+  const section = element('section', undefined, 'card eval-section');
+  section.append(element('h4', title));
+  if (note) section.append(element('p', note, 'note'));
+  section.append(...content);
+  return section;
+}
+
+function mountEvalJob(request, choose, reload) {
+  const report = byId('eval-job-report');
+  const stop = byId('eval-job-stop');
+  const parent = byId('eval-job-parent');
+  const status = byId('eval-job-status');
+  const body = byId('eval-job-rounds');
+  const detail = mountEvalDetail(request);
+  let shown;
+
+  function reset() {
+    shown = undefined;
+    byId('eval-job-title').textContent = '公司评测任务';
+    byId('eval-job-meta').textContent = '正在读取任务';
+    status.textContent = '';
+    status.hidden = report.hidden = stop.hidden = parent.hidden = byId('eval-job-progress').hidden = true;
+    body.replaceChildren();
+    evalTiles([]);
+    showLaunchError('eval-job-error');
+  }
+
+  function drawSteps(job) {
+    const list = byId('eval-job-progress');
+    list.hidden = job.spec.program !== 'ases';
+    const stages = [['uploading', '打包上传'], ['queued', '排队'], ['running', '做题'],
+      ...(job.spec.start_judge === false ? [] : [['judging', '判题']]), ['done', '完成']];
+    const current = {confirming: 'queued', collecting: 'judging', agent_done: 'done', partial: 'done', failed: 'done', aborted: 'done'}[job.status]
+      ?? job.status;
+    const index = stages.findIndex(([stage]) => stage === current);
+    list.replaceChildren(...stages.map(([, label], position) => {
+      const step = element('li', label);
+      step.dataset.state = position < index || current === 'done' ? 'past' : position === index ? 'now' : 'next';
+      if (position === index) step.setAttribute('aria-current', 'step');
+      return step;
+    }));
+    if (job.finished_at && job.status !== 'done' && job.status !== 'agent_done') list.hidden = true;
+  }
+
+  function drawHead(job) {
+    byId('eval-job-title').textContent = job.spec.label || (job.kind === 'ablation' ? `能力对比 · ${job.spec.eval_set}` : job.spec.eval_set);
+    status.className = `pill pill-${evalTone(job.status)}`;
+    status.textContent = evalStatus(job.status);
+    status.hidden = false;
+    report.hidden = false;
+    report.href = `/api/jobs/${job.id}/report`;
+    stop.hidden = Boolean(job.finished_at);
+    parent.hidden = !job.group;
+    const tasks = job.spec.tasks?.length;
+    byId('eval-job-meta').textContent = [
+      job.kind === 'ablation' ? null : job.spec.program === 'ases' ? `ASES（${job.spec.version}）`
+        : `${evalEngine(job.spec.agent_engine)} · ${job.spec.version}`,
+      job.spec.model, tasks ? `${tasks} 题` : '整套题',
+      new Date(job.created_at * 1000).toLocaleString('zh-CN', {dateStyle: 'medium', timeStyle: 'short'}) + ' 开始',
+    ].filter(Boolean).join(' · ');
+    if (job.group && job.spec.abilities) {
+      const {name, note} = planName({abilities: job.spec.abilities});
+      byId('eval-job-title').textContent = [name, note].filter(Boolean).join('，');
+    }
+    showLaunchError('eval-job-error', job.can_sync || job.finished_at ? '' : '请恢复该任务原来的平台地址以继续同步。');
+    drawSteps(job);
+  }
+
+  // Redrawing must not close what the user opened.
+  function replaceBody(nodes) {
+    const open = new Set([...body.querySelectorAll('details[data-key][open]')].map(node => node.dataset.key));
+    body.replaceChildren(...nodes);
+    for (const node of body.querySelectorAll('details[data-key]')) if (open.has(node.dataset.key)) node.open = true;
+  }
+
+  function drawRun(job) {
+    const attempts = job.rounds.flatMap(round => round.attempts);
+    const passed = attempts.filter(row => evalOutcome(row).tone === 'good').length;
+    const graded = attempts.filter(row => ['good', 'bad'].includes(evalOutcome(row).tone)).length;
+    const sum = key => job.rounds.some(round => round.run[key] != null)
+      ? job.rounds.reduce((total, round) => total + (round.run[key] ?? 0), 0) : null;
+    const each = key => attempts.length && sum(key) != null ? sum(key) / attempts.length : null;
+    const ended = job.rounds.filter(round => ['complete', 'rejected', 'unconfirmed'].includes(round.phase)).length;
+    evalTiles([
+      ['通过', graded ? `${passed} / ${graded}` : '—', graded ? evalPercent(passed / graded) : '还没有判题结果'],
+      ['轮次', `${ended} / ${job.rounds.length}`, '已完成的轮数'],
+      ['每题 token', evalCount(each('tokens_total')), ''],
+      ['每题调用工具', each('tool_calls') == null ? '—' : `${Math.round(each('tool_calls'))} 次`, ''],
+      ['总用时', evalDuration((job.finished_at ?? Date.now() / 1000) - job.created_at), job.finished_at ? '' : '还在进行'],
+    ]);
+
+    const problems = job.rounds.flatMap(round => [round.error, round.run.error].filter(Boolean).map(text => [round, text]));
+    const nodes = problems.map(([round, text]) => element('p', `第 ${round.rep} 轮：${text}`, round.phase === 'active' || round.phase === 'confirm'
+      ? 'eval-notice' : 'eval-notice eval-notice-bad'));
+
+    const names = [...new Set(attempts.map(evalTaskName))];
+    if (names.length) {
+      const one = job.rounds.length === 1;
+      const {wrap, body: rows} = evalTable(['题目', ...job.rounds.map(round => one ? '结果' : `第 ${round.rep} 轮`)], 'eval-results');
+      for (const name of names) {
+        evalRow(rows, name, job.rounds.map(round => {
+          const row = round.attempts.find(item => evalTaskName(item) === name);
+          if (!row) return element('span', '—', 'note');
+          const {tone, mark, text} = evalOutcome(row);
+          const open = evalPill(tone, `${mark} ${text}`, 'button');
+          open.setAttribute('aria-label', `${name} 第 ${round.rep} 轮 ${text}，看过程`);
+          open.addEventListener('click', () => detail.open(job, round, row));
+          return [open, element('span', '看过程', 'eval-more-hint')];
+        }));
+      }
+      nodes.push(evalSection('逐题结果', '点一下结果，可以看这道题的每一步、改了哪些代码、判题输出和日志。', wrap));
+    } else nodes.push(evalSection('逐题结果', '', element('p', '还没有收到逐题结果。', 'note')));
+
+    for (const round of job.rounds) {
+      const box = element('details', undefined, 'card eval-events');
+      box.dataset.key = `events-${round.rep}`;
+      const label = [`第 ${round.rep} 轮的平台记录`, evalStatus(round.status), round.evaluation_id && `编号 ${round.evaluation_id}`,
+        round.synced_at && `${new Date(round.synced_at * 1000).toLocaleTimeString('zh-CN')} 更新`];
+      box.append(element('summary', label.filter(Boolean).join(' · ')));
+      if (round.events_error) box.append(element('p', round.events_error, 'launch-error'));
+      const list = element('ol', undefined, 'eval-event-list');
+      for (const event of round.events) {
+        const stamp = event.created_at ?? event.ts;
+        const date = new Date(typeof stamp === 'number' ? stamp * 1000 : stamp);
+        const said = event.message ?? event.detail;
+        const item = element('li');
+        item.append(element('time', Number.isNaN(date.valueOf()) ? '' : date.toLocaleTimeString('zh-CN')),
+          element('span', typeof said === 'string' && said ? said : evalStatus(event.event_type ?? event.type ?? event.kind)));
+        list.append(item);
+      }
+      if (round.events.length) box.append(list);
+      else if (!round.events_error) box.append(element('p', '平台还没有返回记录。', 'note'));
+      if (round.evaluation_id) box.append(button('看平台运行日志', () => detail.openLog(job, round)));
+      nodes.push(box);
+    }
+    replaceBody(nodes);
+  }
+
+  // These act only when the model calls them. The others also change what the model is told.
+  const toolOnly = new Set(['experts', 'consult', 'recursive']);
+
+  // One plain sentence per plan. Only differences the sign test supports are called differences.
+  function verdictOf(arm, reference) {
+    if (!arm.versus) return {tone: 'idle', text: '对照'};
+    const {off, only} = planName(arm);
+    const ability = off && planName(reference).name === '全部打开' ? off
+      : only && planName(reference).name === '全部关闭' ? only : null;
+    const coupled = Boolean(planName(arm).note);
+    const uses = ability && !coupled && (off ? reference : arm).uses;
+    if (uses?.traced && toolOnly.has(ability) && !(uses.abilities?.[ability]?.runs > 0)) {
+      return {tone: 'warn', text: `「${abilityName(ability)}」一次都没用上，分数变化多半和它无关`};
+    }
+    const name = ability ? `「${abilityName(ability)}」${coupled ? '这几项' : ''}` : '';
+    const changed = arm.versus.better + arm.versus.worse;
+    if (arm.versus.verdict === 'too_few') return {tone: 'idle', text: `只有 ${changed} 题结果不同，还不能下结论`};
+    if (arm.versus.verdict === 'unclear') return {tone: 'idle', text: name ? `看不出${name}有作用` : '差别不明显'};
+    const better = arm.versus.verdict === 'better';
+    if (!name) return {tone: better ? 'good' : 'bad', text: better ? '比对照好' : '比对照差'};
+    const useful = off ? !better : better;
+    return {tone: useful ? 'good' : 'bad', text: useful ? `${name}有用` : `${name}可能帮倒忙`};
+  }
+
+  function drawComparison(job) {
+    const [reference] = job.arms;
+    const nodes = [];
+    const runs = job.arms.reduce((total, arm) => total + arm.stats.runs, 0);
+    const graded = job.arms.reduce((total, arm) => total + arm.stats.graded, 0);
+    const ended = job.arms.reduce((total, arm) => total + arm.rounds.filter(round => ['done', 'partial', 'failed', 'aborted', 'agent_done'].includes(round.status)).length, 0);
+    const best = job.arms.filter(arm => arm.stats.pass_rate != null).sort((a, b) => b.stats.pass_rate - a.stats.pass_rate)[0];
+    evalTiles([
+      ['方案', `${job.arms.length} 种`, job.spec.repeats.length > 1 ? `每题做 ${job.spec.repeats.length} 轮` : '每题做 1 轮'],
+      ['运行进度', `${ended} / ${job.arms.length * job.spec.repeats.length}`, `已判 ${graded} 次 / 已做 ${runs} 次`],
+      ['对照的通过率', evalPercent(reference.stats.pass_rate), planName(reference).name],
+      ['通过率最高', evalPercent(best?.stats.pass_rate), best ? planName(best).name : ''],
+    ]);
+
+    const summary = evalTable(['方案', '通过率', '比对照', '结论', '每题用量'], 'eval-plans');
+    for (const arm of job.arms) {
+      const {name, note} = planName(arm);
+      const open = button(name, () => choose('eval', arm.id), 'link-button');
+      const heading = [open, element('small', [note, arm.status !== 'done' && evalStatus(arm.status), arm.stats.broken && `${arm.stats.broken} 次运行出错，没算进通过率`]
+        .filter(Boolean).join(' · '))];
+      const bar = element('div', undefined, 'rate');
+      const track = element('span', undefined, 'rate-track');
+      const fill = element('span', undefined, arm.index ? 'rate-fill' : 'rate-fill rate-reference');
+      fill.style.width = `${(arm.stats.pass_rate ?? 0) * 100}%`;
+      track.append(fill);
+      bar.append(element('strong', evalPercent(arm.stats.pass_rate)), track,
+        element('small', `${arm.stats.passed} / ${arm.stats.graded}`));
+      const delta = arm.versus?.delta;
+      const points = delta == null ? '—' : `${delta > 0 ? '+' : delta < 0 ? '−' : ''}${Math.round(Math.abs(delta) * 100)} 个百分点`;
+      const verdict = verdictOf(arm, reference);
+      const pill = evalPill(verdict.tone, verdict.text);
+      if (arm.versus) {
+        pill.dataset.value = `共同判过 ${arm.versus.tasks} 题`;
+        pill.dataset.label = `变好 ${arm.versus.better} 题，变差 ${arm.versus.worse} 题，没变 ${arm.versus.same} 题。p 值 ${arm.versus.p_value.toFixed(3)}，低于 0.05 才算有明显差别。`;
+        pill.tabIndex = 0;
+      }
+      const change = [element('span', points)];
+      if (arm.versus) change.push(element('small', `${arm.versus.better} 题变好，${arm.versus.worse} 题变差`));
+      const {tokens_per_run: tokens, tool_calls_per_run: calls, seconds_per_run: seconds} = arm.stats;
+      const usage = [element('span', tokens == null ? '—' : `${evalCount(tokens)} token`),
+        element('small', [calls != null && `${Math.round(calls)} 次工具`, seconds != null && evalDuration(seconds)].filter(Boolean).join(' · '))];
+      evalRow(summary.body, heading, [bar, change, pill, usage]);
+    }
+    const problems = new Map();
+    for (const arm of job.arms) for (const text of new Set(arm.errors)) problems.set(text, [...problems.get(text) ?? [], planName(arm).name]);
+    for (const [text, names] of problems) {
+      nodes.push(element('p', `${names.length > 2 ? `${names.length} 种方案` : names.join('、')}：${text}`, 'eval-notice'));
+    }
+    nodes.push(evalSection('哪种方案更好', '点方案名，可以看它每道题的过程。结果不同的题少于 6 道时不下结论。', summary.wrap));
+
+    const own = job.arms.filter(arm => arm.abilities);
+    if (own.some(arm => arm.uses.traced)) {
+      const used = evalTable(['方案', ...abilityIds.map(abilityName)], 'eval-uses');
+      for (const arm of own) {
+        const {traced, abilities} = arm.uses;
+        evalRow(used.body, [element('span', planName(arm).name), element('small', `已读 ${traced} 次日志`)], abilityIds.map(id => {
+          if (!arm.abilities.includes(id)) return element('span', '关', 'use use-off');
+          if (!traced) return element('span', '…', 'use use-off');
+          const count = abilities?.[id]?.runs ?? 0;
+          const share = count / traced;
+          const idle = !count && toolOnly.has(id);
+          const cell = element('span', idle ? '没用上' : `${count} / ${traced}`, `use ${count ? 'use-on' : idle ? 'use-none' : 'use-zero'}`);
+          if (count) cell.style.setProperty('--share', share);
+          cell.dataset.value = `${abilityName(id)}：${count} / ${traced} 次做题用到`;
+          cell.dataset.label = count ? `一共用了 ${abilities[id].calls} 次。` : idle ? '开着，但一次都没用上。分数变化多半和它无关。' : '没调用过它的工具。不过开着时给模型的说明也不同，仍可能影响结果。';
+          cell.tabIndex = 0;
+          return cell;
+        }));
+      }
+      nodes.push(evalSection('能力真的用上了吗', '数字是「用到它的次数 / 做题次数」。标成「没用上」的能力开了也白开，分数变化多半和它无关。', used.wrap));
+    }
+
+    if (job.tasks.length) {
+      const grid = evalTable(['题目', ...job.arms.map(arm => planName(arm).name)], 'eval-grid');
+      for (const {task, cells} of job.tasks) {
+        evalRow(grid.body, task, cells.map(cell => {
+          if (!cell.graded) return element('span', cell.runs ? '…' : '—', 'note');
+          const tone = cell.passed === cell.graded ? 'good' : cell.passed ? 'warn' : 'bad';
+          const text = cell.graded === 1 ? (cell.passed ? '✓' : '✗') : `${cell.passed} / ${cell.graded}`;
+          return evalPill(tone, text);
+        }));
+      }
+      const box = element('details', undefined, 'card eval-events');
+      box.dataset.key = 'tasks';
+      box.append(element('summary', `逐题对照（${job.tasks.length} 题）`), grid.wrap);
+      nodes.push(box);
+    }
+    replaceBody(nodes);
+  }
+
+  stop.addEventListener('click', async () => {
+    if (!shown || !window.confirm('确定要停止吗？平台上正在做的题也会停下来。')) return;
+    stop.disabled = true;
+    try {
+      await request(`/api/jobs/${shown.id}/stop`, {});
+      await reload();
+    } catch (error) {
+      showLaunchError('eval-job-error', launchErrorText(error));
+    } finally {
+      stop.disabled = false;
+    }
+  });
+  parent.addEventListener('click', () => { if (shown?.group) choose('ablation', shown.group); });
+
+  return {
+    reset,
+    draw(job) {
+      shown = job;
+      drawHead(job);
+      if (job.kind === 'ablation') drawComparison(job);
+      else drawRun(job);
+    },
+  };
+}

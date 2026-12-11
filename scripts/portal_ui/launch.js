@@ -114,7 +114,9 @@ function mountLaunch() {
   let options;
   let poll, polling = false, reconnected = false;
   let starting = false, acting = false, testing = false, estimating = false;
-  let historyKey, compareKey, evalKey, evalFinished;
+  let historyKey, compareKey, evalKey, evalFinished, evalRead;
+  const onPlatform = kind => kind === 'eval' || kind === 'ablation';
+  const runTone = {completed: 'good', failed: 'bad', cancelled: 'idle', budget_exhausted: 'warn', interrupted: 'warn'};
 
   async function request(path, data) {
     const init = data === undefined ? {} : {
@@ -145,6 +147,17 @@ function mountLaunch() {
   const batchForm = mountBatchForm(request, choose);
   const batchView = mountBatchView(act);
   const platformView = mountEvalPlatform(request, choose);
+  const evalView = mountEvalJob(request, (kind, id) => choose(kind, id, true), () => {
+    evalFinished = undefined;
+    return refresh();
+  });
+  byId('launch-back').addEventListener('click', () => {
+    selected = undefined;
+    for (const id of ['launch-job', 'batch-job', 'eval-job']) byId(id).hidden = true;
+    byId('launch-back').hidden = true;
+    byId('launch-new').hidden = false;
+    refresh();
+  });
   const modelConfig = () => options?.model_configs.find(item => item.id === fields.model_config.value);
   const model = () => modelConfig()?.model_profiles.find(item => item.name === fields.model_profile.value);
   const kernelAvailable = () => options?.kernels.some(item => item.name === fields.kernel.value && item.available);
@@ -414,7 +427,6 @@ function mountLaunch() {
   }
 
   function showHistory(jobs) {
-    if (!selected && jobs.length) choose(jobs[0].kind, jobs[0].id, false);
     const key = JSON.stringify([jobs, selected]);
     if (key === historyKey) return;
     historyKey = key;
@@ -425,12 +437,14 @@ function mountLaunch() {
     }
     list.replaceChildren(...jobs.map(job => {
       const item = button(undefined, () => choose(job.kind, job.id, true), 'launch-history-item');
-      item.setAttribute('aria-current', String(selected?.id === job.id));
+      item.setAttribute('aria-current', String((selected?.group ?? selected?.id) === job.id));
       const date = new Date(job.created_at * 1000).toLocaleString('zh-CN');
-      const kind = job.kind === 'eval' ? '公司评测' : job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
-      const status = job.kind === 'eval' ? evalStatus(job.status) : runStatus[job.status][1];
-      item.append(element('strong', job.title ?? job.source),
-                  element('small', `${kind} · ${status} · ${date}`));
+      const kind = job.kind === 'ablation' ? '方案对比' : job.kind === 'eval' ? '公司评测' : job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
+      const status = onPlatform(job.kind) ? evalStatus(job.status) : runStatus[job.status][1];
+      const tone = onPlatform(job.kind) ? evalTone(job.status) : runTone[job.status] ?? 'run';
+      const line = element('small', undefined, 'launch-history-status');
+      line.append(element('span', status, 'dot dot-' + tone), document.createTextNode(kind));
+      item.append(element('strong', (job.title ?? job.source).replace(/（ases-[0-9a-f]{12}）/, '')), line, element('small', date));
       return item;
     }));
   }
@@ -438,26 +452,23 @@ function mountLaunch() {
   function choose(kind, id, focus = false) {
     const showHeading = () => {
       if (!focus) return;
-      const heading = byId(kind === 'eval' ? 'eval-job-title' : kind === 'batch' ? 'batch-job-title' : 'launch-job-title');
+      const heading = byId(onPlatform(kind) ? 'eval-job-title' : kind === 'batch' ? 'batch-job-title' : 'launch-job-title');
       heading.tabIndex = -1;
       heading.focus({preventScroll: true});
-      heading.scrollIntoView({block: 'start'});
+      scrollTo({top: 0});
     };
     if (selected?.id === id && selected.kind === kind) {
       showHeading();
       return;
     }
     selected = {kind, id};
+    byId('launch-new').hidden = true;
+    byId('launch-back').hidden = false;
     byId('launch-job').hidden = kind !== 'compare';
     byId('batch-job').hidden = kind !== 'batch';
-    byId('eval-job').hidden = kind !== 'eval';
-    if (kind === 'eval') {
-      byId('eval-job-title').textContent = '公司评测任务';
-      byId('eval-job-status').textContent = '正在读取任务';
-      byId('eval-job-progress').hidden = true;
-      byId('eval-job-rounds').replaceChildren();
-      byId('eval-job-report').hidden = true;
-      showLaunchError('eval-job-error');
+    byId('eval-job').hidden = !onPlatform(kind);
+    if (onPlatform(kind)) {
+      evalView.reset();
       evalKey = evalFinished = undefined;
     } else if (kind === 'batch') batchView.reset();
     else {
@@ -528,14 +539,16 @@ function mountLaunch() {
             if (current === selected) batchView.drawReport(report, key, job.status !== 'completed');
           }
         }
-      } else if (current?.kind === 'eval' && !(evalFinished && jobs.find(job => job.id === current.id)?.finished_at === evalFinished)) {
+      } else if (onPlatform(current?.kind) && !(evalFinished && Date.now() - evalRead < 15000)) {
         const job = await request(`/api/jobs/${current.id}`);
         const key = JSON.stringify(job);
         if (current === selected && key !== evalKey) {
-          drawEvalTask(job);
+          selected.group = job.group;
+          evalView.draw(job);
           evalKey = key;
-          evalFinished = job.finished_at;
         }
+        evalFinished = job.finished_at;
+        evalRead = Date.now();
       } else if (current?.kind === 'compare') {
         const job = await request(`/api/jobs/${current.id}`);
         const key = `${current.id}/${job.status}`;
@@ -551,7 +564,7 @@ function mountLaunch() {
       reconnected = false;
     } catch (exc) {
       if (exc.status === 404 && selected) {
-        showLaunchError(selected.kind === 'eval' ? 'eval-job-error' : selected.kind === 'batch' ? 'batch-job-error' : 'launch-job-error', launchErrorText(exc));
+        showLaunchError(onPlatform(selected.kind) ? 'eval-job-error' : selected.kind === 'batch' ? 'batch-job-error' : 'launch-job-error', launchErrorText(exc));
       } else {
         connection.textContent = exc.status ? `${launchErrorText(exc)} 正在重试。`
           : '连接断开，正在重试。请确认 ASES 门户进程仍在运行。';

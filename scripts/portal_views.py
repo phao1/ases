@@ -503,26 +503,50 @@ def batch_job() -> str:
 
 def eval_platform_form() -> str:
     return """
-    <section id="launch-platform-eval" class="card launch-form" aria-label="公司评测集任务设置" hidden>
-      <p id="eval-platform-status" role="status"></p>
+    <section id="launch-platform-eval" class="card launch-form no-terms" aria-label="公司评测集任务设置" hidden>
+      <div class="eval-form-head"><h3>公司评测平台</h3><p id="eval-platform-status" role="status"></p></div>
       <form id="eval-platform-form" class="launch-form" hidden>
-        <div class="launch-fields">
+        <fieldset class="segmented no-terms" id="eval-goal">
+          <legend>这次要做什么</legend>
+          <label><input type="radio" name="goal" value="run" checked> 跑一次看成绩</label>
+          <label><input type="radio" name="goal" value="compare"> 比较各项能力的作用</label>
+        </fieldset>
+        <div class="launch-fields eval-main-fields">
           <label><span>评测集</span><select name="eval_set" required></select></label>
           <label><span>题目</span><select name="task_choice"></select></label>
+          <label><span>大模型</span><select name="model_choice"></select></label>
+          <label><span>每题做几轮</span><input type="number" name="repeats" value="1" min="1" max="10" step="1" required></label>
           <label class="launch-wide" id="eval-manual-tasks" hidden><span>题目编号</span>
             <input name="tasks" autocomplete="off" placeholder="多个编号用逗号分隔" disabled>
           </label>
-          <label class="launch-wide"><span>大模型</span><select name="model_choice"></select></label>
           <label class="launch-wide" id="eval-manual-model" hidden><span>大模型名称</span>
             <input name="model" autocomplete="off" disabled>
           </label>
         </div>
-        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>开始评测 ASES</button></div>
-        <p class="note" id="eval-start-hint">会自动打包当前代码，上传到平台，然后开始评测。</p>
+        <div id="eval-arms" class="eval-arms" hidden>
+          <div class="eval-arms-head">
+            <div><h4>比较哪几种方案</h4><p class="note">打勾的能力会打开。第一行是对照，其余方案都和它比。</p></div>
+            <div class="eval-presets" role="group" aria-label="常用方案">
+              <button type="button" data-preset="ends">全开和全关</button>
+              <button type="button" data-preset="off">逐项关掉</button>
+              <button type="button" data-preset="on">逐项打开</button>
+            </div>
+          </div>
+          <div class="table-scroll" id="eval-arms-table"></div>
+          <div class="eval-arms-add">
+            <button type="button" id="eval-arm-add">＋ 加一种方案</button>
+            <label id="eval-arm-program"><span>＋ 加平台上已有的程序</span>
+              <select id="eval-arm-version" aria-label="加平台上已有的程序"></select></label>
+          </div>
+        </div>
+        <div class="eval-start-row">
+          <button type="submit" class="primary" id="eval-start" disabled>开始评测 ASES</button>
+          <p class="note" id="eval-start-hint">会自动打包当前代码，上传到平台，然后开始评测。</p>
+        </div>
         <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
         <details class="launch-advanced" id="eval-more">
           <summary>更多选项</summary>
-          <fieldset class="launch-groups"><legend>评测谁</legend><div class="launch-choice-row">
+          <fieldset class="launch-groups" id="eval-program-choice"><legend>评测谁</legend><div class="launch-choice-row">
             <label><input type="radio" name="program" value="ases" checked> ASES</label>
             <label><input type="radio" name="program" value="platform"> 平台上已有的程序（做对比用）</label>
           </div></fieldset>
@@ -536,7 +560,6 @@ def eval_platform_form() -> str:
             </label>
             <label><span>平台记录分组（new / baseline）</span><select name="variant"><option value="new">新方案（new）</option>
               <option value="baseline">对照（baseline）</option></select></label>
-            <label><span>重复跑几轮</span><input type="number" name="repeats" value="1" min="1" max="10" step="1" required></label>
             <label><span>运行标签（可选）</span><input name="label" autocomplete="off"></label>
             <label class="check-control"><input type="checkbox" name="start_judge" checked> 自动判题</label>
           </div>
@@ -605,16 +628,18 @@ def launch(glossary: dict) -> str:
 </div>
 <div id="launch-app" class="launch-layout" hidden>
   <div class="launch-main">
-    <fieldset class="launch-choice-row launch-mode" aria-label="任务方式">
+    <p id="launch-connection" class="note" role="status">正在连接本地服务</p>
+    <button type="button" id="launch-back" class="link-button" hidden>← 新建任务</button>
+    <div id="launch-new">
+    <fieldset class="segmented no-terms" aria-label="任务方式">
       <label><input type="radio" name="launch-mode" value="batch" checked aria-controls="batch-form"> 跑一套评测集</label>
       <label><input type="radio" name="launch-mode" value="compare" aria-controls="launch-form"> 跑一个自己的任务</label>
     </fieldset>
-    <fieldset id="batch-source" class="launch-choice-row launch-mode">
+    <fieldset id="batch-source" class="segmented no-terms">
       <legend>评测集来源</legend>
       <label><input type="radio" name="suite-source" value="local" checked> ASES 本机评测集</label>
       <label><input type="radio" name="suite-source" value="eval-platform"> 公司评测平台</label>
     </fieldset>
-    <p id="launch-connection" class="note" role="status">正在连接本地服务</p>
     <div class="card launch-first-run" id="launch-first-run" hidden>
       <h3>添加公司模型</h3>
       <p>点「配置连接」，填入代理地址、鉴权方式和模型信息，再保存并自检。</p>
@@ -693,13 +718,23 @@ def launch(glossary: dict) -> str:
       <p id="launch-error" class="launch-error" role="alert" hidden></p>
     </form>
 {eval_platform_form().strip()}
-    <section id="eval-job" aria-labelledby="eval-job-title" hidden>
-      <div class="launch-job-head"><h3 id="eval-job-title">公司评测任务</h3>
-        <a id="eval-job-report" download="eval-results.json" hidden>下载评测结果 JSON</a></div>
-      <p id="eval-job-status" role="status"></p>
-      <ol id="eval-job-progress" aria-label="评测进度" hidden></ol>
-      <p id="eval-job-error" class="launch-error" role="alert" hidden></p>
-      <div id="eval-job-rounds"></div>
+    </div>
+    <section id="eval-job" class="eval-job no-terms" aria-labelledby="eval-job-title" hidden>
+      <div class="card eval-head">
+        <button type="button" id="eval-job-parent" class="link-button" hidden>← 回到方案对比</button>
+        <div class="eval-head-top">
+          <h3 id="eval-job-title">公司评测任务</h3><span id="eval-job-status" class="pill" role="status"></span>
+          <div class="eval-head-actions">
+            <button type="button" id="eval-job-stop" hidden>停止</button>
+            <a id="eval-job-report" class="button-link" download="eval-results.json" hidden>下载结果</a>
+          </div>
+        </div>
+        <p id="eval-job-meta" class="eval-meta"></p>
+        <p id="eval-job-error" class="launch-error" role="alert" hidden></p>
+        <ol id="eval-job-progress" class="eval-steps" aria-label="评测进度" hidden></ol>
+        <div id="eval-job-tiles" class="eval-tiles"></div>
+      </div>
+      <div id="eval-job-rounds" class="eval-body"></div>
     </section>
 {batch_job().strip()}
     <section id="launch-job" aria-labelledby="launch-job-title" hidden>
@@ -719,10 +754,19 @@ def launch(glossary: dict) -> str:
       </section>
     </section>
   </div>
-  <aside class="card launch-history" id="launch-history" aria-labelledby="launch-history-title">
+  <aside class="card launch-history no-terms" id="launch-history" aria-labelledby="launch-history-title">
     <h3 id="launch-history-title">任务历史</h3><div id="launch-jobs"></div>
   </aside>
 </div>
+<dialog id="eval-drawer" class="eval-drawer no-terms" aria-labelledby="eval-drawer-title">
+  <div class="eval-drawer-head">
+    <div><p id="eval-drawer-context" class="note"></p>
+      <div class="eval-head-top"><h3 id="eval-drawer-title"></h3><span id="eval-drawer-status" class="pill"></span></div></div>
+    <form method="dialog"><button type="submit" aria-label="关闭">×</button></form>
+  </div>
+  <div class="eval-drawer-tabs" role="tablist" aria-label="这道题的记录"></div>
+  <div id="eval-drawer-body" class="eval-drawer-body" role="tabpanel" tabindex="-1" autofocus></div>
+</dialog>
 """
 
 DIALOG = """

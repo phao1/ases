@@ -139,7 +139,7 @@ function markFirstTerms(root) {
     acceptNode(node) {
       const parent = node.parentElement;
       const detail = parent.closest('details:not([open])');
-      return !node.textContent.trim() || parent.closest('svg, pre, code, select, [hidden], [data-value], #glossary-section, .call-table, .named-label, .hero-value')
+      return !node.textContent.trim() || parent.closest('svg, pre, code, select, [hidden], [data-value], #glossary-section, .call-table, .named-label, .hero-value, .no-terms')
         || (detail && parent.closest('summary')?.parentElement !== detail)
         ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     },
