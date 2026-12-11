@@ -4,17 +4,24 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
+import threading
 import time
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ases import __version__, cli_eval, config
 from ases.bench.schema import Task
 from ases.cli_solve import solve_workspace
 from ases.core.techniques import Techniques
+from ases.eval_stream import EvalStream
+from ases.eval_tools import EvalToolClient, ToolExchange
+from ases.eval_transport import attempt_transport
 from ases.ledger import Ledger
 from ases.models import ModelProfile, completion_base_url
 from ases.privacy import SecretRedactor
@@ -35,16 +42,26 @@ def _setting(value: object, field: str) -> str:
     return value
 
 
-def _model(route: str | None) -> tuple[ModelProfile, str | None]:
-    path = None
+def _model(route: str | None, *, opencode_alias: bool = False) -> tuple[ModelProfile, str | None, bool]:
+    filename = os.environ.get("OPENCODE_CONFIG")
+    path = Path(filename).resolve() if filename else None
+    route = route or os.environ.get("ANTHROPIC_MODEL")
+    openai_base, anthropic_base = os.environ.get("OPENAI_BASE_URL"), os.environ.get("ANTHROPIC_BASE_URL")
+    injected = openai_base or anthropic_base
     raw = os.environ.get("OPENCODE_CONFIG_CONTENT")
-    if raw is None and (filename := os.environ.get("OPENCODE_CONFIG")):
-        path = Path(filename).resolve()
-        raw = path.read_text(encoding="utf-8")
-    cfg = _object(json.loads(raw) if raw is not None else {}, "OpenCode config")
+    cfg = {}
+    if not (injected and route):
+        if raw is None and path is not None:
+            raw = path.read_text(encoding="utf-8")
+        cfg = _object(json.loads(raw) if raw is not None else {}, "OpenCode config")
     route = route or cfg.get("model") or os.environ.get("ASES_MODEL")
     if not isinstance(route, str) or not route.strip():
         raise ValueError("Supply a model with --model provider/model")
+    if injected:
+        anthropic = not openai_base
+        key = os.environ.get("ANTHROPIC_AUTH_TOKEN" if anthropic else "OPENAI_API_KEY")
+        profile = ModelProfile("eval", completion_base_url(injected), route, config.SMALL_WINDOW, _source=path)
+        return profile, key, anthropic
     provider, sep, model = route.partition("/")
     if not sep:
         model, provider = provider, ""
@@ -54,14 +71,15 @@ def _model(route: str | None) -> tuple[ModelProfile, str | None]:
     models = _object(settings.get("models", {}), "provider models")
     definition = _object(models.get(model, {}), "model")
     limits = _object(definition.get("limit", {}), "model limit")
-    base = options.get("baseURL") or os.environ.get("OPENAI_BASE_URL") or os.environ.get("ASES_UPSTREAM_BASE_URL")
+    base = options.get("baseURL") or os.environ.get("ASES_UPSTREAM_BASE_URL")
     if not base:
-        raise ValueError("Set the runner's model proxy via OPENAI_BASE_URL or provider.options.baseURL")
+        raise ValueError("Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL")
     context = limits.get("context", config.SMALL_WINDOW)
-    profile = ModelProfile("eval", completion_base_url(_setting(base, "baseURL")), definition.get("id", model),
+    upstream_model = definition.get("id", model) if opencode_alias else route
+    profile = ModelProfile("eval", completion_base_url(_setting(base, "baseURL")), upstream_model,
                            context, max_output=limits.get("output"), _source=path)
-    key = _setting(options.get("apiKey", os.environ.get("OPENAI_API_KEY", "")), "apiKey")
-    return profile, key or None
+    key = os.environ.get("OPENAI_API_KEY") or _setting(options.get("apiKey", ""), "apiKey")
+    return profile, key or None, False
 
 
 class _Output:
@@ -69,6 +87,7 @@ class _Output:
         self.json_lines = json_lines
         self.session = "ses_" + uuid4().hex
         self.message = "msg_" + uuid4().hex
+        self.redact = SecretRedactor(None)
 
     def event(self, kind: str, **fields: object) -> None:
         data = {"type": kind, "timestamp": time.time_ns() // 1_000_000, "sessionID": self.session, **fields}
@@ -81,15 +100,35 @@ class _Output:
         elif kind == "text":
             print(fields["text"], flush=True)
 
-    def error(self, message: str) -> None:
-        if self.json_lines:
-            self.event("error", error={"name": "UnknownError", "data": {"message": message}})
-        print(f"ases-agent: {message}", file=sys.stderr, flush=True)
+    def start(self, cwd: Path, model: str) -> None:
+        self.part("step-start")
+
+    def finish(self, text: str, totals: dict, *, error: bool = False) -> None:
+        if error:
+            if self.json_lines:
+                self.event("error", error={"name": "UnknownError", "data": {"message": text}})
+            return
+        self.part("text", text=text)
+        self.part("step-finish", reason="stop", cost=totals["cost_usd"],
+                  tokens={"input": totals["cache_miss"], "output": totals["completion_tokens"], "reasoning": 0,
+                          "cache": {"read": totals["cache_hit"], "write": 0}})
+
+
+class _AttemptTerminated(RuntimeError):
+    pass
+
+
+def _terminate(signum: int, frame: object) -> None:
+    raise _AttemptTerminated("Attempt stopped by SIGTERM")
 
 
 def _run(args: argparse.Namespace) -> int:
-    output = _Output(args.format == "json")
-    redact = SecretRedactor(None)
+    run_id = f"C-eval-{uuid4().hex}-r0"
+    exchange = ToolExchange(run_id)
+    stream = EvalStream(exchange) if args.format == "stream-json" else None
+    output = stream or _Output(args.format == "json")
+    usage = {}
+    previous = signal.signal(signal.SIGTERM, _terminate) if threading.current_thread() is threading.main_thread() else None
     try:
         workdir = args.dir.resolve()
         if not workdir.is_dir():
@@ -99,43 +138,51 @@ def _run(args: argparse.Namespace) -> int:
             prompt = sys.stdin.read()
         if not prompt.strip():
             raise ValueError("Supply a task prompt as an argument or on stdin")
-        profile, key = _model(args.model)
-        redact = SecretRedactor(key, base_url=profile.base_url)
+        profile, key, anthropic = _model(args.model, opencode_alias=args.format == "json")
+        prefix = urlsplit(profile.base_url).path.removesuffix("/v1").rstrip("/")
+        redact = output.redact = SecretRedactor(key, base_url=profile.base_url, secrets=(prefix,))
         task = Task(output.session, "U1", 0, 0, redact.text(prompt))
         budget = config.Budget()
-        run_id = f"C-eval-{uuid4().hex}-r0"
 
         def activity(event: dict) -> None:
             if event["type"] == "activity":
                 print(redact.text(f"{event['kind']} {event['detail']}")[:300], file=sys.stderr, flush=True)
 
-        output.part("step-start")
+        output.start(workdir, profile.model)
         with TemporaryDirectory(prefix="ases-eval-") as temp:
             state_dir = Path(temp)
             ledger = Ledger(state_dir / "ledger.jsonl")
             ledger.set_run_caps(run_id, budget.c_task_caps(0))
-            result = solve_workspace(task, workdir, state_dir, window=min(profile.context_window, config.SMALL_WINDOW),
-                                     techniques=Techniques(index="knowledge", protocol="v2"),
-                                     max_calls=budget.per_c_run_calls, profile=profile, key=key, redact=redact,
-                                     ledger=ledger, run_id=run_id, emit=activity)
+            try:
+                result = solve_workspace(task, workdir, state_dir, window=min(profile.context_window, config.SMALL_WINDOW),
+                                         techniques=Techniques(index="knowledge", protocol="v2"),
+                                         max_calls=budget.per_c_run_calls, profile=profile, key=key, redact=redact,
+                                         ledger=ledger, run_id=run_id, emit=activity,
+                                         upstream=attempt_transport(profile, anthropic=anthropic),
+                                         client_factory=partial(EvalToolClient, exchange=exchange) if stream else None,
+                                         on_action=stream.action if stream else None)
+            finally:
+                usage = ledger.summary(run_id, family=True)
             if error := result.meta.get("error"):
                 raise ValueError(str(error))
-            usage = ledger.summary(run_id, family=True)
-        output.part("text", text=redact.text(result.answer_text))
-        output.part("step-finish", reason="stop", cost=usage["cost_usd"],
-                    tokens={"input": usage["cache_miss"], "output": usage["completion_tokens"], "reasoning": 0,
-                            "cache": {"read": usage["cache_hit"], "write": 0}})
+        output.finish(redact.text(result.answer_text), usage)
         return 0
     except (ValueError, OSError, RuntimeError) as exc:
-        output.error(redact.text(str(exc)))
-        return 1
+        message = output.redact.text(str(exc))
+        output.finish(message, usage, error=True)
+        print(f"ases-agent: {message}", file=sys.stderr, flush=True)
+        return 128 + signal.SIGTERM if isinstance(exc, _AttemptTerminated) else 1
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 def register(subparsers: argparse._SubParsersAction, name: str = "run") -> None:
     run = subparsers.add_parser(name, help="edit the task checkout using the runner's model proxy")
     run.add_argument("-m", "--model", help="provider/model, e.g. myai/code-model")
     run.add_argument("--dir", type=Path, default=Path("."), help="task directory (default: current directory)")
-    run.add_argument("--format", choices=("default", "json"), default="default")
+    run.add_argument("--format", choices=("stream-json", "default", "json"), default="stream-json",
+                     help="cc stream-json (platform default), plain text, or OpenCode JSONL")
     run.add_argument("--pure", action="store_true", help="accepted for OpenCode runners; no plugins are loaded")
     run.add_argument("prompt", nargs="*", help="task text (default: stdin)")
     run.set_defaults(handler=_run)

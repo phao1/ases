@@ -66,6 +66,10 @@ class ProxyClient:
                       "temperature": temperature, "stream": False}
         if json_mode:
             body["response_format"] = {"type": "json_object"}
+        return self.complete(body, run_id=run_id, window=window)
+
+    def complete(self, body: dict, *, run_id: str, window: int) -> ChatResult:
+        """Return a decoded response, including any tool calls in the original message."""
         raw = json_object(self.request(body, run_id=run_id, window=window))
         choices = raw.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):

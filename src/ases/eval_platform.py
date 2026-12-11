@@ -39,7 +39,7 @@ class EvalPlatformError(ValueError):
         self.field = field
 
 
-class _KeepEndpoint(HTTPRedirectHandler):
+class KeepEndpoint(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
@@ -157,7 +157,7 @@ class EvalPlatform:
             context = ssl.create_default_context(cafile=ca_file or None)
         except (OSError, ValueError):
             raise EvalPlatformError("无法读取 CA 证书。请检查文件路径，确认证书为 PEM 格式。", field="ca_file") from None
-        self._opener = build_opener(_KeepEndpoint(), HTTPSHandler(context=context))
+        self._opener = build_opener(KeepEndpoint(), HTTPSHandler(context=context))
 
     def _public_json(self, data: object) -> object:
         if isinstance(data, dict):

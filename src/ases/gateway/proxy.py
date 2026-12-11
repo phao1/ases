@@ -565,6 +565,8 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                     "peak": peak,
                     "secs": time.monotonic() - started,
                 }
+                if written := token_count(usage, "cache_creation_input_tokens"):
+                    entry["cache_write"] = min(written, cache_miss)
                 if budget_exhausted and not was_cancelled:
                     entry["budget_exhausted"] = True
                 elif status == 429:

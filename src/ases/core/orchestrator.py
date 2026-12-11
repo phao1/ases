@@ -59,6 +59,7 @@ from ases.platform import run_git
 from ases.repository import MAX_SOURCE_BYTES, repo_path
 
 MAX_OUTPUT = 1500          # tokens reserved for each orchestrator reply
+ActionObserver = Callable[[Action, str | None], None]
 
 
 class PromptOverflow(ValueError):
@@ -890,7 +891,7 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                recorder: HandoffRecorder | None = None, protocol: ProtocolVersion | None = None,
                state_dir: Path | None = None, techniques: Techniques = Techniques(),
                test_isolation: Isolation | None = None, max_calls: int | None = None,
-               cancelled: Event | None = None) -> SolveOutcome:
+               cancelled: Event | None = None, on_action: ActionObserver | None = None) -> SolveOutcome:
     view = idx.knowledge
     selected = _indexed_techniques(techniques, idx, protocol, multi_agent=multi_agent, qa=False)
     recursive = multi_agent and (selected.recursive == "on" or selected.recursive == "auto"
@@ -902,7 +903,7 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
                               run_check=run_check, recorder=recorder, context=context, techniques=selected,
-                              test_isolation=test_isolation, recursive=recursive, cancelled=cancelled)
+                              test_isolation=test_isolation, recursive=recursive, cancelled=cancelled, on_action=on_action)
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
     outcome.meta["tools_version"] = TOOLS_VERSION
@@ -915,7 +916,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 on_event: Callable[[dict], None] | None, run_check: Callable[[Path], tools.TestRun] | None,
                 recorder: HandoffRecorder | None, context: ProtocolRun | None,
                 techniques: Techniques, test_isolation: Isolation | None, recursive: bool,
-                cancelled: Event | None) -> SolveOutcome:
+                cancelled: Event | None, on_action: ActionObserver | None) -> SolveOutcome:
     user_task = task.type == "U1"
     flat = idx.knowledge is not None and techniques.global_view == "off"
     flat_map = _flat_map(idx) if flat else None
@@ -990,6 +991,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 raise
             return SolveOutcome(st.observations[-1], {"steps": st.steps, "trace": st.trace,
                                                      "error": "budget exhausted"}, scratchpad=st.scratchpad)
+        if on_action is not None:
+            on_action(action, None)
         a = action.args
         if action.action == "done":
             ok, detail = run_tests("final")
@@ -1061,6 +1064,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             if out is None:
                 out = (f"Invalid or unknown action {action.action!r}: {a.get('error', '')}. "
                        "Reply with one JSON object using the listed tools.")
+        if on_action is not None:
+            on_action(action, out.text if isinstance(out, ToolResult) else out)
         _observe(st, action, out, idx.budgets, handoff, context)
         st.steps += 1
     return SolveOutcome("step limit reached", {"steps": st.steps, "trace": st.trace,
@@ -1095,7 +1100,7 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
           profile: IndexProfile | None = None, halo_tokens: int = 0, summaries: bool = False,
           protocol: ProtocolVersion | None = None, state_dir: Path | None = None,
           techniques: Techniques = Techniques(), test_isolation: Isolation | None = None,
-          max_calls: int | None = None, cancelled: Event | None = None) -> SolveOutcome:
+          max_calls: int | None = None, cancelled: Event | None = None, on_action: ActionObserver | None = None) -> SolveOutcome:
     selection = techniques.with_aliases(index_profile=profile, protocol=protocol)
     idx = index
     selected = selection.for_run(default_index=idx.profile if idx else "code", multi_agent=multi_agent,
@@ -1126,7 +1131,7 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
                          multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check,
                          recorder=recorder, techniques=selection, state_dir=state_dir, test_isolation=test_isolation,
-                         max_calls=max_calls, cancelled=cancelled)
+                         max_calls=max_calls, cancelled=cancelled, on_action=on_action)
     shown = _flat_map(idx) if idx.knowledge is not None and selected.global_view == "off" else idx.repo_map
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent)
     out.meta.setdefault("regions", len(idx.regions))

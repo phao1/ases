@@ -97,6 +97,8 @@ def summarize(entries: list[dict]) -> dict:
         for field in ("prompt_tokens", "completion_tokens", "cache_hit", "cache_miss")
     }
     estimated = sum(bool(entry.get("usage_estimated")) for entry in entries)
+    if written := sum(entry.get("cache_write", 0) for entry in entries):
+        counts["cache_write"] = written
     return {
         "n_calls": len(entries),
         "rejected": sum(bool(entry.get("rejected")) for entry in entries),
