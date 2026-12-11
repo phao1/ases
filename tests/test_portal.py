@@ -379,6 +379,13 @@ def test_content_schema_sources_and_generated_design(portal_status):
             for field in ("title", *fields):
                 nonempty_text(item[field])
     text_list(design["snapshot"])
+    for item in design["metrics"]:
+        check_evidence(item["evidence"])
+        for field in ("title", "how", "now", "pass", "goal"):
+            nonempty_text(item[field])
+    assert [item["title"] for item in design["metrics"] if item.get("north_star")] == ["等效能力差"]
+    text_list(design["metric_notes"])
+    assert 'class="north-star-badge">北极星</span>等效能力差' in document
     assert design_out.read_bytes() == (REPO / "docs/08-ASES总体设计与路线.md").read_bytes()
 
 
