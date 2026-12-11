@@ -100,6 +100,7 @@ class MockEvalPlatform:
         self.suites = [{"slug": slug, "name": name, "task_count": count} for slug, name, count, _ in _SUITES]
         self.tasks = {slug: [{"short_id": f"{prefix}-{number:02}"} for number in range(1, 5)]
                       for slug, _, _, prefix in _SUITES}
+        self.tasks["perf-acceptance"].append({"short_id": "expr-try-catch-errors"})
         self.versions = [{"id": index, "label": label, "engine": engine,
                           "created_at": (_SEED_DATE - timedelta(days=5 - index)).isoformat(),
                           "file_size": 12_288_000}

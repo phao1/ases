@@ -5,8 +5,6 @@ function mountEvalPlatform(request, choose) {
   const status = byId('eval-platform-status');
   const start = byId('eval-start');
   const refreshCatalog = byId('eval-load-catalog');
-  const loadTasks = byId('eval-load-tasks');
-  const taskList = byId('eval-task-list');
   const connection = byId('eval-connection');
   const settingsForm = byId('eval-connection-form');
   const settingsFields = settingsForm.elements;
@@ -14,17 +12,20 @@ function mountEvalPlatform(request, choose) {
   const steps = byId('eval-connection-steps');
   const testConnection = byId('eval-test-connection');
   const saveConnection = byId('eval-save-connection');
+  const firstSuite = 'perf-acceptance', firstTask = 'expr-try-catch-errors';  // the platform guide's example
+  const manualTask = '*';
   let catalog, settings, retrySubmission, settingAction;
   let loading = false, loadingSettings = false, submitting = false;
   const split = value => value.trim().split(/[,，\s]+/).filter(Boolean);
   const selection = () => fields.eval_set.value;
+  const recall = () => { try { return JSON.parse(localStorage.getItem('ases-eval-last')) ?? {}; } catch { return {}; } };
+  const remember = value => { try { localStorage.setItem('ases-eval-last', JSON.stringify(value)); } catch { /* private window */ } };
   const isAses = () => fields.program.value === 'ases';
   const selectedModel = () => fields.model_choice.value || fields.model.value.trim();
 
   function updateButtons() {
     const saving = settingAction === 'save';
     start.disabled = saving || loading || submitting || !catalog || !selection() || (!isAses() && !fields.version.value) || !selectedModel();
-    loadTasks.disabled = saving || !selection() || loading;
     refreshCatalog.disabled = saving || loading;
     testConnection.disabled = Boolean(settingAction);
     saveConnection.disabled = Boolean(settingAction) || loading || submitting;
@@ -38,6 +39,32 @@ function mountEvalPlatform(request, choose) {
     updateButtons();
   }
 
+  function updateManualTasks() {
+    const manual = fields.task_choice.value === manualTask;
+    byId('eval-manual-tasks').hidden = !manual;
+    fields.tasks.disabled = !manual;
+    fields.tasks.required = manual;
+  }
+
+  async function loadTasks() {
+    const suite = selection();
+    const row = catalog?.suites.find(item => item.slug === suite);
+    if (!row) return;
+    const whole = ['', row.task_count == null ? '整套题' : `整套题（${row.task_count} 题）`];
+    const manual = [manualTask, '自己填题目编号…'];
+    selectOptions(fields.task_choice, [whole, manual], manualTask);
+    updateManualTasks();
+    try {
+      const {short_ids: ids} = await request('/api/eval/tasks?' + new URLSearchParams({suite}));
+      // Keep what the user chose or typed while the list was loading.
+      if (suite !== selection() || fields.task_choice.value !== manualTask || fields.tasks.value || !ids.length) return;
+      const saved = recall();
+      const initial = [saved.suite === suite ? saved.task : undefined, firstTask, ids[0]].find(id => ids.includes(id));
+      selectOptions(fields.task_choice, [whole, manual, ...ids.map(id => [id, id])], initial);
+      updateManualTasks();
+    } catch { /* The task number can still be typed. */ }
+  }
+
   function updateProgramsAndModels(keepSelection = false) {
     if (!catalog) return;
     const automatic = isAses();
@@ -45,7 +72,8 @@ function mountEvalPlatform(request, choose) {
     byId('eval-engine-field').hidden = automatic;
     fields.agent_engine.disabled = automatic;
     byId('eval-program-field').hidden = automatic;
-    start.textContent = automatic ? '打包上传并开始评测' : '下发评测任务';
+    start.textContent = automatic ? '开始评测 ASES' : '开始评测';
+    byId('eval-start-hint').hidden = !automatic;
     const versions = catalog.versions.filter(row => {
       const name = typeof row.engine === 'string' ? row.engine.toLowerCase() : '';
       return !name || (name === 'cc' ? 'claude-code' : name) === engine;
@@ -64,7 +92,9 @@ function mountEvalPlatform(request, choose) {
 
     const models = catalog.models[engine];
     const oldModel = fields.model_choice.value;
-    const previous = keepSelection && (!oldModel || models.some(row => row.id === oldModel)) ? oldModel : undefined;
+    const last = recall().model;
+    const previous = keepSelection && (!oldModel || models.some(row => row.id === oldModel)) ? oldModel
+      : models.some(row => row.id === last) ? last : undefined;
     const choices = models.map(row => {
       const recent = row.last_used ? `最近 ${row.last_used}` : '最近使用日期未知';
       const uses = row.run_count ? [`用过 ${row.run_count} 次`, recent] : [];
@@ -76,8 +106,8 @@ function mountEvalPlatform(request, choose) {
 
   function clearTasks() {
     fields.tasks.value = '';
-    taskList.replaceChildren();
-    taskList.hidden = true;
+    fields.task_choice.replaceChildren();
+    updateManualTasks();
   }
 
   function showFeedback(message) {
@@ -112,8 +142,8 @@ function mountEvalPlatform(request, choose) {
     const source = byId('eval-connection-source');
     source.textContent = sources[saved.source] ?? '';
     source.hidden = !source.textContent;
-    refreshCatalog.hidden = !saved.configured;
-    status.textContent = saved.issue || (saved.configured ? '' : '评测平台尚未连接。');
+    byId('eval-connection-auth').open = saved.auth !== 'none' || Boolean(saved.ca_file);
+    status.textContent = saved.issue || (saved.configured ? '' : '第一次使用，请先填评测平台的地址。填一次就会记住。');
     updateCredential();
   }
 
@@ -127,11 +157,9 @@ function mountEvalPlatform(request, choose) {
     } catch (error) {
       if (error.status === 403) {
         settings = {configured: true};
-        refreshCatalog.hidden = false;
         await loadCatalog();
       } else {
         status.textContent = launchErrorText(error);
-        refreshCatalog.hidden = false;
       }
     } finally {
       loadingSettings = false;
@@ -142,9 +170,8 @@ function mountEvalPlatform(request, choose) {
     if (loading) return;
     const keepSelection = Boolean(catalog) && !form.hidden;
     loading = true;
-    taskList.hidden = true;
     updateButtons();
-    status.textContent = '正在读取平台评测集和智能体程序。';
+    status.textContent = '正在读取平台上的评测集和模型。';
     try {
       catalog = await request('/api/eval/catalog');
       const suites = catalog.suites.filter(row => typeof row.slug === 'string' && row.slug);
@@ -154,13 +181,17 @@ function mountEvalPlatform(request, choose) {
         clearTasks();
         return;
       }
-      const selected = suites.some(row => row.slug === selection()) ? selection() : undefined;
+      const current = suites.some(row => row.slug === selection()) ? selection() : undefined;
+      const selected = [current, recall().suite, firstSuite].find(slug => suites.some(row => row.slug === slug));
       selectOptions(fields.eval_set, suites.map(row => [row.slug,
         [row.name || row.slug, row.task_count == null ? null : `${row.task_count} 题`].filter(Boolean).join(' · ')]), selected);
-      if (!selected) clearTasks();
+      if (!current) {
+        clearTasks();
+        loadTasks();
+      }
       updateProgramsAndModels(keepSelection);
       form.hidden = false;
-      status.textContent = `已读取 ${suites.length} 套平台评测集。`;
+      status.textContent = `已连接平台，共 ${suites.length} 套评测集。`;
       if (catalog.history_issue) status.textContent += ' 暂时读不到评测记录，仍可选择或手动填写模型。';
     } catch (error) {
       catalog = undefined;
@@ -241,32 +272,12 @@ function mountEvalPlatform(request, choose) {
   fields.model.addEventListener('input', updateButtons);
   fields.eval_set.addEventListener('change', () => {
     clearTasks();
+    loadTasks();
     updateButtons();
   });
-  loadTasks.addEventListener('click', async () => {
-    const suite = selection();
-    const source = catalog;
-    taskList.hidden = false;
-    taskList.textContent = '正在读取题目编号。';
-    try {
-      const {short_ids: ids} = await request('/api/eval/tasks?' + new URLSearchParams({suite}));
-      if (suite !== selection() || source !== catalog) return;
-      if (!ids.length) {
-        taskList.textContent = '平台未返回题目编号。可手动填写或留空跑整套。';
-        return;
-      }
-      const label = element('label', `从 ${ids.length} 个题目编号中选择`);
-      const select = element('select');
-      selectOptions(select, [['', '请选择题目编号'], ...ids.map(id => [id, id])], '');
-      select.addEventListener('change', () => {
-        if (select.value) fields.tasks.value = [...new Set([...split(fields.tasks.value), select.value])].join(',');
-        select.value = '';
-      });
-      label.append(select);
-      taskList.replaceChildren(label);
-    } catch (error) {
-      if (suite === selection() && source === catalog) taskList.textContent = launchErrorText(error);
-    }
+  fields.task_choice.addEventListener('change', () => {
+    updateManualTasks();
+    if (!fields.tasks.disabled) fields.tasks.focus();
   });
 
   form.addEventListener('submit', async event => {
@@ -280,11 +291,14 @@ function mountEvalPlatform(request, choose) {
       if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) {
         throw new Error('重复跑几轮须填写 1 到 10 的整数。');
       }
+      const choice = fields.task_choice.value;
+      const chosen = choice === manualTask ? split(fields.tasks.value) : choice ? [choice] : [];
+      if (choice === manualTask && !chosen.length) throw new Error('请填写题目编号。');
       const program = isAses() ? {program: 'ases', agent_engine: 'opencode'}
         : {version: fields.version.value, agent_engine: fields.agent_engine.value};
       const data = {...program, source: 'eval-platform', suite: selection(),
                     model: selectedModel(), variant: fields.variant.value, repeats: Array.from({length: rounds}, (_, index) => index + 1),
-                    tasks: split(fields.tasks.value), start_judge: fields.start_judge.checked};
+                    tasks: chosen, start_judge: fields.start_judge.checked};
       if (fields.label.value.trim()) data.label = fields.label.value.trim();
       if (!data.tasks.length) {
         const suite = catalog.suites.find(row => row.slug === data.suite);
@@ -298,6 +312,7 @@ function mountEvalPlatform(request, choose) {
       }
       const {id} = await request('/api/batches', {...data, request_id: retrySubmission.id});
       retrySubmission = undefined;
+      remember({suite: data.suite, task: chosen.length === 1 ? chosen[0] : undefined, model: data.model});
       choose('eval', id, true);
     } catch (error) {
       showSubmitError(form, 'eval-submit-error', error);

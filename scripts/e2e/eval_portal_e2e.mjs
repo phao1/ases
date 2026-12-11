@@ -312,7 +312,7 @@ async function main() {
       page = await browser.page(portal.address);
       await page.click('#tab-launch');
       await page.click(platformSource);
-      await page.wait(() => document.querySelector('#eval-platform-status').textContent.includes('评测平台尚未连接'),
+      await page.wait(() => document.querySelector('#eval-platform-status').textContent.includes('第一次使用'),
         'the fresh connection message');
       await page.visible('#eval-save-connection');
       await page.screenshot('01-fresh.png', '#launch-platform-eval');
@@ -328,7 +328,8 @@ async function main() {
       await page.fill(settingsSelector('base_url'), `http://127.0.0.1:${await freePort()}/eval`);
       let report = await clickTest();
       assert(!report[0].ok && /拒绝连接.*检查端口/.test(report[0].text));
-      await page.fill(settingsSelector('base_url'), mock);
+      await page.fill(settingsSelector('base_url'), mock + '/redoc#section');
+      await page.click('#eval-connection-auth summary');
       await page.fill(settingsSelector('auth'), 'bearer');
       await page.fill(settingsSelector('credential'), 'invalid-demo-credential');
       report = await clickTest();
@@ -349,9 +350,18 @@ async function main() {
     await check(2, async () => {
       assert(await page.evaluate(selector => document.querySelector(selector).checked &&
         document.querySelector('#eval-engine-field').hidden && document.querySelector('#eval-program-field').hidden &&
-        document.querySelector('#eval-start').textContent === '打包上传并开始评测', asesChoice));
+        document.querySelector('#eval-start').textContent === '开始评测 ASES', asesChoice));
+      await page.wait(() => document.querySelector('#eval-platform-form [name="task_choice"]').value === 'expr-try-catch-errors',
+        'the first task to be filled in');
+      assert(await page.evaluate(() => {
+        const form = document.querySelector('#eval-platform-form').elements;
+        return form.eval_set.value === 'perf-acceptance' && form.model_choice.value === 'myai/deepseek-v3.2' &&
+          !document.querySelector('#eval-start').disabled && !document.querySelector('#eval-more').open;
+      }), 'One press should be enough to start');
+      await page.screenshot('03-ready.png', '#launch-platform-eval');
+      await page.click('#eval-more summary');
       await page.click(existingChoice);
-      assert(await page.evaluate(() => document.querySelector('#eval-start').textContent === '下发评测任务'));
+      assert(await page.evaluate(() => document.querySelector('#eval-start').textContent === '开始评测'));
       for (const engine of ['opencode', 'claude-code']) {
         const response = await fetch(mock + '/api/versions', {
           method: 'POST',
@@ -364,8 +374,6 @@ async function main() {
       await page.click('#eval-load-catalog');
       await page.wait(() => [...document.querySelectorAll('#eval-platform-form [name="version"] option')]
         .some(option => option.value === 'opencode-unuploaded'), 'the refreshed version list');
-      const notice = await page.evaluate(() => document.querySelector('.eval-notice').textContent.trim());
-      assert.equal(notice, '选 ASES 会把当前代码自动打包上传，再开始评测；想对比时，再选平台上已有的原版 OpenCode 跑同样的题。');
 
       const choices = () => page.evaluate(() => {
         const form = document.querySelector('#eval-platform-form').elements;
@@ -399,20 +407,18 @@ async function main() {
       await page.fill(formSelector('model_choice'), '');
       await page.fill(formSelector('model'), 'claude-opus-4-5');
       assert(await page.evaluate(() => document.querySelector('#eval-manual-model input').value === 'claude-opus-4-5'));
-      assert(await page.evaluate(() => {
-        const {version, model_choice: model} = document.querySelector('#eval-platform-form').elements;
-        return Math.abs(version.getBoundingClientRect().top - model.getBoundingClientRect().top) < 2;
-      }), 'The program and model fields should be aligned');
       await page.screenshot('03-model-and-program.png', '#launch-platform-eval');
     });
 
     await check(3, async () => {
       await page.fill(formSelector('eval_set'), 'swe-bench-pro-v2-python');
+      await page.wait(() => document.querySelector('#eval-platform-form [name="task_choice"]').value === 'pro-v2-py-01',
+        'the task list');
+      await page.fill(formSelector('task_choice'), '');
       await cancelWholeSet(page, 237);
       assert.equal((await api(mock, '/_mock/status', mockHeaders)).run_posts, 0);
-      await page.click('#eval-load-tasks');
-      await page.fill('#eval-task-list select', 'pro-v2-py-01');
-      await page.click('#eval-platform-form details summary');
+      await page.fill(formSelector('task_choice'), '*');
+      await page.fill(formSelector('tasks'), 'pro-v2-py-01');
       await page.fill(formSelector('repeats'), '2');
       await page.click('#eval-start');
       await page.wait(() => document.querySelectorAll('#launch-jobs .launch-history-item').length === 1,
@@ -454,8 +460,7 @@ async function main() {
       portal = await portalAt(work, portal.port);
       page = await browser.page(portal.address);
       await page.click('#tab-launch');
-      await page.click(platformSource);
-      await page.visible(formSelector('eval_set'));
+      await page.visible(formSelector('eval_set'));  // a connected platform opens by itself
       await page.click('#eval-connection summary');
       await page.wait(() => document.querySelector('#eval-connection-source').textContent.includes('本机保存'),
         'the saved connection source');
@@ -472,13 +477,16 @@ async function main() {
       await page.fill(settingsSelector('base_url'), asesMock);
       await page.fill(settingsSelector('credential'), token);
       await page.click('#eval-save-connection');
-      await page.wait(() => document.querySelector('#eval-platform-status').textContent.includes('已读取 9 套') &&
+      await page.wait(() => document.querySelector('#eval-platform-status').textContent.includes('共 9 套') &&
         !document.querySelector('#eval-start').disabled, 'the ASES start button with no platform versions');
       assert(await page.evaluate(selector => document.querySelector(selector).checked, asesChoice));
       await page.fill(formSelector('eval_set'), 'swe-bench-pro-v2-python');
+      await page.wait(() => document.querySelector('#eval-platform-form [name="task_choice"]').value === 'pro-v2-py-01',
+        'the task list');
+      await page.fill(formSelector('task_choice'), '');
       await cancelWholeSet(page, 237);
       assert.equal((await api(asesMock, '/_mock/status', mockHeaders)).run_posts, 0);
-      await page.fill(formSelector('tasks'), 'pro-v2-py-01');
+      await page.fill(formSelector('task_choice'), 'pro-v2-py-01');
       await page.click('#eval-start');
       const launch = await until(async () => (await api(portal.address, '/api/jobs')).jobs.find(row => row.id !== jobId),
         'the ASES job to appear in history');
@@ -498,7 +506,7 @@ async function main() {
       assert.equal(counts.upload_posts, 1);
       await page.wait(version => document.querySelector('#eval-job-status').textContent.includes(`ASES（${version}）`) &&
         document.querySelector('#eval-job-progress [aria-current="step"]')?.textContent === '已完成' &&
-        document.querySelector('#eval-job-rounds tbody td')?.textContent === 'pro-v2-py-01',
+        document.querySelector('#eval-job-rounds tbody tr')?.firstElementChild.textContent === 'pro-v2-py-01',
         'the ASES program, finished step and task short ID', asesJob.spec.version);
     });
 

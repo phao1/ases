@@ -504,72 +504,71 @@ def batch_job() -> str:
 def eval_platform_form() -> str:
     return """
     <section id="launch-platform-eval" class="card launch-form" aria-label="公司评测集任务设置" hidden>
-      <p class="eval-notice">选 ASES 会把当前代码自动打包上传，再开始评测；想对比时，再选平台上已有的原版 OpenCode 跑同样的题。</p>
-      <div class="eval-catalog-head">
-        <div><p id="eval-platform-status" role="status"></p>
-          <p class="note" id="eval-connection-source" hidden></p></div>
-        <button type="button" id="eval-load-catalog" hidden>刷新评测集</button>
-      </div>
-      <details class="launch-advanced" id="eval-connection" hidden>
-        <summary>连接设置</summary>
-        <form id="eval-connection-form" class="launch-form" method="post">
-          <div class="launch-fields eval-fields">
-            <label><span>平台地址</span><input name="base_url" type="url" placeholder="https://eval.example.com/eval" required></label>
-            <label><span>鉴权方式</span><select name="auth">
-              <option value="none">无</option><option value="bearer">Bearer token</option><option value="cookie">Cookie</option>
-            </select></label>
-            <label><span>凭据</span><input name="credential" type="password" autocomplete="new-password" disabled></label>
-            <label><span>CA 证书文件路径（可选）</span><input name="ca_file" type="text" autocomplete="off"></label>
-          </div>
-          <div class="launch-actions">
-            <button type="button" id="eval-test-connection">测试连接</button>
-            <button type="submit" class="primary" id="eval-save-connection">保存并连接</button>
-          </div>
-          <p id="eval-connection-feedback" class="note" role="status" hidden></p>
-          <ul id="eval-connection-steps" class="eval-checks" aria-label="连接测试结果" aria-live="polite" hidden></ul>
-        </form>
-      </details>
+      <p id="eval-platform-status" role="status"></p>
       <form id="eval-platform-form" class="launch-form" hidden>
-        <fieldset class="launch-groups"><legend>评测谁</legend><div class="launch-choice-row">
-          <label><input type="radio" name="program" value="ases" checked> ASES（自动打包上传当前代码）</label>
-          <label><input type="radio" name="program" value="platform"> 平台上已有的程序</label>
-        </div></fieldset>
         <div class="launch-fields">
           <label><span>评测集</span><select name="eval_set" required></select></label>
-          <label id="eval-engine-field" hidden><span>智能体类型</span><select name="agent_engine" required disabled>
-            <option value="opencode">OpenCode</option>
-            <option value="claude-code">Claude Code</option>
-          </select></label>
-          <label id="eval-program-field" hidden><span>平台上的智能体程序</span><select name="version" required disabled aria-describedby="eval-version-help eval-version-hint"></select>
-            <span class="note" id="eval-version-help">平台用它来做题（OpenCode 或 Claude Code 的某个版本）。</span>
-            <span class="note" id="eval-version-hint" hidden>平台还没有登记这种智能体的程序。请先在平台登记。</span>
+          <label><span>题目</span><select name="task_choice"></select></label>
+          <label class="launch-wide" id="eval-manual-tasks" hidden><span>题目编号</span>
+            <input name="tasks" autocomplete="off" placeholder="多个编号用逗号分隔" disabled>
           </label>
-          <label><span>大模型</span><select name="model_choice" aria-describedby="eval-model-help"></select>
-            <span class="note" id="eval-model-help">平台用这个名字决定调用哪个大模型。不确定就选最近用过的。</span>
-          </label>
-          <label class="launch-wide" id="eval-manual-model" hidden><span>手动填写大模型名称</span>
+          <label class="launch-wide"><span>大模型</span><select name="model_choice"></select></label>
+          <label class="launch-wide" id="eval-manual-model" hidden><span>大模型名称</span>
             <input name="model" autocomplete="off" disabled>
           </label>
-          <label><span>指定题目（可选）</span><input name="tasks" placeholder="多个题目编号用逗号分隔" aria-describedby="eval-tasks-hint"></label>
-          <div class="launch-actions eval-task-action">
-            <button type="button" id="eval-load-tasks" disabled>查看题目编号</button>
-          </div>
-          <p class="launch-wide note" id="eval-tasks-hint">题目留空会评测整套。</p>
         </div>
-        <div id="eval-task-list" class="launch-fields" aria-live="polite" hidden></div>
-        <details class="launch-advanced">
+        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>开始评测 ASES</button></div>
+        <p class="note" id="eval-start-hint">会自动打包当前代码，上传到平台，然后开始评测。</p>
+        <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
+        <details class="launch-advanced" id="eval-more">
           <summary>更多选项</summary>
+          <fieldset class="launch-groups"><legend>评测谁</legend><div class="launch-choice-row">
+            <label><input type="radio" name="program" value="ases" checked> ASES</label>
+            <label><input type="radio" name="program" value="platform"> 平台上已有的程序（做对比用）</label>
+          </div></fieldset>
           <div class="launch-fields eval-fields">
+            <label id="eval-engine-field" hidden><span>程序类型</span><select name="agent_engine" required disabled>
+              <option value="opencode">OpenCode</option>
+              <option value="claude-code">Claude Code</option>
+            </select></label>
+            <label id="eval-program-field" hidden><span>程序版本</span><select name="version" required disabled aria-describedby="eval-version-hint"></select>
+              <span class="note" id="eval-version-hint" hidden>平台还没有登记这种程序。</span>
+            </label>
             <label><span>平台记录分组（new / baseline）</span><select name="variant"><option value="new">新方案（new）</option>
               <option value="baseline">对照（baseline）</option></select></label>
             <label><span>重复跑几轮</span><input type="number" name="repeats" value="1" min="1" max="10" step="1" required></label>
             <label><span>运行标签（可选）</span><input name="label" autocomplete="off"></label>
             <label class="check-control"><input type="checkbox" name="start_judge" checked> 自动判题</label>
           </div>
+          <div class="launch-actions"><button type="button" id="eval-load-catalog">刷新评测集和模型</button></div>
         </details>
-        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>打包上传并开始评测</button></div>
-        <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
       </form>
+      <details class="launch-advanced" id="eval-connection" hidden>
+        <summary>连接设置</summary>
+        <p class="note" id="eval-connection-source" hidden></p>
+        <form id="eval-connection-form" class="launch-form" method="post">
+          <div class="launch-fields">
+            <label class="launch-wide"><span>平台地址（打开评测平台，把浏览器地址栏里的地址粘贴过来）</span>
+              <input name="base_url" type="url" placeholder="https://你们的评测平台/eval" required></label>
+          </div>
+          <details class="launch-advanced" id="eval-connection-auth">
+            <summary>平台要求登录时再填</summary>
+            <div class="launch-fields eval-fields">
+              <label><span>鉴权方式</span><select name="auth">
+                <option value="none">无</option><option value="bearer">Bearer token</option><option value="cookie">Cookie</option>
+              </select></label>
+              <label><span>凭据</span><input name="credential" type="password" autocomplete="new-password" disabled></label>
+              <label class="launch-wide"><span>CA 证书文件路径（可选）</span><input name="ca_file" type="text" autocomplete="off"></label>
+            </div>
+          </details>
+          <div class="launch-actions">
+            <button type="submit" class="primary" id="eval-save-connection">保存并连接</button>
+            <button type="button" id="eval-test-connection">测试连接</button>
+          </div>
+          <p id="eval-connection-feedback" class="note" role="status" hidden></p>
+          <ul id="eval-connection-steps" class="eval-checks" aria-label="连接测试结果" aria-live="polite" hidden></ul>
+        </form>
+      </details>
     </section>
 """
 

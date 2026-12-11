@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import time
 import zipfile
 from hashlib import sha256
 from io import BytesIO
@@ -11,7 +12,8 @@ import pytest
 
 from ases import agent_package, cli, eval_tasks
 from ases.eval_mock import MockEvalPlatform
-from ases.eval_platform import EvalPlatform, EvalPlatformError
+from ases.eval_platform import EvalPlatform, EvalPlatformError, platform_url
+from ases.eval_tasks import EvalTasks
 
 _SUITE = "swe-bench-pro-v2-python"
 _TASK = "pro-v2-py-01"
@@ -377,3 +379,22 @@ def test_cli_package_is_offline_and_run_ases_prints_progress(tmp_path, platform,
     assert platform.run_payloads == [{"version": packaged["label"], "agent_engine": "opencode", "eval_set": _SUITE,
                                       "model": "myai/deepseek-v3.2", "tasks": [_TASK, "pro-v2-py-02"], "repeats": [3],
                                       "label": "对照", "start_judge": True, "variant": "baseline"}]
+
+
+@pytest.mark.parametrize("page", ["", "/", "/eval", "/eval/", "/eval/docs", "/eval/redoc#section/intro", "/eval/runs/12?tab=log",
+                                  "/eval/api"])
+def test_any_platform_page_address_works(page):
+    assert platform_url("https://platform.example.invalid" + page) == "https://platform.example.invalid/eval"
+
+
+def test_interrupted_upload_continues_as_soon_as_the_portal_restarts(tmp_path):
+    tasks = EvalTasks(tmp_path / "tasks.sqlite3", None)
+    with tasks._db() as db:
+        db.execute("INSERT INTO jobs(id,endpoint,spec,created) VALUES('j','e','{}',0)")
+        db.execute("INSERT INTO rounds(job,rep,label,phase,status,due,ticket) VALUES('j',1,'l','upload','uploading',?,'t')",
+                   (time.time() + 900,))
+    tasks.start()
+    tasks.close()
+    with tasks._db() as db:
+        row = db.execute("SELECT due, ticket FROM rounds").fetchone()
+    assert row["due"] <= time.time() and row["ticket"] is None

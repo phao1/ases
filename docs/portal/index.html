@@ -651,7 +651,6 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 .launch-advanced > div { margin-top: .65rem; }
 .launch-fields input[type=checkbox] { width: auto; padding: 0; }
 .launch-fields label.check-control { display: flex; align-items: center; }
-.eval-notice { padding: .7rem .85rem; border-radius: .4rem; background: var(--accent-track); }
 #eval-job-progress { display: flex; flex-wrap: wrap; gap: .25rem .55rem; padding: 0; list-style: none; color: var(--secondary-ink); }
 #eval-job-progress li:not(:last-child)::after { content: '→'; margin-inline-start: .55rem; color: var(--secondary-ink); }
 #eval-job-progress [aria-current="step"] { color: var(--ink); font-weight: 700; }
@@ -1179,72 +1178,71 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
       <p id="launch-error" class="launch-error" role="alert" hidden></p>
     </form>
 <section id="launch-platform-eval" class="card launch-form" aria-label="公司评测集任务设置" hidden>
-      <p class="eval-notice">选 ASES 会把当前代码自动打包上传，再开始评测；想对比时，再选平台上已有的原版 OpenCode 跑同样的题。</p>
-      <div class="eval-catalog-head">
-        <div><p id="eval-platform-status" role="status"></p>
-          <p class="note" id="eval-connection-source" hidden></p></div>
-        <button type="button" id="eval-load-catalog" hidden>刷新评测集</button>
-      </div>
-      <details class="launch-advanced" id="eval-connection" hidden>
-        <summary>连接设置</summary>
-        <form id="eval-connection-form" class="launch-form" method="post">
-          <div class="launch-fields eval-fields">
-            <label><span>平台地址</span><input name="base_url" type="url" placeholder="https://eval.example.com/eval" required></label>
-            <label><span>鉴权方式</span><select name="auth">
-              <option value="none">无</option><option value="bearer">Bearer token</option><option value="cookie">Cookie</option>
-            </select></label>
-            <label><span>凭据</span><input name="credential" type="password" autocomplete="new-password" disabled></label>
-            <label><span>CA 证书文件路径（可选）</span><input name="ca_file" type="text" autocomplete="off"></label>
-          </div>
-          <div class="launch-actions">
-            <button type="button" id="eval-test-connection">测试连接</button>
-            <button type="submit" class="primary" id="eval-save-connection">保存并连接</button>
-          </div>
-          <p id="eval-connection-feedback" class="note" role="status" hidden></p>
-          <ul id="eval-connection-steps" class="eval-checks" aria-label="连接测试结果" aria-live="polite" hidden></ul>
-        </form>
-      </details>
+      <p id="eval-platform-status" role="status"></p>
       <form id="eval-platform-form" class="launch-form" hidden>
-        <fieldset class="launch-groups"><legend>评测谁</legend><div class="launch-choice-row">
-          <label><input type="radio" name="program" value="ases" checked> ASES（自动打包上传当前代码）</label>
-          <label><input type="radio" name="program" value="platform"> 平台上已有的程序</label>
-        </div></fieldset>
         <div class="launch-fields">
           <label><span>评测集</span><select name="eval_set" required></select></label>
-          <label id="eval-engine-field" hidden><span>智能体类型</span><select name="agent_engine" required disabled>
-            <option value="opencode">OpenCode</option>
-            <option value="claude-code">Claude Code</option>
-          </select></label>
-          <label id="eval-program-field" hidden><span>平台上的智能体程序</span><select name="version" required disabled aria-describedby="eval-version-help eval-version-hint"></select>
-            <span class="note" id="eval-version-help">平台用它来做题（OpenCode 或 Claude Code 的某个版本）。</span>
-            <span class="note" id="eval-version-hint" hidden>平台还没有登记这种智能体的程序。请先在平台登记。</span>
+          <label><span>题目</span><select name="task_choice"></select></label>
+          <label class="launch-wide" id="eval-manual-tasks" hidden><span>题目编号</span>
+            <input name="tasks" autocomplete="off" placeholder="多个编号用逗号分隔" disabled>
           </label>
-          <label><span>大模型</span><select name="model_choice" aria-describedby="eval-model-help"></select>
-            <span class="note" id="eval-model-help">平台用这个名字决定调用哪个大模型。不确定就选最近用过的。</span>
-          </label>
-          <label class="launch-wide" id="eval-manual-model" hidden><span>手动填写大模型名称</span>
+          <label class="launch-wide"><span>大模型</span><select name="model_choice"></select></label>
+          <label class="launch-wide" id="eval-manual-model" hidden><span>大模型名称</span>
             <input name="model" autocomplete="off" disabled>
           </label>
-          <label><span>指定题目（可选）</span><input name="tasks" placeholder="多个题目编号用逗号分隔" aria-describedby="eval-tasks-hint"></label>
-          <div class="launch-actions eval-task-action">
-            <button type="button" id="eval-load-tasks" disabled>查看题目编号</button>
-          </div>
-          <p class="launch-wide note" id="eval-tasks-hint">题目留空会评测整套。</p>
         </div>
-        <div id="eval-task-list" class="launch-fields" aria-live="polite" hidden></div>
-        <details class="launch-advanced">
+        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>开始评测 ASES</button></div>
+        <p class="note" id="eval-start-hint">会自动打包当前代码，上传到平台，然后开始评测。</p>
+        <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
+        <details class="launch-advanced" id="eval-more">
           <summary>更多选项</summary>
+          <fieldset class="launch-groups"><legend>评测谁</legend><div class="launch-choice-row">
+            <label><input type="radio" name="program" value="ases" checked> ASES</label>
+            <label><input type="radio" name="program" value="platform"> 平台上已有的程序（做对比用）</label>
+          </div></fieldset>
           <div class="launch-fields eval-fields">
+            <label id="eval-engine-field" hidden><span>程序类型</span><select name="agent_engine" required disabled>
+              <option value="opencode">OpenCode</option>
+              <option value="claude-code">Claude Code</option>
+            </select></label>
+            <label id="eval-program-field" hidden><span>程序版本</span><select name="version" required disabled aria-describedby="eval-version-hint"></select>
+              <span class="note" id="eval-version-hint" hidden>平台还没有登记这种程序。</span>
+            </label>
             <label><span>平台记录分组（new / baseline）</span><select name="variant"><option value="new">新方案（new）</option>
               <option value="baseline">对照（baseline）</option></select></label>
             <label><span>重复跑几轮</span><input type="number" name="repeats" value="1" min="1" max="10" step="1" required></label>
             <label><span>运行标签（可选）</span><input name="label" autocomplete="off"></label>
             <label class="check-control"><input type="checkbox" name="start_judge" checked> 自动判题</label>
           </div>
+          <div class="launch-actions"><button type="button" id="eval-load-catalog">刷新评测集和模型</button></div>
         </details>
-        <div class="launch-actions"><button type="submit" class="primary" id="eval-start" disabled>打包上传并开始评测</button></div>
-        <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
       </form>
+      <details class="launch-advanced" id="eval-connection" hidden>
+        <summary>连接设置</summary>
+        <p class="note" id="eval-connection-source" hidden></p>
+        <form id="eval-connection-form" class="launch-form" method="post">
+          <div class="launch-fields">
+            <label class="launch-wide"><span>平台地址（打开评测平台，把浏览器地址栏里的地址粘贴过来）</span>
+              <input name="base_url" type="url" placeholder="https://你们的评测平台/eval" required></label>
+          </div>
+          <details class="launch-advanced" id="eval-connection-auth">
+            <summary>平台要求登录时再填</summary>
+            <div class="launch-fields eval-fields">
+              <label><span>鉴权方式</span><select name="auth">
+                <option value="none">无</option><option value="bearer">Bearer token</option><option value="cookie">Cookie</option>
+              </select></label>
+              <label><span>凭据</span><input name="credential" type="password" autocomplete="new-password" disabled></label>
+              <label class="launch-wide"><span>CA 证书文件路径（可选）</span><input name="ca_file" type="text" autocomplete="off"></label>
+            </div>
+          </details>
+          <div class="launch-actions">
+            <button type="submit" class="primary" id="eval-save-connection">保存并连接</button>
+            <button type="button" id="eval-test-connection">测试连接</button>
+          </div>
+          <p id="eval-connection-feedback" class="note" role="status" hidden></p>
+          <ul id="eval-connection-steps" class="eval-checks" aria-label="连接测试结果" aria-live="polite" hidden></ul>
+        </form>
+      </details>
     </section>
     <section id="eval-job" aria-labelledby="eval-job-title" hidden>
       <div class="launch-job-head"><h3 id="eval-job-title">公司评测任务</h3>
@@ -3064,8 +3062,6 @@ function mountEvalPlatform(request, choose) {
   const status = byId('eval-platform-status');
   const start = byId('eval-start');
   const refreshCatalog = byId('eval-load-catalog');
-  const loadTasks = byId('eval-load-tasks');
-  const taskList = byId('eval-task-list');
   const connection = byId('eval-connection');
   const settingsForm = byId('eval-connection-form');
   const settingsFields = settingsForm.elements;
@@ -3073,17 +3069,20 @@ function mountEvalPlatform(request, choose) {
   const steps = byId('eval-connection-steps');
   const testConnection = byId('eval-test-connection');
   const saveConnection = byId('eval-save-connection');
+  const firstSuite = 'perf-acceptance', firstTask = 'expr-try-catch-errors';  // the platform guide's example
+  const manualTask = '*';
   let catalog, settings, retrySubmission, settingAction;
   let loading = false, loadingSettings = false, submitting = false;
   const split = value => value.trim().split(/[,，\s]+/).filter(Boolean);
   const selection = () => fields.eval_set.value;
+  const recall = () => { try { return JSON.parse(localStorage.getItem('ases-eval-last')) ?? {}; } catch { return {}; } };
+  const remember = value => { try { localStorage.setItem('ases-eval-last', JSON.stringify(value)); } catch { /* private window */ } };
   const isAses = () => fields.program.value === 'ases';
   const selectedModel = () => fields.model_choice.value || fields.model.value.trim();
 
   function updateButtons() {
     const saving = settingAction === 'save';
     start.disabled = saving || loading || submitting || !catalog || !selection() || (!isAses() && !fields.version.value) || !selectedModel();
-    loadTasks.disabled = saving || !selection() || loading;
     refreshCatalog.disabled = saving || loading;
     testConnection.disabled = Boolean(settingAction);
     saveConnection.disabled = Boolean(settingAction) || loading || submitting;
@@ -3097,6 +3096,32 @@ function mountEvalPlatform(request, choose) {
     updateButtons();
   }
 
+  function updateManualTasks() {
+    const manual = fields.task_choice.value === manualTask;
+    byId('eval-manual-tasks').hidden = !manual;
+    fields.tasks.disabled = !manual;
+    fields.tasks.required = manual;
+  }
+
+  async function loadTasks() {
+    const suite = selection();
+    const row = catalog?.suites.find(item => item.slug === suite);
+    if (!row) return;
+    const whole = ['', row.task_count == null ? '整套题' : `整套题（${row.task_count} 题）`];
+    const manual = [manualTask, '自己填题目编号…'];
+    selectOptions(fields.task_choice, [whole, manual], manualTask);
+    updateManualTasks();
+    try {
+      const {short_ids: ids} = await request('/api/eval/tasks?' + new URLSearchParams({suite}));
+      // Keep what the user chose or typed while the list was loading.
+      if (suite !== selection() || fields.task_choice.value !== manualTask || fields.tasks.value || !ids.length) return;
+      const saved = recall();
+      const initial = [saved.suite === suite ? saved.task : undefined, firstTask, ids[0]].find(id => ids.includes(id));
+      selectOptions(fields.task_choice, [whole, manual, ...ids.map(id => [id, id])], initial);
+      updateManualTasks();
+    } catch { /* The task number can still be typed. */ }
+  }
+
   function updateProgramsAndModels(keepSelection = false) {
     if (!catalog) return;
     const automatic = isAses();
@@ -3104,7 +3129,8 @@ function mountEvalPlatform(request, choose) {
     byId('eval-engine-field').hidden = automatic;
     fields.agent_engine.disabled = automatic;
     byId('eval-program-field').hidden = automatic;
-    start.textContent = automatic ? '打包上传并开始评测' : '下发评测任务';
+    start.textContent = automatic ? '开始评测 ASES' : '开始评测';
+    byId('eval-start-hint').hidden = !automatic;
     const versions = catalog.versions.filter(row => {
       const name = typeof row.engine === 'string' ? row.engine.toLowerCase() : '';
       return !name || (name === 'cc' ? 'claude-code' : name) === engine;
@@ -3123,7 +3149,9 @@ function mountEvalPlatform(request, choose) {
 
     const models = catalog.models[engine];
     const oldModel = fields.model_choice.value;
-    const previous = keepSelection && (!oldModel || models.some(row => row.id === oldModel)) ? oldModel : undefined;
+    const last = recall().model;
+    const previous = keepSelection && (!oldModel || models.some(row => row.id === oldModel)) ? oldModel
+      : models.some(row => row.id === last) ? last : undefined;
     const choices = models.map(row => {
       const recent = row.last_used ? `最近 ${row.last_used}` : '最近使用日期未知';
       const uses = row.run_count ? [`用过 ${row.run_count} 次`, recent] : [];
@@ -3135,8 +3163,8 @@ function mountEvalPlatform(request, choose) {
 
   function clearTasks() {
     fields.tasks.value = '';
-    taskList.replaceChildren();
-    taskList.hidden = true;
+    fields.task_choice.replaceChildren();
+    updateManualTasks();
   }
 
   function showFeedback(message) {
@@ -3171,8 +3199,8 @@ function mountEvalPlatform(request, choose) {
     const source = byId('eval-connection-source');
     source.textContent = sources[saved.source] ?? '';
     source.hidden = !source.textContent;
-    refreshCatalog.hidden = !saved.configured;
-    status.textContent = saved.issue || (saved.configured ? '' : '评测平台尚未连接。');
+    byId('eval-connection-auth').open = saved.auth !== 'none' || Boolean(saved.ca_file);
+    status.textContent = saved.issue || (saved.configured ? '' : '第一次使用，请先填评测平台的地址。填一次就会记住。');
     updateCredential();
   }
 
@@ -3186,11 +3214,9 @@ function mountEvalPlatform(request, choose) {
     } catch (error) {
       if (error.status === 403) {
         settings = {configured: true};
-        refreshCatalog.hidden = false;
         await loadCatalog();
       } else {
         status.textContent = launchErrorText(error);
-        refreshCatalog.hidden = false;
       }
     } finally {
       loadingSettings = false;
@@ -3201,9 +3227,8 @@ function mountEvalPlatform(request, choose) {
     if (loading) return;
     const keepSelection = Boolean(catalog) && !form.hidden;
     loading = true;
-    taskList.hidden = true;
     updateButtons();
-    status.textContent = '正在读取平台评测集和智能体程序。';
+    status.textContent = '正在读取平台上的评测集和模型。';
     try {
       catalog = await request('/api/eval/catalog');
       const suites = catalog.suites.filter(row => typeof row.slug === 'string' && row.slug);
@@ -3213,13 +3238,17 @@ function mountEvalPlatform(request, choose) {
         clearTasks();
         return;
       }
-      const selected = suites.some(row => row.slug === selection()) ? selection() : undefined;
+      const current = suites.some(row => row.slug === selection()) ? selection() : undefined;
+      const selected = [current, recall().suite, firstSuite].find(slug => suites.some(row => row.slug === slug));
       selectOptions(fields.eval_set, suites.map(row => [row.slug,
         [row.name || row.slug, row.task_count == null ? null : `${row.task_count} 题`].filter(Boolean).join(' · ')]), selected);
-      if (!selected) clearTasks();
+      if (!current) {
+        clearTasks();
+        loadTasks();
+      }
       updateProgramsAndModels(keepSelection);
       form.hidden = false;
-      status.textContent = `已读取 ${suites.length} 套平台评测集。`;
+      status.textContent = `已连接平台，共 ${suites.length} 套评测集。`;
       if (catalog.history_issue) status.textContent += ' 暂时读不到评测记录，仍可选择或手动填写模型。';
     } catch (error) {
       catalog = undefined;
@@ -3300,32 +3329,12 @@ function mountEvalPlatform(request, choose) {
   fields.model.addEventListener('input', updateButtons);
   fields.eval_set.addEventListener('change', () => {
     clearTasks();
+    loadTasks();
     updateButtons();
   });
-  loadTasks.addEventListener('click', async () => {
-    const suite = selection();
-    const source = catalog;
-    taskList.hidden = false;
-    taskList.textContent = '正在读取题目编号。';
-    try {
-      const {short_ids: ids} = await request('/api/eval/tasks?' + new URLSearchParams({suite}));
-      if (suite !== selection() || source !== catalog) return;
-      if (!ids.length) {
-        taskList.textContent = '平台未返回题目编号。可手动填写或留空跑整套。';
-        return;
-      }
-      const label = element('label', `从 ${ids.length} 个题目编号中选择`);
-      const select = element('select');
-      selectOptions(select, [['', '请选择题目编号'], ...ids.map(id => [id, id])], '');
-      select.addEventListener('change', () => {
-        if (select.value) fields.tasks.value = [...new Set([...split(fields.tasks.value), select.value])].join(',');
-        select.value = '';
-      });
-      label.append(select);
-      taskList.replaceChildren(label);
-    } catch (error) {
-      if (suite === selection() && source === catalog) taskList.textContent = launchErrorText(error);
-    }
+  fields.task_choice.addEventListener('change', () => {
+    updateManualTasks();
+    if (!fields.tasks.disabled) fields.tasks.focus();
   });
 
   form.addEventListener('submit', async event => {
@@ -3339,11 +3348,14 @@ function mountEvalPlatform(request, choose) {
       if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) {
         throw new Error('重复跑几轮须填写 1 到 10 的整数。');
       }
+      const choice = fields.task_choice.value;
+      const chosen = choice === manualTask ? split(fields.tasks.value) : choice ? [choice] : [];
+      if (choice === manualTask && !chosen.length) throw new Error('请填写题目编号。');
       const program = isAses() ? {program: 'ases', agent_engine: 'opencode'}
         : {version: fields.version.value, agent_engine: fields.agent_engine.value};
       const data = {...program, source: 'eval-platform', suite: selection(),
                     model: selectedModel(), variant: fields.variant.value, repeats: Array.from({length: rounds}, (_, index) => index + 1),
-                    tasks: split(fields.tasks.value), start_judge: fields.start_judge.checked};
+                    tasks: chosen, start_judge: fields.start_judge.checked};
       if (fields.label.value.trim()) data.label = fields.label.value.trim();
       if (!data.tasks.length) {
         const suite = catalog.suites.find(row => row.slug === data.suite);
@@ -3357,6 +3369,7 @@ function mountEvalPlatform(request, choose) {
       }
       const {id} = await request('/api/batches', {...data, request_id: retrySubmission.id});
       retrySubmission = undefined;
+      remember({suite: data.suite, task: chosen.length === 1 ? chosen[0] : undefined, model: data.model});
       choose('eval', id, true);
     } catch (error) {
       showSubmitError(form, 'eval-submit-error', error);
@@ -4039,9 +4052,19 @@ function mountLaunch() {
     byId('launch-first-run').hidden = external || !options || customModel;
     refreshTerms();
   }
+  let sourceChosen = false;
   for (const radio of document.querySelectorAll('[name="launch-mode"], [name="suite-source"]')) {
-    radio.addEventListener('change', updateLaunchMode);
+    radio.addEventListener('change', () => {
+      sourceChosen = true;
+      updateLaunchMode();
+    });
   }
+  // Once the company platform is connected, it is what people come here for.
+  request('/api/eval/settings').then(saved => {
+    if (!saved.configured || sourceChosen) return;
+    document.querySelector('[name="suite-source"][value="eval-platform"]').checked = true;
+    updateLaunchMode();
+  }).catch(() => {});
   fields.mode.addEventListener('change', updateMode);
   for (const size of ['small_window', 'big_window']) fields[size].addEventListener('input', updateWindows);
   fields.model_config.addEventListener('change', () => {

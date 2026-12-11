@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import ssl
 from collections.abc import Callable, Iterator
@@ -82,14 +83,17 @@ def _detail(raw: bytes) -> str:
 
 
 def platform_url(address: str) -> str:
+    """Accept the address of any platform page, as copied from a browser."""
     try:
-        url = parse_base_url(address.strip())
+        url = parse_base_url(re.split(r"[?#]", address.strip(), maxsplit=1)[0])
     except ValueError:
         raise EvalPlatformError("请填写有效的 HTTP 或 HTTPS 平台地址。", field="base_url") from None
     path = url.path.rstrip("/")
-    while suffix := next((suffix for suffix in ("/docs", "/openapi.json", "/api") if path.endswith(suffix)), None):
+    while suffix := next((suffix for suffix in ("/docs", "/redoc", "/openapi.json", "/api") if path.endswith(suffix)), None):
         path = path.removesuffix(suffix).rstrip("/")
     if not path and url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        path = "/eval"
+    elif path.startswith("/eval/"):
         path = "/eval"
     return urlunsplit((url.scheme, url.netloc, path, "", ""))
 

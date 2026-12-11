@@ -81,6 +81,9 @@ class EvalTasks:
 
     def start(self) -> None:
         if self._worker is None:
+            with self._db() as db:
+                # An upload interrupted by a restart continues now instead of after its lease.
+                db.execute("UPDATE rounds SET due=?, ticket=NULL WHERE phase='upload' AND due IS NOT NULL", (time(),))
             self._stop.clear()
             self._worker = Thread(target=self._work, name="ases-eval-tasks", daemon=True)
             self._worker.start()

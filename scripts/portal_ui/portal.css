@@ -493,7 +493,6 @@ button:disabled, select:disabled { opacity: .56; cursor: default; }
 .launch-advanced > div { margin-top: .65rem; }
 .launch-fields input[type=checkbox] { width: auto; padding: 0; }
 .launch-fields label.check-control { display: flex; align-items: center; }
-.eval-notice { padding: .7rem .85rem; border-radius: .4rem; background: var(--accent-track); }
 #eval-job-progress { display: flex; flex-wrap: wrap; gap: .25rem .55rem; padding: 0; list-style: none; color: var(--secondary-ink); }
 #eval-job-progress li:not(:last-child)::after { content: '→'; margin-inline-start: .55rem; color: var(--secondary-ink); }
 #eval-job-progress [aria-current="step"] { color: var(--ink); font-weight: 700; }

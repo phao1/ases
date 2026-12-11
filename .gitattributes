@@ -9,3 +9,4 @@
 *.ico binary
 *.exe binary
 runtime/ases-runtime-linux-x86_64 binary
+*.bat text eol=crlf
