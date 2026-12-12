@@ -443,8 +443,8 @@ function mountLaunch() {
       const date = new Date(job.created_at * 1000).toLocaleString('zh-CN');
       const kind = job.experiment_key === 'quick' ? '单次评测' : job.kind === 'ablation' ? '方案对比'
         : job.kind === 'eval' ? '公司评测' : job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
-      const status = onPlatform(job.kind) ? evalStatus(job.status) : runStatus[job.status][1];
-      const tone = onPlatform(job.kind) ? evalTone(job.status) : runTone[job.status] ?? 'run';
+      const status = job.runner_fault ? '取包异常' : onPlatform(job.kind) ? evalStatus(job.status) : runStatus[job.status][1];
+      const tone = job.runner_fault ? 'bad' : onPlatform(job.kind) ? evalTone(job.status) : runTone[job.status] ?? 'run';
       const line = element('small', undefined, 'launch-history-status');
       line.append(element('span', status, 'dot dot-' + tone), document.createTextNode(kind));
       item.append(element('strong', (job.title ?? job.source).replace(/（ases-[0-9a-f]{12}）/, '')), line, element('small', date));

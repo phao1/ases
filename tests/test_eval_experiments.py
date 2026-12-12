@@ -84,7 +84,7 @@ def platform(monkeypatch):
     stub = Platform()
     monkeypatch.setattr(eval_tasks, "time", lambda: stub.now)
     monkeypatch.setattr(agent_package, "build", stub.build)
-    monkeypatch.setattr(eval_tasks, "ensure_version", lambda client, pkg, confirmed_ref: pkg.label)
+    monkeypatch.setattr(eval_tasks, "ensure_version", lambda client, pkg, confirmed_ref, audit: pkg.label)
     monkeypatch.setattr(eval_tasks.eval_observability, "trace", stub.trace)
     monkeypatch.setattr(eval_tasks.eval_diagnosis, "diagnose", stub.diagnose)
     return stub
@@ -176,6 +176,51 @@ def test_quick_one_submission_verifies_execution_and_accepts_a_200k_model(tmp_pa
     assert result["diagnosis"]["status"] == "ready" and platform.diagnose.call_args.kwargs["inferhub"]
     with pytest.raises(EvalPlatformError, match="1,000,000"):
         preview(platform, PILOT)
+
+
+@pytest.mark.parametrize("mismatch", [{}, {"label": "other"}, {"version_label": "other"},
+                                      {"evaluation_id": 999}, {"version_id": 999}])
+def test_running_quick_detects_late_runner_fallback_and_quarantines_grade(tmp_path, platform, monkeypatch, mismatch):
+    seen = []
+
+    def uploaded(client, pkg, confirmed_ref, audit):
+        seen.append(confirmed_ref)
+        audit.update(source="upload", version_id=1, slot="unknown")
+        return "1"
+
+    monkeypatch.setattr(eval_tasks, "ensure_version", uploaded)
+    platform.abort = Mock()
+    tasks = EvalTasks(tmp_path / "db", platform)
+    job = _submit(tasks, QUICK)
+    state = {"status": "running"}
+    platform.run = lambda eid: {"label": platform.payloads[0]["label"], **state, **mismatch}
+    platform.events = lambda eid: [{"message": "取 cli_package 下载失败，正在重试", "ts": platform.now}]
+    _sync(tasks)
+    first, = tasks.get(job)["arms"][0]["rounds"]
+    platform.now += 15
+    _sync(tasks)
+    second, = tasks.get(job)["arms"][0]["rounds"]
+    assert second["progress_at"] == first["progress_at"] < second["synced_at"]
+    assert not second["runner_fault"] and not platform.abort.called
+    platform.events = lambda eid: [{"message": "run start bin=<本地 OPENCODE_BIN>"}, {"message": "agent start"}]
+    platform.now += 15
+    _sync(tasks)
+    assert tasks.get(job)["runner_fault"] == "runner_fallback"
+    assert platform.abort.call_count == int(not mismatch)
+    if not mismatch:
+        platform.abort.assert_called_once_with(1)
+    platform.events = lambda eid: []
+    platform.now += 15
+    state["status"] = "done"
+    _sync(tasks)
+    result = tasks.get(job)
+    check = result["experiment_metrics"]["check"]
+    assert check["runner_fault"] and check["passed"] is None and not check["verified"] and not check["graded"]
+    assert not result["arms"][0]["stats"]["runs"] and not result["arms"][0]["uses"]["traced"]
+    assert len(platform.payloads) == 1 and platform.abort.call_count == int(not mismatch)
+    _submit(tasks, QUICK)
+    assert tasks.sync_once()
+    assert seen == [None, ""]
 
 
 def test_quick_delayed_logs_finish_with_explicit_gaps_in_two_minutes(tmp_path, platform):

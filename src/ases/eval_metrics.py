@@ -77,6 +77,8 @@ def matching_attempts(plan: dict, arm: dict) -> dict[tuple[str, int], tuple[dict
     duplicates = set()
     tasks = set(plan.get("tasks", []))
     for row in arm["rounds"]:
+        if row.get("runner_fault"):
+            continue
         rep, run = row["rep"], row.get("run", {})
         if plan.get("repeats") and rep not in plan["repeats"]:
             continue
@@ -356,6 +358,7 @@ def _quick_check(plan: dict, arm: dict, traces: dict) -> dict:
     complete = (submitted and arm["status"] == "done" and not simulated and agent_ok
                 and score is not None and trace.get("patch") == "nonempty")
     return {"submitted": submitted, "simulated": simulated, "trace": bool(trace), "window_ok": window_ok,
+            "runner_fault": row.get("runner_fault") or "",
             "agent_ok": agent_ok, "timed_out": timed_out, "patch": trace.get("patch"), "passed": score,
             "graded": score is not None, "verified": complete}
 

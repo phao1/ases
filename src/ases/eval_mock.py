@@ -167,6 +167,12 @@ class MockEvalPlatform:
 
     def _view(self, run: MockRun) -> tuple[dict, list[dict], list[dict]]:
         elapsed = float("inf") if run.tick is None else (self.clock() - run.tick) * self.speed
+        if "missing-cli-package" in self.faults and run.tick is not None:
+            detail, attempts, events = run.view(3)
+            events.extend([{"message": "按版本下载 cli_package 失败（回退本地 OPENCODE_BIN）"},
+                           {"message": f"version {run.spec['version_label']} has no cli_package artifact"},
+                           {"message": "run start bin=<本地 OPENCODE_BIN>"}])
+            return detail, attempts, events
         return run.view(elapsed)
 
     def _get(self, path: str, query: dict[str, list[str]], *, empty: bool) -> tuple[int, object]:
@@ -195,6 +201,9 @@ class MockEvalPlatform:
                 if match[2] == "events":
                     return 200, events[-_number(query, "limit", 50, maximum=200):]
                 if match[2] == "log":
+                    if "missing-cli-package" in self.faults:
+                        return 200, {"evaluation_id": run.evaluation, "log": "(no log)\n\nAuthorized users only." +
+                                    " All activities may be monitored and reported."}
                     tail = _number(query, "tail", 100, maximum=200)
                     return 200, "\n".join(f"{event['created_at']}  {event['message']}" for event in events[-tail:]) + "\n"
                 return 200, attempts if match[2] == "attempts" else detail

@@ -74,7 +74,7 @@ function mountExperiments(request, choose) {
     const target = plan.comparisons[0];
     if (quick) {
       card.append(element('p', '只跑一次 ASES，检查上传、做题、补丁、判题和反馈。不会自动启动对照组。'),
-        element('p', '作答限时 ' + plan.arms[0].time_limit_s / 60 + ' 分钟。平台排队或判题较慢时，总用时可能超过 10 分钟。', 'note'));
+        element('p', '作答限时 ' + plan.arms[0].time_limit_s / 60 + ' 分钟。排队和判题可能使总用时超过 10 分钟。执行器明确回退时将请求停止本次联调。', 'note'));
     } else if (plan.key === 'smoke') {
       card.append(element('p', '核对两组的模型、补丁、判题、用量与窗口记录。单题不作效果判断。'));
     } else if (plan.key === 'ablation' || plan.key === 'focus') {

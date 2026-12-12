@@ -308,7 +308,11 @@ function mountEvalDetail(request) {
       wait();
       try {
         const file = await content(path);
-        if (turn === ticket) body.replaceChildren(...[download(path), file.note, element('pre', file.text || '（空）')].filter(Boolean));
+        const empty = file.text.split('\n').every(line => ['', '(no log)',
+          'Authorized users only. All activities may be monitored and reported.'].includes(line.trim()));
+        const preview = empty ? element('p', '平台还没有返回程序日志。请查看本轮平台事件，确认执行器是否已取到程序。', 'eval-notice')
+          : element('pre', file.text);
+        if (turn === ticket) body.replaceChildren(...[download(path), file.note, preview].filter(Boolean));
       } catch (error) {
         if (turn === ticket) body.replaceChildren(element('p', launchErrorText(error), 'eval-notice'));
       }

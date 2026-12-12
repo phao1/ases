@@ -17,6 +17,7 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 from uuid import uuid4
 
+from ases.eval_delivery import ArtifactAPI, artifact_api
 from ases.models import parse_base_url
 from ases.privacy import SecretRedactor
 
@@ -173,6 +174,7 @@ class EvalPlatform:
                  timeout_s: float = 30) -> None:
         self.base_url = platform_url(base_url)
         self.ca_file, self.timeout_s = ca_file, timeout_s
+        self._artifact_api: ArtifactAPI | None = None
         self._headers = {"Accept": "application/json"}
         if token and cookie:
             raise EvalPlatformError("请只配置 ASES_EVAL_TOKEN 或 ASES_EVAL_COOKIE 中的一种鉴权方式。", field="auth")
@@ -325,6 +327,25 @@ class EvalPlatform:
     def versions(self) -> list[dict]:
         return self._rows("/api/versions?limit=1000", valid_row=lambda row: _nonempty_field(row, "label"))
 
+    def artifact_contract(self) -> ArtifactAPI:
+        if self._artifact_api is None:
+            try:
+                schema = self._object("/openapi.json", timeout_s=min(self.timeout_s, 3))
+            except EvalPlatformError:
+                # The original API exposes only multipart field "file" and no artifact listing.
+                schema = {}
+            self._artifact_api = artifact_api(schema)
+        return self._artifact_api
+
+    def version_artifacts(self, version: str) -> list:
+        ref = _path_segment(version, "版本")
+        try:
+            return self._observability_rows(f"/api/versions/{ref}/artifacts", "artifacts")
+        except EvalPlatformError as exc:
+            if exc.http_status == 404:
+                return []
+            raise
+
     def models(self) -> list[str]:
         """Read the optional model list from the gateway on the platform's origin."""
         return list(self.model_windows())
@@ -364,7 +385,7 @@ class EvalPlatform:
             data["notes"] = _required_text(notes, "版本说明")
         return self._object("/api/versions", payload=data)
 
-    def upload_binary(self, version: str, path: Path) -> dict:
+    def upload_binary(self, version: str, path: Path, *, contract: ArtifactAPI = ArtifactAPI()) -> dict:
         ref = _path_segment(version, "版本")
         if not path.is_file():
             raise EvalPlatformError("找不到要上传的程序文件。", status=422)
@@ -373,6 +394,9 @@ class EvalPlatform:
             boundary = uuid4().hex
             begin = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
                      'Content-Type: application/octet-stream\r\n\r\n').encode("ascii")
+            if contract.form in ("kind", "artifact_kind"):
+                begin = (f'--{boundary}\r\nContent-Disposition: form-data; name="{contract.form}"\r\n\r\n'
+                         'cli_package\r\n').encode("ascii") + begin
             end = f"\r\n--{boundary}--\r\n".encode("ascii")
             length = len(begin) + os.fstat(file.fileno()).st_size + len(end)
 
@@ -383,7 +407,8 @@ class EvalPlatform:
                 yield end
 
             headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(length)}
-            return self._object(f"/api/versions/{ref}/artifacts", file=chunks(), headers=headers)
+            query = "?" + urlencode({contract.query: "cli_package"}) if contract.query else ""
+            return self._object(f"/api/versions/{ref}/artifacts{query}", file=chunks(), headers=headers)
 
     @staticmethod
     def submission(data: dict, *, version_required: bool = True) -> dict:
@@ -504,7 +529,17 @@ class EvalPlatform:
                 if isinstance(row, dict)]
 
     def run_log(self, evaluation_id: int, *, download: bool = False) -> EvalContent:
-        return self._content(f"/api/runs/{_evaluation_id(evaluation_id)}/log", download=download)
+        suffix = "" if download else "?tail=100"
+        content = self._content(f"/api/runs/{_evaluation_id(evaluation_id)}/log{suffix}", download=download)
+        if not content.clipped and content.data.lstrip().startswith(b"{"):
+            try:
+                wrapped = json.loads(content.data)
+            except (ValueError, RecursionError):
+                return content
+            if isinstance(wrapped, dict) and isinstance(wrapped.get("log"), str):
+                raw = self._redact.bytes(wrapped["log"].encode("utf-8", errors="replace"))
+                return EvalContent(raw, len(raw), False)
+        return content
 
     def abort(self, evaluation_id: int) -> dict:
         return self._object(f"/api/runs/{_evaluation_id(evaluation_id)}", payload={"status": "aborted"},

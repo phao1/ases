@@ -151,6 +151,9 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 .eval-section { padding: 1.2rem 1.5rem; }
 .eval-section h4 { font-size: 1.02rem; margin: 0; }
 .eval-section > .note { margin: .2rem 0 .7rem; }
+.eval-delivery { overflow-wrap: anywhere; }
+.eval-delivery .eval-delivery-save { margin: .25rem .5rem; }
+.eval-delivery small { display: block; margin-top: .5rem; }
 .eval-notice { padding: .6rem .9rem; border-radius: .6rem; background: var(--warn-soft); font-size: .88rem; overflow-wrap: anywhere; }
 .eval-notice-bad { background: var(--bad-soft); }
 .eval-results td { white-space: nowrap; }

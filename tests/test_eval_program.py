@@ -10,7 +10,7 @@ from urllib.request import Request
 
 import pytest
 
-from ases import abilities, agent_package, cli, eval_tasks
+from ases import abilities, agent_package, cli, eval_delivery, eval_tasks
 from ases.eval_mock import MockEvalPlatform
 from ases.eval_platform import EvalPlatform, EvalPlatformError, platform_url
 from ases.eval_tasks import EvalTasks
@@ -119,7 +119,8 @@ def test_launch_snapshots_sources_and_posts_the_exact_run_payload(tmp_path, plat
     assert tasks.sync_once()
     assert tasks.get(job)["rounds"][0]["phase"] == "queued"
     assert platform.calls == [("GET", "/api/versions", 11), ("POST", "/api/versions", 11),
-                              ("POST", "/api/versions/1/artifacts", 120)]
+                              ("GET", "/openapi.json", 3), ("POST", "/api/versions/1/artifacts", 120),
+                              ("GET", "/api/versions", 11)]
     binary = platform.mock.uploads[1]
     assert sha256(binary).hexdigest() == package.sha256 == platform.mock.versions[0]["file_sha256"]
     with zipfile.ZipFile(BytesIO(binary)) as archive:
@@ -225,7 +226,7 @@ def test_registration_conflict_looks_up_the_version_again(tmp_path, platform, pa
     assert tasks.sync_once()
     assert [(method, path) for method, path, _ in platform.calls] == [
         ("GET", "/api/versions"), ("POST", "/api/versions"), ("GET", "/api/versions"),
-        ("POST", "/api/versions/1/artifacts"),
+        ("GET", "/openapi.json"), ("POST", "/api/versions/1/artifacts"), ("GET", "/api/versions"),
     ]
     assert tasks.sync_once() and len(platform.run_payloads) == 1
 
@@ -254,6 +255,133 @@ def test_upload_rejects_mismatched_platform_hashes(tmp_path, platform, packages,
     assert label in result["rounds"][0]["error"] and "校验值" in result["rounds"][0]["error"]
     assert platform.mock.upload_posts == (where == "receipt")
     assert not tasks.sync_once() and not platform.run_payloads
+
+
+@pytest.mark.parametrize("repair", [True, False])
+def test_missing_slot_overrides_matching_version_hash_before_submission(tmp_path, platform, packages, monkeypatch, repair):
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    package, = packages[1]
+    platform.mock.versions.append({"id": 1, "label": package.label, "engine": "opencode",
+                                   "file_size": package.path.stat().st_size, "file_sha256": package.sha256})
+    respond = platform.respond
+
+    def with_listing(path, query, request):
+        if path == "/openapi.json":
+            route = {"get": {"responses": {"200": {"content": {"application/json": {}}}}}}
+            return 200, {"paths": {"/api/versions/{id}/artifacts": route}}
+        if path.endswith("/artifacts") and request.get_method() == "GET":
+            return 200, {"artifacts": [{"kind": "cli_package", "historical": not (repair and platform.mock.upload_posts)}]}
+        return respond(path, query, request)
+
+    monkeypatch.setattr(platform, "respond", with_listing)
+    _settle(tasks)
+    row, = tasks.get(job)["rounds"]
+    assert platform.mock.upload_posts == 1
+    assert len(platform.run_payloads) == int(repair)
+    if repair:
+        assert row["delivery"]["slot"] == "present" and row["delivery"]["source"] == "upload"
+        assert row["delivery"]["listing"] and row["delivery"]["receipt_hash"]
+    else:
+        assert row["phase"] == "rejected" and "cli_package" in row["error"]
+
+
+@pytest.mark.parametrize("wrong", [{"id": 2}, {"file_size": 42}, {"file_sha256": "a" * 64},
+                                   {"has_cli_package": False}, {"artifacts": []},
+                                   {"cli_package": {"sha256": "a" * 64}},
+                                   {"artifacts": [{"kind": "cli_package", "bytes": 42}]}])
+def test_receipt_does_not_override_bad_version_readback(tmp_path, platform, packages, monkeypatch, wrong):
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    respond = platform.respond
+
+    def corrupt(path, query, request):
+        status, result = respond(path, query, request)
+        if path.endswith("/artifacts"):
+            platform.mock.versions[0].update(wrong)
+        return status, result
+
+    monkeypatch.setattr(platform, "respond", corrupt)
+    _settle(tasks)
+    assert platform.mock.upload_posts == 1 and not platform.run_payloads
+    assert tasks.get(job)["rounds"][0]["phase"] == "rejected"
+
+
+def test_streaming_upload_obeys_only_declared_kind_fields(platform, tmp_path, monkeypatch):
+    file = tmp_path / "binary"
+    file.write_bytes(b"opaque program data")
+    schema = {"$ref": "#/components/schemas/Upload"}
+    upload = {"parameters": [{"name": "kind", "in": "query", "schema": {"enum": ["cli_package", "other"]}}],
+              "requestBody": {"content": {"multipart/form-data": {"schema": schema}}}}
+    contract = {"paths": {"/eval/api/versions/{version_id}/artifacts": {"post": upload}},
+                "components": {"schemas": {"Upload": {"properties": {"artifact_kind": {"type": "string"}}}}}}
+
+    def post(path, query, request):
+        if path == "/openapi.json":
+            return 200, contract
+        assert query == {"kind": ["cli_package"]} and path == "/api/versions/1/artifacts"
+        raw = b"".join(request.data)
+        assert int(request.get_header("Content-length")) == len(raw)
+        assert b'name="artifact_kind"\r\n\r\ncli_package\r\n' in raw
+        assert raw.count(b'name="file"') == 1 and file.read_bytes() in raw
+        return 200, {}
+
+    monkeypatch.setattr(platform, "respond", post)
+    client = platform.client
+    client.upload_binary("1", file, contract=client.artifact_contract())
+    assert client.artifact_contract() == eval_delivery.ArtifactAPI("kind", "artifact_kind", documented=True)
+    assert len(platform.calls) == 2
+    upload["parameters"][0]["schema"]["enum"] = ["other"]
+    schema["$ref"] = "https://other.invalid/Upload"
+    assert eval_delivery.artifact_api(contract) == eval_delivery.ArtifactAPI(documented=True)
+    upload["parameters"][0]["schema"] = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+    assert eval_delivery.artifact_api(contract).query == "kind"
+
+
+def test_existing_job_migrates_events_and_rejects_stale_confirmation(tmp_path, platform, packages):
+    path = tmp_path / "db"
+    tasks = EvalTasks(path, platform.client)
+    job = tasks.submit(_submission())
+    _settle(tasks)
+    assert platform.mock.upload_posts == len(platform.run_payloads) == 1
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE rounds SET events=?", (json.dumps([{"detail": "version test has no cli_package artifact"}]),))
+        for column in ("runner_fault", "progress_at", "delivery"):
+            db.execute(f"ALTER TABLE rounds DROP COLUMN {column}")
+    restarted = EvalTasks(path, platform.client)
+    assert restarted.get(job)["runner_fault"] == restarted.history()[0]["runner_fault"] == "missing_cli_package"
+    platform.now += 15
+    _settle(restarted)
+    row, = restarted.get(job)["rounds"]
+    assert row["status"] == "done" and not row["abort_attempted"]
+    assert row["runner_fault"] == "missing_cli_package" and row["delivery"]["source"] == "legacy"
+    assert platform.mock.upload_posts == len(platform.run_payloads) == 1
+    restarted.submit(_submission())
+    _settle(restarted)
+    assert platform.mock.upload_posts == len(platform.run_payloads) == 2
+
+
+def test_runner_requires_positive_evidence_of_local_selection():
+    events = [{"message": "version example has no cli_package artifact"}, {"message": "agent start"}]
+    assert eval_delivery.runner_fault(events) == "missing_cli_package"
+    assert not eval_delivery.used_local_binary(events)
+    assert not eval_delivery.runner_fault([{"message": "(no log)"}, {"text": "不回退本地 OPENCODE_BIN"}])
+    events.append({"msg": "按版本下载 cli_package 失败（回退本地 OPENCODE_BIN）"})
+    assert eval_delivery.used_local_binary(events)
+    assert eval_delivery.runner_fault(list(reversed(events))) == "missing_cli_package"
+
+
+def test_log_unwraps_server_envelope_and_keeps_non_enveloped_logs(platform, monkeypatch):
+    requests = []
+
+    def logs(path, query, request):
+        requests.append((path, query))
+        return 200, {"log": "第一行\n第二行", "label": "example"} if query else "program log"
+
+    monkeypatch.setattr(platform, "respond", logs)
+    assert platform.client.run_log(7).text == "第一行\n第二行"
+    assert platform.client.run_log(7, download=True).text == "program log"
+    assert requests == [("/api/runs/7/log", {"tail": ["100"]}), ("/api/runs/7/log", {})]
 
 
 @pytest.mark.parametrize("status", [401, 408, 409, 422, 429])

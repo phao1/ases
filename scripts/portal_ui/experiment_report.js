@@ -38,9 +38,13 @@ function experimentFeedback(job) {
 }
 
 function downloadExperimentFeedback(job) {
-  const data = JSON.stringify(experimentFeedback(job), null, 2);
+  downloadEvalJson(`ases-feedback-${job.experiment.key}.json`, experimentFeedback(job));
+}
+
+function downloadEvalJson(filename, value) {
+  const data = JSON.stringify(value, null, 2);
   const link = element('a');
-  link.download = `ases-feedback-${job.experiment.key}.json`;
+  link.download = filename;
   link.href = URL.createObjectURL(new Blob([data], {type: 'application/json'}));
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
@@ -60,7 +64,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   const check = results.check;
   const reviewed = diagnosis?.status === 'ready';
   const pending = !job.finished_at || ['waiting', 'running'].includes(diagnosis?.status);
-  const unknown = pending ? '等待中' : '未核实';
+  const unknown = check?.runner_fault ? '已排除' : pending ? '等待中' : '未核实';
   const patch = {nonempty: '非空', empty: '空补丁', listed: '未标大小', missing: '缺失', ambiguous: '多份记录'};
   evalTiles(check ? [
     ['打包与下发', check.submitted ? '已接收' : unknown, check.simulated ? '模拟数据' : '1 题 · 1 组 · 1 轮'],
@@ -68,7 +72,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       check.trace ? '已收到日志' : 'OpenCode 探查与 ASES 主控'],
     ['代码补丁', patch[check.patch] ?? unknown, '仅检查本次产物'],
     ['平台判题', check.graded ? check.passed ? '通过' : '未通过' : unknown,
-      reviewed ? '反馈已生成' : pending ? '等待分析' : '分析未完成'],
+      check.runner_fault ? '取包异常' : reviewed ? '反馈已生成' : pending ? '等待分析' : '分析未完成'],
   ] : [
     ['已结束的运行', `${finished} / ${job.arms.length * plan.repeats.length}`, primary.simulated ? '模拟数据' : plan.formal ? '正式验收' : '探索实验'],
     ...(single ? [
@@ -326,7 +330,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
         : button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
       const heading = [label, element('small', arm.version)];
       const count = [element('strong', `${stats.passed} / ${stats.graded}`), element('small', rate(stats.pass_rate))];
-      const status = [evalPill(evalTone(arm.status), evalStatus(arm.status))];
+      const status = [arm.rounds.some(row => row.runner_fault) ? evalPill('bad', '取包异常') :
+        evalPill(evalTone(arm.status), evalStatus(arm.status))];
       if (stats.broken) status.push(element('small', `${stats.broken} 次运行出错或停止`));
       evalRow(table.body, heading, [count, status, evalCount(stats.tokens_per_run), evalDuration(stats.seconds_per_run)]);
     }
@@ -334,6 +339,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       : '各组按实际返回的题目汇总。点击方案名查看该组全部日志。', table.wrap);
   }
 
+  if (check?.runner_fault) return [runs()];
   const sections = [check ? quickReport() : comparisons()];
   if (!plan.formal) sections.push(diagnoses());
   if (!check) sections.push(goals());

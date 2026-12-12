@@ -20,7 +20,7 @@ from time import time
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
-from ases import abilities, config, eval_experiments, eval_observability
+from ases import abilities, config, eval_experiments, eval_observability, eval_program
 from ases import eval_platform as platform_api
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
 from ases.agents.kernels import KernelUnavailable
@@ -569,6 +569,19 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 parts = [unquote(segment, errors="strict") for segment in route.split("/")]
             except UnicodeError:
                 raise _RequestError(400, "评测记录的地址有误。") from None
+            if parts == ["delivery"] and not download:
+                job = server.eval_connection.tasks.get(job_id)
+                spec = job["spec"]
+                if spec.get("program") != "ases" or not spec.get("sha256"):
+                    raise _RequestError(400, "这轮评测没有通过门户上传 ASES 程序。")
+                run = next(row["run"] for row in job["rounds"] if row["rep"] == rep)
+                evidence = eval_program.inspect_label(client, spec["version"], spec["sha256"])
+                if type(run.get("version_id")) is int:
+                    evidence["run_version_id"] = run["version_id"]
+                if run.get("version_label"):
+                    evidence["run_version_matches"] = run["version_label"] == spec["version"]
+                self._json(200, evidence)
+                return
             if parts == ["log"]:
                 content, filename = client.run_log(eid, download=download), f"run-{eid}.log"
             elif len(parts) >= 2 and parts[0] == "attempts":

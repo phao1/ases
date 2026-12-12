@@ -269,6 +269,10 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
     if plan.get("formal"):
         return {"source": "rules", "model": "", "summary": "正式验收仅汇总指标。", "note": "",
                 "total_failures": None, "evidence": [], "findings": []}
+    if metrics.get("check", {}).get("runner_fault"):
+        return {"source": "rules", "model": "", "summary": "执行器没有使用本次 ASES 程序。该轮不计入成绩。",
+                "note": "请核对版本库的 cli_package 记录与执行器的下载来源。无需调整模型或题目。",
+                "total_failures": None, "evidence": [], "findings": []}
     cases, total = _sample(plan, arms, metrics, traces)
     evidence, groups = [], defaultdict(list)
     for index, case in enumerate(cases):
