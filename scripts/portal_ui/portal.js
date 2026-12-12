@@ -267,7 +267,7 @@ function mountTabs() {
     const trigger = event.target.closest('[data-open-tab]');
     if (trigger) activate(trigger.dataset.openTab, true);
   });
-  const restore = () => activate(location.hash.slice(1), false, false);
+  const restore = () => activate(location.hash.slice(1) || (subtabs.length ? 'launch' : targets[0]), false, false);
   window.addEventListener('hashchange', restore);
   window.addEventListener('popstate', restore);
   restore();

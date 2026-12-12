@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from ases import abilities, agent_package, eval_bundle, eval_observability, eval_tasks
-from ases.eval_experiments import ACCEPTANCE, LARGE, SMALL, preview
+from ases.eval_experiments import ACCEPTANCE, LARGE, SMALL, catalog, preview
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 from ases.eval_tasks import EvalTasks
 
@@ -96,6 +96,59 @@ def _sync(tasks):
         if not tasks.sync_once():
             return
     pytest.fail("Unexpected repeated work without clock advance")
+
+
+def test_pilot_catalog_prepares_exact_plan_without_dispatch(platform):
+    platform.suites = Mock(return_value=[{"slug": "other"}, {"slug": PILOT["suite"]}])
+    windows = {"embed-v1": LARGE, "tts-demo": LARGE, "short-coder": SMALL, "demo": LARGE,
+               "myai/deepseek-v4.1-flash-codeagent": None, "demo-coder": LARGE}
+    platform.model_windows = Mock(return_value=windows)
+    result = catalog(platform)
+    platform.model_windows.assert_called_once_with()
+    assert result["model_source"] == "gateway"
+    assert result["defaults"] == {**PILOT, "model": "demo-coder", "focus": "board", "confirmed_capacity": False,
+                                  "inferhub": True, "analysis_model": ""}
+    plan = result["pilot"]
+    assert plan == preview(platform, result["defaults"])
+    assert plan["model"] == "myai/demo-coder" and plan["baseline_verified"]
+    assert plan["attempts"] == 18 and plan["inferhub"] and not plan["blocked"]
+    assert len(plan["arms"]) == 3 and len(plan["tasks"]) == 6
+    assert not platform.builds and not platform.payloads
+    windows["myai/deepseek-v4.1-flash-codeagent"] = LARGE
+    assert catalog(platform)["pilot"]["model"] == "myai/deepseek-v4.1-flash-codeagent"
+
+
+def test_pilot_without_gateway_reuses_only_completed_opencode_routes(platform):
+    platform.suites = Mock(return_value=[{"slug": PILOT["suite"]}])
+    platform.model_windows = Mock(return_value={})
+    platform.recent_runs = Mock(return_value=[
+        {"agent_engine": "claude-code", "status": "done", "model": "other"},
+        {"agent_engine": "opencode", "status": "failed", "model": "failed"},
+        {"agent_engine": "opencode", "status": "done", "model": "myai/bad model"},
+        {"agent_engine": "opencode", "status": "done", "model": "myai/myai/invalid"},
+        {"agent_engine": "OpenCode", "status": "done", "model": "myai/demo"},
+        {"status": "partial", "model": "myai/previous"},
+    ])
+    result = catalog(platform)
+    assert result["model_source"] == "history"
+    assert result["windows"] == {"myai/demo": None, "myai/previous": None}
+    assert not platform.model_windows()
+    assert result["pilot"] == preview(platform, result["defaults"])
+    assert result["pilot"]["model"] == "myai/demo" and not result["pilot"]["baseline_verified"]
+    platform.recent_runs.side_effect = EvalPlatformError("unavailable")
+    result = catalog(platform)
+    assert "pilot" not in result and result["issue"]
+
+
+def test_pilot_does_not_silently_substitute_another_suite_or_short_window(platform):
+    platform.tasks = Mock()
+    result = catalog(platform)
+    assert "pilot" not in result and "perf-acceptance" in result["issue"]
+    platform.suites = Mock(return_value=[{"slug": PILOT["suite"]}])
+    platform.model_windows = Mock(return_value={"short": SMALL, "embedding": LARGE, "reranker": LARGE})
+    result = catalog(platform)
+    assert "pilot" not in result and "1M" in result["issue"]
+    platform.tasks.assert_not_called()
 
 
 def test_preview_is_stable_and_uses_same_tasks_for_single_switch_retests(platform):

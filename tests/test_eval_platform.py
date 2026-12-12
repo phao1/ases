@@ -8,12 +8,14 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler
 from io import BytesIO
 from time import monotonic, sleep
+from unittest.mock import MagicMock, Mock
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 import pytest
 
-from ases import abilities, cli, eval_platform, eval_tasks
+from ases import abilities, cli, cli_compare, eval_platform, eval_settings, eval_tasks, portal
+from ases.compare import CompareRuntime
 from ases.eval_mock import MockEvalPlatform
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 
@@ -186,6 +188,74 @@ def test_gateway_models_do_not_follow_cross_origin_redirects(eval_endpoint, loop
         with loopback_http(Redirect) as port:
             client = EvalPlatform(f"http://127.0.0.1:{port}/eval", token=_CREDENTIAL)
             assert client.models() == []
+
+
+def test_only_pinned_endpoint_can_be_discovered(monkeypatch):
+    expected = "https://rsi.rnd.example.invalid/eval"
+    monkeypatch.setattr(eval_settings, "_DEFAULT_ENDPOINT_SHA256", sha256(expected.encode()).hexdigest())
+    monkeypatch.setattr(eval_settings, "_local_domains", lambda: iter(["example.invalid.other", "other.invalid"]))
+    assert eval_settings.default_platform({"http://rsi.rnd.example.invalid/eval", expected + "/other"}) is None
+    assert eval_settings.default_platform({expected}) == expected
+    monkeypatch.setattr(eval_settings, "_local_domains", lambda: iter(["localhost", "DEV.Example.Invalid."]))
+    assert eval_settings.default_platform(set()) == expected
+
+
+def test_fresh_local_portal_has_ready_pilot_without_saving_or_creating_a_job(
+        monkeypatch, eval_endpoint, serve_portal, tmp_path):
+    with eval_endpoint() as (url, mock):
+        monkeypatch.setattr(eval_settings, "default_platform", lambda history: url)
+        monkeypatch.setenv("ASES_EVAL_TOKEN", _CREDENTIAL)
+        with serve_portal(auto_connect=True) as request:
+            settings = request("GET", "/api/eval/settings")[1]
+            assert settings["source"] == "automatic" and settings["base_url"] == url
+            assert settings["auth"] == "none" and not settings["has_credential"]
+            status, presets = request("GET", "/api/eval/experiments")
+            assert status == 200 and presets["pilot"]["attempts"] == 18
+            assert presets["pilot"]["model"] == "myai/gateway-demo-model"
+            assert request("POST", "/api/eval/experiments/preview", presets["defaults"],
+                           authorized=True) == (200, presets["pilot"])
+            assert not request("GET", "/api/jobs")[1]["jobs"] and not mock.run_posts
+            assert not (tmp_path / "jobs" / "eval-platform.json").exists()
+
+
+def test_saved_and_explicit_connections_take_priority_over_automatic(monkeypatch, eval_endpoint, serve_portal):
+    discover = Mock(side_effect=AssertionError("should not try discovery"))
+    monkeypatch.setattr(eval_settings, "default_platform", discover)
+    with eval_endpoint() as (saved, _), eval_endpoint() as (override, _):
+        with serve_portal(auto_connect=True, eval_base_url="") as request:
+            assert request("GET", "/api/eval/settings")[1]["source"] == "none"
+            assert request("POST", "/api/eval/settings", _settings(saved), authorized=True)[0] == 200
+        with serve_portal(auto_connect=True) as request:
+            assert request("GET", "/api/eval/settings")[1]["base_url"] == saved
+        monkeypatch.setenv("ASES_EVAL_BASE_URL", override)
+        with serve_portal(auto_connect=True) as request:
+            assert request("GET", "/api/eval/settings")[1]["base_url"] == override
+    discover.assert_not_called()
+
+
+def test_model_windows_support_numeric_strings_and_skip_invalid_fields(monkeypatch):
+    client = EvalPlatform("https://example.invalid/eval")
+    monkeypatch.setattr(client, "_object", Mock(return_value={"data": [
+        {"id": "a", "context_window": "1048576"},
+        {"id": "b", "context_window": True, "max_model_len": "200000"},
+        {"id": "c", "context_length": "unknown"},
+    ]}))
+    assert client.model_windows() == {"a": 1_048_576, "b": 200_000, "c": None}
+
+
+def test_portal_open_uses_the_bound_port_and_task_tab(monkeypatch):
+    calls = []
+    server = MagicMock()
+    server.__enter__.return_value.server_port = 9876
+    server.__enter__.return_value.serve_forever.side_effect = lambda: calls.append("serve")
+    create = Mock(return_value=server)
+    monkeypatch.setattr(portal, "make_server", create)
+    monkeypatch.setattr(cli_compare, "_runtime", Mock(return_value=CompareRuntime()))
+    monkeypatch.setattr(cli_compare, "profile_from_args", Mock(return_value=None))
+    monkeypatch.setattr("webbrowser.open", calls.append)
+    assert cli.main(["portal", "serve", "--port", "0", "--open"]) == 0
+    assert create.call_args.kwargs["auto_connect"] is True
+    assert calls == ["http://127.0.0.1:9876/#launch", "serve"]
 
 
 def test_disabled_platform_does_not_affect_portal(serve_portal):

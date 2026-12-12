@@ -2,12 +2,15 @@
 
 import hashlib
 import json
+import re
 
 from ases import abilities, eval_bundle
+from ases.eval_catalog import engine_name
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 
 SMALL = 200_000
 LARGE = 1_000_000
+PILOT_SUITE = "perf-acceptance"
 ACCEPTANCE = ("swe-bench-verified", "multi-swe-bench-java")
 _ORDER = {
     "map": ("代码地图", "定位符号和调用方，减少找错文件。"),
@@ -34,6 +37,62 @@ def options() -> dict:
                         for key, (title, limit, rounds) in RECIPES.items()],
             "focus": [{"id": key, "title": title} for key, (title, _) in _ORDER.items()],
             "acceptance": ACCEPTANCE, "opencode_version": eval_bundle.VERSION}
+
+
+def _chat_model(model: object) -> bool:
+    return (isinstance(model, str) and bool(model.removeprefix("myai/")) and model.isprintable()
+            and not model.startswith("myai/myai/")
+            and not re.search(r"\s|embedding|rerank|(?:^|[-_/])(embed|tts|asr)(?:$|[-_/])", model, re.I))
+
+
+def _pilot_model(windows: dict[str, int | None]) -> str:
+    """Prefer a confirmed 1M model, then a coding model with undeclared capacity."""
+    candidates = [name for name, size in windows.items()
+                  if _chat_model(name) and (size is None or size >= LARGE)]
+
+    def priority(name: str) -> tuple[bool, bool, bool, str]:
+        key = name.lower()
+        return (windows[name] is None, "deepseek-v4.1-flash" not in key,
+                not any(tag in key for tag in ("codeagent", "codex", "coder")), key)
+
+    return min(candidates, key=priority, default="")
+
+
+def catalog(client: EvalPlatform) -> dict:
+    """Prepare the pilot in a single read. Upload and dispatch require a separate, explicit POST."""
+    suites = [{key: row[key] for key in ("slug", "name", "task_count") if key in row} for row in client.suites()]
+    windows = dict(client.model_windows())
+    source = "gateway"
+    if windows:
+        model = _pilot_model(windows)
+    else:
+        # Some gateways omit the models endpoint. Only reuse OpenCode routes observed on this platform.
+        source = "history"
+        try:
+            recent = client.recent_runs()
+        except EvalPlatformError:
+            recent = []
+        for row in recent:
+            name = row.get("model")
+            engine = engine_name(row.get("agent_engine"))
+            if row.get("status") in ("done", "partial") and _chat_model(name):
+                if engine == "opencode" or (not engine and name.startswith("myai/")):
+                    windows.setdefault(name, None)
+        model = next(iter(windows), "")
+    selection = {"key": "pilot", "suite": PILOT_SUITE, "model": model, "focus": "board",
+                 "inferhub": True, "analysis_model": "", "confirmed_capacity": False}
+    result = {**options(), "suites": suites, "windows": windows, "model_source": source, "defaults": selection}
+    if not any(row["slug"] == PILOT_SUITE for row in suites):
+        result["issue"] = "平台暂未提供首轮题集 perf-acceptance，未切换到其他题集。请刷新平台资源。"
+    elif not model:
+        result["issue"] = ("平台清单中没有适合 1M 对照的模型。请刷新平台资源。" if windows else
+                           "暂时读不到可用的网关模型或近期 OpenCode 记录。请刷新平台资源。")
+    else:
+        try:
+            result["pilot"] = preview(client, selection, windows=windows)
+        except EvalPlatformError as exc:
+            result["issue"] = str(exc)
+    return result
 
 
 def _arm(key: str, name: str, selected: list[str], *, native: bool = False, window: int = SMALL) -> dict:
@@ -89,7 +148,7 @@ def _scope(client: EvalPlatform, suite: str, limit: int | None) -> list[str]:
     return sorted(tasks, key=priority)[:limit]
 
 
-def preview(client: EvalPlatform, selection: dict) -> dict:
+def preview(client: EvalPlatform, selection: dict, *, windows: dict[str, int | None] | None = None) -> dict:
     allowed = {"key", "suite", "model", "focus", "inferhub", "analysis_model", "confirmed_capacity"}
     if not isinstance(selection, dict) or selection.keys() - allowed:
         raise EvalPlatformError("实验选项包含未知字段。")
@@ -113,7 +172,8 @@ def preview(client: EvalPlatform, selection: dict) -> dict:
     arms, comparisons = _design(key, focus)
     requested = max(arm["window"] for arm in arms)
     bare = model.removeprefix("myai/")
-    windows = client.model_windows()
+    if windows is None:
+        windows = client.model_windows()
     if windows and bare not in windows and f"myai/{bare}" not in windows:
         raise EvalPlatformError("模型已不在网关清单中，请刷新并重新选择。")
     capacity = windows.get(bare) or windows.get(f"myai/{bare}")

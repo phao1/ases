@@ -1126,9 +1126,10 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 #experiment-builder :is(header,footer), .experiment-heading, #experiment-analysis {
   display: flex; align-items: center; gap: .65rem 1rem; flex-wrap: wrap;
 }
-#experiment-builder :is(header,footer) { margin-bottom: .9rem; }
-#experiment-builder :is(h3,footer p), .experiment-heading strong { margin: 0 auto 0 0; }
-#experiment-builder fieldset { margin: 0; padding: 0; min-width: 0; border: 0; }
+#experiment-builder header { justify-content: space-between; margin-bottom: .9rem; }
+#experiment-builder footer { margin-top: 1rem; padding-top: .85rem; border-top: 1px solid var(--band-border); font-size: .85rem; }
+#experiment-builder h3, .experiment-heading strong { margin: 0 auto 0 0; }
+#experiment-builder fieldset { margin: .8rem 0 0; padding: 0; min-width: 0; border: 0; }
 #experiment-builder summary { cursor: pointer; color: var(--electric); width: fit-content; }
 #experiment-builder :is(input[type=text],select) { display: block; margin-top: .35rem; width: 100%; min-width: 0; min-height: 2.35rem; }
 .experiment-choices { display: grid; gap: .65rem; grid-template-columns: 1fr 1.4fr 1.6fr; }
@@ -1139,6 +1140,7 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 #experiment-status { margin: .4rem 0 .8rem; }
 .experiment-scope { padding: 1rem; margin-bottom: 1rem; border: 1px solid var(--band-border); border-radius: .85rem; }
 .experiment-scope p { margin: .65rem 0; }
+.experiment-model-line { overflow-wrap: anywhere; font-size: .86rem; }
 .experiment-scope details { margin: .5rem 0; font-size: .86rem; }
 .experiment-scope small { color: var(--secondary-ink); }
 .experiment-scope .chip { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
@@ -1146,9 +1148,10 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 .experiment-arms { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem,100%),1fr)); gap: .45rem; margin: .9rem 0; }
 .experiment-arms div { display: grid; padding: .7rem .8rem; background: var(--idle-soft); border-radius: .5rem; }
 .experiment-arms div:first-child { color: var(--electric); background: var(--run-soft); }
-.experiment-suite, #experiment-total, .experiment-targets dt { font-weight: 600; }
+.experiment-suite, .experiment-targets dt { font-weight: 600; }
+#experiment-total { margin: .25rem 0 0; color: var(--secondary-ink); font-variant-numeric: tabular-nums; }
 #experiment-start { min-height: 2.75rem; padding-inline: 1.45rem; border-radius: .6rem; }
-.experiment-targets { border-top: 1px solid var(--band-border); padding-top: .85rem; font-size: .86rem; }
+#experiment-adjust, .experiment-targets { font-size: .86rem; margin-top: .65rem; }
 .experiment-targets dd { margin: .2rem 0 .65rem; color: var(--secondary-ink); }
 @media (max-width: 850px) { .experiment-choices { grid-template-columns: minmax(0, 1fr); } }
 
@@ -1394,14 +1397,18 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
     </fieldset>
     <fieldset id="batch-source" class="segmented no-terms">
       <legend>评测集来源</legend>
-      <label><input type="radio" name="suite-source" value="experiment"> 本轮实验</label>
-      <label><input type="radio" name="suite-source" value="local" checked> ASES 本机评测集</label>
+      <label><input type="radio" name="suite-source" value="experiment" checked> 本轮实验</label>
+      <label><input type="radio" name="suite-source" value="local"> ASES 本机评测集</label>
       <label><input type="radio" name="suite-source" value="eval-platform"> 公司评测平台</label>
     </fieldset>
     <section id="experiment-builder" class="card no-terms" aria-label="本轮实验" hidden>
-      <header><h3>公司平台实验</h3>
-        <button id="experiment-reload" type="button" class="link-button">刷新平台资源</button>
-        <button id="experiment-settings" type="button" class="link-button">平台连接</button></header>
+      <header>
+        <div><h3 id="experiment-title">首轮试跑</h3><p id="experiment-total"></p></div>
+        <button type="button" id="experiment-start" class="primary" disabled>启动任务</button>
+      </header>
+      <p id="experiment-status" role="status"></p>
+      <div id="experiment-preview" hidden></div>
+      <details id="experiment-adjust"><summary>调整实验方案</summary>
       <fieldset id="experiment-controls" disabled>
         <div class="experiment-choices">
           <label>实验方案<select id="experiment-recipe"></select></label>
@@ -1421,11 +1428,12 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
           </details>
         </div>
       </fieldset>
-      <p id="experiment-status" role="status"></p>
-      <div id="experiment-preview" hidden></div>
-      <footer><p id="experiment-total"></p>
-        <button type="button" id="experiment-start" class="primary" disabled>启动任务</button></footer>
+      </details>
       <details class="experiment-targets"><summary>六项指标与合格线</summary><dl id="experiment-targets"></dl></details>
+      <footer>
+        <button id="experiment-reload" type="button" class="link-button">刷新平台资源</button>
+        <button id="experiment-settings" type="button" class="link-button">平台连接</button>
+      </footer>
     </section>
     <div class="card launch-first-run" id="launch-first-run" hidden>
       <h3>添加公司模型</h3>
@@ -2022,7 +2030,7 @@ function mountTabs() {
     const trigger = event.target.closest('[data-open-tab]');
     if (trigger) activate(trigger.dataset.openTab, true);
   });
-  const restore = () => activate(location.hash.slice(1), false, false);
+  const restore = () => activate(location.hash.slice(1) || (subtabs.length ? 'launch' : targets[0]), false, false);
   window.addEventListener('hashchange', restore);
   window.addEventListener('popstate', restore);
   restore();
@@ -3677,6 +3685,7 @@ function mountEvalPlatform(request, choose) {
     settingsFields.credential.value = '';
     const sources = {
       local: '当前使用本机保存的设置。',
+      automatic: '已根据本机网络自动匹配平台。保存其他连接可覆盖自动匹配。',
       environment: '当前使用环境变量中的设置。环境变量优先于本机保存的设置。',
       startup: '当前使用启动门户时指定的设置。启动设置优先于本机保存的设置。',
     };
@@ -4765,8 +4774,8 @@ function mountExperiments(request, choose) {
     el('total').textContent = '';
     return ++generation;
   }
-  function selectOptions(select, pairs, preferred) {
-    const value = select.value;
+  function selectOptions(select, pairs, preferred, reset = false) {
+    const value = reset ? null : select.value;
     select.replaceChildren(...pairs.map(([id, name]) => new Option(name, id)));
     for (const candidate of [value, preferred]) {
       if (pairs.some(([id]) => candidate === id)) {
@@ -4775,20 +4784,23 @@ function mountExperiments(request, choose) {
       }
     }
   }
-  function updateChoices() {
+  function updateChoices(reset = false) {
     const formal = recipe.value === 'formal';
     focus.parentNode.hidden = recipe.value !== 'focus';
     el('analysis').hidden = formal;
     el('model-settings').hidden = !el('inferhub').checked;
     custom.parentNode.hidden = !!model.value;
-    selectOptions(suite, data.suites.filter(row => data.acceptance.includes(row.slug) === formal)
-      .map(row => [row.slug, (row.name || row.slug) + (row.task_count ? ' · ' + row.task_count + ' 题' : '')]),
-      formal ? 'multi-swe-bench-java' : 'perf-acceptance');
+    const suites = data.suites.filter(row => data.acceptance.includes(row.slug) === formal)
+      .map(row => [row.slug, (row.name || row.slug) + (row.task_count ? ' · ' + row.task_count + ' 题' : '')]);
+    if (!formal && !suites.some(([id]) => id === data.defaults.suite)) suites.unshift(['', '首轮题集暂不可用']);
+    selectOptions(suite, suites, formal ? 'multi-swe-bench-java' : data.defaults.suite, reset);
   }
   function display(plan) {
+    el('title').textContent = plan.title;
     const card = element('div', undefined, 'experiment-scope');
     const title = element('div', undefined, 'experiment-heading');
-    title.append(element('strong', plan.title),
+    const suiteName = data.suites.find(entry => entry.slug === plan.eval_set)?.name;
+    title.append(element('strong', suiteName || plan.eval_set),
       element('span', plan.formal ? '独立题集 · 仅报告结果' : '开发集 · 探索性结果', 'pill pill-run'));
     const arms = element('div', undefined, 'experiment-arms');
     for (const arm of plan.arms) {
@@ -4801,7 +4813,9 @@ function mountExperiments(request, choose) {
     const list = element('div', undefined, 'chips');
     const chips = plan.tasks.map(task => element('code', task, 'chip'));
     list.append(...chips.slice(0, 6));
-    card.append(title, arms, label, list);
+    const modelLine = element('p', '共用模型 · ' + plan.model, 'experiment-model-line');
+    if (data.model_source === 'history') modelLine.append('（沿用近期 OpenCode 记录）');
+    card.append(title, modelLine, arms, label, list);
     if (chips.length > 6) {
       const rest = element('details'), more = element('div', undefined, 'chips');
       more.append(...chips.slice(6));
@@ -4828,7 +4842,8 @@ function mountExperiments(request, choose) {
     card.append(details);
     const desc = plan.capacity ? '网关标注上限 ' + number.format(plan.capacity) : plan.baseline_verified ?
       '窗口由操作者确认' : '网关未声明窗口，结果将标记为待核实';
-    card.append(element('small', 'OpenCode ' + plan.opencode_version + ' · ' + desc));
+    const review = plan.formal ? '只汇总成绩' : plan.inferhub ? 'InferHub 自动分析，离线时用本机规则' : '本机规则分析';
+    card.append(element('small', 'OpenCode ' + plan.opencode_version + ' · ' + desc + ' · 自动判题 · ' + review));
     preview.replaceChildren(card);
     preview.hidden = false;
     capacity.parentNode.hidden = !!plan.capacity;
@@ -4836,22 +4851,25 @@ function mountExperiments(request, choose) {
     el('total').textContent = plan.tasks.length + ' 题 × ' + plan.arms.length + ' 组 × ' +
       plan.repeats.length + ' 轮，共 ' + number.format(plan.attempts) + ' 次作答';
     message(plan.blocked, true);
+    if (plan.blocked) el('adjust').open = true;
     start.disabled = !!plan.blocked;
   }
-  async function prepare(gen) {
+  async function prepare(gen, initial = false) {
     const selection = {key: recipe.value, suite: suite.value, model: model.value || custom.value.trim(),
       focus: focus.value, confirmed_capacity: capacity.checked, inferhub: el('inferhub').checked && recipe.value !== 'formal',
       analysis_model: analyst.value.trim()};
-    if (!selection.suite) return message('平台没有适用的题集，请切换方案或检查平台连接。', true);
-    if (!selection.model) return message('网关未返回可用的模型清单，请填写平台上的模型 ID。');
+    if (initial && data.issue) return message(data.issue, true);
+    if (!selection.suite) return message('平台没有适用的题集，请刷新平台资源。', true);
+    if (!selection.model) return message('暂时无法匹配共用模型，请刷新平台资源。', true);
     message('正在核对平台上的题单和模型…');
     try {
-      const plan = await request(path + '/preview', selection);
+      const same = initial && data.pilot && Object.entries(data.defaults).every(([key, value]) => selection[key] === value);
+      const plan = same ? data.pilot : await request(path + '/preview', selection);
       if (generation !== gen) return;
-      display(plan);
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const request_id = Array.from(bytes, v => v.toString(16).padStart(2, '0')).join('');
       pending = {selection, digest: plan.digest, request_id};
+      display(plan);
     } catch (error) {
       if (generation === gen) message(error.message, true);
     }
@@ -4866,16 +4884,26 @@ function mountExperiments(request, choose) {
     try {
       const catalog = await request(path);
       if (gen !== generation) return;
+      const initial = !data;
       data = catalog;
-      selectOptions(recipe, data.recipes.map(row => [row.key, row.title]), 'pilot');
-      selectOptions(focus, data.focus.map(row => [row.id, row.title]), 'board');
+      const defaults = data.defaults;
+      if (initial) {
+        el('inferhub').checked = defaults.inferhub;
+        analyst.value = defaults.analysis_model;
+        custom.value = '';
+      }
+      selectOptions(recipe, data.recipes.map(row => [row.key, row.title]), defaults.key, initial);
+      selectOptions(focus, data.focus.map(row => [row.id, row.title]), defaults.focus, initial);
       const entries = Object.entries(data.windows).sort((a, b) => (b[1] || 0) - (a[1] || 0));
-      selectOptions(model, entries.map(([id, n]) => [id, id + (n ? ' · ' + number.format(n) : '')]));
-      updateChoices();
+      const choices = entries.map(([id, n]) => [id, id + (n ? ' · ' + number.format(n) : '')]);
+      if (!defaults.model) choices.unshift(['', '未匹配到 1M 模型']);
+      selectOptions(model, choices, defaults.model, initial);
+      updateChoices(initial);
       controls.disabled = false;
-      await prepare(gen);
+      await prepare(gen, initial);
     } catch (error) {
-      if (generation === gen) message(error.message, true);
+      if (generation === gen) message(error.status === 503 ?
+        '暂未识别到评测平台。请连接公司网络后重新打开门户，或通过「平台连接」查看设置。' : error.message, true);
     }
   }
   controls.addEventListener('input', event => {
@@ -5841,19 +5869,10 @@ function mountLaunch() {
     byId('launch-first-run').hidden = external || !options || customModel;
     refreshTerms();
   }
-  let sourceChosen = false;
   for (const radio of document.querySelectorAll('[name="launch-mode"], [name="suite-source"]')) {
-    radio.addEventListener('change', () => {
-      sourceChosen = true;
-      updateLaunchMode();
-    });
+    radio.addEventListener('change', updateLaunchMode);
   }
-  // Once the company platform is connected, it is what people come here for.
-  request('/api/eval/settings').then(saved => {
-    if (!saved.configured || sourceChosen) return;
-    document.querySelector('[name="suite-source"][value="experiment"]').checked = true;
-    updateLaunchMode();
-  }).catch(() => {});
+  updateLaunchMode();
   fields.mode.addEventListener('change', updateMode);
   for (const size of ['small_window', 'big_window']) fields[size].addEventListener('input', updateWindows);
   fields.model_config.addEventListener('change', () => {

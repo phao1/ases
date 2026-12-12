@@ -162,6 +162,7 @@ function mountEvalPlatform(request, choose) {
     settingsFields.credential.value = '';
     const sources = {
       local: '当前使用本机保存的设置。',
+      automatic: '已根据本机网络自动匹配平台。保存其他连接可覆盖自动匹配。',
       environment: '当前使用环境变量中的设置。环境变量优先于本机保存的设置。',
       startup: '当前使用启动门户时指定的设置。启动设置优先于本机保存的设置。',
     };

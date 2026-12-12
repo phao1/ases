@@ -28,7 +28,7 @@ const checks = [
   ['I', 'Recorded steps, code changes, grading and files of one task'],
   ['J', 'Ability comparison: choose plans, run them, see which abilities matter'],
   ['K', 'A comparison can be stopped'],
-  ['L', 'Preview six fixed tasks, dispatch three pinned programs, review and export feedback'],
+  ['L', 'Open the portal and start the preset in one click, then review and export feedback'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -234,9 +234,9 @@ const platformSource = '[name="suite-source"][value="eval-platform"]';
 const asesChoice = `${formSelector('program')}[value="ases"]`;
 const existingChoice = `${formSelector('program')}[value="platform"]`;
 
-async function mockAt(faults = '') {
+async function mockAt(faults = '', requireLogin = true) {
   const service = launch(python, ['-m', 'ases', 'eval', 'mock-server', '--port', '0',
-    '--speed', '2', '--auth-token', token], {...localEnv, ASES_EVAL_MOCK_FAULTS: faults});
+    '--speed', '2', '--auth-token', requireLogin ? token : ''], {...localEnv, ASES_EVAL_MOCK_FAULTS: faults});
   return until(() => {
     checkAlive(service, 'Demo platform');
     return service.stdout.match(/ASES mock eval at (http:\/\/127\.0\.0\.1:\d+\/eval)/)?.[1];
@@ -258,10 +258,19 @@ async function cancelWholeSet(page, count) {
   assert.equal(question, `确定要跑整套吗？共 ${count} 题`);
 }
 
-async function portalAt(work, port = 0) {
-  const service = launch(python, ['-m', 'ases', 'portal', 'serve', '--port', String(port),
-    '--jobs-dir', join(work, 'comparisons'), '--models-file', join(work, 'models.json'),
-    '--env-file', join(work, 'unused-env-file')], localEnv);
+async function portalAt(work, port = 0, automatic = '') {
+  // A developer may have a live InferHub or an intranet DNS suffix. Neither belongs in this test.
+  const offline = [
+    'from unittest.mock import patch',
+    'from os import environ',
+    'from ases.cli import main',
+    'with (patch("ases.eval_diagnosis._inferhub", side_effect=ConnectionRefusedError),',
+    '      patch("ases.eval_settings.default_platform", return_value=environ["MOCK_PLATFORM"] or None)):',
+    '    raise SystemExit(main())',
+  ].join('\n');
+  const service = launch(python, ['-c', offline, 'portal', 'serve', '--port', String(port),
+    '--jobs-dir', join(work, automatic ? 'fresh' : 'comparisons'), '--models-file', join(work, 'models.json'),
+    '--env-file', join(work, 'unused-env-file')], {...localEnv, MOCK_PLATFORM: automatic});
   const address = await until(() => {
     checkAlive(service, 'ASES portal');
     return service.stdout.match(/ASES portal at (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
@@ -469,8 +478,8 @@ async function main() {
       await stop(portal.service);
       portal = await portalAt(work, portal.port);
       page = await browser.page(portal.address);
-      await page.click('#tab-tasks');
       await page.visible('#experiment-preview');
+      assert(await page.evaluate(() => document.querySelector('#tab-tasks').getAttribute('aria-selected') === 'true'));
       await page.click(platformSource);
       await page.visible(formSelector('eval_set'));
       await page.click('#eval-connection summary');
@@ -639,13 +648,22 @@ async function main() {
       await page.wait(() => document.querySelector('#eval-job-status').textContent === '已停止', 'the stopped status', 12000);
     });
     await check(11, async () => {
-      await page.click('#launch-back');
-      await page.click('[name="suite-source"][value="experiment"]');
+      await page.close();
+      await stop(portal.service);
+      const pilotMock = await mockAt('no-versions', false);
+      portal = await portalAt(work, 0, pilotMock);
+      page = await browser.page(portal.address + '/#launch');
       await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 6 &&
         document.querySelector('#experiment-total').textContent.includes('18 次作答'), 'the paired pilot scope');
-      assert.equal(await page.evaluate(() => document.querySelector('#experiment-suite').value), 'perf-acceptance');
-      await page.click('#experiment-inferhub'); // Never contact a real InferHub during the mock run.
-      await page.wait(() => !document.querySelector('#experiment-start').disabled, 'the offline pilot');
+      assert.deepEqual(await page.evaluate(() => {
+        const el = key => document.getElementById('experiment-' + key);
+        return [el('recipe').value, el('suite').value, el('model').value, el('inferhub').checked,
+          el('adjust').open, el('start').disabled, el('start').getBoundingClientRect().bottom < 720];
+      }), ['pilot', 'perf-acceptance', 'gateway-demo-model', true, false, false, true]);
+      assert.equal((await api(portal.address, '/api/eval/settings')).source, 'automatic');
+      assert.deepEqual((await api(portal.address, '/api/jobs')).jobs, []);
+      assert.equal((await api(pilotMock, '/_mock/status')).run_posts, 0);
+      assert.deepEqual(await api(pilotMock, '/api/versions'), []);
       await page.screenshot('11-pilot.png', '#experiment-builder');
       await page.click('#experiment-start');
       const id = await until(async () => (await api(portal.address, '/api/jobs')).jobs
@@ -655,8 +673,11 @@ async function main() {
         return result.diagnosis.status === 'ready' && result;
       }, 'recorded traces and rule analysis', 90000);
       assert.deepEqual(job.experiment.arms.map(arm => arm.window), [200000, 1000000, 200000]);
+      assert(job.experiment.inferhub && job.experiment.attempts === 18);
+      assert.equal((await api(pilotMock, '/_mock/status')).run_posts, 3);
       assert.equal(job.experiment_metrics.comparisons.length, 3);
       assert.equal(job.diagnosis.source, 'rules');
+      assert(job.diagnosis.note.includes('InferHub'));
       await page.visible('#experiment-feedback');
       assert.equal(await page.evaluate(() => document.querySelectorAll('.experiment-goals tbody tr').length), 6);
       await page.shot('12-pilot-report.png');

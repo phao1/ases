@@ -613,19 +613,10 @@ function mountLaunch() {
     byId('launch-first-run').hidden = external || !options || customModel;
     refreshTerms();
   }
-  let sourceChosen = false;
   for (const radio of document.querySelectorAll('[name="launch-mode"], [name="suite-source"]')) {
-    radio.addEventListener('change', () => {
-      sourceChosen = true;
-      updateLaunchMode();
-    });
+    radio.addEventListener('change', updateLaunchMode);
   }
-  // Once the company platform is connected, it is what people come here for.
-  request('/api/eval/settings').then(saved => {
-    if (!saved.configured || sourceChosen) return;
-    document.querySelector('[name="suite-source"][value="experiment"]').checked = true;
-    updateLaunchMode();
-  }).catch(() => {});
+  updateLaunchMode();
   fields.mode.addEventListener('change', updateMode);
   for (const size of ['small_window', 'big_window']) fields[size].addEventListener('input', updateWindows);
   fields.model_config.addEventListener('change', () => {

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 
@@ -17,6 +21,74 @@ _CHECKS = {
     "address": "地址能连通", "auth": "鉴权", "suites": "读取评测集",
     "versions": "读取智能体版本", "runs": "读取历史运行",
 }
+
+# Only the approved HTTPS endpoint may be used for a fresh local installation.
+# A random DNS search suffix must never become a target for program uploads.
+_DEFAULT_ENDPOINT_SHA256 = "97ef8dd06b7087b6a4b6195c134bd138e1f31cf0fc1af3a50edc43bd499922fb"
+
+
+def _local_domains() -> Iterator[str]:
+    """Use local machine settings only. No DNS queries, address probes or directory lookups."""
+    yield os.environ.get("USERDNSDOMAIN", "")
+    yield from os.environ.get("LOCALDOMAIN", "").split()
+    try:
+        yield socket.gethostname().partition(".")[2]
+    except OSError:
+        pass
+    if os.name == "nt":
+        import winreg
+
+        root = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
+
+        def network_keys() -> Iterator[str]:
+            yield root
+            # A VPN can supply a connection-specific suffix without changing the Windows domain.
+            interfaces = root + r"\Interfaces"
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, interfaces) as key:
+                    for index in range(winreg.QueryInfoKey(key)[0]):
+                        yield interfaces + "\\" + winreg.EnumKey(key, index)
+            except OSError:
+                pass
+
+        for path in network_keys():
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                    for field in ("Domain", "DhcpDomain", "SearchList"):
+                        try:
+                            value, _ = winreg.QueryValueEx(key, field)
+                        except OSError:
+                            continue
+                        if isinstance(value, str):
+                            yield from value.replace(",", " ").split()
+            except OSError:
+                continue
+    else:
+        try:
+            with open("/etc/resolv.conf", encoding="ascii", errors="replace") as stream:
+                for line in stream:
+                    parts = line.partition("#")[0].split()
+                    if parts and parts[0] in ("search", "domain"):
+                        yield from parts[1:]
+        except OSError:
+            pass
+
+
+def default_platform(history: set[str]) -> str | None:
+    """Recognize the pinned endpoint from past jobs or local network settings."""
+    for address in history:
+        if address.isascii() and sha256(address.encode()).hexdigest() == _DEFAULT_ENDPOINT_SHA256:
+            return address
+    for domain in _local_domains():
+        if not domain.isascii():
+            continue
+        labels = domain.lower().strip(".").split(".")
+        if len(labels) < 2:
+            continue
+        address = f"https://rsi.rnd.{'.'.join(labels[-2:])}/eval"
+        if sha256(address.encode()).hexdigest() == _DEFAULT_ENDPOINT_SHA256:
+            return address
+    return None
 
 
 @dataclass(frozen=True)
@@ -85,13 +157,14 @@ def _check_connection(client: EvalPlatform) -> dict[str, tuple[bool, str]]:
 
 class EvalConnection:
     def __init__(self, path: Path, tasks: EvalTasks, *, base_url: str | None = None,
-                 client: EvalPlatform | None = None) -> None:
+                 client: EvalPlatform | None = None, auto_connect: bool = False) -> None:
         self.path, self.tasks = path, tasks
         self._lock = Lock()
         self._environment = eval_environment(base_url)
         self._override = client
         self._startup_source = "startup" if client is not None or base_url is not None else "environment"
         self._saved: EvalSettings | None = None
+        self._automatic: EvalSettings | None = None
         self._previous: dict[str, EvalSettings] = {}
         self._file_issue = ""
         try:
@@ -110,6 +183,11 @@ class EvalConnection:
             pass
         except (OSError, ValueError, RecursionError):
             self._file_issue = "无法读取本机保存的评测平台设置。请在门户重新填写并保存。"
+        if (auto_connect and client is None and base_url is None and not self._environment["base_url"]
+                and self._saved is None and not self._file_issue
+                and (address := default_platform(tasks.pending_endpoints(include_finished=True)))):
+            # Never attach ambient bearer tokens or cookies to a discovered address.
+            self._automatic = EvalSettings(address, "none", "", self._environment["ca_file"])
         self._activate()
 
     def _activate(self, local_client: EvalPlatform | None = None) -> None:
@@ -130,12 +208,16 @@ class EvalConnection:
                     active = self._saved.client(environment=env)
                 else:
                     active = local_client or self._saved.client()
+            elif self._automatic is not None:
+                self._source = "automatic"
+                active = self._automatic.client()
         except EvalPlatformError as exc:
             self._issue = str(exc)
         previous = {}
         for address, settings in self._previous.items():
             try:
-                previous[address] = self.tasks.client_for(address) or settings.client(environment=env if apply_env else None)
+                # Credentials supplied for the current connection must not migrate to older endpoints.
+                previous[address] = self.tasks.client_for(address) or settings.client()
             except EvalPlatformError:
                 continue  # The job remains in SQLite even when its original connection cannot be restored.
         self.tasks.set_client(active, previous=previous)
@@ -174,8 +256,9 @@ class EvalConnection:
             client = settings.client()
             previous = self._previous.copy()
             pending = self.tasks.pending_endpoints(include_finished=True)
-            if self._saved and self._saved.base_url in pending:
-                previous[self._saved.base_url] = self._saved
+            prior = self._saved or self._automatic
+            if prior and prior.base_url in pending:
+                previous[prior.base_url] = prior
             previous = {address: value for address, value in previous.items()
                         if address in pending and address != settings.base_url}
             record = {**asdict(settings), "previous": [asdict(value) for value in previous.values()]}

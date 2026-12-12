@@ -637,14 +637,18 @@ def launch(glossary: dict) -> str:
     </fieldset>
     <fieldset id="batch-source" class="segmented no-terms">
       <legend>评测集来源</legend>
-      <label><input type="radio" name="suite-source" value="experiment"> 本轮实验</label>
-      <label><input type="radio" name="suite-source" value="local" checked> ASES 本机评测集</label>
+      <label><input type="radio" name="suite-source" value="experiment" checked> 本轮实验</label>
+      <label><input type="radio" name="suite-source" value="local"> ASES 本机评测集</label>
       <label><input type="radio" name="suite-source" value="eval-platform"> 公司评测平台</label>
     </fieldset>
     <section id="experiment-builder" class="card no-terms" aria-label="本轮实验" hidden>
-      <header><h3>公司平台实验</h3>
-        <button id="experiment-reload" type="button" class="link-button">刷新平台资源</button>
-        <button id="experiment-settings" type="button" class="link-button">平台连接</button></header>
+      <header>
+        <div><h3 id="experiment-title">首轮试跑</h3><p id="experiment-total"></p></div>
+        <button type="button" id="experiment-start" class="primary" disabled>启动任务</button>
+      </header>
+      <p id="experiment-status" role="status"></p>
+      <div id="experiment-preview" hidden></div>
+      <details id="experiment-adjust"><summary>调整实验方案</summary>
       <fieldset id="experiment-controls" disabled>
         <div class="experiment-choices">
           <label>实验方案<select id="experiment-recipe"></select></label>
@@ -664,11 +668,12 @@ def launch(glossary: dict) -> str:
           </details>
         </div>
       </fieldset>
-      <p id="experiment-status" role="status"></p>
-      <div id="experiment-preview" hidden></div>
-      <footer><p id="experiment-total"></p>
-        <button type="button" id="experiment-start" class="primary" disabled>启动任务</button></footer>
+      </details>
       <details class="experiment-targets"><summary>六项指标与合格线</summary><dl id="experiment-targets"></dl></details>
+      <footer>
+        <button id="experiment-reload" type="button" class="link-button">刷新平台资源</button>
+        <button id="experiment-settings" type="button" class="link-button">平台连接</button>
+      </footer>
     </section>
     <div class="card launch-first-run" id="launch-first-run" hidden>
       <h3>添加公司模型</h3>

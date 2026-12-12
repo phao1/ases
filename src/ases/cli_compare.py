@@ -49,6 +49,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     serve = commands.add_parser("serve", help="serve the portal and comparison API")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--open", action="store_true", help="open the task page after the portal is listening")
     serve.add_argument("--jobs-dir", type=Path)
     serve.add_argument("--max-usd", type=float, default=3.0)
     serve.add_argument("--allow-remote", action="store_true")
@@ -105,8 +106,12 @@ def _serve(args: argparse.Namespace) -> int:
                       sandbox_tests=args.sandbox_tests)
     with make_server(args.host, args.port, jobs_dir=args.jobs_dir, max_usd=args.max_usd,
                      allow_remote=args.allow_remote, runtime=runtime, models_file=args.models_file,
-                     eval_base_url=args.eval_base_url) as server:
+                     eval_base_url=args.eval_base_url, auto_connect=True) as server:
         host = f"[{args.host}]" if ":" in args.host else args.host
-        print(f"ASES portal at http://{host}:{server.server_port}", flush=True)
+        address = f"http://{host}:{server.server_port}"
+        print(f"ASES portal at {address}", flush=True)
+        if args.open:
+            import webbrowser
+            webbrowser.open(address + "/#launch")
         server.serve_forever()
     return 0

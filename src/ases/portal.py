@@ -321,7 +321,8 @@ class _IPv6PortalServer(PortalServer):
 def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | None = None,
                 batches_dir: Path | None = None, max_usd: float = 3, allow_remote: bool = False,
                 runtime: CompareRuntime | None = None, models_file: Path | None = None,
-                eval_platform: EvalPlatform | None = None, eval_base_url: str | None = None) -> PortalServer:
+                eval_platform: EvalPlatform | None = None, eval_base_url: str | None = None,
+                auto_connect: bool = False) -> PortalServer:
     local = _loopback(host)
     if not local and not allow_remote:
         raise ValueError("Use a loopback bind address or pass --allow-remote")
@@ -518,10 +519,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 return
             if path == "/api/eval/experiments" and not fields:
                 self._local_eval_settings()
-                client = self._eval_client()
-                suites = [{key: row[key] for key in ("slug", "name", "task_count") if key in row}
-                          for row in client.suites()]
-                self._json(200, {**eval_experiments.options(), "suites": suites, "windows": client.model_windows()})
+                self._json(200, eval_experiments.catalog(self._eval_client()))
                 return
             if match := _EVAL_JOB_ROUTE.fullmatch(path):
                 self._get_eval_job(match[1], int(match[2]), match[3], fields)
@@ -700,7 +698,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
         tasks = EvalTasks(server.jobs.path / "eval-tasks.sqlite3", None)
         server.jobs.eval_tasks = tasks
         server.eval_connection = EvalConnection(server.jobs.path / "eval-platform.json", tasks,
-                                                base_url=eval_base_url, client=eval_platform)
+                                                base_url=eval_base_url, client=eval_platform, auto_connect=local and auto_connect)
         tasks.start()
     except BaseException:
         server.server_close()

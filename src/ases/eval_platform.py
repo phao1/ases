@@ -342,7 +342,15 @@ class EvalPlatform:
         for row in rows:
             if isinstance(row, dict) and _nonempty_field(row, "id"):
                 fields = ("context_window", "context_length", "max_model_len", "max_context_length")
-                result[row["id"].strip()] = next((n for field in fields if type(n := row.get(field)) is int and n > 0), None)
+                for field in fields:
+                    n = row.get(field)
+                    if isinstance(n, str) and n.isascii() and n.isdigit() and len(n) <= 12:
+                        n = int(n)
+                    if type(n) is int and n > 0:
+                        result[row["id"].strip()] = n
+                        break
+                else:
+                    result[row["id"].strip()] = None
         return result
 
     def register_version(self, label: str, engine: str, *, commit_sha: str | None = None,

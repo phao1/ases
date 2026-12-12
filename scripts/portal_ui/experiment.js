@@ -22,8 +22,8 @@ function mountExperiments(request, choose) {
     el('total').textContent = '';
     return ++generation;
   }
-  function selectOptions(select, pairs, preferred) {
-    const value = select.value;
+  function selectOptions(select, pairs, preferred, reset = false) {
+    const value = reset ? null : select.value;
     select.replaceChildren(...pairs.map(([id, name]) => new Option(name, id)));
     for (const candidate of [value, preferred]) {
       if (pairs.some(([id]) => candidate === id)) {
@@ -32,20 +32,23 @@ function mountExperiments(request, choose) {
       }
     }
   }
-  function updateChoices() {
+  function updateChoices(reset = false) {
     const formal = recipe.value === 'formal';
     focus.parentNode.hidden = recipe.value !== 'focus';
     el('analysis').hidden = formal;
     el('model-settings').hidden = !el('inferhub').checked;
     custom.parentNode.hidden = !!model.value;
-    selectOptions(suite, data.suites.filter(row => data.acceptance.includes(row.slug) === formal)
-      .map(row => [row.slug, (row.name || row.slug) + (row.task_count ? ' · ' + row.task_count + ' 题' : '')]),
-      formal ? 'multi-swe-bench-java' : 'perf-acceptance');
+    const suites = data.suites.filter(row => data.acceptance.includes(row.slug) === formal)
+      .map(row => [row.slug, (row.name || row.slug) + (row.task_count ? ' · ' + row.task_count + ' 题' : '')]);
+    if (!formal && !suites.some(([id]) => id === data.defaults.suite)) suites.unshift(['', '首轮题集暂不可用']);
+    selectOptions(suite, suites, formal ? 'multi-swe-bench-java' : data.defaults.suite, reset);
   }
   function display(plan) {
+    el('title').textContent = plan.title;
     const card = element('div', undefined, 'experiment-scope');
     const title = element('div', undefined, 'experiment-heading');
-    title.append(element('strong', plan.title),
+    const suiteName = data.suites.find(entry => entry.slug === plan.eval_set)?.name;
+    title.append(element('strong', suiteName || plan.eval_set),
       element('span', plan.formal ? '独立题集 · 仅报告结果' : '开发集 · 探索性结果', 'pill pill-run'));
     const arms = element('div', undefined, 'experiment-arms');
     for (const arm of plan.arms) {
@@ -58,7 +61,9 @@ function mountExperiments(request, choose) {
     const list = element('div', undefined, 'chips');
     const chips = plan.tasks.map(task => element('code', task, 'chip'));
     list.append(...chips.slice(0, 6));
-    card.append(title, arms, label, list);
+    const modelLine = element('p', '共用模型 · ' + plan.model, 'experiment-model-line');
+    if (data.model_source === 'history') modelLine.append('（沿用近期 OpenCode 记录）');
+    card.append(title, modelLine, arms, label, list);
     if (chips.length > 6) {
       const rest = element('details'), more = element('div', undefined, 'chips');
       more.append(...chips.slice(6));
@@ -85,7 +90,8 @@ function mountExperiments(request, choose) {
     card.append(details);
     const desc = plan.capacity ? '网关标注上限 ' + number.format(plan.capacity) : plan.baseline_verified ?
       '窗口由操作者确认' : '网关未声明窗口，结果将标记为待核实';
-    card.append(element('small', 'OpenCode ' + plan.opencode_version + ' · ' + desc));
+    const review = plan.formal ? '只汇总成绩' : plan.inferhub ? 'InferHub 自动分析，离线时用本机规则' : '本机规则分析';
+    card.append(element('small', 'OpenCode ' + plan.opencode_version + ' · ' + desc + ' · 自动判题 · ' + review));
     preview.replaceChildren(card);
     preview.hidden = false;
     capacity.parentNode.hidden = !!plan.capacity;
@@ -93,22 +99,25 @@ function mountExperiments(request, choose) {
     el('total').textContent = plan.tasks.length + ' 题 × ' + plan.arms.length + ' 组 × ' +
       plan.repeats.length + ' 轮，共 ' + number.format(plan.attempts) + ' 次作答';
     message(plan.blocked, true);
+    if (plan.blocked) el('adjust').open = true;
     start.disabled = !!plan.blocked;
   }
-  async function prepare(gen) {
+  async function prepare(gen, initial = false) {
     const selection = {key: recipe.value, suite: suite.value, model: model.value || custom.value.trim(),
       focus: focus.value, confirmed_capacity: capacity.checked, inferhub: el('inferhub').checked && recipe.value !== 'formal',
       analysis_model: analyst.value.trim()};
-    if (!selection.suite) return message('平台没有适用的题集，请切换方案或检查平台连接。', true);
-    if (!selection.model) return message('网关未返回可用的模型清单，请填写平台上的模型 ID。');
+    if (initial && data.issue) return message(data.issue, true);
+    if (!selection.suite) return message('平台没有适用的题集，请刷新平台资源。', true);
+    if (!selection.model) return message('暂时无法匹配共用模型，请刷新平台资源。', true);
     message('正在核对平台上的题单和模型…');
     try {
-      const plan = await request(path + '/preview', selection);
+      const same = initial && data.pilot && Object.entries(data.defaults).every(([key, value]) => selection[key] === value);
+      const plan = same ? data.pilot : await request(path + '/preview', selection);
       if (generation !== gen) return;
-      display(plan);
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const request_id = Array.from(bytes, v => v.toString(16).padStart(2, '0')).join('');
       pending = {selection, digest: plan.digest, request_id};
+      display(plan);
     } catch (error) {
       if (generation === gen) message(error.message, true);
     }
@@ -123,16 +132,26 @@ function mountExperiments(request, choose) {
     try {
       const catalog = await request(path);
       if (gen !== generation) return;
+      const initial = !data;
       data = catalog;
-      selectOptions(recipe, data.recipes.map(row => [row.key, row.title]), 'pilot');
-      selectOptions(focus, data.focus.map(row => [row.id, row.title]), 'board');
+      const defaults = data.defaults;
+      if (initial) {
+        el('inferhub').checked = defaults.inferhub;
+        analyst.value = defaults.analysis_model;
+        custom.value = '';
+      }
+      selectOptions(recipe, data.recipes.map(row => [row.key, row.title]), defaults.key, initial);
+      selectOptions(focus, data.focus.map(row => [row.id, row.title]), defaults.focus, initial);
       const entries = Object.entries(data.windows).sort((a, b) => (b[1] || 0) - (a[1] || 0));
-      selectOptions(model, entries.map(([id, n]) => [id, id + (n ? ' · ' + number.format(n) : '')]));
-      updateChoices();
+      const choices = entries.map(([id, n]) => [id, id + (n ? ' · ' + number.format(n) : '')]);
+      if (!defaults.model) choices.unshift(['', '未匹配到 1M 模型']);
+      selectOptions(model, choices, defaults.model, initial);
+      updateChoices(initial);
       controls.disabled = false;
-      await prepare(gen);
+      await prepare(gen, initial);
     } catch (error) {
-      if (generation === gen) message(error.message, true);
+      if (generation === gen) message(error.status === 503 ?
+        '暂未识别到评测平台。请连接公司网络后重新打开门户，或通过「平台连接」查看设置。' : error.message, true);
     }
   }
   controls.addEventListener('input', event => {
