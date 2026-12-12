@@ -37,6 +37,12 @@
 
 在一个干净的临时 Git 仓库，用同一测试替身只执行 `create_file(helper.py) → done`。基线编排器正常结束，`git status --porcelain` 显示 `?? helper.py`，裸 `git diff` 输出 0 字节。若执行器只使用指南所写的 `git diff`，新文件可能在提取时遗漏。遇到“工具成功写入、平台零改动”时，先核对平台实际收录的 patch，再分析推理和通信问题。[新建文件逻辑](https://github.com/phao1/ases/blob/d554c44/src/ases/core/orchestrator.py#L1208-L1235) · [平台提取约定](api-guide.md#7-被测二进制契约)
 
+## 上游修复与本轮进展
+
+- [412d8b4](https://github.com/phao1/ases/commit/412d8b4) 将 ASES 新建文件纳入补丁，[b32a9e0](https://github.com/phao1/ases/commit/b32a9e0) 再过滤 shell 生成的常见构建产物。普通 ASES 和只读 OpenCode 侦察组都由 ASES 执行编辑，沿用 [Write 和 Bash 的变更登记](../../../src/ases/core/orchestrator.py)。显式 Write 仍可在构建目录新建源码。
+- [原生 OpenCode](../../../src/ases/eval_agent.py) 独立编辑，成功退出后才[补扫新增源码](../../../src/ases/eval_patch.py)。两条路径共用 [Git 初始快照与 intent-to-add](../../../src/ases/core/git_patch.py)，跳过原有和忽略文件，不暂存文件内容。仅原生组的 `new_files` 表示补扫登记数。补扫跳过符号链接、构建目录、未识别类型、非 UTF-8 和超过 200,000 字节的文件。两组过滤范围不同，涉及这些文件的题应逐项核对平台补丁。
+- [回归测试](../../../tests/test_eval_agent.py) 已覆盖两组新建文件、普通 Read 对黑板证据的登记和截断行拒绝复核。新版本记录窗口、专家交接与复核计数。OpenCode 侦察组只提供只读调查结果，最终改动由 ASES 完成。实验需把该组合写清楚，实际正确率及提升仍待内网配对评测。
+
 ## 结果如何用于下一轮
 
 1. 在开发题上定位问题。用同模型、同题、同轮的成对结果估计每个开关在其余设置固定时的边际收益。先查看只有对照组成功的题，再检查反方向的样本。将失败测试、相关工具轮次和证据地址放在同一条诊断里，模型推断单列为待验证假设。
