@@ -106,6 +106,8 @@ function mountEvalDetail(request) {
       chip('缓存写入', evalCount(summary.cache_write_tokens)),
       chip('输出 token', evalCount(summary.output_tokens)), chip('用时', evalDuration(summary.seconds)));
     const nodes = [head];
+    if (summary.ases) nodes.push(element('p', executionStats(summary.ases), 'note'));
+    if (trace.readback?.clipped) nodes.push(element('p', '这里只预览日志开头，末行执行数据请查看完整文件或补取执行记录。', 'eval-notice'));
     const enabled = summary.ases?.abilities;
     if (enabled || Object.keys(summary.abilities ?? {}).length) {
       const used = element('div', undefined, 'chips');

@@ -655,6 +655,12 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 job_id = connection.submit({"experiment": body["selection"], "digest": body["digest"]},
                                            request_id=body["request_id"])
                 self._json(202, {"id": job_id})
+            elif match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/([1-9][0-9]{{0,18}})/refresh-traces", path):
+                connection = self._local_eval_settings()
+                if self._body(optional=True) or int(match[2]) >= 2**63:
+                    raise _RequestError(400, "补取执行记录只使用本轮已保存的任务信息。")
+                count = connection.tasks.refresh_traces(match[1], int(match[2]))
+                self._json(202, {"queued": count})
             elif match := re.fullmatch(rf"/api/eval/experiments/({_JOB_ID})/diagnose", path):
                 connection = self._local_eval_settings()
                 if self._body(optional=True):

@@ -154,6 +154,9 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 .eval-delivery { overflow-wrap: anywhere; }
 .eval-delivery .eval-delivery-save { margin: .25rem .5rem; }
 .eval-delivery small { display: block; margin-top: .5rem; }
+.eval-execution { border-top: 1px solid var(--border, #dde2e6); margin-top: 1rem; padding-top: 1rem; }
+.eval-execution p.note { margin: .5rem 0; }
+.eval-execution .eval-execution-save { margin: .25rem .5rem; }
 .eval-notice { padding: .6rem .9rem; border-radius: .6rem; background: var(--warn-soft); font-size: .88rem; overflow-wrap: anywhere; }
 .eval-notice-bad { background: var(--bad-soft); }
 .eval-results td { white-space: nowrap; }

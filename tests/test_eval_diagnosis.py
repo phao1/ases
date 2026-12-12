@@ -145,6 +145,8 @@ def test_quick_success_also_exercises_inferhub_without_inventing_failures(monkey
     report = _run(plan, [arm], inferhub=True, model="analyst")
     assert report["source"] == "inferhub" and report["total_failures"] == 0
     assert report["evidence"][0]["passed"] and report["findings"] == [finding]
+    facts = "".join(report["evidence"][0]["facts"])
+    assert "平台判题通过" in facts and "不能归因于 ASES" in facts and "该次 ASES 已通过" not in facts
     assert "private-case" not in str(infer.call_args) and "平台标记执行错误" not in str(infer.call_args)
 
 
@@ -185,3 +187,5 @@ def test_no_model_or_unverifiable_references_retain_the_local_diagnosis(monkeypa
     assert proxy.call_count == 1 and proxy.call_args.args[0] == "/v1/chat/completions"
     assert result["source"] == "rules" and result["findings"][0]["evidence_ids"] == ["E1", "E2"]
     assert "InferHub" in result["note"]
+    expected = "无法连接" if isinstance(reply, Exception) else "证据编号" if reply else "格式"
+    assert expected in result["note"]

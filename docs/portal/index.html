@@ -1012,6 +1012,9 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 .eval-delivery { overflow-wrap: anywhere; }
 .eval-delivery .eval-delivery-save { margin: .25rem .5rem; }
 .eval-delivery small { display: block; margin-top: .5rem; }
+.eval-execution { border-top: 1px solid var(--border, #dde2e6); margin-top: 1rem; padding-top: 1rem; }
+.eval-execution p.note { margin: .5rem 0; }
+.eval-execution .eval-execution-save { margin: .25rem .5rem; }
 .eval-notice { padding: .6rem .9rem; border-radius: .6rem; background: var(--warn-soft); font-size: .88rem; overflow-wrap: anywhere; }
 .eval-notice-bad { background: var(--bad-soft); }
 .eval-results td { white-space: nowrap; }
@@ -4156,6 +4159,25 @@ function evalSection(title, note, ...content) {
   return section;
 }
 
+function executionStats(ases) {
+  if (!ases) return '';
+  const roles = {scout: '只读探查', native: '独立解题'};
+  const states = {succeeded: '成功', failed: '失败', running: '进行中', pending: '尚未开始'};
+  const calls = ases.calls ?? {};
+  const entries = [
+    ases.simulated && '模拟数据', ases.opencode && 'OpenCode ' + (ases.opencode_version ?? '') +
+      ' ' + roles[ases.opencode] + ' · ' + (states[ases.opencode_status] ?? '未报告状态'),
+    ases.opencode_steps != null && ases.opencode_steps + ' 步',
+    calls.opencode != null && 'OpenCode 调用 ' + calls.opencode + ' 次',
+    calls.main != null && 'ASES 主控调用 ' + calls.main + ' 次',
+    ases.requested_window && '计划窗口 ' + number.format(ases.requested_window),
+    ases.window && '生效窗口 ' + number.format(ases.window),
+    ases.max_delivered_tokens != null && '单次最多 ' + number.format(ases.max_delivered_tokens) + ' token',
+    ases.unmetered != null && '未计量 ' + ases.unmetered + ' 次',
+  ];
+  return entries.filter(Boolean).join(' · ');
+}
+
 function mountEvalJob(request, choose, reload) {
   const report = byId('eval-job-report');
   const stop = byId('eval-job-stop');
@@ -4233,6 +4255,64 @@ function mountEvalJob(request, choose, reload) {
     for (const node of body.querySelectorAll('details[data-key]')) if (open.has(node.dataset.key)) node.open = true;
   }
 
+  function executionPanel(panel, job, arm, round) {
+    const reads = round.reads;
+    if (!job.finished_at || !reads || job.experiment?.formal || round.status === 'aborted' && !reads.length) return;
+    const labels = {
+      list_error: '无法读取产物清单', download_error: '下载做题日志失败', read_error: '读取失败',
+      missing_log: '产物清单里没有 agent_log', historical_only: '只有历史日志，未采用',
+      invalid_id: '做题日志缺少有效编号', ambiguous_log: '有多份当前日志，无法确认',
+      wrong_attempt: '日志与本次答题编号不符', clipped: '日志过大，未能读取到末尾',
+      empty_log: '日志为空', unrecognized: '日志格式无法识别', no_ases: '已读到事件，缺少 ASES 执行字段',
+      parsed: '已读到 ASES 执行字段', legacy_unknown: '旧版未记录失败原因', not_collected: '尚未采集日志',
+    };
+    const patch = {nonempty: '补丁非空', empty: '补丁为空', listed: '补丁大小未知', missing: '未列出补丁', ambiguous: '多份补丁'};
+    const box = element('div', undefined, 'eval-execution');
+    box.append(element('strong', '执行记录'));
+    if (!reads.length) box.append(element('p', '尚未收到可用的答题编号。可尝试从原运行补取。', 'note'));
+    for (const read of reads) {
+      const parts = ['答题编号 ' + read.attempt, read.platform_passed == null ? '未判题' : read.platform_passed ?
+        '平台判题通过' : '平台判题未通过', round.runner_fault && '不计入 ASES 成绩',
+        read.pending ? '正在补取日志' : labels[read.code], read.http_status && 'HTTP ' + read.http_status,
+        read.read_bytes != null && '读取 ' + number.format(read.read_bytes) + ' 字节',
+        patch[read.patch], read.failures && '累计未取全 ' + read.failures + ' 次',
+        read.checked_at && new Date(read.checked_at * 1000).toLocaleTimeString('zh-CN') + ' 检查'];
+      const line = element('p', parts.filter(Boolean).join(' · '), 'note');
+      const open = button('查看过程与文件', () => detail.open({...arm, spec: job.spec}, round,
+        {id: read.attempt, short_id: '答题编号 ' + read.attempt, resolved: read.platform_passed, status: round.status}), 'link-button');
+      line.append(' ', open);
+      box.append(line);
+      if (read.ases) box.append(element('p', executionStats(read.ases), 'note'));
+    }
+    const failure = element('p', undefined, 'launch-error');
+    failure.hidden = true;
+    const refresh = button('补取执行记录', async () => {
+      refresh.disabled = true;
+      failure.hidden = true;
+      try {
+        await request('/api/eval/jobs/' + arm.id + '/' + round.rep + '/refresh-traces', {});
+        await reload();
+      } catch (error) {
+        failure.textContent = launchErrorText(error);
+        failure.hidden = false;
+        refresh.disabled = false;
+      }
+    });
+    refresh.classList.add('eval-read-again');
+    refresh.disabled = !job.can_sync || reads.some(read => read.pending) ||
+      ['running', 'waiting'].includes(job.diagnosis?.status);
+    const save = button('下载执行诊断', () => downloadEvalJson('ases-execution.json', {
+      runner_fault: round.runner_fault, local_binary: round.delivery?.local_binary === true,
+      reads: reads.map(({attempt, checked_at, ...facts}) => facts),
+      check: job.experiment_metrics?.check, analysis: job.diagnosis?.source,
+    }));
+    save.classList.add('eval-execution-save');
+    box.append(refresh, save, failure, element('small', '只读取原任务，不重新下发或判题。' +
+      (round.runner_fault ? '取包异常的结果仍会排除。' : job.experiment || job.experiment_arm ? '随后按原方案更新分析。' : '') +
+      '执行诊断不含平台编号、题目和日志原文。'));
+    panel.append(box);
+  }
+
   function deliveryPanels(job) {
     const panels = [];
     const quick = job.experiment?.key === 'quick';
@@ -4286,6 +4366,7 @@ function mountEvalJob(request, choose, reload) {
       });
       save.classList.add('eval-delivery-save');
       panel.append(log, save, element('small', '诊断文件仅含版本、运行编号及检查结果，供平台同事排查。'));
+      executionPanel(panel, job, arm, round);
       panels.push(panel);
     }
     return panels;
@@ -4611,6 +4692,8 @@ function mountEvalDetail(request) {
       chip('缓存写入', evalCount(summary.cache_write_tokens)),
       chip('输出 token', evalCount(summary.output_tokens)), chip('用时', evalDuration(summary.seconds)));
     const nodes = [head];
+    if (summary.ases) nodes.push(element('p', executionStats(summary.ases), 'note'));
+    if (trace.readback?.clipped) nodes.push(element('p', '这里只预览日志开头，末行执行数据请查看完整文件或补取执行记录。', 'eval-notice'));
     const enabled = summary.ases?.abilities;
     if (enabled || Object.keys(summary.abilities ?? {}).length) {
       const used = element('div', undefined, 'chips');
@@ -5094,14 +5177,17 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   const reviewed = diagnosis?.status === 'ready';
   const pending = !job.finished_at || ['waiting', 'running'].includes(diagnosis?.status);
   const unknown = check?.runner_fault ? '已排除' : pending ? '等待中' : '未核实';
+  const original = check?.runner_fault && job.arms[0].rounds[0].reads?.length === 1 ?
+    job.arms[0].rounds[0].reads[0] : null;
   const patch = {nonempty: '非空', empty: '空补丁', listed: '未标大小', missing: '缺失', ambiguous: '多份记录'};
   evalTiles(check ? [
     ['打包与下发', check.submitted ? '已接收' : unknown, check.simulated ? '模拟数据' : '1 题 · 1 组 · 1 轮'],
     ['执行记录', check.timed_out ? '已超时' : check.agent_ok ? '已核实' : check.trace ? '待核实' : unknown,
       check.trace ? '已收到日志' : 'OpenCode 探查与 ASES 主控'],
-    ['代码补丁', patch[check.patch] ?? unknown, '仅检查本次产物'],
-    ['平台判题', check.graded ? check.passed ? '通过' : '未通过' : unknown,
-      check.runner_fault ? '取包异常' : reviewed ? '反馈已生成' : pending ? '等待分析' : '分析未完成'],
+    ['代码补丁', patch[original?.patch ?? check.patch] ?? unknown, '仅检查本次产物'],
+    ['平台判题', original?.platform_passed != null ? (original.platform_passed ? '通过' : '未通过') :
+      check.graded ? check.passed ? '通过' : '未通过' : unknown,
+      check.runner_fault ? '不计入 ASES 成绩' : reviewed ? '反馈已生成' : pending ? '等待分析' : '分析未完成'],
   ] : [
     ['已结束的运行', `${finished} / ${job.arms.length * plan.repeats.length}`, primary.simulated ? '模拟数据' : plan.formal ? '正式验收' : '探索实验'],
     ...(single ? [
@@ -5116,20 +5202,21 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   ]);
 
   function quickReport() {
-    const verified = check.verified && reviewed;
+    const verified = check.loop_verified;
     const title = check.simulated ? '模拟联调' : verified ? '评测流程已跑通' :
-      pending ? '正在检查评测流程' : '评测流程未核实';
+      pending ? '正在检查评测流程' : check.verified ? '执行已核实，分析未完成' : '评测流程未核实';
     const notes = [];
     if (check.simulated) notes.push('模拟结果仅用于验证门户，无法证明内网执行成功。');
-    if (verified) notes.push('已核实 200K 执行记录、非空补丁、判题和自动分析。');
+    if (verified) notes.push('已核实 200K 执行记录、非空补丁、判题和' + (plan.inferhub ? ' InferHub 分析。' : '本地规则分析。'));
     if (check.timed_out) notes.push('已达到作答时限，请查看最后一条工具或模型记录。');
     if (!pending && !verified && !check.simulated) {
       if (!check.submitted) notes.push('平台未返回运行编号，请查看下发记录。');
-      else if (!check.trace) notes.push(plan.inferhub ? '没有取得本次日志。平台产物到齐后可点「重新分析」补取日志，无需重新跑题。'
-        : '没有取得本次日志，请在方案详情中核对平台产物。');
-      else if (!check.agent_ok && !check.timed_out) notes.push('请核对 OpenCode、ASES 调用和窗口记录。');
-      if (check.trace && check.patch !== 'nonempty') notes.push('未核实非空补丁，请查看本次代码改动。');
+      else if (!check.trace) notes.push('没有取得可解析的做题日志。可点「补取执行记录」，无需重新跑题。');
+      else if (check.window_issues?.length) notes.push('执行记录缺少或不符合计划的字段有 ' + check.window_issues.join('、') + '。');
+      else if (!check.agent_ok && !check.timed_out) notes.push('请核对退出码、结束事件和作答时限。');
+      if (check.patch !== 'nonempty') notes.push('未核实非空补丁，请查看本次代码改动。');
       if (!check.graded) notes.push('缺少判题结果，零改动可能导致平台跳过判题。');
+      if (plan.inferhub && !check.analysis_ok) notes.push('尚未核实 InferHub 分析。确认本机代理可用后可点「重新分析」。');
     }
     if (pending) notes.push('目标 10 分钟内完成，排队和判题时间取决于平台。');
     const section = evalSection(title, notes.join(''));
@@ -5928,7 +6015,8 @@ function mountLaunch() {
           evalView.draw(job);
           evalKey = key;
         }
-        evalFinished = ['waiting', 'running'].includes(job.diagnosis?.status) ? undefined : job.finished_at;
+        const reading = (job.arms ?? [job]).some(arm => arm.rounds.some(row => row.reads?.some(read => read.pending)));
+        evalFinished = reading || ['waiting', 'running'].includes(job.diagnosis?.status) ? undefined : job.finished_at;
         evalRead = Date.now();
       } else if (current?.kind === 'compare') {
         const job = await request(`/api/jobs/${current.id}`);

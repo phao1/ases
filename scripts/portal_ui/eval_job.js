@@ -85,6 +85,25 @@ function evalSection(title, note, ...content) {
   return section;
 }
 
+function executionStats(ases) {
+  if (!ases) return '';
+  const roles = {scout: '只读探查', native: '独立解题'};
+  const states = {succeeded: '成功', failed: '失败', running: '进行中', pending: '尚未开始'};
+  const calls = ases.calls ?? {};
+  const entries = [
+    ases.simulated && '模拟数据', ases.opencode && 'OpenCode ' + (ases.opencode_version ?? '') +
+      ' ' + roles[ases.opencode] + ' · ' + (states[ases.opencode_status] ?? '未报告状态'),
+    ases.opencode_steps != null && ases.opencode_steps + ' 步',
+    calls.opencode != null && 'OpenCode 调用 ' + calls.opencode + ' 次',
+    calls.main != null && 'ASES 主控调用 ' + calls.main + ' 次',
+    ases.requested_window && '计划窗口 ' + number.format(ases.requested_window),
+    ases.window && '生效窗口 ' + number.format(ases.window),
+    ases.max_delivered_tokens != null && '单次最多 ' + number.format(ases.max_delivered_tokens) + ' token',
+    ases.unmetered != null && '未计量 ' + ases.unmetered + ' 次',
+  ];
+  return entries.filter(Boolean).join(' · ');
+}
+
 function mountEvalJob(request, choose, reload) {
   const report = byId('eval-job-report');
   const stop = byId('eval-job-stop');
@@ -162,6 +181,64 @@ function mountEvalJob(request, choose, reload) {
     for (const node of body.querySelectorAll('details[data-key]')) if (open.has(node.dataset.key)) node.open = true;
   }
 
+  function executionPanel(panel, job, arm, round) {
+    const reads = round.reads;
+    if (!job.finished_at || !reads || job.experiment?.formal || round.status === 'aborted' && !reads.length) return;
+    const labels = {
+      list_error: '无法读取产物清单', download_error: '下载做题日志失败', read_error: '读取失败',
+      missing_log: '产物清单里没有 agent_log', historical_only: '只有历史日志，未采用',
+      invalid_id: '做题日志缺少有效编号', ambiguous_log: '有多份当前日志，无法确认',
+      wrong_attempt: '日志与本次答题编号不符', clipped: '日志过大，未能读取到末尾',
+      empty_log: '日志为空', unrecognized: '日志格式无法识别', no_ases: '已读到事件，缺少 ASES 执行字段',
+      parsed: '已读到 ASES 执行字段', legacy_unknown: '旧版未记录失败原因', not_collected: '尚未采集日志',
+    };
+    const patch = {nonempty: '补丁非空', empty: '补丁为空', listed: '补丁大小未知', missing: '未列出补丁', ambiguous: '多份补丁'};
+    const box = element('div', undefined, 'eval-execution');
+    box.append(element('strong', '执行记录'));
+    if (!reads.length) box.append(element('p', '尚未收到可用的答题编号。可尝试从原运行补取。', 'note'));
+    for (const read of reads) {
+      const parts = ['答题编号 ' + read.attempt, read.platform_passed == null ? '未判题' : read.platform_passed ?
+        '平台判题通过' : '平台判题未通过', round.runner_fault && '不计入 ASES 成绩',
+        read.pending ? '正在补取日志' : labels[read.code], read.http_status && 'HTTP ' + read.http_status,
+        read.read_bytes != null && '读取 ' + number.format(read.read_bytes) + ' 字节',
+        patch[read.patch], read.failures && '累计未取全 ' + read.failures + ' 次',
+        read.checked_at && new Date(read.checked_at * 1000).toLocaleTimeString('zh-CN') + ' 检查'];
+      const line = element('p', parts.filter(Boolean).join(' · '), 'note');
+      const open = button('查看过程与文件', () => detail.open({...arm, spec: job.spec}, round,
+        {id: read.attempt, short_id: '答题编号 ' + read.attempt, resolved: read.platform_passed, status: round.status}), 'link-button');
+      line.append(' ', open);
+      box.append(line);
+      if (read.ases) box.append(element('p', executionStats(read.ases), 'note'));
+    }
+    const failure = element('p', undefined, 'launch-error');
+    failure.hidden = true;
+    const refresh = button('补取执行记录', async () => {
+      refresh.disabled = true;
+      failure.hidden = true;
+      try {
+        await request('/api/eval/jobs/' + arm.id + '/' + round.rep + '/refresh-traces', {});
+        await reload();
+      } catch (error) {
+        failure.textContent = launchErrorText(error);
+        failure.hidden = false;
+        refresh.disabled = false;
+      }
+    });
+    refresh.classList.add('eval-read-again');
+    refresh.disabled = !job.can_sync || reads.some(read => read.pending) ||
+      ['running', 'waiting'].includes(job.diagnosis?.status);
+    const save = button('下载执行诊断', () => downloadEvalJson('ases-execution.json', {
+      runner_fault: round.runner_fault, local_binary: round.delivery?.local_binary === true,
+      reads: reads.map(({attempt, checked_at, ...facts}) => facts),
+      check: job.experiment_metrics?.check, analysis: job.diagnosis?.source,
+    }));
+    save.classList.add('eval-execution-save');
+    box.append(refresh, save, failure, element('small', '只读取原任务，不重新下发或判题。' +
+      (round.runner_fault ? '取包异常的结果仍会排除。' : job.experiment || job.experiment_arm ? '随后按原方案更新分析。' : '') +
+      '执行诊断不含平台编号、题目和日志原文。'));
+    panel.append(box);
+  }
+
   function deliveryPanels(job) {
     const panels = [];
     const quick = job.experiment?.key === 'quick';
@@ -215,6 +292,7 @@ function mountEvalJob(request, choose, reload) {
       });
       save.classList.add('eval-delivery-save');
       panel.append(log, save, element('small', '诊断文件仅含版本、运行编号及检查结果，供平台同事排查。'));
+      executionPanel(panel, job, arm, round);
       panels.push(panel);
     }
     return panels;

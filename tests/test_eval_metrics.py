@@ -66,6 +66,30 @@ def _north(*args):
     return experiment_metrics(*args)["comparisons"][0]
 
 
+def test_missing_main_is_not_proof_of_zero_calls_and_simulated_logs_never_verify():
+    plan, arms, traces = _experiment()
+    native = traces["native"][1, "1"]["ases"]
+    native["calls"].pop("main")
+    assert _north(plan, arms, traces)["window_checked"] == 59
+    native["calls"]["main"] = 0
+    native["simulated"] = True
+    assert _north(plan, arms, traces)["verdict"] == "simulated"
+
+
+def test_quick_reports_exact_missing_or_mismatched_fields_without_sharing_unknown_data():
+    plan, arms, traces = _experiment(1)
+    plan.update(key="quick", formal=False, opencode_version=VERSION, arms=plan["arms"][:1], comparisons=[])
+    plan["arms"][0]["time_limit_s"] = 300
+    trace = traces["full"][1, "1"]
+    trace.update(failed=False, patch="nonempty")
+    trace["ases"].update(time_limit_s=300, opencode_version="unexpected", unmetered=2, rejected=1)
+    trace["ases"]["calls"].pop("main")
+    trace["ases"].pop("max_delivered_tokens")
+    check = experiment_metrics(plan, arms[:1], traces)["check"]
+    assert set(check["window_issues"]) == {"opencode_version", "max_delivered_tokens", "calls.main", "unmetered"}
+    assert "unexpected" not in str(check) and not check["verified"]
+
+
 def test_report_uses_portal_metric_titles_and_distinguishes_missing_measurements():
     result = experiment_metrics(*_experiment(repeats=(1, 2)))
     content = json.loads((Path(__file__).parents[1] / "docs/portal/content.json").read_text(encoding="utf-8"))

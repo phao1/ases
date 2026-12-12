@@ -31,6 +31,7 @@ const checks = [
   ['L', 'One-click single ASES check, grading, trace, analysis and feedback export'],
   ['M', 'The six-task paired pilot remains available by explicit selection'],
   ['N', 'Missing cli_package stops only the new check and exports delivery evidence without raw logs'],
+  ['O', 'A completed fallback can inspect a late log without another run or an ASES score'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -767,6 +768,39 @@ async function main() {
       for (const value of [id, job.spec.model, job.spec.eval_set, 'OPENCODE_BIN', 'http:', ...job.experiment.tasks]) {
         assert(!json.includes(value), 'Only version and delivery metadata belong in delivery diagnostics');
       }
+    });
+    await check(14, async () => {
+      await page.close();
+      await stop(portal.service);
+      const lateMock = await mockAt('no-versions,finished-fallback', false);
+      portal = await portalAt(work, 0, lateMock);
+      page = await browser.page(portal.address + '/#launch');
+      await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 1 &&
+        !document.querySelector('#experiment-start').disabled, 'a fresh check');
+      await page.click('#experiment-start');
+      const id = await until(async () => (await api(portal.address, '/api/jobs')).jobs
+        .find(row => row.runner_fault && row.status === 'done')?.id, 'completed fallback', 60000);
+      await page.wait(() => document.querySelector('.eval-execution')?.textContent.includes('平台判题通过') &&
+        !document.querySelector('.eval-read-again').disabled, 'a quarantined platform pass');
+      await page.click('.eval-read-again');
+      await page.wait(() => document.querySelector('.eval-execution')?.textContent.includes('HTTP 404') &&
+        !document.querySelector('.eval-read-again').disabled, 'a specific download failure');
+      await page.click('.eval-read-again');
+      await page.wait(() => document.querySelector('.eval-execution')?.textContent.includes('缺少 ASES 执行字段'),
+        'the recovered log without ASES telemetry');
+      await page.click('.eval-execution-save');
+      const json = await until(() => readFile(join(work, 'downloads', 'ases-execution.json'), 'utf8')
+        .catch(error => { if (error.code !== 'ENOENT') throw error; }), 'the execution report');
+      const result = await api(portal.address, '/api/jobs/' + id);
+      const report = JSON.parse(json);
+      const row = report.reads[0];
+      assert(row.platform_passed && row.code === 'no_ases' && row.envelope === 'log');
+      assert(!report.check.loop_verified && !report.check.graded && !report.check.verified);
+      assert.equal(result.arms[0].stats.graded, 0);
+      assert.equal((await api(lateMock, '/_mock/status')).run_posts, 1);
+      for (const value of [id, result.spec.model, result.spec.eval_set, 'attempt_id', 'evaluation_id', 'private mock answer',
+                            ...result.experiment.tasks]) assert(!json.includes(value), 'Execution export must omit internal data');
+      await page.shot('13-execution-check.png');
     });
   } finally {
     if (browser) {

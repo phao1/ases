@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import sqlite3
 from unittest.mock import Mock
 
 import pytest
 
 from ases import abilities, agent_package, eval_bundle, eval_observability, eval_tasks
 from ases.eval_experiments import ACCEPTANCE, LARGE, SMALL, catalog, preview
+from ases.eval_observability import trace as _real_trace
 from ases.eval_platform import EvalContent, EvalPlatform, EvalPlatformError
 from ases.eval_tasks import EvalTasks
 
@@ -241,6 +243,103 @@ def test_quick_delayed_logs_finish_with_explicit_gaps_in_two_minutes(tmp_path, p
     _sync(tasks)
     assert tasks.review_once() and tasks.get(job)["experiment_metrics"]["check"]["verified"]
     assert len(platform.payloads) == 1
+
+
+def test_existing_fallback_can_recover_late_evidence_without_reattributing_the_grade(tmp_path, platform):
+    path = tmp_path / "db"
+    tasks = EvalTasks(path, platform)
+    job = _submit(tasks, {**QUICK, "inferhub": True})
+    _sync(tasks)
+    assert tasks.review_once()
+    member = tasks.get(job)["arms"][0]["id"]
+    # Simulate evidence left by the old portal, including its overconfident report.
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE traces SET summary=NULL,failures=6,due=NULL")
+        db.execute("UPDATE rounds SET events=?", (json.dumps([{"message": "run start bin=<本地 OPENCODE_BIN>"},
+                   {"message": "version example has no cli_package artifact"}]),))
+        db.execute("UPDATE experiment_reviews SET report=?", (json.dumps({"summary": "该次 ASES 已通过判题。"}),))
+        db.execute("ALTER TABLE traces DROP COLUMN readback")
+        db.execute("ALTER TABLE rounds DROP COLUMN runner_fault")
+    restored = EvalTasks(path, platform)
+    result = restored.get(job)
+    first, = result["arms"][0]["rounds"][0]["reads"]
+    assert first["code"] == "legacy_unknown" and first["failures"] == 6 and first["platform_passed"]
+    assert "已排除" in result["diagnosis"]["summary"] and result["runner_fault"] == "missing_cli_package"
+    assert not result["experiment_metrics"]["check"]["loop_verified"]
+    assert result["arms"][0]["rounds"][0]["delivery"]["local_binary"]
+    platform.diagnose.reset_mock()
+    assert restored.refresh_traces(member, 1) == 1
+    with pytest.raises(EvalPlatformError, match="正在收集"):
+        restored.refresh_traces(member, 1)
+    _sync(restored)
+    assert not restored.review_once() and not platform.diagnose.called and len(platform.payloads) == 1
+    result = restored.get(job)
+    check = result["experiment_metrics"]["check"]
+    assert not check["verified"] and not check["graded"] and not result["arms"][0]["stats"]["runs"]
+    recovered, = result["arms"][0]["rounds"][0]["reads"]
+    assert recovered["code"] == "parsed" and recovered["ases"]["calls"]["main"] == 1
+    assert not recovered["pending"] and recovered["platform_passed"]
+    assert restored.get(member)["rounds"][0]["reads"] == [recovered]
+
+
+@pytest.mark.parametrize("source", ["rules", "inferhub"])
+def test_recollect_missing_attempt_then_check_requested_analysis(tmp_path, platform, source):
+    path = tmp_path / "db"
+    tasks = EvalTasks(path, platform)
+    job = _submit(tasks, {**QUICK, "inferhub": True})
+    _sync(tasks)
+    assert tasks.review_once()
+    member = tasks.get(job)["arms"][0]["id"]
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM traces")
+        db.execute("UPDATE rounds SET attempts='[]'")
+    with pytest.raises(EvalPlatformError, match="标签"):
+        tasks.refresh_traces(member, 1)
+    platform.run = lambda eid: {"label": platform.payloads[0]["label"], "evaluation_id": eid}
+    platform.diagnose.return_value = {"source": source}
+    assert tasks.refresh_traces(member, 1) == 1
+    assert not tasks.review_once()
+    _sync(tasks)
+    assert tasks.review_once()
+    result = tasks.get(job)
+    check = result["experiment_metrics"]["check"]
+    assert check["verified"] and check["passed"]
+    assert check["analysis_ok"] == check["loop_verified"] == (source == "inferhub")
+    assert len(platform.payloads) == 1
+
+
+def test_failed_download_persists_stage_and_patch_without_remote_errors(tmp_path, platform, monkeypatch):
+    tasks = EvalTasks(tmp_path / "db", platform)
+    job = _submit(tasks, QUICK)
+    platform.artifacts = Mock(return_value=[{"id": 1, "kind": "agent_log"}, {"id": 2, "kind": "patch", "bytes": 9}])
+    platform.artifact = Mock(side_effect=EvalPlatformError("private upstream error", status=403, http_status=403))
+    monkeypatch.setattr(eval_observability, "trace", _real_trace)
+    _sync(tasks)
+    result = tasks.get(job)
+    evidence, = result["arms"][0]["rounds"][0]["reads"]
+    assert evidence["code"] == "download_error" and evidence["pending"] and evidence["failures"] == 1
+    assert evidence["patch"] == result["experiment_metrics"]["check"]["patch"] == "nonempty"
+    assert evidence["http_status"] == 403 and "private upstream error" not in json.dumps(result)
+    assert not result["experiment_metrics"]["check"]["trace"]
+
+
+def test_failed_manual_refresh_preserves_prior_capture_without_using_it_to_verify(tmp_path, platform):
+    tasks = EvalTasks(tmp_path / "db", platform)
+    job = _submit(tasks, QUICK)
+    _sync(tasks)
+    assert tasks.review_once()
+    member = tasks.get(job)["arms"][0]["id"]
+    assert tasks.get(job)["experiment_metrics"]["check"]["verified"]
+    platform.logs_ready = False
+    assert tasks.refresh_traces(member, 1) == 1
+    _sync(tasks)
+    assert tasks.review_once()
+    result = tasks.get(job)
+    record, = result["arms"][0]["rounds"][0]["reads"]
+    assert record["previous_only"] and record["code"] == "read_error" and not record["pending"]
+    assert not result["experiment_metrics"]["check"]["verified"]
+    with sqlite3.connect(tasks.database) as db:
+        assert json.loads(db.execute("SELECT summary FROM traces").fetchone()[0])["ases"]["opencode"] == "scout"
 
 
 @pytest.mark.parametrize("size,data,expected", [

@@ -167,8 +167,8 @@ class MockEvalPlatform:
 
     def _view(self, run: MockRun) -> tuple[dict, list[dict], list[dict]]:
         elapsed = float("inf") if run.tick is None else (self.clock() - run.tick) * self.speed
-        if "missing-cli-package" in self.faults and run.tick is not None:
-            detail, attempts, events = run.view(3)
+        if {"missing-cli-package", "finished-fallback"} & self.faults and run.tick is not None:
+            detail, attempts, events = run.view(10 if "finished-fallback" in self.faults else 3)
             events.extend([{"message": "按版本下载 cli_package 失败（回退本地 OPENCODE_BIN）"},
                            {"message": f"version {run.spec['version_label']} has no cli_package artifact"},
                            {"message": "run start bin=<本地 OPENCODE_BIN>"}])
@@ -226,6 +226,12 @@ class MockEvalPlatform:
                              for index, (artifact_kind, filename, content) in enumerate(artifacts, 1)]
             for index, (artifact_kind, _, content) in enumerate(artifacts, 1):
                 if name == str(aid * 10 + index):
+                    if artifact_kind == "agent_log" and "finished-fallback" in self.faults:
+                        self.log_reads[aid] = self.log_reads.get(aid, 0) + 1
+                        if self.log_reads[aid] == 1:
+                            return 404, {"detail": "答题日志尚未生成"}
+                        return 200, {"attempt_id": aid, "log": json.dumps({"type": "result", "is_error": False,
+                                                                         "result": "private mock answer"})}
                     late = "late-logs" in self.faults or "late-logs" in query.get("fault", [""])[0].split(",")
                     if artifact_kind == "agent_log" and late:
                         self.log_reads[aid] = self.log_reads.get(aid, 0) + 1

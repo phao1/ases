@@ -550,7 +550,8 @@ function mountLaunch() {
           evalView.draw(job);
           evalKey = key;
         }
-        evalFinished = ['waiting', 'running'].includes(job.diagnosis?.status) ? undefined : job.finished_at;
+        const reading = (job.arms ?? [job]).some(arm => arm.rounds.some(row => row.reads?.some(read => read.pending)));
+        evalFinished = reading || ['waiting', 'running'].includes(job.diagnosis?.status) ? undefined : job.finished_at;
         evalRead = Date.now();
       } else if (current?.kind === 'compare') {
         const job = await request(`/api/jobs/${current.id}`);

@@ -53,22 +53,49 @@ def _resources(attempt: dict, trace: dict) -> dict:
             "trace_tokens": trace_tokens, "seconds": seconds, "trace_seconds": _number(trace.get("seconds"))}
 
 
-def _window_ok(trace: dict, arm: dict, version: str) -> bool:
+def execution_evidence(trace: dict) -> dict:
+    """Only fixed fields and counters can enter the portable execution report."""
+    result = {"patch": trace.get("patch"), "failed": trace.get("failed")}
+    if isinstance(ases := trace.get("ases"), dict):
+        result["ases"] = {key: ases[key] for key in (
+            "opencode", "opencode_version", "opencode_status", "opencode_steps", "requested_window", "window",
+            "max_delivered_tokens", "unmetered", "rejected", "timed_out", "time_limit_s", "simulated") if key in ases}
+        calls = ases.get("calls", {})
+        result["ases"]["calls"] = {role: calls[role] for role in ("opencode", "main", "expert", "consult")
+                                   if isinstance(calls, dict) and type(calls.get(role)) is int}
+    return result
+
+
+def _window_issues(trace: dict, arm: dict, version: str) -> list[str]:
+    """Name failed checks without exposing any unexpected platform values."""
     record = trace.get("ases")
     window = arm.get("window")
-    if not isinstance(record, dict) or window not in (SMALL, LARGE):
-        return False
+    if not isinstance(record, dict):
+        return ["ases"]
+    expected = {"window": window, "requested_window": window, "unmetered": 0,
+                "abilities": arm.get("abilities"), "opencode": arm.get("opencode")}
+    issues = []
+    if record.get("simulated"):
+        issues.append("simulated")
+    if window not in (SMALL, LARGE):
+        return ["window"]
+    if not 0 < (_number(record.get("max_delivered_tokens")) or 0) <= window:
+        issues.append("max_delivered_tokens")
     if arm.get("opencode") in ("scout", "native"):
-        calls = record.get("calls", {})
-        if (record.get("opencode_status") != "succeeded" or record.get("opencode_version") != version
-                or not isinstance(calls, dict) or not _number(calls.get("opencode"))
-                or not _number(record.get("opencode_steps"))):
-            return False
-        if bool(_number(calls.get("main"))) != (arm["opencode"] == "scout"):
-            return False
-    return (record.get("window") == record.get("requested_window") == window and record.get("unmetered") == 0
-            and 0 < (_number(record.get("max_delivered_tokens")) or 0) <= window
-            and record.get("abilities") == arm.get("abilities") and record.get("opencode") == arm.get("opencode"))
+        expected.update(opencode_status="succeeded", opencode_version=version)
+        calls = record["calls"] if isinstance(record.get("calls"), dict) else {}
+        if not _number(calls.get("opencode")):
+            issues.append("calls.opencode")
+        if not _number(record.get("opencode_steps")):
+            issues.append("opencode_steps")
+        main = _number(calls.get("main"))
+        if main is None or bool(main) != (arm["opencode"] == "scout"):
+            issues.append("calls.main")
+    return issues + [k for k, v in expected.items() if record.get(k) != v or type(record.get(k)) is not type(v)]
+
+
+def _window_ok(trace: dict, arm: dict, version: str) -> bool:
+    return not _window_issues(trace, arm, version)
 
 
 def matching_attempts(plan: dict, arm: dict) -> dict[tuple[str, int], tuple[dict, dict]]:
@@ -292,8 +319,10 @@ def _comparison(plan: dict, comparison: dict, observations: list[dict], arms: li
            "left_diagnostics": _diagnostics(observations[left], pairs),
            "right_diagnostics": _diagnostics(observations[right], pairs),
            "baseline_verified": verified}
-    row["simulated"] = any(r.get("run", {}).get("simulated") or any(a.get("simulated") for a in r["attempts"])
-                           for i in (left, right) for r in arms[i]["rounds"])
+    row["simulated"] = (any(r.get("run", {}).get("simulated") or any(a.get("simulated") for a in r["attempts"])
+                            for i in (left, right) for r in arms[i]["rounds"])
+                        or any((entry.get("telemetry") or {}).get("simulated")
+                               for i in (left, right) for entry in observations[i].values()))
     row["verdict"], row["reason"] = _decision(plan, row, {arms[left]["status"], arms[right]["status"]})
     return row
 
@@ -348,9 +377,12 @@ def _quick_check(plan: dict, arm: dict, traces: dict) -> dict:
     attempt = current[1] if current else {}
     trace = traces.get((1, attempt_id(attempt)), {})
     ases = trace.get("ases") or {}
+    simulated = simulated or bool(ases.get("simulated"))
+    read = next((e for e in row.get("reads", []) if e["attempt"] == attempt_id(attempt)), {})
     score = graded_result(attempt) if attempt.get("status") != "failed" else None
     config = plan["arms"][0]
-    window_ok = _window_ok(trace, config, plan["opencode_version"])
+    issues = _window_issues(trace, config, plan["opencode_version"])
+    window_ok = not issues
     submitted = bool(row.get("evaluation_id"))
     timed_out = ases.get("timed_out") is True
     agent_ok = (window_ok and not timed_out and trace.get("failed") is False and
@@ -358,8 +390,8 @@ def _quick_check(plan: dict, arm: dict, traces: dict) -> dict:
     complete = (submitted and arm["status"] == "done" and not simulated and agent_ok
                 and score is not None and trace.get("patch") == "nonempty")
     return {"submitted": submitted, "simulated": simulated, "trace": bool(trace), "window_ok": window_ok,
-            "runner_fault": row.get("runner_fault") or "",
-            "agent_ok": agent_ok, "timed_out": timed_out, "patch": trace.get("patch"), "passed": score,
+            "runner_fault": row.get("runner_fault") or "", "window_issues": issues if trace else [],
+            "agent_ok": agent_ok, "timed_out": timed_out, "patch": trace.get("patch", read.get("patch")), "passed": score,
             "graded": score is not None, "verified": complete}
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 
 from ases import eval_trace
@@ -112,20 +113,77 @@ def _patch_status(client: EvalPlatform, evaluation_id: int, aid: str, rows: list
     return "nonempty" if size else "empty"
 
 
+class TraceReadError(EvalPlatformError):
+    """Persist only a stage, counts and HTTP status, never upstream errors or log contents."""
+
+    def __init__(self, code: str, message: str, details: dict, *, status: int = 404,
+                 http_status: int | None = None) -> None:
+        super().__init__(message, status=status, http_status=http_status)
+        self.details = {**details, "code": code, "http_status": http_status}
+
+
+def _log_text(text: str, evaluation_id: int, aid: str, details: dict) -> str:
+    # A complete JSON envelope may contain stdout. Never mine tool arguments,
+    # model messages or other nested text for what looks like a result.
+    text = text.lstrip("\ufeff \t\r\n")
+    if not text.startswith("{"):
+        return text
+    try:
+        wrapper = json.loads(text)
+    except (ValueError, RecursionError):
+        return text
+    if "type" in wrapper or "part" in wrapper:
+        return text
+    for key in ("log", "stdout"):
+        if isinstance(wrapper.get(key), str):
+            if (str(wrapper.get("evaluation_id", evaluation_id)) != str(evaluation_id)
+                    or str(wrapper.get("attempt_id", aid)) != aid or _flag(wrapper.get("historical"))):
+                raise TraceReadError("wrong_attempt", "日志与当前答题记录不符。", details, status=422)
+            details["envelope"] = key
+            return wrapper[key].lstrip("\ufeff")
+    return text
+
+
 def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = False, verify_patch: bool = False) -> dict:
     try:
-        rows = _artifacts(client.artifacts(evaluation_id, aid))
-        logs = [row for row in rows if row["kind"] == "agent_log"]
-        # A previous attempt cannot attest to this program's window or execution mode.
-        log = next((row for row in logs if not row["historical"]), None)
-        if log is not None:
-            content = client.artifact(evaluation_id, aid, log["id"], download=full)
-            if content.data.strip():
-                parsed = eval_trace.parse(content.text)
-                if verify_patch:
-                    parsed["summary"]["patch"] = _patch_status(client, evaluation_id, aid, rows)
-                return {**parsed, "clipped": parsed["clipped"] or content.clipped, "source": "agent_log"}
+        raw = client.artifacts(evaluation_id, aid)
     except EvalPlatformError as exc:
-        if exc.status != 404:
-            raise
-    raise EvalPlatformError("答题日志还没有生成，请稍后再看。", status=404)
+        raise TraceReadError("list_error", "无法读取产物清单，未取得做题日志。", {}, status=exc.status or 502,
+                             http_status=exc.http_status) from None
+    rows = _artifacts(raw)
+    logs = [row for row in rows if row["kind"] == "agent_log"]
+    current = [row for row in logs if not row["historical"]]
+    details = {"artifacts": len(raw), "current_logs": len(current), "historical_logs": len(logs) - len(current)}
+    try:
+        if any(_text(row.get("kind"), row.get("type")) == "agent_log" and not _flag(row.get("historical"))
+               and not any(_identifier(row.get(k), "产物编号") for k in ("id", "artifact_id")) for row in raw):
+            raise TraceReadError("invalid_id", "本次做题日志缺少可用的产物编号。", details, status=422)
+        if not current:
+            if logs:
+                raise TraceReadError("historical_only", "平台仅返回历史做题日志。", details)
+            raise TraceReadError("missing_log", "清单中还没有本次的 agent_log。", details)
+        if len(current) != 1:
+            raise TraceReadError("ambiguous_log", "有多份当前做题日志，无法唯一确认。", details, status=422)
+        try:
+            content = client.artifact(evaluation_id, aid, current[0]["id"], download=full)
+        except EvalPlatformError as exc:
+            raise TraceReadError("download_error", "无法下载当前做题日志。", details, status=exc.status or 502,
+                                 http_status=exc.http_status) from None
+        details.update(read_bytes=len(content.data), clipped=content.clipped)
+        if full and content.clipped:
+            raise TraceReadError("clipped", "日志超过完整下载上限，无法核对末尾执行记录。", details, status=422)
+        text = _log_text(content.text, evaluation_id, str(aid), details)
+        if text.strip() in ("", "(no log)"):
+            raise TraceReadError("empty_log", "平台返回的做题日志为空。", details)
+        parsed = eval_trace.parse(text)
+        stats = parsed["summary"]
+        if not parsed["events_total"] and all(stats[k] is None for k in ("turns", "failed", "ases", "input_tokens")):
+            raise TraceReadError("unrecognized", "已下载日志，但未识别到支持的执行事件。", details, status=422)
+    except TraceReadError as exc:
+        if verify_patch:
+            exc.details["patch"] = _patch_status(client, evaluation_id, aid, rows)
+        raise
+    if verify_patch:
+        stats["patch"] = _patch_status(client, evaluation_id, aid, rows)
+    details["code"] = "parsed" if stats["ases"] else "no_ases"
+    return {**parsed, "clipped": parsed["clipped"] or content.clipped, "source": "agent_log", "readback": details}

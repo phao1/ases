@@ -171,7 +171,7 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     error = attempt.get("status") == "error"
     passed = graded_result(attempt)
     facts = ["平台标记执行错误，缺少有效判分。" if error else
-             "该次 ASES 已通过判题。" if passed else "该次 ASES 未通过。"]
+             "平台判题通过。" if passed else "平台判题未通过。"]
     current = configs[case["arm"]]["abilities"]
     active = "、".join(label for name, label in _LABELS.items() if name in current)
     facts.append(f"本组计划启用 {active}。" if active else "本组计划只用基础工具。")
@@ -202,6 +202,10 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     return evidence, issue
 
 
+class _AnalysisError(ValueError):
+    """Only fixed diagnostic messages may be surfaced to the user."""
+
+
 def _inferhub(path: str, payload: dict | None = None) -> dict:
     # Use only the local proxy. Ignore environment proxy settings and HTTP redirects.
     conn = HTTPConnection("127.0.0.1", 8787, timeout=45 if payload else 5)
@@ -210,10 +214,10 @@ def _inferhub(path: str, payload: dict | None = None) -> dict:
                      headers={"Content-Type": "application/json"})
         response = conn.getresponse()
         if response.status != 200:
-            raise ValueError
+            raise _AnalysisError(f"InferHub {path} 返回 HTTP {response.status}。")
         body = response.read(_RESPONSE_BYTES + 1)
         if len(body) > _RESPONSE_BYTES:
-            raise ValueError
+            raise _AnalysisError("InferHub 响应超过读取上限。")
         return json_object(body)
     finally:
         conn.close()
@@ -227,7 +231,7 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, list[dict]]:
         model = next((name for row in rows if isinstance(row, dict) and isinstance(name := row.get("id"), str)
                       and _MODEL.fullmatch(name) and not re.search(r"embed|rerank", name, re.I)), "")
     if not isinstance(model, str) or not _MODEL.fullmatch(model):
-        raise ValueError
+        raise _AnalysisError("InferHub 没有可用的分析模型。")
     # Only the fixed vocabulary and numeric counters above enter the prompt. Keep task
     # names, endpoint/attempt identifiers, tests, tool arguments, and source on this host.
     observations = {row["id"]: row["facts"] for row in evidence}
@@ -252,7 +256,7 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, list[dict]]:
     for row in rows:
         ids = row["evidence_ids"]
         if not isinstance(ids, list) or not 1 <= len(ids) <= _SAMPLE or any(i not in observations for i in ids):
-            raise ValueError
+            raise _AnalysisError("InferHub 返回的证据编号无法核对。")
         finding = {"evidence_ids": list(dict.fromkeys(ids))}
         for field in ("title", "hypothesis", "suggestion"):
             value = row[field]
@@ -263,6 +267,16 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, list[dict]]:
     return model, findings
 
 
+def legacy_fact(fact: str) -> str:
+    return {"该次 ASES 已通过判题。": "平台判题通过。", "该次 ASES 未通过。": "平台判题未通过。"}.get(fact, fact)
+
+
+def delivery_issue() -> dict:
+    return {"source": "rules", "model": "", "summary": "执行器取包异常，无法确认本轮使用了上传的程序。成绩已排除。",
+            "note": "请核对版本库的 cli_package 记录与执行器的下载来源。无需调整模型或题目。",
+            "total_failures": None, "evidence": [], "findings": []}
+
+
 def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, client: EvalPlatform | None = None,
              inferhub: bool = False, model: str = "") -> dict:
     """Generate an offline report first, optionally augmenting it on the portal machine."""
@@ -270,9 +284,7 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
         return {"source": "rules", "model": "", "summary": "正式验收仅汇总指标。", "note": "",
                 "total_failures": None, "evidence": [], "findings": []}
     if metrics.get("check", {}).get("runner_fault"):
-        return {"source": "rules", "model": "", "summary": "执行器没有使用本次 ASES 程序。该轮不计入成绩。",
-                "note": "请核对版本库的 cli_package 记录与执行器的下载来源。无需调整模型或题目。",
-                "total_failures": None, "evidence": [], "findings": []}
+        return delivery_issue()
     cases, total = _sample(plan, arms, metrics, traces)
     evidence, groups = [], defaultdict(list)
     for index, case in enumerate(cases):
@@ -296,6 +308,8 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
                 facts.append("平台记录到本次非空补丁。")
             if check["agent_ok"]:
                 facts.append("已核实 OpenCode 只读探查、ASES 主控调用和 200K 窗口记录。")
+            else:
+                facts.append("缺少完整的执行证据，判题结果不能归因于 ASES 或某项能力。")
             if check["simulated"]:
                 facts.append("本次为模拟数据，不能据此判断真实平台能否运行。")
     result = {"source": "rules", "model": "", "summary": summary, "total_failures": total,
@@ -303,8 +317,12 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
     if inferhub and evidence:
         try:
             selected, generated = _infer(evidence, model)
-        except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, RecursionError):
-            result["note"] = "本机 InferHub 不可用或返回的证据引用无效，已采用本机规则。"
+        except _AnalysisError as exc:
+            result["note"] = f"{exc}已采用本机规则。"
+        except (OSError, HTTPException):
+            result["note"] = "无法连接本机 InferHub 或读取超时。已采用本机规则。"
+        except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+            result["note"] = "InferHub 返回的分析内容格式不符合要求。已采用本机规则。"
         else:
             result.update(source="inferhub", model=selected, findings=generated, note="模型提出的假设需另行验证。")
     return result

@@ -78,6 +78,8 @@ def _telemetry(value: dict) -> dict:
         result["opencode"] = value["opencode"]
     if value.get("timed_out") is True:
         result["timed_out"] = True
+    if value.get("simulated") is True:
+        result["simulated"] = True
     if value.get("opencode_status") in ("pending", "running", "succeeded", "failed"):
         result["opencode_status"] = value["opencode_status"]
     if isinstance(version := value.get("opencode_version"), str) and re.fullmatch(r"[0-9.]{1,32}", version):

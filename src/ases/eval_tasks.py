@@ -40,6 +40,29 @@ def _encode(data: object) -> str:
     return json.dumps(data, sort_keys=True, ensure_ascii=False)
 
 
+def _attach_readbacks(rounds: list[dict], records: dict) -> None:
+    """Include diagnostic evidence even for NULL summaries. Never expose tool payloads."""
+    for row in rounds:
+        row["reads"] = []
+        if row["runner_fault"] and used_local_binary(row["events"]):
+            row["delivery"]["local_binary"] = True
+        for attempt in row["attempts"]:
+            aid = eval_observability.attempt_id(attempt)
+            if aid is None or eval_observability._flag(attempt.get("historical")):
+                continue
+            saved = records.get((row["rep"], aid))
+            check = {"attempt": aid, "platform_passed": eval_metrics.graded_result(attempt), "code": "not_collected"}
+            if saved is not None:
+                summary = json.loads(saved["summary"] or "{}")
+                check.update(json.loads(saved["readback"] or "{}"), failures=saved["failures"], pending=saved["due"] is not None)
+                if check["code"] == "not_collected" and saved["failures"]:
+                    check["code"] = "legacy_unknown"
+                if summary and not check.get("previous_only") and not check.get("manual"):
+                    check["code"] = "parsed" if summary.get("ases") else "no_ases"
+                    check.update(eval_metrics.execution_evidence(summary))
+            row["reads"].append(check)
+
+
 def _enabled(value: object) -> tuple[str, ...]:
     if not isinstance(value, list):
         raise EvalPlatformError("能力设置必须是列表。")
@@ -149,6 +172,8 @@ class EvalTasks:
                 );
             """)
             db.execute("BEGIN IMMEDIATE")
+            if "readback" not in {col[1] for col in db.execute("PRAGMA table_info(traces)")}:
+                db.execute("ALTER TABLE traces ADD COLUMN readback TEXT DEFAULT '{}'")
             round_columns = {column[1] for column in db.execute("PRAGMA table_info(rounds)")}
             for column, kind in (("waiting", "REAL"), ("abort_attempted", "INTEGER"), ("abort_error", "TEXT"),
                                  ("delivery", "TEXT DEFAULT '{}'"), ("runner_fault", "TEXT DEFAULT ''"),
@@ -411,31 +436,41 @@ class EvalTasks:
             if saved.rowcount and not fault and updates.get("phase") == "complete" and "attempts" in updates:
                 db.executemany("INSERT OR IGNORE INTO traces(job,rep,attempt,due) VALUES(?,?,?,?)",
                                [(row["job"], row["rep"], aid, time()) for attempt in json.loads(updates["attempts"])
+                                if not eval_observability._flag(attempt.get("historical"))
                                 if (aid := eval_observability.attempt_id(attempt)) is not None])
         return True
 
     def _fetch_trace(self, row: sqlite3.Row, client: EvalPlatform, ticket: str) -> None:
         summary = None
         quick = _quick(row)
+        manual = json.loads(row["readback"]).get("manual") is True
         delays = _QUICK_TRACE_RETRY if quick else _TRACE_RETRY
         incomplete = False
         try:
-            trace = eval_observability.trace(client, row["evaluation"], row["attempt"], full=True, verify_patch=quick)
+            trace = eval_observability.trace(client, row["evaluation"], row["attempt"], full=True, verify_patch=quick or manual)
             stats = trace["summary"]
+            readback = trace.get("readback", {"code": "parsed" if stats.get("ases") else "no_ases"})
             stats.update(eval_diagnosis.trace_markers(trace))
             if trace["events_total"] or any(stats[key] is not None for key in ("turns", "failed", "ases", "input_tokens")):
                 summary = _encode(stats)
                 incomplete = quick and (stats.get("failed") is None or
                                         not stats["failed"] and stats.get("patch") in ("missing", "listed"))
-        except EvalPlatformError:
-            pass  # The platform may publish the log after the run has finished.
+        except eval_observability.TraceReadError as exc:
+            readback = exc.details
+        except EvalPlatformError as exc:
+            readback = {"code": "read_error", "http_status": exc.http_status}
+        readback["checked_at"] = time()
+        if summary is None and row["summary"] is not None:
+            # A failed refresh must neither destroy an earlier capture nor use
+            # that saved snapshot to attest to the current artifacts.
+            readback["previous_only"] = True
         retry = summary is None or incomplete
         failures = row["failures"] + int(retry)
-        due = time() + delays[failures - 1] if retry and failures <= len(delays) else None
+        due = time() + delays[failures - 1] if not manual and retry and failures <= len(delays) else None
         with self._db() as db:
-            db.execute("""UPDATE traces SET summary=COALESCE(?,summary), due=?, failures=?, ticket=NULL
+            db.execute("""UPDATE traces SET summary=COALESCE(?,summary),readback=?, due=?, failures=?, ticket=NULL
                           WHERE job=? AND rep=? AND attempt=? AND ticket=?""",
-                       (summary, due, failures, row["job"], row["rep"], row["attempt"], ticket))
+                       (summary, _encode(readback), due, failures, row["job"], row["rep"], row["attempt"], ticket))
 
     @staticmethod
     def _reject_cached_upload(db: sqlite3.Connection, row: sqlite3.Row) -> None:
@@ -646,6 +681,47 @@ class EvalTasks:
             raise EvalPlatformError("无法连接这轮评测所在的平台，请检查连接设置。", status=503)
         return client, row["evaluation"]
 
+    def refresh_traces(self, job_id: str, rep: int) -> int:
+        """Queue one read per current attempt. Even excluded rounds can be inspected."""
+        client, eid = self.round_connection(job_id, rep)
+        with self._db() as db:
+            row = db.execute("""SELECT r.*,j.group_id,j.package_sha256,g.spec AS group_spec FROM rounds r
+                                JOIN jobs j ON j.id=r.job LEFT JOIN ablation_groups g ON g.id=j.group_id
+                                WHERE r.job=? AND r.rep=?""", (job_id, rep)).fetchone()
+        plan = json.loads(row["group_spec"] or "{}").get("experiment", {})
+        if row["phase"] != "complete" or not row["package_sha256"] or plan.get("formal"):
+            raise EvalPlatformError("请在已结束的开发评测中补取执行记录。", status=409)
+        def current_ids(attempts: list[dict]) -> set[str]:
+            return {aid for attempt in attempts if not eval_observability._flag(attempt.get("historical"))
+                    if (aid := eval_observability.attempt_id(attempt)) is not None}
+
+        ids = current_ids(json.loads(row["attempts"]))
+        import_attempts = not ids
+        # Older portals could finish before the platform published any attempts.
+        if import_attempts:
+            detail = client.run(eid)
+            if detail.get("label") != row["label"] or detail.get("evaluation_id", eid) != eid:
+                raise EvalPlatformError("无法确认原运行编号与标签，未导入答题记录。", status=409)
+            attempts = client.attempts(eid)
+            ids = current_ids(attempts)
+        if not ids:
+            raise EvalPlatformError("平台未提供本轮可用的答题编号，未重新提交任务。", status=404)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            review = db.execute("SELECT state FROM experiment_reviews WHERE group_id=?", (row["group_id"],)).fetchone()
+            if (review and review["state"] in ("running", "waiting") or
+                    db.execute("SELECT 1 FROM traces WHERE job=? AND rep=? AND due IS NOT NULL", (job_id, rep)).fetchone()):
+                raise EvalPlatformError("本轮正在收集或分析记录，请稍后查看。", status=409)
+            if import_attempts:
+                db.execute("UPDATE rounds SET attempts=? WHERE job=? AND rep=?", (_encode(attempts), job_id, rep))
+            db.executemany("""INSERT INTO traces(job,rep,attempt,due,readback) VALUES(?,?,?,?,?)
+                              ON CONFLICT(job,rep,attempt) DO UPDATE SET due=excluded.due,readback=excluded.readback""",
+                           [(job_id, rep, aid, time(), _encode({"manual": True})) for aid in ids])
+            if review and review["state"] != "skipped" and not row["runner_fault"]:
+                db.execute("UPDATE experiment_reviews SET state='waiting',report=NULL WHERE group_id=?", (row["group_id"],))
+        self._wake.set()
+        return len(ids)
+
     @staticmethod
     def _rounds_view(rounds: list[sqlite3.Row]) -> list[dict]:
         return [{"rep": r["rep"], "label": r["label"], "status": r["status"], "phase": r["phase"],
@@ -663,10 +739,14 @@ class EvalTasks:
         for row in db.execute("""SELECT rounds.* FROM rounds JOIN jobs ON rounds.job=jobs.id WHERE group_id=?
                                  ORDER BY rep""", (group["id"],)):
             rounds[row["job"]].append(row)
-        traces = defaultdict(dict)
+        traces, reads = defaultdict(dict), defaultdict(dict)
         for row in db.execute("""SELECT traces.* FROM traces JOIN jobs ON traces.job=jobs.id
-                                 WHERE group_id=? AND summary IS NOT NULL""", (group["id"],)):
-            traces[row["job"]][row["rep"], row["attempt"]] = json.loads(row["summary"])
+                                 WHERE group_id=?""", (group["id"],)):
+            key = row["rep"], row["attempt"]
+            reads[row["job"]][key] = row
+            info = json.loads(row["readback"] or "{}")
+            if row["summary"] is not None and not info.get("previous_only") and not info.get("manual"):
+                traces[row["job"]][key] = json.loads(row["summary"])
         result = self._summary(group, [row for rows in rounds.values() for row in rows], group=True)
         spec = json.loads(group["spec"])
         result["spec"] = {key: spec[key] for key in ("eval_set", "model", "tasks", "repeats") if key in spec}
@@ -676,6 +756,8 @@ class EvalTasks:
         for member in members:
             ident, index = member["id"], member["arm_index"]
             rows = self._rounds_view(rounds[ident])
+            if not spec.get("experiment", {}).get("formal"):
+                _attach_readbacks(rows, reads[ident])
             valid = [row for row in rows if not row["runner_fault"]]
             stats, uses, by_task = eval_ablation.arm_totals(valid, traces[ident])
             arms.append({"index": index, "id": ident, "abilities": json.loads(member["abilities"]) if member["abilities"] else None,
@@ -690,6 +772,10 @@ class EvalTasks:
             review = db.execute("SELECT state,report FROM experiment_reviews WHERE group_id=?", (group["id"],)).fetchone()
             if review:
                 result["diagnosis"] = {**json.loads(review["report"] or "{}"), "status": review["state"]}
+                # Older saved rule reports attributed a platform grade to the program
+                # even when the corresponding trace had never been read.
+                for case in result["diagnosis"].get("evidence", []):
+                    case["facts"] = [eval_diagnosis.legacy_fact(fact) for fact in case["facts"]]
         return result, traces
 
     def _review(self) -> None:
@@ -754,10 +840,18 @@ class EvalTasks:
     def _group_view(result: dict, traces: dict) -> dict:
         if plan := result.get("experiment"):
             result["experiment_metrics"] = eval_metrics.experiment_metrics(plan, result["arms"], traces)
+            if check := result["experiment_metrics"].get("check"):
+                if check["runner_fault"]:
+                    state = result.get("diagnosis", {}).get("status", "ready")
+                    result["diagnosis"] = {**eval_diagnosis.delivery_issue(), "status": state}
+                diagnosis = result.get("diagnosis", {})
+                check["analysis_ok"] = diagnosis.get("status") == "ready" and (
+                    not plan.get("inferhub") or diagnosis.get("source") == "inferhub") and not check["runner_fault"]
+                check["loop_verified"] = check["verified"] and check["analysis_ok"]
         for arm in result["arms"]:
             fields = ("rep", "status", "evaluation_id", "synced_at", "progress_at", "runner_fault", "delivery",
                       "abort_attempted", "abort_failed", "events_error")
-            arm["rounds"] = [{**{key: row[key] for key in fields},
+            arm["rounds"] = [{**{key: row[key] for key in fields}, "reads": row.get("reads", []),
                               "tokens_total": row["run"].get("tokens_total"),
                               "tool_calls": row["run"].get("tool_calls")}
                              for row in arm["rounds"]]
@@ -775,6 +869,7 @@ class EvalTasks:
                 db.commit()
                 return self._group_view(result, traces)
             rounds = list(db.execute("SELECT * FROM rounds WHERE job=? ORDER BY rep", (job_id,)))
+            reads = {(row["rep"], row["attempt"]): row for row in db.execute("SELECT * FROM traces WHERE job=?", (job_id,))}
             parent = db.execute("SELECT spec FROM ablation_groups WHERE id=?", (job["group_id"],)).fetchone()
         result = self._summary(job, rounds)
         result["spec"] = json.loads(job["spec"])
@@ -788,4 +883,6 @@ class EvalTasks:
             result["spec"]["abilities"] = json.loads(job["abilities"]) if job["abilities"] is not None else None
         result["can_sync"] = self.client_for(job["endpoint"]) is not None
         result["rounds"] = self._rounds_view(rounds)
+        if job["package_sha256"] is not None and not (parent and json.loads(parent["spec"]).get("experiment", {}).get("formal")):
+            _attach_readbacks(result["rounds"], reads)
         return result
