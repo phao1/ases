@@ -1181,7 +1181,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             shell = options.bash(workdir, a, limit, omit)
             out = shell.text
             if shell.changed:
-                git_patch.include_created(workdir, initial_paths, shell.changed)
+                git_patch.include_created(workdir, initial_paths, shell.changed, from_shell=True)
                 edited = True
                 refresh_changed(set(shell.changed))
         elif action.action == "replace":
