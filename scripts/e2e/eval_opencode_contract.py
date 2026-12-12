@@ -7,6 +7,7 @@ TMPDIR must allow execution of the packaged binaries.
 
 import os
 import subprocess
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,6 +15,8 @@ from eval_agent_contract import EDIT, MODEL, PREFIX, Contract, Responder, call, 
 
 from ases.agent_package import build
 from ases.eval_bundle import VERSION
+from ases.eval_experiments import preview
+from ases.eval_metrics import experiment_metrics
 from ases.eval_trace import parse
 
 PLAN = "OpenCode found the original assignment in value.py:1."
@@ -97,7 +100,46 @@ def check(binary: Path, mode: str, window: int, protocol: str, create: bool) -> 
     print(f"PASS {mode} {window // 1000}K {protocol} {'create' if create else 'edit'}", flush=True)
 
 
+def check_quick() -> None:
+    class Suite:
+        base_url = "https://example.invalid/eval"
+
+        def tasks(self, suite):
+            return [{"short_id": "expr-try-catch-errors"}]
+
+        def model_windows(self):
+            return {MODEL: 200_000}
+
+    plan = preview(Suite(), {"suite": "perf-acceptance", "key": "quick", "model": MODEL})
+    arm = plan["arms"][0]
+    with TemporaryDirectory(prefix="ases-quick-") as directory:
+        binary = build(Path(directory), opencode=arm["opencode"], window=arm["window"],
+                       abilities=arm["abilities"], time_limit_s=arm["time_limit_s"]).path
+        with Contract(binary).run(fixture(True, False, False), prepare=checkout) as run:
+            stats = parse(run.stdout)["summary"]
+            stats["patch"] = "nonempty" if git(run.root, "diff").strip() else "empty"
+            attempt = {"id": 7, "short_id": plan["tasks"][0], "status": "done",
+                       "resolved": (run.root / "value.py").read_text() == "value = 2\n"}
+            data = [{"id": "local", "status": "done", "rounds": [
+                {"rep": 1, "evaluation_id": 1, "attempts": [attempt]}]}]
+            result = experiment_metrics(plan, data, {"local": {(1, "7"): stats}})["check"]
+            require(result["passed"] and result["verified"], "Quick check could not verify the real binary's trace")
+        print("PASS quick 200K real scout, main edit, patch and execution checks", flush=True)
+        # Deliberately stall the model for an abbreviated deadline. The runner must get a terminal record.
+        def stalled(number: int, body: dict, root: Path) -> dict:
+            time.sleep(4)
+            return completion(text=PLAN)
+
+        limited = build(Path(directory), opencode="scout", window=200_000, time_limit_s=2).path
+        with Contract(limited).run(stalled, prepare=checkout, status=1) as run:
+            summary = parse(run.stdout)["summary"]
+            require(summary["failed"] and summary["ases"].get("timed_out"), "Missing quick timeout record")
+            require(not git(run.root, "diff"), "The failed scout unexpectedly changed the worktree")
+        print("PASS quick timeout reports failure and leaves no patch", flush=True)
+
+
 def main() -> None:
+    check_quick()
     for mode, window in (("scout", 200_000), ("native", 1_000_000), ("native", 200_000)):
         with TemporaryDirectory(prefix="ases-opencode-") as directory:
             binary = build(Path(directory), opencode=mode, window=window).path

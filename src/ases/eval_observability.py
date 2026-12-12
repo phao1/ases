@@ -98,7 +98,21 @@ def attempt(client: EvalPlatform, evaluation_id: int, aid: str) -> dict:
     return result
 
 
-def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = False) -> dict:
+def _patch_status(client: EvalPlatform, evaluation_id: int, aid: str, rows: list[dict]) -> str:
+    patches = [row for row in rows if row["kind"] == "patch" and not row["historical"]]
+    if len(patches) != 1:
+        return "missing" if not patches else "ambiguous"
+    size = patches[0]["bytes"]
+    if size is None:
+        # Some platforms list only kind and ID. Keep just the outcome of a bounded preview.
+        try:
+            size = len(client.artifact(evaluation_id, aid, patches[0]["id"]).data.strip())
+        except EvalPlatformError:
+            return "listed"
+    return "nonempty" if size else "empty"
+
+
+def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = False, verify_patch: bool = False) -> dict:
     try:
         rows = _artifacts(client.artifacts(evaluation_id, aid))
         logs = [row for row in rows if row["kind"] == "agent_log"]
@@ -108,6 +122,8 @@ def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = Fa
             content = client.artifact(evaluation_id, aid, log["id"], download=full)
             if content.data.strip():
                 parsed = eval_trace.parse(content.text)
+                if verify_patch:
+                    parsed["summary"]["patch"] = _patch_status(client, evaluation_id, aid, rows)
                 return {**parsed, "clipped": parsed["clipped"] or content.clipped, "source": "agent_log"}
     except EvalPlatformError as exc:
         if exc.status != 404:

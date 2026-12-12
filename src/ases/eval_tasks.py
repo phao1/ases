@@ -28,6 +28,11 @@ _LATE_RESULTS_TIMEOUT = 10 * 60  # how long a finished run may keep missing per-
 _CLAIM_LEASE = 120
 _UPLOAD_LEASE = 900
 _TRACE_RETRY = (60, 120, 240, 480)
+_QUICK_TRACE_RETRY = (15, 25, 35, 45)
+
+
+def _quick(row: sqlite3.Row) -> bool:
+    return bool(row["group_spec"] and json.loads(row["group_spec"]).get("experiment", {}).get("key") == "quick")
 
 
 def _encode(data: object) -> str:
@@ -292,7 +297,8 @@ class EvalTasks:
     def _build(self, selected: tuple[str, ...], *, arm: dict | None = None) -> agent_package.AgentPackage:
         try:
             if arm:
-                return agent_package.build(self._package_dir, abilities=selected, window=arm["window"], opencode=arm["opencode"])
+                settings = {k: arm[k] for k in ("window", "opencode", "time_limit_s") if k in arm}
+                return agent_package.build(self._package_dir, abilities=selected, **settings)
             if selected == abilities.ALL:
                 return agent_package.build(self._package_dir)
             return agent_package.build(self._package_dir, abilities=selected)
@@ -326,8 +332,9 @@ class EvalTasks:
             now = time()
             # A live upload claim also covers other rounds using the same package on this endpoint.
             row = db.execute(f"""SELECT rounds.*, jobs.spec, jobs.endpoint, jobs.package_file, jobs.package_sha256,
-                                       jobs.stop_requested
+                                       jobs.stop_requested, groups_.spec AS group_spec
                                  FROM rounds JOIN jobs ON rounds.job=jobs.id
+                                 LEFT JOIN ablation_groups groups_ ON groups_.id=jobs.group_id
                                  WHERE rounds.due<=? AND jobs.endpoint IN ({placeholders})
                                    AND (rounds.phase!='upload' OR NOT EXISTS (
                                        SELECT 1 FROM rounds AS claimed JOIN jobs AS owner ON claimed.job=owner.id
@@ -341,9 +348,10 @@ class EvalTasks:
                                          AND (prior.rep < rounds.rep OR prior.rep=rounds.rep AND arm.arm_index < jobs.arm_index)
                                    )) ORDER BY rounds.due, rounds.rowid LIMIT 1""", (now, *clients, now)).fetchone()
             if row is None:
-                trace = db.execute(f"""SELECT traces.*, jobs.endpoint, rounds.evaluation FROM traces
+                trace = db.execute(f"""SELECT traces.*, jobs.endpoint, rounds.evaluation, groups_.spec AS group_spec FROM traces
                                        JOIN jobs ON traces.job=jobs.id JOIN rounds
                                          ON rounds.job=traces.job AND rounds.rep=traces.rep
+                                       LEFT JOIN ablation_groups groups_ ON groups_.id=jobs.group_id
                                        WHERE traces.due<=? AND jobs.endpoint IN ({placeholders})
                                        ORDER BY traces.due, traces.rowid LIMIT 1""", (now, *clients)).fetchone()
                 if trace is None:
@@ -393,18 +401,24 @@ class EvalTasks:
 
     def _fetch_trace(self, row: sqlite3.Row, client: EvalPlatform, ticket: str) -> None:
         summary = None
+        quick = _quick(row)
+        delays = _QUICK_TRACE_RETRY if quick else _TRACE_RETRY
+        incomplete = False
         try:
-            trace = eval_observability.trace(client, row["evaluation"], row["attempt"], full=True)
+            trace = eval_observability.trace(client, row["evaluation"], row["attempt"], full=True, verify_patch=quick)
             stats = trace["summary"]
             stats.update(eval_diagnosis.trace_markers(trace))
             if trace["events_total"] or any(stats[key] is not None for key in ("turns", "failed", "ases", "input_tokens")):
                 summary = _encode(stats)
+                incomplete = quick and (stats.get("failed") is None or
+                                        not stats["failed"] and stats.get("patch") in ("missing", "listed"))
         except EvalPlatformError:
             pass  # The platform may publish the log after the run has finished.
-        failures = row["failures"] + int(summary is None)
-        due = time() + _TRACE_RETRY[failures - 1] if summary is None and failures <= len(_TRACE_RETRY) else None
+        retry = summary is None or incomplete
+        failures = row["failures"] + int(retry)
+        due = time() + delays[failures - 1] if retry and failures <= len(delays) else None
         with self._db() as db:
-            db.execute("""UPDATE traces SET summary=?, due=?, failures=?, ticket=NULL
+            db.execute("""UPDATE traces SET summary=COALESCE(?,summary), due=?, failures=?, ticket=NULL
                           WHERE job=? AND rep=? AND attempt=? AND ticket=?""",
                        (summary, due, failures, row["job"], row["rep"], row["attempt"], ticket))
 
@@ -498,7 +512,7 @@ class EvalTasks:
                 expected = 1
             if status == "done" and len(attempts) < expected:
                 waiting = row["waiting"] or time()
-                if time() - waiting < _LATE_RESULTS_TIMEOUT:
+                if time() - waiting < (90 if _quick(row) else _LATE_RESULTS_TIMEOUT):
                     return {**updates, "waiting": waiting, "due": time() + 15,
                             "error": f"平台已结束，正在等待逐题结果写入（已收到 {len(attempts)}/{expected} 题）。"}
                 updates["error"] = f"平台已结束，但只返回了 {len(attempts)}/{expected} 题的逐题结果。缺少的题请在平台核对。"
@@ -533,6 +547,7 @@ class EvalTasks:
             version = f"ASES（{spec['version']}）" if job["package_sha256"] else spec["version"]
             title = " · ".join((spec["eval_set"], version, spec["model"]))
         return {"id": job["id"], "kind": "ablation" if group else "eval", "title": spec.get("label") or title,
+                **({"experiment_key": spec["experiment"]["key"]} if group and spec.get("experiment") else {}),
                 "created_at": job["created"], **cls._round_status(rounds)}
 
     def history(self) -> list[dict]:
@@ -665,12 +680,18 @@ class EvalTasks:
     def retry_review(self, job_id: str) -> None:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            group = db.execute("SELECT spec FROM ablation_groups WHERE id=?", (job_id,)).fetchone()
-            if not group or not json.loads(group["spec"]).get("experiment", {}).get("inferhub"):
+            group = db.execute("SELECT spec,endpoint FROM ablation_groups WHERE id=?", (job_id,)).fetchone()
+            plan = json.loads(group["spec"]).get("experiment", {}) if group else {}
+            if not plan.get("inferhub"):
                 raise EvalPlatformError("本次实验未启用 InferHub 分析。")
             if not db.execute("""UPDATE experiment_reviews SET state='waiting' WHERE group_id=?
                                  AND state IN ('ready','failed')""", (job_id,)).rowcount:
                 raise EvalPlatformError("分析尚未结束或实验已停止。", status=409)
+            if plan.get("key") == "quick" and self.client_for(group["endpoint"]):
+                # Re-check late evidence on request, without another upload, run or grading request.
+                db.execute("""UPDATE traces SET due=? WHERE job IN (SELECT id FROM jobs WHERE group_id=?)
+                              AND failures>0 AND due IS NULL""", (time(), job_id))
+        self._wake.set()
 
     @staticmethod
     def _group_view(result: dict, traces: dict) -> dict:

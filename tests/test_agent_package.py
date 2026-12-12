@@ -95,6 +95,10 @@ def test_window_and_opencode_are_baked_into_the_version(tree, tmp_path, monkeypa
 
     monkeypatch.setattr(eval_bundle, "bundle_opencode", bundle)
     scout = agent_package.build(tmp_path, **tree, window=200_000, opencode="scout")
+    quick = agent_package.build(tmp_path, **tree, window=200_000, opencode="scout", time_limit_s=300)
+    assert quick.label != scout.label
+    with zipfile.ZipFile(quick.path) as archive:
+        assert json.loads(archive.read("ases/agent_config.json"))["time_limit_s"] == 300
     assert scout == agent_package.build(tmp_path, **tree, window=200_000, opencode="scout", abilities=abilities.ALL[::-1])
     small = agent_package.build(tmp_path, **tree, window=200_000, opencode="native")
     large = agent_package.build(tmp_path, **tree, window=1_000_000, opencode="native")
@@ -113,7 +117,10 @@ def test_window_and_opencode_are_baked_into_the_version(tree, tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("options", [{"window": True}, {"window": 0}, {"window": 1_000}, {"opencode": "bad"},
-                                     {"opencode": "native", "abilities": ["map"]}])
+                                     {"opencode": "native", "abilities": ["map"]},
+                                     {"opencode": "scout", "time_limit_s": True},
+                                     {"opencode": "scout", "time_limit_s": 0},
+                                     {"opencode": "native", "time_limit_s": 300}])
 def test_invalid_experiment_settings_fail_before_packaging(tmp_path, tree, options):
     with pytest.raises(ValueError):
         agent_package.build(tmp_path, **tree, **options)

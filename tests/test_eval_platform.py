@@ -200,7 +200,7 @@ def test_only_pinned_endpoint_can_be_discovered(monkeypatch):
     assert eval_settings.default_platform(set()) == expected
 
 
-def test_fresh_local_portal_has_ready_pilot_without_saving_or_creating_a_job(
+def test_fresh_local_portal_has_ready_quick_check_without_saving_or_creating_a_job(
         monkeypatch, eval_endpoint, serve_portal, tmp_path):
     with eval_endpoint() as (url, mock):
         monkeypatch.setattr(eval_settings, "default_platform", lambda history: url)
@@ -210,10 +210,10 @@ def test_fresh_local_portal_has_ready_pilot_without_saving_or_creating_a_job(
             assert settings["source"] == "automatic" and settings["base_url"] == url
             assert settings["auth"] == "none" and not settings["has_credential"]
             status, presets = request("GET", "/api/eval/experiments")
-            assert status == 200 and presets["pilot"]["attempts"] == 18
-            assert presets["pilot"]["model"] == "myai/gateway-demo-model"
+            assert status == 200 and presets["default_plan"]["attempts"] == 1
+            assert presets["default_plan"]["model"] == "myai/gateway-demo-model"
             assert request("POST", "/api/eval/experiments/preview", presets["defaults"],
-                           authorized=True) == (200, presets["pilot"])
+                           authorized=True) == (200, presets["default_plan"])
             assert not request("GET", "/api/jobs")[1]["jobs"] and not mock.run_posts
             assert not (tmp_path / "jobs" / "eval-platform.json").exists()
 

@@ -441,7 +441,8 @@ function mountLaunch() {
       const item = button(undefined, () => choose(job.kind, job.id, true), 'launch-history-item');
       item.setAttribute('aria-current', String((selected?.group ?? selected?.id) === job.id));
       const date = new Date(job.created_at * 1000).toLocaleString('zh-CN');
-      const kind = job.kind === 'ablation' ? '方案对比' : job.kind === 'eval' ? '公司评测' : job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
+      const kind = job.experiment_key === 'quick' ? '单次评测' : job.kind === 'ablation' ? '方案对比'
+        : job.kind === 'eval' ? '公司评测' : job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
       const status = onPlatform(job.kind) ? evalStatus(job.status) : runStatus[job.status][1];
       const tone = onPlatform(job.kind) ? evalTone(job.status) : runTone[job.status] ?? 'run';
       const line = element('small', undefined, 'launch-history-status');

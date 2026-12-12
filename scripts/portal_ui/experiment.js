@@ -45,11 +45,12 @@ function mountExperiments(request, choose) {
   }
   function display(plan) {
     el('title').textContent = plan.title;
+    const quick = plan.key === 'quick';
     const card = element('div', undefined, 'experiment-scope');
     const title = element('div', undefined, 'experiment-heading');
     const suiteName = data.suites.find(entry => entry.slug === plan.eval_set)?.name;
     title.append(element('strong', suiteName || plan.eval_set),
-      element('span', plan.formal ? '独立题集 · 仅报告结果' : '开发集 · 探索性结果', 'pill pill-run'));
+      element('span', quick ? '目标 10 分钟内' : plan.formal ? '独立题集 · 仅报告结果' : '开发集 · 探索性结果', 'pill pill-run'));
     const arms = element('div', undefined, 'experiment-arms');
     for (const arm of plan.arms) {
       const item = element('div');
@@ -61,7 +62,7 @@ function mountExperiments(request, choose) {
     const list = element('div', undefined, 'chips');
     const chips = plan.tasks.map(task => element('code', task, 'chip'));
     list.append(...chips.slice(0, 6));
-    const modelLine = element('p', '共用模型 · ' + plan.model, 'experiment-model-line');
+    const modelLine = element('p', (quick ? '模型 · ' : '共用模型 · ') + plan.model, 'experiment-model-line');
     if (data.model_source === 'history') modelLine.append('（沿用近期 OpenCode 记录）');
     card.append(title, modelLine, arms, label, list);
     if (chips.length > 6) {
@@ -71,7 +72,10 @@ function mountExperiments(request, choose) {
       card.append(rest);
     }
     const target = plan.comparisons[0];
-    if (plan.key === 'smoke') {
+    if (quick) {
+      card.append(element('p', '只跑一次 ASES，检查上传、做题、补丁、判题和反馈。不会自动启动对照组。'),
+        element('p', '作答限时 ' + plan.arms[0].time_limit_s / 60 + ' 分钟。平台排队或判题较慢时，总用时可能超过 10 分钟。', 'note'));
+    } else if (plan.key === 'smoke') {
       card.append(element('p', '核对两组的模型、补丁、判题、用量与窗口记录。单题不作效果判断。'));
     } else if (plan.key === 'ablation' || plan.key === 'focus') {
       card.append(element('p', '固定 200K。相邻两组只改变一项能力，估算它在已有能力上的增益。'));
@@ -87,7 +91,7 @@ function mountExperiments(request, choose) {
       tests.append(line);
     }
     details.append(element('summary', '查看 ' + plan.comparisons.length + ' 项对比与预期'), tests);
-    card.append(details);
+    if (plan.comparisons.length) card.append(details);
     const desc = plan.capacity ? '网关标注上限 ' + number.format(plan.capacity) : plan.baseline_verified ?
       '窗口由操作者确认' : '网关未声明窗口，结果将标记为待核实';
     const review = plan.formal ? '只汇总成绩' : plan.inferhub ? 'InferHub 自动分析，离线时用本机规则' : '本机规则分析';
@@ -111,8 +115,8 @@ function mountExperiments(request, choose) {
     if (!selection.model) return message('暂时无法匹配共用模型，请刷新平台资源。', true);
     message('正在核对平台上的题单和模型…');
     try {
-      const same = initial && data.pilot && Object.entries(data.defaults).every(([key, value]) => selection[key] === value);
-      const plan = same ? data.pilot : await request(path + '/preview', selection);
+      const same = initial && data.default_plan && Object.entries(data.defaults).every(([key, value]) => selection[key] === value);
+      const plan = same ? data.default_plan : await request(path + '/preview', selection);
       if (generation !== gen) return;
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const request_id = Array.from(bytes, v => v.toString(16).padStart(2, '0')).join('');
@@ -144,7 +148,7 @@ function mountExperiments(request, choose) {
       selectOptions(focus, data.focus.map(row => [row.id, row.title]), defaults.focus, initial);
       const entries = Object.entries(data.windows).sort((a, b) => (b[1] || 0) - (a[1] || 0));
       const choices = entries.map(([id, n]) => [id, id + (n ? ' · ' + number.format(n) : '')]);
-      if (!defaults.model) choices.unshift(['', '未匹配到 1M 模型']);
+      if (!defaults.model) choices.unshift(['', '未匹配到可用模型']);
       selectOptions(model, choices, defaults.model, initial);
       updateChoices(initial);
       controls.disabled = false;

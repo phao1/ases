@@ -133,6 +133,21 @@ def test_no_analysis_for_held_out_or_only_native_failures(monkeypatch, formal):
     http.assert_not_called()
 
 
+def test_quick_success_also_exercises_inferhub_without_inventing_failures(monkeypatch):
+    plan, arms = _experiment(["private-case"])
+    plan.update(key="quick", arms=[plan["arms"][1]], opencode_version="demo", comparisons=[])
+    plan["arms"][0]["time_limit_s"] = 300
+    arm = arms[1]
+    arm["rounds"][0]["attempts"][0]["resolved"] = True
+    finding = {"title": "联调", "hypothesis": "已取得判题记录", "suggestion": "随后做配对检查", "evidence_ids": ["E1"]}
+    infer = Mock(return_value={"choices": [{"message": {"content": json.dumps({"findings": [finding]})}}]})
+    monkeypatch.setattr(eval_diagnosis, "_inferhub", infer)
+    report = _run(plan, [arm], inferhub=True, model="analyst")
+    assert report["source"] == "inferhub" and report["total_failures"] == 0
+    assert report["evidence"][0]["passed"] and report["findings"] == [finding]
+    assert "private-case" not in str(infer.call_args) and "平台标记执行错误" not in str(infer.call_args)
+
+
 def test_inferhub_uses_loopback_and_fixed_vocabulary_facts_only(monkeypatch):
     plan, arms = _experiment(["private-task-name"])
     client = Mock()

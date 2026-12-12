@@ -8,10 +8,11 @@ import pytest
 
 from ases import abilities, agent_package, eval_bundle, eval_observability, eval_tasks
 from ases.eval_experiments import ACCEPTANCE, LARGE, SMALL, catalog, preview
-from ases.eval_platform import EvalPlatform, EvalPlatformError
+from ases.eval_platform import EvalContent, EvalPlatform, EvalPlatformError
 from ases.eval_tasks import EvalTasks
 
 PILOT = {"key": "pilot", "suite": "perf-acceptance", "model": "demo"}
+QUICK = {**PILOT, "key": "quick"}
 FORMAL = {**PILOT, "key": "formal", "suite": ACCEPTANCE[0]}
 
 
@@ -38,8 +39,10 @@ class Platform:
     def suites(self):
         return [{"slug": suite, "task_count": self.task_count} for suite in ACCEPTANCE]
 
-    def build(self, directory, *, abilities, window, opencode):
+    def build(self, directory, *, abilities, window, opencode, time_limit_s=None):
         config = {"abilities": list(abilities), "window": window, "opencode": opencode}
+        if time_limit_s:
+            config["time_limit_s"] = time_limit_s
         content = json.dumps(config).encode()
         sha = hashlib.sha256(content).hexdigest()
         package = agent_package.AgentPackage(directory / f"ases-agent-{sha[:12]}", sha)
@@ -64,15 +67,16 @@ class Platform:
         return [{"id": i, "task": {"short_id": task}, "status": "done", "resolved": spec["variant"] == "new"}
                 for i, task in enumerate(spec["tasks"], 1)]
 
-    def trace(self, client, eid, attempt, *, full):
+    def trace(self, client, eid, attempt, *, full, verify_patch=False):
         assert client is self and full
         if not self.logs_ready:
             raise EvalPlatformError("late logs", status=404)
         config = self.builds[self.payloads[eid - 1]["version"]]
+        assert verify_patch == ("time_limit_s" in config)
         audit = {**config, "requested_window": config["window"], "unmetered": 0, "max_delivered_tokens": 99,
                  "opencode_version": eval_bundle.VERSION, "opencode_status": "succeeded", "opencode_steps": 1,
                  "calls": {"opencode": 1, "main": int(config["opencode"] == "scout")}}
-        return {"summary": {"abilities": {}, "ases": audit}, "events_total": 1}
+        return {"summary": {"abilities": {}, "ases": audit, "failed": False, "patch": "nonempty"}, "events_total": 1}
 
 
 @pytest.fixture
@@ -98,7 +102,7 @@ def _sync(tasks):
     pytest.fail("Unexpected repeated work without clock advance")
 
 
-def test_pilot_catalog_prepares_exact_plan_without_dispatch(platform):
+def test_quick_catalog_prepares_exact_plan_without_dispatch(platform):
     platform.suites = Mock(return_value=[{"slug": "other"}, {"slug": PILOT["suite"]}])
     windows = {"embed-v1": LARGE, "tts-demo": LARGE, "short-coder": SMALL, "demo": LARGE,
                "myai/deepseek-v4.1-flash-codeagent": None, "demo-coder": LARGE}
@@ -106,19 +110,20 @@ def test_pilot_catalog_prepares_exact_plan_without_dispatch(platform):
     result = catalog(platform)
     platform.model_windows.assert_called_once_with()
     assert result["model_source"] == "gateway"
-    assert result["defaults"] == {**PILOT, "model": "demo-coder", "focus": "board", "confirmed_capacity": False,
+    assert result["defaults"] == {**QUICK, "model": "demo-coder", "focus": "board", "confirmed_capacity": False,
                                   "inferhub": True, "analysis_model": ""}
-    plan = result["pilot"]
+    plan = result["default_plan"]
     assert plan == preview(platform, result["defaults"])
     assert plan["model"] == "myai/demo-coder" and plan["baseline_verified"]
-    assert plan["attempts"] == 18 and plan["inferhub"] and not plan["blocked"]
-    assert len(plan["arms"]) == 3 and len(plan["tasks"]) == 6
+    assert plan["attempts"] == 1 and plan["inferhub"] and not plan["blocked"]
+    assert len(plan["arms"]) == 1 and plan["tasks"] == ["expr-try-catch-errors"]
+    assert plan["arms"][0]["time_limit_s"] == 300 and not plan["comparisons"]
     assert not platform.builds and not platform.payloads
     windows["myai/deepseek-v4.1-flash-codeagent"] = LARGE
-    assert catalog(platform)["pilot"]["model"] == "myai/deepseek-v4.1-flash-codeagent"
+    assert catalog(platform)["default_plan"]["model"] == "myai/deepseek-v4.1-flash-codeagent"
 
 
-def test_pilot_without_gateway_reuses_only_completed_opencode_routes(platform):
+def test_quick_without_gateway_reuses_only_completed_opencode_routes(platform):
     platform.suites = Mock(return_value=[{"slug": PILOT["suite"]}])
     platform.model_windows = Mock(return_value={})
     platform.recent_runs = Mock(return_value=[
@@ -133,22 +138,81 @@ def test_pilot_without_gateway_reuses_only_completed_opencode_routes(platform):
     assert result["model_source"] == "history"
     assert result["windows"] == {"myai/demo": None, "myai/previous": None}
     assert not platform.model_windows()
-    assert result["pilot"] == preview(platform, result["defaults"])
-    assert result["pilot"]["model"] == "myai/demo" and not result["pilot"]["baseline_verified"]
+    assert result["default_plan"] == preview(platform, result["defaults"])
+    assert result["default_plan"]["model"] == "myai/demo" and not result["default_plan"]["baseline_verified"]
     platform.recent_runs.side_effect = EvalPlatformError("unavailable")
     result = catalog(platform)
-    assert "pilot" not in result and result["issue"]
+    assert "default_plan" not in result and result["issue"]
 
 
-def test_pilot_does_not_silently_substitute_another_suite_or_short_window(platform):
+def test_quick_does_not_silently_substitute_another_suite_or_short_window(platform):
     platform.tasks = Mock()
     result = catalog(platform)
-    assert "pilot" not in result and "perf-acceptance" in result["issue"]
+    assert "default_plan" not in result and "perf-acceptance" in result["issue"]
     platform.suites = Mock(return_value=[{"slug": PILOT["suite"]}])
-    platform.model_windows = Mock(return_value={"short": SMALL, "embedding": LARGE, "reranker": LARGE})
+    platform.model_windows = Mock(return_value={"short": SMALL - 1, "embedding": LARGE, "reranker": LARGE})
     result = catalog(platform)
-    assert "pilot" not in result and "1M" in result["issue"]
+    assert "default_plan" not in result and "200K" in result["issue"]
     platform.tasks.assert_not_called()
+
+
+def test_quick_one_submission_verifies_execution_and_accepts_a_200k_model(tmp_path, platform):
+    platform.capacity = SMALL
+    platform.suites = Mock(return_value=[{"slug": QUICK["suite"]}])
+    defaults = catalog(platform)["defaults"]
+    tasks = EvalTasks(tmp_path / "db", platform)
+    job = _submit(tasks, defaults)
+    assert not tasks.get(job)["experiment_metrics"]["check"]["submitted"]
+    _sync(tasks)
+    assert tasks.review_once() and not tasks.review_once()
+    result = tasks.get(job)
+    assert len(platform.builds) == len(platform.payloads) == 1
+    spec = platform.payloads[0]
+    assert spec["tasks"] == ["expr-try-catch-errors"] and spec["repeats"] == [1] and spec["start_judge"]
+    assert platform.builds[spec["version"]] == {"window": SMALL, "abilities": list(abilities.ALL),
+                                               "time_limit_s": 300, "opencode": "scout"}
+    assert result["experiment_metrics"]["check"]["verified"]
+    assert not result["experiment_metrics"]["comparisons"] and not result["experiment_metrics"]["metrics"]
+    assert result["diagnosis"]["status"] == "ready" and platform.diagnose.call_args.kwargs["inferhub"]
+    with pytest.raises(EvalPlatformError, match="1,000,000"):
+        preview(platform, PILOT)
+
+
+def test_quick_delayed_logs_finish_with_explicit_gaps_in_two_minutes(tmp_path, platform):
+    platform.logs_ready = False
+    tasks = EvalTasks(tmp_path / "db", platform)
+    job = _submit(tasks, {**QUICK, "inferhub": True})
+    _sync(tasks)
+    start = platform.now
+    for delay in eval_tasks._QUICK_TRACE_RETRY:
+        assert not tasks.review_once()
+        platform.now += delay
+        _sync(tasks)
+    assert platform.now - start == 120 and tasks.review_once()
+    check = tasks.get(job)["experiment_metrics"]["check"]
+    assert check["passed"] and not check["trace"] and not check["verified"]
+    platform.logs_ready = True
+    tasks.retry_review(job)
+    _sync(tasks)
+    assert tasks.review_once() and tasks.get(job)["experiment_metrics"]["check"]["verified"]
+    assert len(platform.payloads) == 1
+
+
+@pytest.mark.parametrize("size,data,expected", [
+    (0, b"", "empty"), (12, b"", "nonempty"), (None, b"   ", "empty"), (None, b"diff --git", "nonempty"),
+])
+def test_check_patch_never_uses_historical_files_or_stores_contents(size, data, expected):
+    client = Mock()
+    client.artifacts.return_value = [{"id": 1, "kind": "agent_log"},
+                                     {"id": 2, "kind": "patch", "historical": True, "size": 55},
+                                     {"id": 3, "kind": "patch", "bytes": size}]
+    client.artifact.side_effect = [EvalContent(b'{"type":"result","is_error":false}', 34, False),
+                                   EvalContent(data, len(data), False)]
+    trace = eval_observability.trace(client, 13, "2", full=True, verify_patch=True)
+    assert trace["summary"]["patch"] == expected and "diff --git" not in json.dumps(trace)
+    assert client.artifact.call_count == (1 if size is not None else 2)
+    if size is None:
+        assert client.artifact.call_args.args == (13, "2", 3)
 
 
 def test_preview_is_stable_and_uses_same_tasks_for_single_switch_retests(platform):

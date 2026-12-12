@@ -5,12 +5,14 @@ function experimentFeedback(job) {
   const alias = task => aliases.get(task) ?? 'unknown';
   return {
     experiment: plan.key, model: 'myai/M',
-    simulated: results.comparisons.some(item => item.simulated),
+    simulated: results.check?.simulated ?? results.comparisons.some(item => item.simulated),
+    check: results.check,
     formal: plan.formal, repeats: plan.repeats, method: results.method, revision: plan.revision,
     capacity: plan.capacity, requested_window: plan.requested_window, opencode_version: plan.opencode_version,
     baseline_verified: plan.baseline_verified,
     arms: job.arms.map(arm => ({
       key: plan.arms[arm.index].key, window: plan.arms[arm.index].window, opencode: plan.arms[arm.index].opencode,
+      time_limit_s: plan.arms[arm.index].time_limit_s,
       abilities: arm.abilities, stats: arm.stats, uses: arm.uses,
       rounds: arm.rounds.map(({rep, status}) => ({rep, status})),
     })),
@@ -55,7 +57,19 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   const single = Boolean(north) || results.comparisons.length === 1;
   const finished = job.arms.flatMap(arm => arm.rounds).filter(round =>
     ['done', 'partial', 'failed', 'aborted', 'agent_done'].includes(round.status)).length;
-  evalTiles([
+  const check = results.check;
+  const reviewed = diagnosis?.status === 'ready';
+  const pending = !job.finished_at || ['waiting', 'running'].includes(diagnosis?.status);
+  const unknown = pending ? '等待中' : '未核实';
+  const patch = {nonempty: '非空', empty: '空补丁', listed: '未标大小', missing: '缺失', ambiguous: '多份记录'};
+  evalTiles(check ? [
+    ['打包与下发', check.submitted ? '已接收' : unknown, check.simulated ? '模拟数据' : '1 题 · 1 组 · 1 轮'],
+    ['执行记录', check.timed_out ? '已超时' : check.agent_ok ? '已核实' : check.trace ? '待核实' : unknown,
+      check.trace ? '已收到日志' : 'OpenCode 探查与 ASES 主控'],
+    ['代码补丁', patch[check.patch] ?? unknown, '仅检查本次产物'],
+    ['平台判题', check.graded ? check.passed ? '通过' : '未通过' : unknown,
+      reviewed ? '反馈已生成' : pending ? '等待分析' : '分析未完成'],
+  ] : [
     ['已结束的运行', `${finished} / ${job.arms.length * plan.repeats.length}`, primary.simulated ? '模拟数据' : plan.formal ? '正式验收' : '探索实验'],
     ...(single ? [
       ['同题同轮配对', `${primary.pairs} / ${primary.expected_pairs}`, `覆盖 ${primary.tasks} / ${primary.expected_tasks} 题`],
@@ -67,6 +81,28 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       ['每次调用的窗口', tokenSize(plan.requested_window), '所有组使用同一上限'],
     ]),
   ]);
+
+  function quickReport() {
+    const verified = check.verified && reviewed;
+    const title = check.simulated ? '模拟联调' : verified ? '评测流程已跑通' :
+      pending ? '正在检查评测流程' : '评测流程未核实';
+    const notes = [];
+    if (check.simulated) notes.push('模拟结果仅用于验证门户，无法证明内网执行成功。');
+    if (verified) notes.push('已核实 200K 执行记录、非空补丁、判题和自动分析。');
+    if (check.timed_out) notes.push('已达到作答时限，请查看最后一条工具或模型记录。');
+    if (!pending && !verified && !check.simulated) {
+      if (!check.submitted) notes.push('平台未返回运行编号，请查看下发记录。');
+      else if (!check.trace) notes.push(plan.inferhub ? '没有取得本次日志。平台产物到齐后可点「重新分析」补取日志，无需重新跑题。'
+        : '没有取得本次日志，请在方案详情中核对平台产物。');
+      else if (!check.agent_ok && !check.timed_out) notes.push('请核对 OpenCode、ASES 调用和窗口记录。');
+      if (check.trace && check.patch !== 'nonempty') notes.push('未核实非空补丁，请查看本次代码改动。');
+      if (!check.graded) notes.push('缺少判题结果，零改动可能导致平台跳过判题。');
+    }
+    if (pending) notes.push('目标 10 分钟内完成，排队和判题时间取决于平台。');
+    const section = evalSection(title, notes.join(''));
+    section.id = 'experiment-check';
+    return section;
+  }
 
   function attemptLink(index, task, rep, attempt, title, outcome) {
     const arm = job.arms[index];
@@ -298,8 +334,9 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       : '各组按实际返回的题目汇总。点击方案名查看该组全部日志。', table.wrap);
   }
 
-  const sections = [comparisons()];
+  const sections = [check ? quickReport() : comparisons()];
   if (!plan.formal) sections.push(diagnoses());
-  sections.push(goals(), runs());
+  if (!check) sections.push(goals());
+  sections.push(runs());
   return sections;
 }

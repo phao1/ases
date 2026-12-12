@@ -127,6 +127,10 @@ function mountEvalJob(request, choose, reload) {
       || (job.kind === 'ablation' ? `能力对比 · ${job.spec.eval_set}` : job.spec.eval_set);
     status.className = `pill pill-${evalTone(job.status)}`;
     status.textContent = evalStatus(job.status);
+    if (job.experiment?.key === 'quick' && job.finished_at && ['waiting', 'running'].includes(job.diagnosis?.status)) {
+      status.className = 'pill pill-run';
+      status.textContent = job.diagnosis.status === 'waiting' ? '等待分析材料' : '正在分析';
+    }
     status.hidden = false;
     report.hidden = job.experiment?.formal === true;
     report.href = `/api/jobs/${job.id}/report`;

@@ -281,6 +281,21 @@ def _lock_window(monkeypatch, window, **options):
     monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: raw)
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="The uploaded executable runs on Linux")
+def test_quick_limit_interrupts_retries_and_restores_signal(monkeypatch):
+    _lock_window(monkeypatch, 200_000, opencode="scout", time_limit_s=300)
+    previous = signal.getsignal(signal.SIGALRM)
+    alarm = Mock()
+    monkeypatch.setattr(signal, "alarm", alarm)
+    telemetry = {}
+    with pytest.raises(RuntimeError, match="300s agent time limit"):
+        with eval_agent._attempt_limit(eval_agent._package_settings().time_limit_s, telemetry):
+            signal.getsignal(signal.SIGALRM)(signal.SIGALRM, None)
+    assert [entry.args for entry in alarm.call_args_list] == [(300,), (0,)]
+    assert previous == signal.getsignal(signal.SIGALRM)
+    assert telemetry == {"time_limit_s": 300, "timed_out": True}
+
+
 def test_locked_window_meters_expert_and_main_calls_and_rejects_overflow(mock_attempt, monkeypatch, tmp_path):
     _lock_window(monkeypatch, 200_000)
     monkeypatch.setattr(eval_agent.config, "SMALL_WINDOW", 32_000)

@@ -28,7 +28,8 @@ const checks = [
   ['I', 'Recorded steps, code changes, grading and files of one task'],
   ['J', 'Ability comparison: choose plans, run them, see which abilities matter'],
   ['K', 'A comparison can be stopped'],
-  ['L', 'Open the portal and start the preset in one click, then review and export feedback'],
+  ['L', 'One-click single ASES check, grading, trace, analysis and feedback export'],
+  ['M', 'The six-task paired pilot remains available by explicit selection'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -651,19 +652,57 @@ async function main() {
       await page.close();
       await stop(portal.service);
       const pilotMock = await mockAt('no-versions', false);
+      asesMock = pilotMock;
       portal = await portalAt(work, 0, pilotMock);
       page = await browser.page(portal.address + '/#launch');
-      await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 6 &&
-        document.querySelector('#experiment-total').textContent.includes('18 次作答'), 'the paired pilot scope');
+      await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 1 &&
+        document.querySelector('#experiment-total').textContent.includes('共 1 次作答'), 'the single task');
       assert.deepEqual(await page.evaluate(() => {
         const el = key => document.getElementById('experiment-' + key);
         return [el('recipe').value, el('suite').value, el('model').value, el('inferhub').checked,
           el('adjust').open, el('start').disabled, el('start').getBoundingClientRect().bottom < 720];
-      }), ['pilot', 'perf-acceptance', 'gateway-demo-model', true, false, false, true]);
+      }), ['quick', 'perf-acceptance', 'gateway-demo-model', true, false, false, true]);
       assert.equal((await api(portal.address, '/api/eval/settings')).source, 'automatic');
       assert.deepEqual((await api(portal.address, '/api/jobs')).jobs, []);
       assert.equal((await api(pilotMock, '/_mock/status')).run_posts, 0);
       assert.deepEqual(await api(pilotMock, '/api/versions'), []);
+      await page.screenshot('11-quick.png', '#experiment-builder');
+      const started = Date.now();
+      await page.click('#experiment-start');
+      const id = await until(async () => (await api(portal.address, '/api/jobs')).jobs[0]?.id, 'single check', 45000);
+      const job = await until(async () => {
+        const result = await api(portal.address, '/api/jobs/' + id);
+        return result.diagnosis.status === 'ready' && result;
+      }, 'the single attempt analysis', 90000);
+      assert.equal((await api(pilotMock, '/_mock/status')).run_posts, 1);
+      assert.equal((await api(pilotMock, '/api/versions')).length, 1);
+      assert.deepEqual(job.experiment.tasks, ['expr-try-catch-errors']);
+      assert.equal(job.experiment.attempts, 1);
+      assert.equal(job.experiment.arms[0].time_limit_s, 300);
+      assert.equal(job.experiment_metrics.comparisons.length, 0);
+      assert(job.experiment_metrics.check.graded && job.experiment_metrics.check.trace);
+      assert.equal(job.experiment_metrics.check.patch, 'nonempty');
+      assert(!job.experiment_metrics.check.verified && job.diagnosis.note.includes('InferHub'));
+      await page.visible('#experiment-feedback');
+      assert(await page.evaluate(() => document.querySelector('#experiment-check').textContent.includes('模拟联调')));
+      await page.shot('12-quick-report.png');
+      await page.click('#experiment-feedback');
+      const json = await until(() => readFile(join(work, 'downloads', 'ases-feedback-quick.json'), 'utf8')
+        .catch(error => { if (error.code !== 'ENOENT') throw error; }), 'single check feedback');
+      const feedback = JSON.parse(json);
+      assert(feedback.simulated && feedback.check.passed && feedback.diagnosis.total_failures === 0);
+      assert.equal(feedback.tasks[0].task, 'T1');
+      for (const secret of [id, job.spec.model, job.spec.eval_set, 'evaluation_id', 'attempt_id', ...job.experiment.tasks]) {
+        assert(!json.includes(secret), 'Check export must omit internal identifiers');
+      }
+      return 'Mock platform, click to feedback in ' + ((Date.now() - started) / 1000).toFixed(1) + ' s';
+    });
+    await check(12, async () => {
+      await page.click('#launch-back');
+      await page.click('#experiment-adjust summary');
+      await page.fill('#experiment-recipe', 'pilot');
+      await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 6 &&
+        document.querySelector('#experiment-total').textContent.includes('18 次作答'), 'the paired pilot scope');
       await page.screenshot('11-pilot.png', '#experiment-builder');
       await page.click('#experiment-start');
       const id = await until(async () => (await api(portal.address, '/api/jobs')).jobs
@@ -674,7 +713,7 @@ async function main() {
       }, 'recorded traces and rule analysis', 90000);
       assert.deepEqual(job.experiment.arms.map(arm => arm.window), [200000, 1000000, 200000]);
       assert(job.experiment.inferhub && job.experiment.attempts === 18);
-      assert.equal((await api(pilotMock, '/_mock/status')).run_posts, 3);
+      assert.equal((await api(asesMock, '/_mock/status')).run_posts, 4);
       assert.equal(job.experiment_metrics.comparisons.length, 3);
       assert.equal(job.diagnosis.source, 'rules');
       assert(job.diagnosis.note.includes('InferHub'));

@@ -36,6 +36,32 @@ def _experiment(count=30, repeats=(1,)):
     return plan, arms, traces
 
 
+def test_single_execution_verification_is_independent_of_score_and_requires_evidence():
+    plan, arms, traces = _experiment(1)
+    plan.update(key="quick", formal=False, opencode_version=VERSION, arms=plan["arms"][:1], comparisons=[])
+    plan["arms"][0]["time_limit_s"] = 300
+    trace = traces["full"][1, "1"]
+    trace.update(failed=False, patch="nonempty")
+    trace["ases"]["time_limit_s"] = 300
+    attempt = arms[0]["rounds"][0]["attempts"][0]
+
+    def check():
+        return experiment_metrics(plan, arms[:1], traces)["check"]
+
+    assert check()["verified"] and check()["passed"] is False
+    attempt["resolved"] = True
+    assert check()["verified"] and check()["passed"] is True
+    for target, field, value in ((trace, "patch", "empty"), (trace, "patch", "missing"),
+                                  (trace, "failed", True), (trace["ases"], "timed_out", True),
+                                  (trace["ases"], "time_limit_s", None), (trace["ases"], "opencode_status", "failed"),
+                                  (attempt, "simulated", True), (attempt, "status", "failed"),
+                                  (attempt, "agent_exit", 1), (attempt, "historical", True)):
+        saved = target.get(field)
+        target[field] = value
+        assert not check()["verified"], field
+        target[field] = saved
+
+
 def _north(*args):
     return experiment_metrics(*args)["comparisons"][0]
 

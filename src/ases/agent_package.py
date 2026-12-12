@@ -49,9 +49,14 @@ class AgentSettings:
     abilities: tuple[str, ...] = ALL
     window: int | None = None
     opencode: str | None = None
+    time_limit_s: int | None = None
 
     @classmethod
-    def validated(cls, selected: Sequence[str] | None, window: int | None, opencode: str | None) -> "AgentSettings":
+    def validated(cls, selected: Sequence[str] | None, window: int | None, opencode: str | None,
+                  time_limit_s: int | None = None) -> "AgentSettings":
+        if time_limit_s is not None and (type(time_limit_s) is not int or not 1 <= time_limit_s <= 3600
+                                         or opencode != "scout"):
+            raise ValueError("联调时限仅适用于 ASES 探查模式，须为 1 到 3600 秒的整数。")
         if opencode not in (None, "native", "scout"):
             raise ValueError("OpenCode 模式必须是 native 或 scout。")
         if opencode == "native":
@@ -64,7 +69,7 @@ class AgentSettings:
                 raise ValueError("上下文窗口必须是正整数。")
             if opencode != "native" and prompt_window(window, tools_for(enabled)) <= 0:
                 raise ValueError("上下文窗口不足以容纳 ASES 工具定义与输出预算。")
-        return cls(enabled, window, opencode)
+        return cls(enabled, window, opencode, time_limit_s)
 
 
 def _archive(sources: Path, settings: AgentSettings) -> bytes:
@@ -84,6 +89,8 @@ def _archive(sources: Path, settings: AgentSettings) -> bytes:
             options: dict[str, object] = {"abilities": settings.abilities}
             if settings.window is not None:
                 options["window"] = settings.window
+            if settings.time_limit_s is not None:
+                options["time_limit_s"] = settings.time_limit_s
             if settings.opencode is not None:
                 from ases.eval_bundle import bundle_opencode
 
@@ -95,9 +102,9 @@ def _archive(sources: Path, settings: AgentSettings) -> bytes:
 
 def build(directory: Path, *, runtime: Path = RUNTIME, runtime_sha256: str = RUNTIME_SHA256,
           sources: Path = _SOURCES, abilities: Sequence[str] | None = None,
-          window: int | None = None, opencode: str | None = None) -> AgentPackage:
+          window: int | None = None, opencode: str | None = None, time_limit_s: int | None = None) -> AgentPackage:
     """Write the program to `directory` and return it. An identical earlier package is reused."""
-    settings = AgentSettings.validated(abilities, window, opencode)
+    settings = AgentSettings.validated(abilities, window, opencode, time_limit_s)
     try:
         program = runtime.read_bytes()
     except OSError:

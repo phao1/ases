@@ -1403,7 +1403,7 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
     </fieldset>
     <section id="experiment-builder" class="card no-terms" aria-label="本轮实验" hidden>
       <header>
-        <div><h3 id="experiment-title">首轮试跑</h3><p id="experiment-total"></p></div>
+        <div><h3 id="experiment-title">最小联调</h3><p id="experiment-total"></p></div>
         <button type="button" id="experiment-start" class="primary" disabled>启动任务</button>
       </header>
       <p id="experiment-status" role="status"></p>
@@ -4195,6 +4195,10 @@ function mountEvalJob(request, choose, reload) {
       || (job.kind === 'ablation' ? `能力对比 · ${job.spec.eval_set}` : job.spec.eval_set);
     status.className = `pill pill-${evalTone(job.status)}`;
     status.textContent = evalStatus(job.status);
+    if (job.experiment?.key === 'quick' && job.finished_at && ['waiting', 'running'].includes(job.diagnosis?.status)) {
+      status.className = 'pill pill-run';
+      status.textContent = job.diagnosis.status === 'waiting' ? '等待分析材料' : '正在分析';
+    }
     status.hidden = false;
     report.hidden = job.experiment?.formal === true;
     report.href = `/api/jobs/${job.id}/report`;
@@ -4797,11 +4801,12 @@ function mountExperiments(request, choose) {
   }
   function display(plan) {
     el('title').textContent = plan.title;
+    const quick = plan.key === 'quick';
     const card = element('div', undefined, 'experiment-scope');
     const title = element('div', undefined, 'experiment-heading');
     const suiteName = data.suites.find(entry => entry.slug === plan.eval_set)?.name;
     title.append(element('strong', suiteName || plan.eval_set),
-      element('span', plan.formal ? '独立题集 · 仅报告结果' : '开发集 · 探索性结果', 'pill pill-run'));
+      element('span', quick ? '目标 10 分钟内' : plan.formal ? '独立题集 · 仅报告结果' : '开发集 · 探索性结果', 'pill pill-run'));
     const arms = element('div', undefined, 'experiment-arms');
     for (const arm of plan.arms) {
       const item = element('div');
@@ -4813,7 +4818,7 @@ function mountExperiments(request, choose) {
     const list = element('div', undefined, 'chips');
     const chips = plan.tasks.map(task => element('code', task, 'chip'));
     list.append(...chips.slice(0, 6));
-    const modelLine = element('p', '共用模型 · ' + plan.model, 'experiment-model-line');
+    const modelLine = element('p', (quick ? '模型 · ' : '共用模型 · ') + plan.model, 'experiment-model-line');
     if (data.model_source === 'history') modelLine.append('（沿用近期 OpenCode 记录）');
     card.append(title, modelLine, arms, label, list);
     if (chips.length > 6) {
@@ -4823,7 +4828,10 @@ function mountExperiments(request, choose) {
       card.append(rest);
     }
     const target = plan.comparisons[0];
-    if (plan.key === 'smoke') {
+    if (quick) {
+      card.append(element('p', '只跑一次 ASES，检查上传、做题、补丁、判题和反馈。不会自动启动对照组。'),
+        element('p', '作答限时 ' + plan.arms[0].time_limit_s / 60 + ' 分钟。平台排队或判题较慢时，总用时可能超过 10 分钟。', 'note'));
+    } else if (plan.key === 'smoke') {
       card.append(element('p', '核对两组的模型、补丁、判题、用量与窗口记录。单题不作效果判断。'));
     } else if (plan.key === 'ablation' || plan.key === 'focus') {
       card.append(element('p', '固定 200K。相邻两组只改变一项能力，估算它在已有能力上的增益。'));
@@ -4839,7 +4847,7 @@ function mountExperiments(request, choose) {
       tests.append(line);
     }
     details.append(element('summary', '查看 ' + plan.comparisons.length + ' 项对比与预期'), tests);
-    card.append(details);
+    if (plan.comparisons.length) card.append(details);
     const desc = plan.capacity ? '网关标注上限 ' + number.format(plan.capacity) : plan.baseline_verified ?
       '窗口由操作者确认' : '网关未声明窗口，结果将标记为待核实';
     const review = plan.formal ? '只汇总成绩' : plan.inferhub ? 'InferHub 自动分析，离线时用本机规则' : '本机规则分析';
@@ -4863,8 +4871,8 @@ function mountExperiments(request, choose) {
     if (!selection.model) return message('暂时无法匹配共用模型，请刷新平台资源。', true);
     message('正在核对平台上的题单和模型…');
     try {
-      const same = initial && data.pilot && Object.entries(data.defaults).every(([key, value]) => selection[key] === value);
-      const plan = same ? data.pilot : await request(path + '/preview', selection);
+      const same = initial && data.default_plan && Object.entries(data.defaults).every(([key, value]) => selection[key] === value);
+      const plan = same ? data.default_plan : await request(path + '/preview', selection);
       if (generation !== gen) return;
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const request_id = Array.from(bytes, v => v.toString(16).padStart(2, '0')).join('');
@@ -4896,7 +4904,7 @@ function mountExperiments(request, choose) {
       selectOptions(focus, data.focus.map(row => [row.id, row.title]), defaults.focus, initial);
       const entries = Object.entries(data.windows).sort((a, b) => (b[1] || 0) - (a[1] || 0));
       const choices = entries.map(([id, n]) => [id, id + (n ? ' · ' + number.format(n) : '')]);
-      if (!defaults.model) choices.unshift(['', '未匹配到 1M 模型']);
+      if (!defaults.model) choices.unshift(['', '未匹配到可用模型']);
       selectOptions(model, choices, defaults.model, initial);
       updateChoices(initial);
       controls.disabled = false;
@@ -4955,12 +4963,14 @@ function experimentFeedback(job) {
   const alias = task => aliases.get(task) ?? 'unknown';
   return {
     experiment: plan.key, model: 'myai/M',
-    simulated: results.comparisons.some(item => item.simulated),
+    simulated: results.check?.simulated ?? results.comparisons.some(item => item.simulated),
+    check: results.check,
     formal: plan.formal, repeats: plan.repeats, method: results.method, revision: plan.revision,
     capacity: plan.capacity, requested_window: plan.requested_window, opencode_version: plan.opencode_version,
     baseline_verified: plan.baseline_verified,
     arms: job.arms.map(arm => ({
       key: plan.arms[arm.index].key, window: plan.arms[arm.index].window, opencode: plan.arms[arm.index].opencode,
+      time_limit_s: plan.arms[arm.index].time_limit_s,
       abilities: arm.abilities, stats: arm.stats, uses: arm.uses,
       rounds: arm.rounds.map(({rep, status}) => ({rep, status})),
     })),
@@ -5005,7 +5015,19 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   const single = Boolean(north) || results.comparisons.length === 1;
   const finished = job.arms.flatMap(arm => arm.rounds).filter(round =>
     ['done', 'partial', 'failed', 'aborted', 'agent_done'].includes(round.status)).length;
-  evalTiles([
+  const check = results.check;
+  const reviewed = diagnosis?.status === 'ready';
+  const pending = !job.finished_at || ['waiting', 'running'].includes(diagnosis?.status);
+  const unknown = pending ? '等待中' : '未核实';
+  const patch = {nonempty: '非空', empty: '空补丁', listed: '未标大小', missing: '缺失', ambiguous: '多份记录'};
+  evalTiles(check ? [
+    ['打包与下发', check.submitted ? '已接收' : unknown, check.simulated ? '模拟数据' : '1 题 · 1 组 · 1 轮'],
+    ['执行记录', check.timed_out ? '已超时' : check.agent_ok ? '已核实' : check.trace ? '待核实' : unknown,
+      check.trace ? '已收到日志' : 'OpenCode 探查与 ASES 主控'],
+    ['代码补丁', patch[check.patch] ?? unknown, '仅检查本次产物'],
+    ['平台判题', check.graded ? check.passed ? '通过' : '未通过' : unknown,
+      reviewed ? '反馈已生成' : pending ? '等待分析' : '分析未完成'],
+  ] : [
     ['已结束的运行', `${finished} / ${job.arms.length * plan.repeats.length}`, primary.simulated ? '模拟数据' : plan.formal ? '正式验收' : '探索实验'],
     ...(single ? [
       ['同题同轮配对', `${primary.pairs} / ${primary.expected_pairs}`, `覆盖 ${primary.tasks} / ${primary.expected_tasks} 题`],
@@ -5017,6 +5039,28 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       ['每次调用的窗口', tokenSize(plan.requested_window), '所有组使用同一上限'],
     ]),
   ]);
+
+  function quickReport() {
+    const verified = check.verified && reviewed;
+    const title = check.simulated ? '模拟联调' : verified ? '评测流程已跑通' :
+      pending ? '正在检查评测流程' : '评测流程未核实';
+    const notes = [];
+    if (check.simulated) notes.push('模拟结果仅用于验证门户，无法证明内网执行成功。');
+    if (verified) notes.push('已核实 200K 执行记录、非空补丁、判题和自动分析。');
+    if (check.timed_out) notes.push('已达到作答时限，请查看最后一条工具或模型记录。');
+    if (!pending && !verified && !check.simulated) {
+      if (!check.submitted) notes.push('平台未返回运行编号，请查看下发记录。');
+      else if (!check.trace) notes.push(plan.inferhub ? '没有取得本次日志。平台产物到齐后可点「重新分析」补取日志，无需重新跑题。'
+        : '没有取得本次日志，请在方案详情中核对平台产物。');
+      else if (!check.agent_ok && !check.timed_out) notes.push('请核对 OpenCode、ASES 调用和窗口记录。');
+      if (check.trace && check.patch !== 'nonempty') notes.push('未核实非空补丁，请查看本次代码改动。');
+      if (!check.graded) notes.push('缺少判题结果，零改动可能导致平台跳过判题。');
+    }
+    if (pending) notes.push('目标 10 分钟内完成，排队和判题时间取决于平台。');
+    const section = evalSection(title, notes.join(''));
+    section.id = 'experiment-check';
+    return section;
+  }
 
   function attemptLink(index, task, rep, attempt, title, outcome) {
     const arm = job.arms[index];
@@ -5248,9 +5292,10 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       : '各组按实际返回的题目汇总。点击方案名查看该组全部日志。', table.wrap);
   }
 
-  const sections = [comparisons()];
+  const sections = [check ? quickReport() : comparisons()];
   if (!plan.formal) sections.push(diagnoses());
-  sections.push(goals(), runs());
+  if (!check) sections.push(goals());
+  sections.push(runs());
   return sections;
 }
 
@@ -5697,7 +5742,8 @@ function mountLaunch() {
       const item = button(undefined, () => choose(job.kind, job.id, true), 'launch-history-item');
       item.setAttribute('aria-current', String((selected?.group ?? selected?.id) === job.id));
       const date = new Date(job.created_at * 1000).toLocaleString('zh-CN');
-      const kind = job.kind === 'ablation' ? '方案对比' : job.kind === 'eval' ? '公司评测' : job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
+      const kind = job.experiment_key === 'quick' ? '单次评测' : job.kind === 'ablation' ? '方案对比'
+        : job.kind === 'eval' ? '公司评测' : job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
       const status = onPlatform(job.kind) ? evalStatus(job.status) : runStatus[job.status][1];
       const tone = onPlatform(job.kind) ? evalTone(job.status) : runTone[job.status] ?? 'run';
       const line = element('small', undefined, 'launch-history-status');

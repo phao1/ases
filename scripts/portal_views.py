@@ -643,7 +643,7 @@ def launch(glossary: dict) -> str:
     </fieldset>
     <section id="experiment-builder" class="card no-terms" aria-label="本轮实验" hidden>
       <header>
-        <div><h3 id="experiment-title">首轮试跑</h3><p id="experiment-total"></p></div>
+        <div><h3 id="experiment-title">最小联调</h3><p id="experiment-total"></p></div>
         <button type="button" id="experiment-start" class="primary" disabled>启动任务</button>
       </header>
       <p id="experiment-status" role="status"></p>

@@ -9,7 +9,8 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -173,10 +174,10 @@ def _package_settings() -> AgentSettings:
         data = json.loads(raw)
     except (ValueError, RecursionError):
         raise ValueError("打包的能力设置格式有误。请重新打包 ASES。") from None
-    if (not isinstance(data, dict) or data.keys() - {"abilities", "window", "opencode"}
+    if (not isinstance(data, dict) or data.keys() - {"abilities", "window", "opencode", "time_limit_s"}
             or not isinstance(data.get("abilities"), list)):
         raise ValueError("打包的能力设置格式有误。请重新打包 ASES。")
-    return AgentSettings.validated(data["abilities"], data.get("window"), data.get("opencode"))
+    return AgentSettings.validated(data["abilities"], data.get("window"), data.get("opencode"), data.get("time_limit_s"))
 
 
 class _Output:
@@ -219,6 +220,33 @@ class _AttemptTerminated(BaseException):
 
 class _MaxTurns(RuntimeError):
     pass
+
+
+class _AttemptExpired(BaseException):
+    """Unwind through the agent's retry handlers, including during model or tool calls."""
+
+
+@contextmanager
+def _attempt_limit(seconds: int | None, telemetry: dict) -> Iterator[None]:
+    if seconds is None:
+        yield
+        return
+
+    # The uploaded Linux executable owns this process. The Windows portal only builds the package.
+    def expire(signum: int, frame: object) -> None:
+        raise _AttemptExpired
+
+    telemetry["time_limit_s"] = seconds
+    previous = signal.signal(signal.SIGALRM, expire)
+    try:
+        signal.alarm(seconds)
+        yield
+    except _AttemptExpired:
+        telemetry["timed_out"] = True
+        raise _MaxTurns(f"Quick check reached the {seconds}s agent time limit") from None
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _terminate(signum: int, frame: object) -> None:
@@ -294,7 +322,7 @@ def _run(args: argparse.Namespace) -> int:
         names = {action: name for name, action in exchange.actions.items()} if selected != abilities.ALL else None
         edit = EditOptions(tool_mode=True, bash=bash, defer_index=True, show_map="map" in selected,
                            tool_names=names, on_split=split)
-        with TemporaryDirectory(prefix="ases-eval-") as temp:
+        with TemporaryDirectory(prefix="ases-eval-") as temp, _attempt_limit(settings.time_limit_s, telemetry):
             state_dir = Path(temp)
             opencode = None
             if settings.opencode:

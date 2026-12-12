@@ -338,7 +338,32 @@ def _scorecard(plan: dict, comparisons: list[dict]) -> list[dict]:
     ]
 
 
+def _quick_check(plan: dict, arm: dict, traces: dict) -> dict:
+    """A wrong answer can still prove the pipeline works. A zero-patch failure cannot."""
+    row = arm["rounds"][0]
+    simulated = bool(row.get("run", {}).get("simulated") or any(a.get("simulated") for a in row["attempts"]))
+    current = matching_attempts(plan, arm).get((plan["tasks"][0], 1))
+    attempt = current[1] if current else {}
+    trace = traces.get((1, attempt_id(attempt)), {})
+    ases = trace.get("ases") or {}
+    score = graded_result(attempt) if attempt.get("status") != "failed" else None
+    config = plan["arms"][0]
+    window_ok = _window_ok(trace, config, plan["opencode_version"])
+    submitted = bool(row.get("evaluation_id"))
+    timed_out = ases.get("timed_out") is True
+    agent_ok = (window_ok and not timed_out and trace.get("failed") is False and
+                attempt.get("agent_exit") in (0, None) and ases.get("time_limit_s") == config["time_limit_s"])
+    complete = (submitted and arm["status"] == "done" and not simulated and agent_ok
+                and score is not None and trace.get("patch") == "nonempty")
+    return {"submitted": submitted, "simulated": simulated, "trace": bool(trace), "window_ok": window_ok,
+            "agent_ok": agent_ok, "timed_out": timed_out, "patch": trace.get("patch"), "passed": score,
+            "graded": score is not None, "verified": complete}
+
+
 def experiment_metrics(plan: dict, arms: list[dict], traces: dict[str, dict[tuple[int, str], dict]]) -> dict:
+    if plan.get("key") == "quick":
+        check = _quick_check(plan, arms[0], traces.get(arms[0]["id"], {}))
+        return {"check": check, "comparisons": [], "metrics": [], "method": {"unit": "pipeline_check"}}
     observations = [_observations(plan, i, arm, traces.get(arm["id"], {})) for i, arm in enumerate(arms)]
     comparisons = [_comparison(plan, spec, observations, arms) for spec in plan["comparisons"]]
     return {"comparisons": comparisons, "metrics": _scorecard(plan, comparisons),

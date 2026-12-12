@@ -69,13 +69,15 @@ def _text(value: object) -> str:
 
 
 def _telemetry(value: dict) -> dict:
-    counters = ("splits", "regions", "window", "requested_window", "max_delivered_tokens",
+    counters = ("splits", "regions", "window", "requested_window", "max_delivered_tokens", "time_limit_s",
                 "unmetered", "rejected", "opencode_steps", "new_files", "expert_claims", "retained_claims",
                 "board_claims", "reviewed_claims")
     result = {key: value[key] for key in counters if key in value and
               (type(value[key]) is int and _number(value[key]) is not None or key == "regions" and value[key] is None)}
     if value.get("opencode") in ("scout", "native"):
         result["opencode"] = value["opencode"]
+    if value.get("timed_out") is True:
+        result["timed_out"] = True
     if value.get("opencode_status") in ("pending", "running", "succeeded", "failed"):
         result["opencode_status"] = value["opencode_status"]
     if isinstance(version := value.get("opencode_version"), str) and re.fullmatch(r"[0-9.]{1,32}", version):
