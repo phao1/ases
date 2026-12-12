@@ -38,9 +38,15 @@ class EvalStream:
         self._line("user", parent_tool_use_id=None, message={"role": "user", "content": [block]})
         self.pending = ""
 
-    def opencode_tool(self, tool: str, ident: str, args: dict, result: str, error: bool) -> None:
+    def _begin_tool(self, ident: str | None) -> None:
+        while not ident or ident in self.emitted_ids:
+            ident = "toolu_" + uuid4().hex
+        self.emitted_ids.add(ident)
         self.pending = ident
-        self._assistant({"type": "tool_use", "id": ident, "name": tool, "input": args}, "tool_use")
+
+    def opencode_tool(self, tool: str, ident: str, args: dict, result: str, error: bool) -> None:
+        self._begin_tool(ident)
+        self._assistant({"type": "tool_use", "id": self.pending, "name": tool, "input": args}, "tool_use")
         self._tool_result(result, error=error)
 
     def opencode_plan(self, text: str) -> None:
@@ -51,10 +57,7 @@ class EvalStream:
             self.turns += 1
             if not self.exchange.call and action.action in {"done", "prose", "invalid"}:
                 return
-            self.pending = self.exchange.call.get("id") or "toolu_" + uuid4().hex
-            while self.pending in self.emitted_ids:
-                self.pending = "toolu_" + uuid4().hex
-            self.emitted_ids.add(self.pending)
+            self._begin_tool(self.exchange.call.get("id"))
             schema = self.exchange.tools.get(action.action)
             name = schema["function"]["name"] if schema else action.action
             self._assistant({"type": "tool_use", "id": self.pending, "name": name, "input": action.args}, "tool_use")

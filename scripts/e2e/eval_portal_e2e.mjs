@@ -661,9 +661,14 @@ async function main() {
       assert.equal(await page.evaluate(() => document.querySelectorAll('.experiment-goals tbody tr').length), 6);
       await page.shot('12-pilot-report.png');
       await page.click('#experiment-feedback');
-      const json = await until(() => readFile(join(work, 'downloads', 'ases-feedback-' + id + '.json'), 'utf8')
+      const json = await until(() => readFile(join(work, 'downloads', 'ases-feedback-pilot.json'), 'utf8')
         .catch(error => { if (error.code !== 'ENOENT') throw error; }), 'feedback JSON');
-      assert.equal(JSON.parse(json).tasks.length, 6);
+      const feedback = JSON.parse(json);
+      assert.equal(feedback.tasks.length, 6);
+      assert(feedback.simulated && feedback.tasks[0].task === 'T1');
+      for (const secret of [id, job.spec.model, job.spec.eval_set, 'evaluation_id', 'attempt_id', ...job.experiment.tasks]) {
+        assert(!json.includes(secret), 'Feedback must not export platform identifiers');
+      }
     });
   } finally {
     if (browser) {

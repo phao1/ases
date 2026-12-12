@@ -322,8 +322,9 @@ function mountEvalJob(request, choose, reload) {
 
     if (job.tasks.length) {
       const grid = evalTable(['题目', ...job.arms.map(nameOf)], 'eval-grid');
-      for (const {task, cells} of job.tasks) {
-        evalRow(grid.body, task, cells.map(cell => {
+      for (const [index, {task, cells}] of job.tasks.entries()) {
+        const title = job.experiment ? `T${index + 1} · ${task}` : task;
+        evalRow(grid.body, title, cells.map(cell => {
           if (!cell.graded) return element('span', cell.runs ? '…' : '—', 'note');
           const tone = cell.passed === cell.graded ? 'good' : cell.passed ? 'warn' : 'bad';
           const text = cell.graded === 1 ? (cell.passed ? '✓' : '✗') : `${cell.passed} / ${cell.graded}`;

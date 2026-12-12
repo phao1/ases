@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from ases import abilities, agent_package, eval_bundle, eval_tasks
+from ases import abilities, agent_package, eval_bundle, eval_observability, eval_tasks
 from ases.eval_experiments import ACCEPTANCE, LARGE, SMALL, preview
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 from ases.eval_tasks import EvalTasks
@@ -105,6 +105,9 @@ def test_preview_is_stable_and_uses_same_tasks_for_single_switch_retests(platfor
         ("scout", SMALL), ("native", LARGE), ("native", SMALL)]
     platform.ids.reverse()
     assert preview(platform, {**PILOT, "model": "myai/demo"}) == pilot
+    smoke = preview(platform, {**PILOT, "key": "smoke"})
+    assert smoke["attempts"] == 2 and smoke["tasks"] == pilot["tasks"][:1]
+    assert smoke["arms"] == pilot["arms"][:2] and len(smoke["comparisons"]) == 1
     full = preview(platform, {**PILOT, "key": "ablation"})
     assert full["tasks"][:6] == pilot["tasks"] and full["attempts"] == 108
     assert {c["ability"] for c in full["comparisons"]} == set(abilities.ALL)
@@ -216,6 +219,15 @@ def test_restart_collects_late_logs_then_reviews_persisted_metrics_once(tmp_path
     resumed.retry_review(job)
     assert resumed.review_once() and platform.diagnose.call_count == 2
     assert not resumed.sync_once() and len(platform.payloads) == 3
+
+
+def test_analysis_never_uses_an_old_log_when_current_log_is_late():
+    platform = Mock()
+    platform.artifacts.return_value = [{"id": 5, "kind": "agent_log", "historical": True}]
+    with pytest.raises(EvalPlatformError) as error:
+        eval_observability.trace(platform, 23, "1", full=True)
+    assert error.value.status == 404
+    platform.artifact.assert_not_called()
 
 
 def test_exhausted_trace_retries_allow_analysis_and_stopped_jobs_skip_it(tmp_path, platform):

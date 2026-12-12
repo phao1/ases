@@ -169,6 +169,19 @@ def test_ablation_without_opencode_baseline_does_not_fill_north_star():
     assert "没有观察到" in _north(plan, arms, traces)["reason"]
 
 
+def test_repeated_round_must_match_and_development_counters_are_numeric_only():
+    plan, arms, traces = _experiment(2, (1, 2))
+    plan["formal"] = False
+    arms[1]["rounds"][1]["run"]["repeat_index"] = 1
+    traces["full"][1, "1"]["ases"].update(expert_claims=4, retained_claims=3, private="never share")
+    rows = _north(plan, arms, traces)["paired"]
+    assert len(rows) == 2 and all(pair["rep"] == 1 for pair in rows)
+    values = rows[0]["left"]["diagnostics"]
+    assert values["expert_claims"] == 4 and values["retained_claims"] == 3 and "private" not in values
+    plan["formal"] = True
+    assert "diagnostics" not in _north(plan, arms, traces)["paired"][0]["left"]
+
+
 def test_process_indicators_are_matched_counts_and_not_answer_level_rates():
     plan, arms, traces = _experiment(3)
     traces["full"][1, "1"]["ases"].update(expert_claims=4, retained_claims=3, board_claims=7, reviewed_claims=1)

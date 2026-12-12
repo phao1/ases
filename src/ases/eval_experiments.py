@@ -21,6 +21,7 @@ _ORDER = {
 }
 RECIPES = {
     "pilot": ("首轮试跑", 6, 1),
+    "smoke": ("单题联调", 1, 1),
     "ablation": ("逐项消融", 12, 1),
     "focus": ("单项复测", 12, 3),
     "repeat": ("开发集复测", None, 3),
@@ -59,7 +60,7 @@ def _design(key: str, focus: str) -> tuple[list[dict], list[dict]]:
             _arm("large", "OpenCode · 1M", [], native=True, window=LARGE)]
     comparisons = [{"key": "north", "name": "等效能力差", "left": 0, "right": 1,
                     "goal": "95% 区间下限 ≥ −3 个百分点，费用 ≤ 3 倍。下限 > 0 才支持提升。"}]
-    if key != "formal":
+    if key not in {"formal", "smoke"}:
         arms.append(_arm("small", "OpenCode · 200K", [], native=True))
         comparisons.extend([
             {"key": "system", "name": "同窗口系统增益", "left": 0, "right": 2,

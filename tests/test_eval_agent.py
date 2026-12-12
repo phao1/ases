@@ -14,7 +14,7 @@ import pytest
 from ases import abilities, cli, cli_solve, eval_agent, eval_bundle, eval_opencode, eval_patch
 from ases import eval_tools, eval_trace, eval_transport, platform
 from ases.bench.schema import Task
-from ases.core import orchestrator
+from ases.core import git_patch, orchestrator
 from ases.core.bash import BashResult
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.techniques import Techniques
@@ -334,36 +334,47 @@ def test_locked_profile_flags_estimated_usage_in_opencode_json(mock_attempt, mon
 def test_packaged_opencode_role_and_patch_collection(mock_attempt, monkeypatch, tmp_path, role, window):
     enabled = [] if role == "native" else list(abilities.ALL)
     _lock_window(monkeypatch, window, opencode=role, abilities=enabled)
-    before = Mock(return_value=frozenset({"original"}))
-    expose = Mock(return_value=1)
-    monkeypatch.setattr(eval_patch, "untracked_files", before)
+    platform.run_git("init", "-q", cwd=tmp_path, check=True)
+    before = Mock(wraps=git_patch.initial_paths)
+    expose = Mock(wraps=eval_patch.expose_new_files)
+    monkeypatch.setattr(git_patch, "initial_paths", before)
     monkeypatch.setattr(eval_patch, "expose_new_files", expose)
     monkeypatch.setattr(eval_bundle, "extract_opencode", lambda state: state / "opencode")
 
     def run(self, prompt, workdir, state_dir, *, port, profile, run_id, redact):
         assert self.path == state_dir / "opencode" and self.mode == role
         assert profile.context_window == window and workdir == tmp_path
-        before.assert_called_once_with(workdir)
         self.stream.opencode_tool("opencode_read", "oc", {"filePath": "value.py"}, "value = 1", False)
         if self.mode == "scout":
+            before.assert_not_called()
             self.stream.opencode_plan("Investigate value.py")
+        else:
+            before.assert_called_once_with(workdir)
+            (workdir / "helper.py").write_text("v = 2\n")
         self.steps = 1
         self.status = "succeeded"
         return "Investigate value.py"
 
     monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", run)
-    requests, events, _ = mock_attempt([_edit(), _done()])
-    expose.assert_called_once_with(tmp_path, before.return_value)
+    requests, events, _ = mock_attempt([_function("Write", file="helper.py", content="v = 2\n"), _done()])
+    before.assert_called_once_with(tmp_path)
+    diff = platform.run_git("diff", cwd=tmp_path, capture_output=True, check=True).stdout
+    assert b"+++ b/helper.py" in diff and b"+v = 2" in diff and b"value.py" not in diff
+    assert not platform.run_git("diff", "--cached", cwd=tmp_path, capture_output=True, check=True).stdout
     if role == "native":
+        expose.assert_called_once()
+        assert events[-1]["ases"]["new_files"] == 1
         assert requests == [] and events[0]["tools"] == []
     else:
+        expose.assert_not_called()
+        assert "new_files" not in events[-1]["ases"]
         assert "Investigate value.py" in _user(requests[0])
     summary = eval_trace.parse(json.dumps(events))["summary"]
     assert summary["tools"]["opencode_read"] == 1 and "knowledge" not in summary["abilities"]
     telemetry = summary["ases"]
     assert telemetry["opencode"] == role and telemetry["opencode_version"] == eval_bundle.VERSION
     assert telemetry["opencode_status"] == "succeeded" and telemetry["opencode_steps"] == 1
-    assert telemetry["abilities"] == enabled and telemetry["new_files"] == 1 and telemetry["window"] == window
+    assert telemetry["abilities"] == enabled and telemetry["window"] == window
 
 
 def test_handoff_counters_require_final_context_and_exact_claim_identity(tmp_path):

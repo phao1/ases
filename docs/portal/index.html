@@ -4381,8 +4381,9 @@ function mountEvalJob(request, choose, reload) {
 
     if (job.tasks.length) {
       const grid = evalTable(['题目', ...job.arms.map(nameOf)], 'eval-grid');
-      for (const {task, cells} of job.tasks) {
-        evalRow(grid.body, task, cells.map(cell => {
+      for (const [index, {task, cells}] of job.tasks.entries()) {
+        const title = job.experiment ? `T${index + 1} · ${task}` : task;
+        evalRow(grid.body, title, cells.map(cell => {
           if (!cell.graded) return element('span', cell.runs ? '…' : '—', 'note');
           const tone = cell.passed === cell.graded ? 'good' : cell.passed ? 'warn' : 'bad';
           const text = cell.graded === 1 ? (cell.passed ? '✓' : '✗') : `${cell.passed} / ${cell.graded}`;
@@ -4808,8 +4809,11 @@ function mountExperiments(request, choose) {
       card.append(rest);
     }
     const target = plan.comparisons[0];
-    if (plan.key === 'ablation' || plan.key === 'focus') {
+    if (plan.key === 'smoke') {
+      card.append(element('p', '核对两组的模型、补丁、判题、用量与窗口记录。单题不作效果判断。'));
+    } else if (plan.key === 'ablation' || plan.key === 'focus') {
       card.append(element('p', '固定 200K。相邻两组只改变一项能力，估算它在已有能力上的增益。'));
+      card.append(element('p', '优先复测有实际调用、净多解至少 1 题的能力。零触发时先补适用题。'));
     } else {
       card.append(element('p', target.name + '取 ASES 通过率减去 1M 对照组通过率。' + target.goal));
     }
@@ -4916,29 +4920,39 @@ function mountExperiments(request, choose) {
   };
 }
 
-// Export only structured measurements and the diagnosis. Full logs stay in the attempt drawer.
+// Use the local report for replay. Shared feedback keeps the pairing without platform identifiers.
 function experimentFeedback(job) {
   const {experiment: plan, experiment_metrics: results, diagnosis = {}} = job;
+  const aliases = new Map(job.tasks.map(({task}, i) => [task, 'T' + (i + 1)]));
+  const alias = task => aliases.get(task) ?? 'unknown';
   return {
-    experiment: plan.key, job: job.id, suite: job.spec.eval_set, model: plan.model,
+    experiment: plan.key, model: 'myai/M',
+    simulated: results.comparisons.some(item => item.simulated),
     formal: plan.formal, repeats: plan.repeats, method: results.method, revision: plan.revision,
     capacity: plan.capacity, requested_window: plan.requested_window, opencode_version: plan.opencode_version,
     baseline_verified: plan.baseline_verified,
     arms: job.arms.map(arm => ({
       key: plan.arms[arm.index].key, window: plan.arms[arm.index].window, opencode: plan.arms[arm.index].opencode,
-      version: arm.version, abilities: arm.abilities, stats: arm.stats, uses: arm.uses,
-      rounds: arm.rounds.map(({rep, status, evaluation_id}) => ({rep, status, evaluation_id})),
+      abilities: arm.abilities, stats: arm.stats, uses: arm.uses,
+      rounds: arm.rounds.map(({rep, status}) => ({rep, status})),
     })),
-    comparisons: results.comparisons.map(({paired, ...stats}) => stats),
+    comparisons: results.comparisons.map(({paired, win_tasks, loss_tasks, ...stats}) => ({
+      ...stats, win_tasks: win_tasks.map(alias), loss_tasks: loss_tasks.map(alias),
+      paired: paired.map(({task, rep, left, right}) => ({
+        task: alias(task), rep, left: left.passed, right: right.passed,
+        left_diagnostics: left.diagnostics, right_diagnostics: right.diagnostics,
+      })),
+    })),
     metrics: results.metrics,
     tasks: job.tasks.map(({task, cells}) => ({
-      task, results: cells.map(({passed, graded, runs}) => [passed, graded, runs]),
+      task: alias(task), results: cells.map(({passed, graded, runs}) => [passed, graded, runs]),
     })),
     result_columns: ['passed', 'graded', 'runs'],
     diagnosis: {
-      status: diagnosis.status, source: diagnosis.source, model: diagnosis.model,
+      status: diagnosis.status, source: diagnosis.source,
       summary: diagnosis.summary, total_failures: diagnosis.total_failures,
-      evidence: diagnosis.evidence, findings: diagnosis.findings,
+      evidence: diagnosis.evidence?.map(({id, task, arm, rep, passed, facts}) =>
+        ({id, task: alias(task), arm, rep, passed, facts})), findings: diagnosis.findings,
     },
   };
 }
@@ -4946,7 +4960,7 @@ function experimentFeedback(job) {
 function downloadExperimentFeedback(job) {
   const data = JSON.stringify(experimentFeedback(job), null, 2);
   const link = element('a');
-  link.download = `ases-feedback-${job.id}.json`;
+  link.download = `ases-feedback-${job.experiment.key}.json`;
   link.href = URL.createObjectURL(new Blob([data], {type: 'application/json'}));
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
@@ -4964,7 +4978,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   const finished = job.arms.flatMap(arm => arm.rounds).filter(round =>
     ['done', 'partial', 'failed', 'aborted', 'agent_done'].includes(round.status)).length;
   evalTiles([
-    ['已结束的运行', `${finished} / ${job.arms.length * plan.repeats.length}`, plan.formal ? '正式验收' : '探索实验'],
+    ['已结束的运行', `${finished} / ${job.arms.length * plan.repeats.length}`, primary.simulated ? '模拟数据' : plan.formal ? '正式验收' : '探索实验'],
     ...(single ? [
       ['同题同轮配对', `${primary.pairs} / ${primary.expected_pairs}`, `覆盖 ${primary.tasks} / ${primary.expected_tasks} 题`],
       [name(primary.left), rate(primary.left_rate), '配对通过率'],
@@ -5031,6 +5045,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       unverified: ['warn', '配置待核验'], unclear: ['idle', '未决定'], inferior: ['bad', '低于合格线'],
       non_inferior: ['good', '达到非劣标准'], superior: ['good', '优于对照'], over_budget: ['bad', '超过用量上限'],
       exploratory: ['idle', '探索性对比'],
+      cost_unknown: ['warn', '待核实费用'], simulated: ['warn', '模拟数据'],
     };
     if (single) {
       const summary = element('div', undefined, 'experiment-effect');
@@ -5065,6 +5080,10 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       if (item.ability && item.traced_pairs) {
         coverage.push(element('small', `记录到调用 ${item.activated_pairs} / ${item.traced_pairs}`));
       }
+      if (item.cost_ratio != null) {
+        coverage.push(element('small', `${item.cost_basis === 'usd' ? '费用' : 'Token'} ${decimals(item.cost_ratio, 2)}× · ${item.cost_tasks} 题`));
+      }
+      if (item.time_ratio != null) coverage.push(element('small', `耗时 ${decimals(item.time_ratio, 2)}× · ${item.time_tasks} 题`));
       const delta = [element('strong', points(item.delta)), element('small', interval(item))];
       if (item.delta != null) {
         const track = element('span', undefined, 'experiment-interval');
@@ -5108,6 +5127,10 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   function diagnoses() {
     const section = evalSection('问题分析与下一轮验证', '');
     section.classList.add('experiment-diagnosis');
+    if (diagnosis?.status === 'skipped') {
+      section.append(element('p', '实验已停止，跳过自动分析。', 'note'));
+      return section;
+    }
     if (!diagnosis || diagnosis.status === 'waiting' || diagnosis.status === 'running') {
       const message = !job.finished_at ? '各组评测结束后自动分析。' :
         diagnosis?.status === 'running' ? '正在分析判题与工具记录…' : '等待平台补齐做题记录…';
@@ -5143,6 +5166,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     }
     actions.append(save);
     section.append(actions);
+    section.append(element('p', '反馈摘要以 T1、T2 代替题号，模型记为 myai/M。分享前请按公司规定复核分析文字。', 'note'));
     if (diagnosis.summary) section.append(element('p', diagnosis.summary));
     if (diagnosis.note) section.append(element('p', diagnosis.note, 'note'));
     const cases = new Map((diagnosis.evidence ?? []).map(row => [row.id, row]));
@@ -5170,7 +5194,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     for (const row of cases.values()) {
       const box = element('details', undefined, 'experiment-evidence');
       box.dataset.key = `evidence-${row.id}`;
-      box.append(element('summary', `${row.id} · ${row.task} · ${name(row.arm)} · 第 ${row.rep} 轮`));
+      const alias = 'T' + (job.tasks.findIndex(item => item.task === row.task) + 1);
+      box.append(element('summary', `${row.id} · ${alias} · ${row.task} · ${name(row.arm)} · 第 ${row.rep} 轮`));
       for (const fact of row.facts) box.append(element('p', fact));
       const title = row.attempt_id ? `查看做题日志 · ${row.attempt_id}` : '查看方案详情';
       box.append(attemptLink(row.arm, row.task, row.rep, row.attempt_id, title, {status: row.status, resolved: row.passed}));

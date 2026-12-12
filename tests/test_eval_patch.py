@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from ases import eval_patch, platform
+from ases.core import git_patch
 from ases.repository import MAX_SOURCE_BYTES
 
 
@@ -20,7 +21,7 @@ def repo(tmp_path):
 
 
 def test_new_file_only_yields_patch_without_staging_content(repo):
-    before = eval_patch.untracked_files(repo)
+    before = git_patch.initial_paths(repo)
     (repo / "helper.py").write_text("value = 2\n")
     assert not _git(repo, "diff")
     assert eval_patch.expose_new_files(repo, before) == 1
@@ -39,7 +40,7 @@ def test_only_new_literal_paths_in_task_directory_are_exposed(repo):
     (repo / "base.py").write_text("value = 3\n")
     _git(repo, "add", "base.py")
     staged = _git(repo, "diff", "--cached")
-    before = eval_patch.untracked_files(root)
+    before = git_patch.initial_paths(root)
     (repo / "outside.py").write_text("out = True")
     (root / ".gitignore").write_text("ignored.py\n")
     (root / "ignored.py").write_text("ignore = True")
@@ -52,8 +53,8 @@ def test_only_new_literal_paths_in_task_directory_are_exposed(repo):
 
 
 def test_skip_private_generated_and_binary_outputs(repo):
-    before = eval_patch.untracked_files(repo)
-    for name in ("build/lib/new.py", "target/report.xml", ".cache/dump.json", "node_modules/x/test.js",
+    before = git_patch.initial_paths(repo)
+    for name in ("build/lib/new.py", "bin/generated.py", "target/report.xml", ".cache/dump.json", "node_modules/x/test.js",
                  ".ases/trace.json", "eval-platform.json", "foo.egg-info/SOURCES.txt", "test.log"):
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -76,7 +77,7 @@ def test_missing_git_at_start_does_not_expose_preexisting_files(repo, monkeypatc
 
     with monkeypatch.context() as patch:
         patch.setattr(platform, "run_git", no_git)
-        before = eval_patch.untracked_files(repo)
+        before = git_patch.initial_paths(repo)
     assert before is None
     assert eval_patch.expose_new_files(repo, before) == 0
     assert not _git(repo, "diff")

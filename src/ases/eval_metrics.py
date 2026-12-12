@@ -92,6 +92,8 @@ def matching_attempts(plan: dict, arm: dict) -> dict[tuple[str, int], tuple[dict
             continue
         if run.get("version_label") and arm.get("version") and run["version_label"] != arm["version"]:
             continue
+        if run.get("repeat_index") is not None and run["repeat_index"] != rep:
+            continue
         for attempt in row["attempts"]:
             task = _task(attempt)
             if task is None or (tasks and task not in tasks) or _flag(attempt.get("historical")):
@@ -114,10 +116,19 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
             continue
         ident = attempt_id(attempt)
         trace = traces.get((row["rep"], ident), {})
+        verified = _window_ok(trace, plan["arms"][index], plan.get("opencode_version", VERSION))
+        evidence = {"attempt": ident, "evaluation_id": row.get("evaluation_id"),
+                    "status": attempt.get("status"), "passed": passed}
+        if not plan.get("formal"):
+            # Small, numeric counters for comparing the two paths without exporting tool contents.
+            record = trace.get("ases") or {}
+            counters = ("window", "max_delivered_tokens", "rejected", "regions", "splits", "expert_claims",
+                        "retained_claims", "board_claims", "reviewed_claims", "opencode_steps")
+            evidence["diagnostics"] = {"window_ok": verified, "tool_errors": trace.get("errors"),
+                                       **{k: record[k] for k in counters if k in record}}
         observations[key] = {
-            "evidence": {"attempt": ident, "evaluation_id": row.get("evaluation_id"),
-                         "status": attempt.get("status"), "passed": passed},
-            "window_ok": _window_ok(trace, plan["arms"][index], plan.get("opencode_version", VERSION)),
+            "evidence": evidence,
+            "window_ok": verified,
             "telemetry": trace.get("ases"),
             "ability_calls": trace.get("abilities"),
             **_resources(attempt, trace),

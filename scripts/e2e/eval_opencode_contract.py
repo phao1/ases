@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Exercise packaged Linux x64 OpenCode and ASES agents with real Git edits and loopback model replies.
+
+Run from the repository root with PYTHONPATH=src python3 scripts/e2e/eval_opencode_contract.py.
+TMPDIR must allow execution of the packaged binaries.
+"""
+
+import os
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from eval_agent_contract import EDIT, MODEL, PREFIX, Contract, Responder, call, completion, require
+
+from ases.agent_package import build
+from ases.eval_bundle import VERSION
+from ases.eval_trace import parse
+
+PLAN = "OpenCode found the original assignment in value.py:1."
+
+
+def git(root: Path, *args: str) -> str:
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(root.parent / "home"), "GIT_CONFIG_NOSYSTEM": "1"}
+    return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args],
+                                   cwd=root, env=env, text=True)
+
+
+def checkout(root: Path) -> dict[str, str | None]:
+    git(root, "init", "-q")
+    git(root, "add", "value.py")
+    git(root, "commit", "-qm", "base")
+    return {"TMPDIR": str(root.parent.resolve()), "PYTHONPATH": None}
+
+
+def fixture(scout: bool, anthropic: bool, create: bool) -> Responder:
+    def respond(number: int, body: dict, root: Path) -> dict:
+        require(number <= (5 if scout else 3), "Unexpected additional request")
+        require(body["model"] == MODEL.removeprefix("myai/"), "Wrong model route")
+        tools = {item.get("function", item)["name"] for item in body.get("tools", [])}
+        messages = str(body["messages"])
+        path = root.resolve() / ("added.py" if create else "value.py")
+        name, args, text = "", {}, "Updated value"
+        if "done" in tools:
+            require(scout and PLAN in messages, "ASES did not receive the OpenCode handoff")
+            if path.exists() and path.read_text() == "value = 2\n":
+                name, args = "done", {"summary": text}
+            elif create:
+                name, args = "Write", {"file": path.name, "content": "value = 2\n"}
+            else:
+                name, args = "Edit", EDIT
+        elif tools and scout:
+            require(tools == {"read", "glob", "grep"}, "Scout permissions changed")
+            if "value = 1" in messages:
+                text = PLAN
+            else:
+                name, args = "read", {"filePath": str(root.resolve() / "value.py")}
+        elif tools and not path.exists():
+            name, args = "write", {"filePath": str(path), "content": "value = 2\n"}
+        elif tools and path.read_text() == "value = 1\n":
+            name, args = "edit", {"filePath": str(path), "oldString": "value = 1", "newString": "value = 2"}
+        # OpenCode also asks for a title without advertising tools.
+        ident = f"call-{number}"
+        if not anthropic:
+            return completion(call(name, args, ident)) if name else completion(text=text)
+        block = ({"type": "tool_use", "id": ident, "name": name, "input": args}
+                 if name else {"type": "text", "text": text})
+        return {"content": [block], "stop_reason": "tool_use" if name else "end_turn",
+                "usage": {"input_tokens": 100, "output_tokens": 10}}
+
+    return respond
+
+
+def check(binary: Path, mode: str, window: int, protocol: str, create: bool) -> None:
+    scout, anthropic = mode == "scout", protocol == "anthropic"
+    target = "added.py" if create else "value.py"
+    env = {"OPENAI_BASE_URL": None, "OPENAI_API_KEY": None,
+           "ANTHROPIC_BASE_URL": "http://127.0.0.1:{PORT}" + PREFIX} if anthropic else {}
+    with Contract(binary).run(fixture(scout, anthropic, create), prepare=checkout, env=env) as run:
+        route = PREFIX + ("/messages" if anthropic else "/chat/completions")
+        require(all(path == route for path, _ in run.requests), "Wrong proxy path")
+        stats = parse(run.stdout)["summary"]["ases"]
+        require(stats["requested_window"] == stats["window"] == window, "Wrong context window")
+        require(stats["opencode"] == mode and stats["opencode_version"] == VERSION, "Wrong OpenCode role or version")
+        require(stats["opencode_status"] == "succeeded" and stats["opencode_steps"] == 2, "OpenCode did not finish")
+        require(stats["calls"]["opencode"] == 3 and stats["calls"]["main"] == (2 if scout else 0), "Wrong call split")
+        require(stats["unmetered"] == stats["rejected"] == 0, "Incomplete model accounting")
+        count, usage = len(run.requests), run.result["usage"]
+        require(usage["input_tokens"] == 100 * count and usage["output_tokens"] == 10 * count, "Wrong usage totals")
+        require(run.result["num_turns"] == 2, "Wrong turn count")
+        if not scout:
+            require(stats["new_files"] == int(create), "Wrong native OpenCode new file count")
+        tool = "read" if scout else "write" if create else "edit"
+        require(any(block.get("name") == f"opencode_{tool}" for event in run.events if event["type"] == "assistant"
+                    for block in event["message"]["content"]), "OpenCode tool missing from agent log")
+        require(git(run.root, "diff", "--name-only").strip() == target, "Wrong files visible to grader")
+        require("+value = 2" in git(run.root, "diff") and not git(run.root, "diff", "--cached"), "Wrong Git patch")
+    print(f"PASS {mode} {window // 1000}K {protocol} {'create' if create else 'edit'}", flush=True)
+
+
+def main() -> None:
+    for mode, window in (("scout", 200_000), ("native", 1_000_000), ("native", 200_000)):
+        with TemporaryDirectory(prefix="ases-opencode-") as directory:
+            binary = build(Path(directory), opencode=mode, window=window).path
+            check(binary, mode, window, "openai", create=window == 1_000_000)
+            if mode == "scout" or window == 1_000_000:
+                check(binary, mode, window, "anthropic", create=mode == "scout")
+
+
+if __name__ == "__main__":
+    main()

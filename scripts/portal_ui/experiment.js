@@ -66,8 +66,11 @@ function mountExperiments(request, choose) {
       card.append(rest);
     }
     const target = plan.comparisons[0];
-    if (plan.key === 'ablation' || plan.key === 'focus') {
+    if (plan.key === 'smoke') {
+      card.append(element('p', '核对两组的模型、补丁、判题、用量与窗口记录。单题不作效果判断。'));
+    } else if (plan.key === 'ablation' || plan.key === 'focus') {
       card.append(element('p', '固定 200K。相邻两组只改变一项能力，估算它在已有能力上的增益。'));
+      card.append(element('p', '优先复测有实际调用、净多解至少 1 题的能力。零触发时先补适用题。'));
     } else {
       card.append(element('p', target.name + '取 ASES 通过率减去 1M 对照组通过率。' + target.goal));
     }

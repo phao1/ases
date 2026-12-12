@@ -82,7 +82,8 @@ class OpenCodeRun:
         if self.mode not in ("native", "scout"):
             raise ValueError("Unknown OpenCode role")
         scout = self.mode == "scout"
-        cfg = PiConfig(window=profile.context_window, max_output=MAX_OUTPUT, reserve_tokens=MAX_OUTPUT,
+        cfg = PiConfig(window=profile.context_window, max_output=min(profile.max_output or MAX_OUTPUT, MAX_OUTPUT),
+                       reserve_tokens=MAX_OUTPUT,
                        keep_recent_tokens=MAX_OUTPUT, timeout_s=300 if scout else 2900,
                        tools="read,grep,find" if scout else None, system_append=_SCOUT_PROMPT if scout else None)
         runner = LocalOpenCodeRunner(str(self.path), runs_dir=state_dir / "opencode-runs", port=port,

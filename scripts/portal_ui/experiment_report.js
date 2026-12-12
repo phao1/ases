@@ -1,27 +1,36 @@
-// Export only structured measurements and the diagnosis. Full logs stay in the attempt drawer.
+// Use the local report for replay. Shared feedback keeps the pairing without platform identifiers.
 function experimentFeedback(job) {
   const {experiment: plan, experiment_metrics: results, diagnosis = {}} = job;
+  const aliases = new Map(job.tasks.map(({task}, i) => [task, 'T' + (i + 1)]));
+  const alias = task => aliases.get(task) ?? 'unknown';
   return {
-    experiment: plan.key, job: job.id, suite: job.spec.eval_set, model: plan.model, digest: plan.digest,
+    experiment: plan.key, model: 'myai/M',
     simulated: results.comparisons.some(item => item.simulated),
     formal: plan.formal, repeats: plan.repeats, method: results.method, revision: plan.revision,
     capacity: plan.capacity, requested_window: plan.requested_window, opencode_version: plan.opencode_version,
     baseline_verified: plan.baseline_verified,
     arms: job.arms.map(arm => ({
       key: plan.arms[arm.index].key, window: plan.arms[arm.index].window, opencode: plan.arms[arm.index].opencode,
-      version: arm.version, abilities: arm.abilities, stats: arm.stats, uses: arm.uses,
-      rounds: arm.rounds.map(({rep, status, evaluation_id}) => ({rep, status, evaluation_id})),
+      abilities: arm.abilities, stats: arm.stats, uses: arm.uses,
+      rounds: arm.rounds.map(({rep, status}) => ({rep, status})),
     })),
-    comparisons: results.comparisons.map(({paired, ...stats}) => stats),
+    comparisons: results.comparisons.map(({paired, win_tasks, loss_tasks, ...stats}) => ({
+      ...stats, win_tasks: win_tasks.map(alias), loss_tasks: loss_tasks.map(alias),
+      paired: paired.map(({task, rep, left, right}) => ({
+        task: alias(task), rep, left: left.passed, right: right.passed,
+        left_diagnostics: left.diagnostics, right_diagnostics: right.diagnostics,
+      })),
+    })),
     metrics: results.metrics,
     tasks: job.tasks.map(({task, cells}) => ({
-      task, results: cells.map(({passed, graded, runs}) => [passed, graded, runs]),
+      task: alias(task), results: cells.map(({passed, graded, runs}) => [passed, graded, runs]),
     })),
     result_columns: ['passed', 'graded', 'runs'],
     diagnosis: {
-      status: diagnosis.status, source: diagnosis.source, model: diagnosis.model,
+      status: diagnosis.status, source: diagnosis.source,
       summary: diagnosis.summary, total_failures: diagnosis.total_failures,
-      evidence: diagnosis.evidence, findings: diagnosis.findings,
+      evidence: diagnosis.evidence?.map(({id, task, arm, rep, passed, facts}) =>
+        ({id, task: alias(task), arm, rep, passed, facts})), findings: diagnosis.findings,
     },
   };
 }
@@ -29,7 +38,7 @@ function experimentFeedback(job) {
 function downloadExperimentFeedback(job) {
   const data = JSON.stringify(experimentFeedback(job), null, 2);
   const link = element('a');
-  link.download = `ases-feedback-${job.id}.json`;
+  link.download = `ases-feedback-${job.experiment.key}.json`;
   link.href = URL.createObjectURL(new Blob([data], {type: 'application/json'}));
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
@@ -235,6 +244,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     }
     actions.append(save);
     section.append(actions);
+    section.append(element('p', '反馈摘要以 T1、T2 代替题号，模型记为 myai/M。分享前请按公司规定复核分析文字。', 'note'));
     if (diagnosis.summary) section.append(element('p', diagnosis.summary));
     if (diagnosis.note) section.append(element('p', diagnosis.note, 'note'));
     const cases = new Map((diagnosis.evidence ?? []).map(row => [row.id, row]));
@@ -262,7 +272,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     for (const row of cases.values()) {
       const box = element('details', undefined, 'experiment-evidence');
       box.dataset.key = `evidence-${row.id}`;
-      box.append(element('summary', `${row.id} · ${row.task} · ${name(row.arm)} · 第 ${row.rep} 轮`));
+      const alias = 'T' + (job.tasks.findIndex(item => item.task === row.task) + 1);
+      box.append(element('summary', `${row.id} · ${alias} · ${row.task} · ${name(row.arm)} · 第 ${row.rep} 轮`));
       for (const fact of row.facts) box.append(element('p', fact));
       const title = row.attempt_id ? `查看做题日志 · ${row.attempt_id}` : '查看方案详情';
       box.append(attemptLink(row.arm, row.task, row.rep, row.attempt_id, title, {status: row.status, resolved: row.passed}));

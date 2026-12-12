@@ -300,11 +300,14 @@ def _run(args: argparse.Namespace) -> int:
             if settings.opencode:
                 from ases.eval_bundle import VERSION, extract_opencode
                 from ases.eval_opencode import OpenCodeRun
-                from ases.eval_patch import expose_new_files, untracked_files
 
                 telemetry.update(opencode=settings.opencode, opencode_version=VERSION)
                 opencode = OpenCodeRun(extract_opencode(state_dir), settings.opencode, stream)
-                before = untracked_files(workdir)
+                if settings.opencode == "native":
+                    from ases.core.git_patch import initial_paths
+                    from ases.eval_patch import expose_new_files
+
+                    before = initial_paths(workdir)
             ledger = Ledger(state_dir / "ledger.jsonl")
             ledger.set_run_caps(run_id, (MAX_CALLS, None))
             try:
@@ -340,7 +343,7 @@ def _run(args: argparse.Namespace) -> int:
                 if error == "budget exhausted":
                     raise _MaxTurns("Model call limit reached")
                 raise ValueError(str(error))
-            if opencode is not None:
+            if settings.opencode == "native":
                 telemetry["new_files"] = expose_new_files(workdir, before)
         if previous is not None:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)

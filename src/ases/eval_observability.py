@@ -102,7 +102,8 @@ def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = Fa
     try:
         rows = _artifacts(client.artifacts(evaluation_id, aid))
         logs = [row for row in rows if row["kind"] == "agent_log"]
-        log = next((row for row in logs if not row["historical"]), logs[0] if logs else None)
+        # A previous attempt cannot attest to this program's window or execution mode.
+        log = next((row for row in logs if not row["historical"]), None)
         if log is not None:
             content = client.artifact(evaluation_id, aid, log["id"], download=full)
             if content.data.strip():

@@ -45,7 +45,7 @@ def test_opencode_uses_the_arm_window_and_only_scout_hands_off(tmp_path, monkeyp
     task = Task("fixture", "U1", 0, 0, "Fix value.py")
     stream = EvalStream(ToolExchange("C-case-r0"))
     kernel = eval_opencode.OpenCodeRun(agent, mode, stream)
-    profile = ModelProfile("eval", "http://fixture.invalid/v1", "test", cap)
+    profile = ModelProfile("eval", "http://fixture.invalid/v1", "test", cap, max_output=8_192)
     result = cli_solve.solve_workspace(task, source, state, window=cap - 20_000, techniques=Techniques(),
                                        max_calls=10, profile=profile, key=None, redact=SecretRedactor(None),
                                        ledger=Ledger(state / "ledger.jsonl"), run_id="C-case-r0", emit=Mock(),
@@ -56,6 +56,7 @@ def test_opencode_uses_the_arm_window_and_only_scout_hands_off(tmp_path, monkeyp
     path, prompt, cfg = runner.return_value.run.call_args.args
     assert runner.return_value.run.call_args.kwargs["run_id"] == "C-case-r0.opencode"
     assert path == source and prompt == task.prompt == "Fix value.py" and cfg.window == cap
+    assert cfg.max_output == 8_192
     permissions = json.loads(config_json(cfg, "http://fixture.invalid", "test"))["permission"]
     events = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
     assert events[0]["message"]["content"][0]["name"] == "opencode_read"
