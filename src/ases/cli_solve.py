@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TextIO
@@ -24,6 +24,7 @@ from ases.core import index_cache, orchestrator
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import PROTOCOLS
 from ases.core.techniques import SPLIT_MODES, Techniques
+from ases.eval_opencode import OpenCodeRun, streaming_adapter
 from ases.gateway.client import BudgetExhausted, ContextOverflow, ProxyClient
 from ases.gateway.proxy import Upstream, make_server
 from ases.index import codegraph
@@ -128,21 +129,31 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
                     on_action: orchestrator.ActionObserver | None = None, max_steps: int | None = None,
                     edit_options: orchestrator.EditOptions = orchestrator.EditOptions(),
                     reply_redactor: SecretRedactor | None = None, multi_agent: bool = True,
-                    on_region_count: Callable[[int], None] | None = None) -> orchestrator.SolveOutcome:
-    recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact.text)
-    selected = techniques.for_run(multi_agent=multi_agent, qa=task.type in QA_TYPES)
-    omit = profile.private_paths()
-    if edit_options.show_map:
-        index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=window,
-                                          profile=selected.index, omit=omit)
-    else:
-        index = orchestrator.Index(codegraph.CodeGraph(workdir), "", [], orchestrator.Budgets.for_window(window), omit=omit)
+                    on_region_count: Callable[[int], None] | None = None,
+                    opencode: OpenCodeRun | None = None) -> orchestrator.SolveOutcome:
+    if opencode and upstream:
+        upstream = streaming_adapter(upstream)
     redactors = {"redactor": redact, "reply_redactor": reply_redactor} if reply_redactor is not None else {}
     with make_server(0, key, ledger, math.inf, profile=profile, upstream=upstream, **redactors) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             port = server.server_port
+            if opencode:
+                text = opencode.run(task.prompt, workdir, state_dir, port=port, profile=profile, run_id=run_id,
+                                    redact=redact)
+                if opencode.mode == "native":
+                    return orchestrator.SolveOutcome(text, {"steps": opencode.steps})
+                task = replace(task, prompt=task.prompt + "\n\n## Read-only OpenCode findings (verify before use)\n" + text)
+            recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact.text)
+            selected = techniques.for_run(multi_agent=multi_agent, qa=task.type in QA_TYPES)
+            omit = profile.private_paths()
+            if edit_options.show_map:
+                index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=window,
+                                                  profile=selected.index, omit=omit)
+            else:
+                index = orchestrator.Index(codegraph.CodeGraph(workdir), "", [], orchestrator.Budgets.for_window(window),
+                                           omit=omit)
             llm = (client_factory or ProxyClient)(port=port, model=profile.model, timeout_s=profile.client_timeout_s)
             pi = (LocalPiRunner(pi_bin, node_bin, port=port, runs_dir=state_dir / "pi",
                                 profile=profile, redact=redact) if pi_bin else None)

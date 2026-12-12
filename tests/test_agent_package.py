@@ -1,12 +1,13 @@
 import hashlib
 import io
+import json
 import subprocess
 import sys
 import zipfile
 
 import pytest
 
-from ases import abilities, agent_package
+from ases import abilities, agent_package, cli, eval_bundle
 
 
 @pytest.fixture
@@ -86,3 +87,33 @@ def test_missing_or_changed_runtime_is_refused(tree, tmp_path):
 
 def test_repository_runtime_matches_its_pinned_checksum():
     assert hashlib.sha256(agent_package.RUNTIME.read_bytes()).hexdigest() == agent_package.RUNTIME_SHA256
+
+
+def test_window_and_opencode_are_baked_into_the_version(tree, tmp_path, monkeypatch):
+    def bundle(archive):
+        archive.writestr(zipfile.ZipInfo("ases/opencode.fixture"), b"pinned")
+
+    monkeypatch.setattr(eval_bundle, "bundle_opencode", bundle)
+    scout = agent_package.build(tmp_path, **tree, window=200_000, opencode="scout")
+    assert scout == agent_package.build(tmp_path, **tree, window=200_000, opencode="scout", abilities=abilities.ALL[::-1])
+    small = agent_package.build(tmp_path, **tree, window=200_000, opencode="native")
+    large = agent_package.build(tmp_path, **tree, window=1_000_000, opencode="native")
+    assert len({small.sha256, large.sha256, scout.sha256}) == 3
+    for package, mode, window, enabled in ((scout, "scout", 200_000, list(abilities.ALL)),
+                                           (large, "native", 1_000_000, [])):
+        with zipfile.ZipFile(package.path) as archive:
+            assert archive.read("ases/opencode.fixture") == b"pinned"
+            assert json.loads(archive.read("ases/agent_config.json")) == {
+                "abilities": enabled, "window": window, "opencode": mode,
+            }
+    path = tmp_path / "agent"
+    assert cli.main(["eval", "package", "--out", str(path), "--window", "200000", "--opencode", "native"]) == 0
+    with zipfile.ZipFile(path) as archive:
+        assert json.loads(archive.read("ases/agent_config.json")) == {"abilities": [], "window": 200_000, "opencode": "native"}
+
+
+@pytest.mark.parametrize("options", [{"window": True}, {"window": 0}, {"window": 1_000}, {"opencode": "bad"},
+                                     {"opencode": "native", "abilities": ["map"]}])
+def test_invalid_experiment_settings_fail_before_packaging(tmp_path, tree, options):
+    with pytest.raises(ValueError):
+        agent_package.build(tmp_path, **tree, **options)

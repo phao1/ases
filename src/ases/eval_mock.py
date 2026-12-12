@@ -12,13 +12,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email import policy
-from email.parser import BytesParser
+from email.parser import BytesHeaderParser
 from hashlib import md5, sha256
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from socket import AF_INET6
+from tempfile import SpooledTemporaryFile
 from threading import Lock
+from typing import BinaryIO
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from ases import abilities
@@ -52,7 +54,8 @@ _RUN_ROUTE = re.compile(r"/api/runs/([1-9][0-9]*)(?:/(attempts|events|log))?")
 _ARTIFACT_ROUTE = re.compile(r"/api/versions/([^/]+)/artifacts")
 _OBSERVATION_ROUTE = re.compile(r"/api/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)/(artifacts|model-io|rounds|tests)(?:/([^/]+))?")
 _WRAPPERS = {"items", "data", "results"}
-_MAX_BODY = 64 * 1024 * 1024
+_MAX_BODY = 128 * 1024 * 1024  # The integrated OpenCode program includes its pinned CLI archive.
+_SMALL_FIXTURE = 64 * 1024
 _SEED_DATE = datetime(2026, 12, 8, 9, tzinfo=timezone.utc)
 _STAGES = (("queued", "平台已接收任务。"), ("running", "智能体开始做题。"),
            ("judging", "平台开始判题。"), ("done", "判题完成。"))
@@ -94,13 +97,13 @@ class MockRun:
                 started = self.created_at + timedelta(seconds=2 + index)
                 terminal = status in ("done", "agent_done", "aborted")
                 finished = started + timedelta(seconds=35 + index % 5 * 12)
-                attempts.append({"id": self.evaluation * 10_000 + index + 1,
+                attempts.append({"id": self.evaluation * 10_000 + index + 1, "simulated": True,
                                  "short_id": short_id, "task": {"short_id": short_id},
                                  "status": "error" if error else "failed" if no_patch else status,
                                  "resolved": outcome == 0 if status == "done" and not (error or no_patch) else None,
                                  "started_at": started.isoformat(), "finished_at": finished.isoformat() if terminal else None,
                                  **({"error": "模拟执行错误"} if error else {})})
-        run = {**self.spec, "id": self.registration, "evaluation_id": self.evaluation, "status": status,
+        run = {**self.spec, "id": self.registration, "evaluation_id": self.evaluation, "status": status, "simulated": True,
                "created_at": self.created_at.isoformat(), "task_count": len(ids),
                "resolved_count": sum(row["resolved"] is True for row in attempts),
                "tokens_total": 1804 * len(attempts), "tool_calls": 8 * len(attempts)}
@@ -170,7 +173,8 @@ class MockEvalPlatform:
         if path in {"", "/", "/_mock/status"}:
             return 200, {"ready": True, "run_posts": self.run_posts, "upload_posts": self.upload_posts}
         if path == "/llm/v1/models":
-            return 200, {"data": [{"id": model} for model in _GATEWAY_MODELS]}
+            return 200, {"data": [{"id": model, "context_window": 1_000_000} if model == "gateway-demo-model"
+                                  else {"id": model} for model in _GATEWAY_MODELS]}
         if path == "/api/eval-sets":
             return 200, [] if empty else self.suites
         if match := _TASKS_ROUTE.fullmatch(path):
@@ -247,18 +251,35 @@ class MockEvalPlatform:
             self.runs[run.evaluation] = run
         return 200, {"id": run.registration, "evaluation_id": run.evaluation, "status": "aborted"}
 
+    def _upload(self, ref: str, stream: BinaryIO, length: int, content_type: str) -> tuple[int, dict]:
+        version = self._version(unquote(ref))
+        if version is None:
+            return 404, {"detail": "智能体版本不存在"}
+        size, trailer = _artifact(stream, length, content_type)
+        digest, checksum = sha256(), md5(usedforsecurity=False)
+        with SpooledTemporaryFile(max_size=_SMALL_FIXTURE) as binary:
+            while remaining := size - binary.tell():
+                block = stream.read(min(remaining, 1024 * 1024))
+                if not block:
+                    raise ValueError
+                digest.update(block)
+                checksum.update(block)
+                binary.write(block)
+            if stream.read(len(trailer)) != trailer:
+                raise ValueError
+            self.version_abilities[version["id"]] = _uploaded_abilities(binary)
+            # Only small fixtures need to be available for byte-level assertions.
+            self.uploads.pop(version["id"], None)
+            if size <= _SMALL_FIXTURE:
+                binary.seek(0)
+                self.uploads[version["id"]] = binary.read()
+        self.upload_posts += 1
+        version.update(file_size=size, file_sha256=digest.hexdigest())
+        return 201, {"sha256": version["file_sha256"], "md5": checksum.hexdigest(), "bytes": size}
+
     def _post(self, path: str, raw: bytes, content_type: str) -> tuple[int, dict]:
         if match := _ARTIFACT_ROUTE.fullmatch(path):
-            version = self._version(unquote(match[1]))
-            if version is None:
-                return 404, {"detail": "智能体版本不存在"}
-            binary = _artifact(raw, content_type)
-            self.uploads[version["id"]] = binary
-            self.version_abilities[version["id"]] = _uploaded_abilities(binary)
-            self.upload_posts += 1
-            version.update(file_size=len(binary), file_sha256=sha256(binary).hexdigest())
-            return 201, {"sha256": version["file_sha256"], "md5": md5(binary, usedforsecurity=False).hexdigest(),
-                         "bytes": len(binary)}
+            return self._upload(match[1], BytesIO(raw), len(raw), content_type)
         if path not in {"/api/versions", "/api/runs"}:
             return 404, {"detail": "接口不存在"}
         data = json.loads(raw)
@@ -355,9 +376,13 @@ class MockEvalPlatform:
                             if not 0 <= length <= _MAX_BODY:
                                 self._send(413, {"detail": "模拟平台收到的请求内容过大"})
                                 return
-                            raw = self.rfile.read(length)
-                            status, result = (state._patch(path, raw) if self.command == "PATCH"
-                                              else state._post(path, raw, self.headers.get("Content-Type", "")))
+                            content_type = self.headers.get("Content-Type", "")
+                            if self.command == "POST" and (match := _ARTIFACT_ROUTE.fullmatch(path)):
+                                status, result = state._upload(match[1], self.rfile, length, content_type)
+                            elif self.command == "PATCH":
+                                status, result = state._patch(path, self.rfile.read(length))
+                            else:
+                                status, result = state._post(path, self.rfile.read(length), content_type)
                     except (ValueError, RecursionError):
                         status, result = 422, {"detail": "请检查发送给模拟平台的参数"}
                     wrapper = query.get("wrap", ["items" if "wrapped" in faults else ""])[0]
@@ -380,9 +405,9 @@ class MockEvalPlatform:
         return Handler
 
 
-def _uploaded_abilities(binary: bytes) -> tuple[str, ...] | None:
+def _uploaded_abilities(binary: BinaryIO) -> tuple[str, ...] | None:
     try:
-        with zipfile.ZipFile(BytesIO(binary)) as archive:
+        with zipfile.ZipFile(binary) as archive:
             try:
                 info = archive.getinfo(f"ases/{abilities.CONFIG_FILE}")
             except KeyError:
@@ -434,7 +459,7 @@ def _agent_log(run: MockRun, attempt: dict) -> str:
         "type": "result", "subtype": "error_during_execution" if failed else "success", "is_error": failed,
         "result": "已检查解析路径和相关测试。", "num_turns": len(calls), "duration_ms": 35_000,
         "usage": {"input_tokens": 1520, "output_tokens": 284, "cache_read_input_tokens": 400},
-        "ases": {"abilities": selected, "regions": 16 if "map" in selected else None,
+        "ases": {"simulated": True, "abilities": selected, "regions": 16 if "map" in selected else None,
                  "calls": {"main": len(calls), "expert": sum(tool == "ask_region" for tool, _, _ in calls),
                            "consult": 2 * sum(tool == "consult" for tool, _, _ in calls)},
                  "splits": int("recursive" in selected and any(tool == "ask_region" for tool, _, _ in calls))},
@@ -483,15 +508,31 @@ def _number(query: dict[str, list[str]], key: str, default: int, *, maximum: int
     return value
 
 
-def _artifact(body: bytes, content_type: str) -> bytes:
+def _artifact(stream: BinaryIO, length: int, content_type: str) -> tuple[int, bytes]:
+    """Read just the headers for the API's single file part. Never MIME-decode the binary."""
     if content_type == "application/octet-stream":
-        return body
-    if content_type.startswith("multipart/form-data"):
-        message = BytesParser(policy=policy.default).parsebytes(f"Content-Type: {content_type}\r\n\r\n".encode() + body)
-        for part in message.iter_parts():
-            if part.get_param("name", header="Content-Disposition") == "file":
-                return part.get_payload(decode=True)
-    raise ValueError
+        return length, b""
+    parser = BytesHeaderParser(policy=policy.default)
+    message = parser.parsebytes(f"Content-Type: {content_type}\r\n\r\n".encode())
+    if message.get_content_type() != "multipart/form-data" or not (boundary := message.get_boundary()):
+        raise ValueError
+    marker = b"--" + boundary.encode("ascii")
+    trailer = b"\r\n" + marker + b"--\r\n"
+    headers = bytearray()
+    limit = min(length - len(trailer), 64 * 1024)
+    while len(headers) < limit:
+        line = stream.readline(limit - len(headers))
+        if not line:
+            raise ValueError
+        headers.extend(line)
+        if line == b"\r\n":
+            break
+    if not headers.startswith(marker + b"\r\n") or not headers.endswith(b"\r\n\r\n"):
+        raise ValueError
+    part = parser.parsebytes(bytes(headers[len(marker) + 2:]))
+    if part.get_param("name", header="Content-Disposition") != "file":
+        raise ValueError
+    return length - len(headers) - len(trailer), trailer
 
 
 class _IPv6MockServer(ThreadingHTTPServer):

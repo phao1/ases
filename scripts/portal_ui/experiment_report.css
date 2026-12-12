@@ -1,0 +1,53 @@
+.experiment-effect, .experiment-effect > div, .experiment-source {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .85rem;
+}
+.experiment-effect, .experiment-source { justify-content: space-between; margin: .5rem 0; }
+.experiment-effect { font-variant-numeric: tabular-nums; }
+.experiment-effect strong { font-size: 2rem; line-height: 1.2; }
+.experiment-effect > div:first-child { align-items: baseline; column-gap: .3rem; }
+.experiment-effect span:not(.pill), .experiment-source > span { color: var(--secondary-ink); font-size: .85rem; }
+.experiment-effect + p { font-size: .9rem; margin-bottom: .7rem; }
+.experiment-pairs, .experiment-goals { font-size: .86rem; font-variant-numeric: tabular-nums; }
+:is(.experiment-pairs, .experiment-goals) :is(th, td) { padding-block: .8rem; vertical-align: top; }
+:is(.experiment-pairs, .experiment-goals) small {
+  display: block; margin-top: .18rem; color: var(--secondary-ink); font-size: .78rem; font-weight: 400;
+}
+.experiment-pairs td { white-space: nowrap; }
+.experiment-pairs tbody th { min-width: 10rem; white-space: normal; }
+.experiment-pairs .experiment-warning { color: var(--warning); }
+.experiment-interval {
+  position: relative; display: block; min-width: 7rem; height: .75rem; margin: .4rem .25rem 0;
+  background: linear-gradient(var(--grid), var(--grid)) center / 100% 1px no-repeat;
+}
+.experiment-interval::before, .experiment-interval::after, .experiment-interval > span {
+  position: absolute; top: 50%; transform: translate(-50%, -50%); background: var(--electric);
+}
+.experiment-interval::before { content: ''; left: 50%; width: 1px; height: 100%; background: var(--axis); }
+.experiment-interval > span { height: 3px; transform: translateY(-50%); }
+.experiment-interval::after { content: ''; left: var(--estimate); width: .55rem; height: .55rem; border-radius: 50%; }
+.experiment-goals { margin-top: .45rem; }
+.experiment-goals th { white-space: nowrap; }
+.experiment-goals td { min-width: 11rem; white-space: normal; }
+.experiment-goals td:last-child { color: var(--secondary-ink); }
+.experiment-diagnosis { overflow-wrap: anywhere; font-size: .91rem; }
+.experiment-source button { font-size: .85rem; min-height: 2.1rem; }
+.experiment-source > span { margin-right: auto; }
+.experiment-source .launch-error { flex-basis: 100%; order: 1; }
+.experiment-finding { padding: .85rem 0; border-top: 1px solid var(--grid); }
+.experiment-finding p { margin: .35rem 0; }
+.experiment-finding p span { margin-inline-end: .6rem; font-size: .84rem; color: var(--secondary-ink); }
+.experiment-finding .link-button { margin-inline-end: .7rem; font-size: .82rem; overflow-wrap: anywhere; }
+.experiment-evidence, .experiment-cases { border: 0; padding: 0; margin: 0; border-radius: 0; }
+.experiment-cases > summary, .experiment-counts > summary { color: var(--electric); cursor: pointer; }
+.experiment-counts { font-weight: 400; font-size: .8rem; margin-top: .2rem; }
+.experiment-cases[open] { max-height: 18rem; min-width: 13rem; max-width: 17rem; overflow: auto; }
+.experiment-cases > div {
+  display: grid; gap: .15rem; padding: .55rem 0; white-space: normal; overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--grid);
+}
+.experiment-cases button { font-size: .8rem; }
+.experiment-evidence { background: var(--map-paper); font-size: .85rem; padding: .55rem .75rem; }
+.experiment-evidence + .experiment-evidence { border-top: 1px solid var(--grid); }
+.experiment-evidence > summary { cursor: pointer; color: var(--ink); }
+.experiment-evidence p { margin: .3rem 0; }
+.experiment-evidence button { font-size: .85rem; }

@@ -1,0 +1,294 @@
+// Export only structured measurements and the diagnosis. Full logs stay in the attempt drawer.
+function experimentFeedback(job) {
+  const {experiment: plan, experiment_metrics: results, diagnosis = {}} = job;
+  return {
+    experiment: plan.key, job: job.id, suite: job.spec.eval_set, model: plan.model, digest: plan.digest,
+    simulated: results.comparisons.some(item => item.simulated),
+    formal: plan.formal, repeats: plan.repeats, method: results.method, revision: plan.revision,
+    capacity: plan.capacity, requested_window: plan.requested_window, opencode_version: plan.opencode_version,
+    baseline_verified: plan.baseline_verified,
+    arms: job.arms.map(arm => ({
+      key: plan.arms[arm.index].key, window: plan.arms[arm.index].window, opencode: plan.arms[arm.index].opencode,
+      version: arm.version, abilities: arm.abilities, stats: arm.stats, uses: arm.uses,
+      rounds: arm.rounds.map(({rep, status, evaluation_id}) => ({rep, status, evaluation_id})),
+    })),
+    comparisons: results.comparisons.map(({paired, ...stats}) => stats),
+    metrics: results.metrics,
+    tasks: job.tasks.map(({task, cells}) => ({
+      task, results: cells.map(({passed, graded, runs}) => [passed, graded, runs]),
+    })),
+    result_columns: ['passed', 'graded', 'runs'],
+    diagnosis: {
+      status: diagnosis.status, source: diagnosis.source, model: diagnosis.model,
+      summary: diagnosis.summary, total_failures: diagnosis.total_failures,
+      evidence: diagnosis.evidence, findings: diagnosis.findings,
+    },
+  };
+}
+
+function downloadExperimentFeedback(job) {
+  const data = JSON.stringify(experimentFeedback(job), null, 2);
+  const link = element('a');
+  link.download = `ases-feedback-${job.id}.json`;
+  link.href = URL.createObjectURL(new Blob([data], {type: 'application/json'}));
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function renderExperimentReport(job, choose, detail, request, reload) {
+  const {experiment: plan, experiment_metrics: results, diagnosis} = job;
+  const name = index => plan.arms[index].name;
+  const rate = value => value == null ? '—' : `${decimals(value * 100, 2)}%`;
+  const points = value => value == null ? '—' : `${value > 0 ? '+' : ''}${decimals(value * 100, 2)}`;
+  const interval = item => item.ci ? `[${item.ci.map(points).join(', ')}]` : job.finished_at ? '样本不足' : '待估计';
+  const north = results.comparisons.find(row => row.key === 'north');
+  const primary = north ?? results.comparisons[0];
+  const single = Boolean(north) || results.comparisons.length === 1;
+  const finished = job.arms.flatMap(arm => arm.rounds).filter(round =>
+    ['done', 'partial', 'failed', 'aborted', 'agent_done'].includes(round.status)).length;
+  evalTiles([
+    ['已结束的运行', `${finished} / ${job.arms.length * plan.repeats.length}`, primary.simulated ? '模拟数据' : plan.formal ? '正式验收' : '探索实验'],
+    ...(single ? [
+      ['同题同轮配对', `${primary.pairs} / ${primary.expected_pairs}`, `覆盖 ${primary.tasks} / ${primary.expected_tasks} 题`],
+      [name(primary.left), rate(primary.left_rate), '配对通过率'],
+      [name(primary.right), rate(primary.right_rate), '配对通过率'],
+    ] : [
+      ['配对完整的比较', `${results.comparisons.filter(row => row.pairs === row.expected_pairs).length} / ${results.comparisons.length}`, '按题目与轮次核对'],
+      ['本轮评测', `${plan.attempts} 次`, `${plan.tasks.length} 题 × ${plan.arms.length} 组`],
+      ['每次调用的窗口', tokenSize(plan.requested_window), '所有组使用同一上限'],
+    ]),
+  ]);
+
+  function attemptLink(index, task, rep, attempt, title, outcome) {
+    const arm = job.arms[index];
+    if (!attempt) return button(title, () => choose('eval', arm.id, true), 'link-button');
+    const link = button(title, () => {
+      detail.open({...arm, spec: {eval_set: name(index)}}, {rep}, {id: attempt, short_id: task, ...outcome});
+    }, 'link-button');
+    link.setAttribute('aria-label', `查看${name(index)}的做题过程，${task}，第 ${rep} 轮`);
+    return link;
+  }
+
+  function discordantPairs(item) {
+    const pairs = item.paired.filter(pair => pair.left.passed !== pair.right.passed);
+    if (!pairs.length) return element('span', '—', 'note');
+    const box = element('details', undefined, 'experiment-cases');
+    box.dataset.key = `pairs-${item.key}`;
+    box.append(element('summary', `查看 ${pairs.length} 对`));
+    box.addEventListener('toggle', () => {
+      if (!box.open || box.children.length > 1) return;
+      for (const {task, rep, left, right} of pairs) {
+        const line = element('div');
+        line.append(element('span', `${task} · 第 ${rep} 轮`));
+        for (const [index, row] of [[item.left, left], [item.right, right]]) {
+          const text = `${name(index)} ${row.passed ? '通过' : '失败'}`;
+          line.append(attemptLink(index, task, rep, row.attempt, text, {resolved: row.passed, status: row.status}));
+        }
+        box.append(line);
+      }
+    });
+    return box;
+  }
+
+  function processCounts(item) {
+    const counts = element('details', undefined, 'experiment-counts');
+    counts.dataset.key = `counts-${item.key}`;
+    for (const [index, side] of [[item.left, item.left_diagnostics], [item.right, item.right_diagnostics]]) {
+      const shares = [];
+      for (const [label, entry] of [['最终上下文保留的专家陈述', side?.handoff], ['已核实或驳回的黑板条目', side?.evidence]]) {
+        if (entry?.rate != null) shares.push(`${label} ${entry.numerator}/${entry.denominator}`);
+      }
+      if (shares.length) counts.append(element('small', [name(index), ...shares].join(' · ')));
+    }
+    if (counts.children.length) {
+      counts.prepend(element('summary', '交接与核验记录'));
+      return counts;
+    }
+    return null;
+  }
+
+  function comparisons() {
+    const section = evalSection(north ? '等效能力差' : '逐项消融', '');
+    const labels = {
+      pending: ['run', '等待配对'], pilot: ['idle', '试跑'], incomplete: ['warn', '数据不全'],
+      unverified: ['warn', '配置待核验'], unclear: ['idle', '未决定'], inferior: ['bad', '低于合格线'],
+      non_inferior: ['good', '达到非劣标准'], superior: ['good', '优于对照'], over_budget: ['bad', '超过用量上限'],
+      exploratory: ['idle', '探索性对比'],
+      cost_unknown: ['warn', '待核实费用'], simulated: ['warn', '模拟数据'],
+    };
+    if (single) {
+      const summary = element('div', undefined, 'experiment-effect');
+      const delta = element('div');
+      delta.append(element('strong', points(primary.delta)), element('span', ' 个百分点'));
+      const note = element('div');
+      note.append(evalPill(...(labels[primary.verdict] ?? ['idle', primary.verdict])),
+        element('span', `95% 区间 ${interval(primary)}`));
+      summary.append(delta, note);
+      const direction = `${name(primary.left)} − ${name(primary.right)}`;
+      section.append(summary, element('p', `${direction}。 ${primary.reason}`));
+    } else {
+      section.append(element('p', '从基础工具开始，按顺序每次增加一项能力。每个差值只反映该步骤在前置能力已开启时带来的变化。'));
+    }
+    const capacity = plan.capacity ? `网关公布的模型上限为 ${tokenSize(plan.capacity)}`
+      : plan.baseline_verified ? `启动时手动确认模型至少支持 ${tokenSize(plan.requested_window)}` : '模型窗口上限待确认';
+    section.append(element('p', [plan.opencode_version && `OpenCode ${plan.opencode_version}`, capacity].filter(Boolean).join(' · '), 'note'));
+    const headings = ['比较方向', '配对 / 计划', '差值与 95% 区间', '胜 / 负 / 平（题）'];
+    if (!plan.formal) headings.push('结果不同的轮次');
+    const table = evalTable(headings, 'experiment-pairs');
+    const scale = Math.max(.03, ...results.comparisons.flatMap(row => (row.ci ?? [row.delta]).map(Math.abs)));
+    const position = value => `${50 * (1 + value / scale)}%`;
+    for (const item of results.comparisons) {
+      const heading = [element('strong', item.name), element('small', `${name(item.left)} − ${name(item.right)}`),
+        element('small', `${rate(item.left_rate)} − ${rate(item.right_rate)}`)];
+      const counts = processCounts(item);
+      if (counts) heading.push(counts);
+      if ((!single || item !== primary) && (item.verdict !== 'exploratory' || item.activated_pairs === 0 && item.traced_pairs > 0)) {
+        heading.push(element('small', item.reason, 'experiment-warning'));
+      }
+      const coverage = [`${item.pairs} / ${item.expected_pairs}`, element('small', `窗口核验 ${item.window_checked} / ${item.window_expected}`)];
+      if (item.ability && item.traced_pairs) {
+        coverage.push(element('small', `记录到调用 ${item.activated_pairs} / ${item.traced_pairs}`));
+      }
+      if (item.cost_ratio != null) {
+        coverage.push(element('small', `${item.cost_basis === 'usd' ? '费用' : 'Token'} ${decimals(item.cost_ratio, 2)}× · ${item.cost_tasks} 题`));
+      }
+      if (item.time_ratio != null) coverage.push(element('small', `耗时 ${decimals(item.time_ratio, 2)}× · ${item.time_tasks} 题`));
+      const delta = [element('strong', points(item.delta)), element('small', interval(item))];
+      if (item.delta != null) {
+        const track = element('span', undefined, 'experiment-interval');
+        track.setAttribute('aria-hidden', 'true');
+        track.style.setProperty('--estimate', position(item.delta));
+        if (item.ci) {
+          const line = element('span');
+          line.style.left = position(item.ci[0]);
+          line.style.width = `${50 * (item.ci[1] - item.ci[0]) / scale}%`;
+          track.append(line);
+        }
+        delta.push(track);
+      }
+      const cells = [coverage, delta, `${item.wins} / ${item.losses} / ${item.ties}`];
+      if (!plan.formal) cells.push(discordantPairs(item));
+      evalRow(table.body, heading, cells);
+    }
+    section.append(table.wrap, element('p', '每题只比较同轮结果，再对各题的通过率差取平均。蓝点在零线右侧时，前一方案通过率更高。窗口核验统计双方的答题记录。', 'note'));
+    if (!single) section.append(element('p', '各项消融用于筛选改进方向，尚未对多项检验校正。', 'note'));
+    return section;
+  }
+
+  function goals() {
+    const table = evalTable(['关键指标', '本轮测量', '合格线'], 'experiment-goals');
+    for (const metric of results.metrics) {
+      const source = snapshot.content.design.metrics.find(row => row.title === metric.title);
+      const title = element('span', metric.title);
+      if (source) {
+        title.dataset.value = source.how;
+        title.dataset.label = `远期目标 · ${source.goal}`;
+        title.tabIndex = 0;
+        title.className = 'arm-ability';
+      }
+      const value = element('strong', metric.value ?? '待测');
+      const measurement = metric.reason ? [value, element('small', metric.reason)] : value;
+      evalRow(table.body, title, [measurement, source?.pass ?? '—']);
+    }
+    return evalSection('目标与本轮结果', '', table.wrap);
+  }
+
+  function diagnoses() {
+    const section = evalSection('问题分析与下一轮验证', '');
+    section.classList.add('experiment-diagnosis');
+    if (diagnosis?.status === 'skipped') {
+      section.append(element('p', '实验已停止，跳过自动分析。', 'note'));
+      return section;
+    }
+    if (!diagnosis || diagnosis.status === 'waiting' || diagnosis.status === 'running') {
+      const message = !job.finished_at ? '各组评测结束后自动分析。' :
+        diagnosis?.status === 'running' ? '正在分析判题与工具记录…' : '等待平台补齐做题记录…';
+      section.append(element('p', message, 'note'));
+      return section;
+    }
+    const save = button('下载反馈摘要', () => downloadExperimentFeedback(job));
+    save.id = 'experiment-feedback';
+    const actions = element('div', undefined, 'experiment-source');
+    const source = diagnosis.source === 'inferhub' ? `InferHub · ${diagnosis.model}` : '本地规则';
+    actions.append(element('span', diagnosis.status === 'failed' ? '分析未完成' : source));
+    if (job.finished_at && !plan.formal && plan.inferhub) {
+      const retry = button('重新分析', async () => {
+        retry.disabled = true;
+        retry.textContent = '正在提交分析…';
+        failure.hidden = true;
+        try {
+          await request(`/api/eval/experiments/${job.id}/diagnose`, {});
+          await reload();
+        } catch (error) {
+          failure.textContent = launchErrorText(error);
+          failure.hidden = false;
+        } finally {
+          retry.disabled = false;
+          retry.textContent = '重新分析';
+        }
+      });
+      retry.id = 'experiment-redo';
+      const failure = element('p', undefined, 'launch-error');
+      failure.setAttribute('role', 'alert');
+      failure.hidden = true;
+      actions.append(retry, failure);
+    }
+    actions.append(save);
+    section.append(actions);
+    if (diagnosis.summary) section.append(element('p', diagnosis.summary));
+    if (diagnosis.note) section.append(element('p', diagnosis.note, 'note'));
+    const cases = new Map((diagnosis.evidence ?? []).map(row => [row.id, row]));
+    const findings = diagnosis.findings ?? [];
+    for (const finding of findings) {
+      const block = element('article', undefined, 'experiment-finding');
+      block.append(element('strong', finding.title));
+      for (const [label, text] of [['原因假设', finding.hypothesis], ['验证建议', finding.suggestion]]) {
+        const paragraph = element('p');
+        paragraph.append(element('span', label), text);
+        block.append(paragraph);
+      }
+      for (const id of finding.evidence_ids) {
+        const row = cases.get(id);
+        if (!row) continue;
+        const link = button(`${id} · ${row.task}`, () => {
+          const proof = section.querySelector(`[data-key="evidence-${CSS.escape(id)}"]`);
+          proof.open = true;
+          proof.querySelector('summary').focus();
+        }, 'link-button');
+        block.append(link);
+      }
+      section.append(block);
+    }
+    for (const row of cases.values()) {
+      const box = element('details', undefined, 'experiment-evidence');
+      box.dataset.key = `evidence-${row.id}`;
+      box.append(element('summary', `${row.id} · ${row.task} · ${name(row.arm)} · 第 ${row.rep} 轮`));
+      for (const fact of row.facts) box.append(element('p', fact));
+      const title = row.attempt_id ? `查看做题日志 · ${row.attempt_id}` : '查看方案详情';
+      box.append(attemptLink(row.arm, row.task, row.rep, row.attempt_id, title, {status: row.status, resolved: row.passed}));
+      section.append(box);
+    }
+    return section;
+  }
+
+  function runs() {
+    const table = evalTable(['方案', '已通过 / 已判', '状态', '每题 token', '每题耗时'], 'eval-plans');
+    for (const arm of job.arms) {
+      const {stats} = arm;
+      const label = plan.formal ? element('strong', name(arm.index))
+        : button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
+      const heading = [label, element('small', arm.version)];
+      const count = [element('strong', `${stats.passed} / ${stats.graded}`), element('small', rate(stats.pass_rate))];
+      const status = [evalPill(evalTone(arm.status), evalStatus(arm.status))];
+      if (stats.broken) status.push(element('small', `${stats.broken} 次运行出错或停止`));
+      evalRow(table.body, heading, [count, status, evalCount(stats.tokens_per_run), evalDuration(stats.seconds_per_run)]);
+    }
+    return evalSection('各组运行记录', plan.formal ? '独立验收仅报告结果，问题分析使用开发集。'
+      : '各组按实际返回的题目汇总。点击方案名查看该组全部日志。', table.wrap);
+  }
+
+  const sections = [comparisons()];
+  if (!plan.formal) sections.push(diagnoses());
+  sections.push(goals(), runs());
+  return sections;
+}

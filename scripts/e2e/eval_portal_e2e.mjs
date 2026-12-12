@@ -28,6 +28,7 @@ const checks = [
   ['I', 'Recorded steps, code changes, grading and files of one task'],
   ['J', 'Ability comparison: choose plans, run them, see which abilities matter'],
   ['K', 'A comparison can be stopped'],
+  ['L', 'Preview six fixed tasks, dispatch three pinned programs, review and export feedback'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -318,7 +319,7 @@ async function main() {
       portal = await portalAt(work);
       browser = await startBrowser(work);
       page = await browser.page(portal.address);
-      await page.click('#tab-launch');
+      await page.click('#tab-tasks');
       await page.click(platformSource);
       await page.wait(() => document.querySelector('#eval-platform-status').textContent.includes('第一次使用'),
         'the fresh connection message');
@@ -446,7 +447,7 @@ async function main() {
       await page.close();
       await until(async () => (await api(portal.address, '/api/jobs/' + jobId)).finished_at, 'background results', 45000);
       page = await browser.page(portal.address);
-      await page.click('#tab-launch');
+      await page.click('#tab-tasks');
       await page.click(platformSource);
       await page.click('#launch-jobs .launch-history-item');
       await page.wait(() => document.querySelectorAll('#eval-job-rounds .eval-results button').length === 2 &&
@@ -468,8 +469,10 @@ async function main() {
       await stop(portal.service);
       portal = await portalAt(work, portal.port);
       page = await browser.page(portal.address);
-      await page.click('#tab-launch');
-      await page.visible(formSelector('eval_set'));  // a connected platform opens by itself
+      await page.click('#tab-tasks');
+      await page.visible('#experiment-preview');
+      await page.click(platformSource);
+      await page.visible(formSelector('eval_set'));
       await page.click('#eval-connection summary');
       await page.wait(() => document.querySelector('#eval-connection-source').textContent.includes('本机保存'),
         'the saved connection source');
@@ -634,6 +637,33 @@ async function main() {
       }, 'the stopped comparison', 30000);
       assert.equal(stopped.status, 'aborted');
       await page.wait(() => document.querySelector('#eval-job-status').textContent === '已停止', 'the stopped status', 12000);
+    });
+    await check(11, async () => {
+      await page.click('#launch-back');
+      await page.click('[name="suite-source"][value="experiment"]');
+      await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 6 &&
+        document.querySelector('#experiment-total').textContent.includes('18 次作答'), 'the paired pilot scope');
+      assert.equal(await page.evaluate(() => document.querySelector('#experiment-suite').value), 'perf-acceptance');
+      await page.click('#experiment-inferhub'); // Never contact a real InferHub during the mock run.
+      await page.wait(() => !document.querySelector('#experiment-start').disabled, 'the offline pilot');
+      await page.screenshot('11-pilot.png', '#experiment-builder');
+      await page.click('#experiment-start');
+      const id = await until(async () => (await api(portal.address, '/api/jobs')).jobs
+        .find(row => row.title.startsWith('首轮试跑'))?.id, 'the frozen experiment', 45000);
+      const job = await until(async () => {
+        const result = await api(portal.address, '/api/jobs/' + id);
+        return result.diagnosis.status === 'ready' && result;
+      }, 'recorded traces and rule analysis', 90000);
+      assert.deepEqual(job.experiment.arms.map(arm => arm.window), [200000, 1000000, 200000]);
+      assert.equal(job.experiment_metrics.comparisons.length, 3);
+      assert.equal(job.diagnosis.source, 'rules');
+      await page.visible('#experiment-feedback');
+      assert.equal(await page.evaluate(() => document.querySelectorAll('.experiment-goals tbody tr').length), 6);
+      await page.shot('12-pilot-report.png');
+      await page.click('#experiment-feedback');
+      const json = await until(() => readFile(join(work, 'downloads', 'ases-feedback-' + id + '.json'), 'utf8')
+        .catch(error => { if (error.code !== 'ENOENT') throw error; }), 'feedback JSON');
+      assert.equal(JSON.parse(json).tasks.length, 6);
     });
   } finally {
     if (browser) {

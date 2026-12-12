@@ -20,7 +20,7 @@ from time import time
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
-from ases import abilities, config, eval_observability
+from ases import abilities, config, eval_experiments, eval_observability
 from ases import eval_platform as platform_api
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
 from ases.agents.kernels import KernelUnavailable
@@ -516,6 +516,13 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
             if path == "/api/eval/settings" and not fields:
                 self._json(200, self._local_eval_settings().public())
                 return
+            if path == "/api/eval/experiments" and not fields:
+                self._local_eval_settings()
+                client = self._eval_client()
+                suites = [{key: row[key] for key in ("slug", "name", "task_count") if key in row}
+                          for row in client.suites()]
+                self._json(200, {**eval_experiments.options(), "suites": suites, "windows": client.model_windows()})
+                return
             if match := _EVAL_JOB_ROUTE.fullmatch(path):
                 self._get_eval_job(match[1], int(match[2]), match[3], fields)
                 return
@@ -626,6 +633,23 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 else:
                     job_id = server.jobs.submit_batch(data)
                 self._json(202, {"id": job_id})
+            elif path == "/api/eval/experiments/preview":
+                self._local_eval_settings()
+                self._json(200, eval_experiments.preview(self._eval_client(), self._body()))
+            elif path == "/api/eval/experiments":
+                connection = self._local_eval_settings()
+                body = self._body()
+                if body.keys() != {"selection", "digest", "request_id"} or not isinstance(body["request_id"], str):
+                    raise _RequestError(400, "请先预览实验范围，再提交任务。")
+                job_id = connection.submit({"experiment": body["selection"], "digest": body["digest"]},
+                                           request_id=body["request_id"])
+                self._json(202, {"id": job_id})
+            elif match := re.fullmatch(rf"/api/eval/experiments/({_JOB_ID})/diagnose", path):
+                connection = self._local_eval_settings()
+                if self._body(optional=True):
+                    raise _RequestError(400, "重新分析沿用本轮实验选项。")
+                connection.tasks.retry_review(match[1])
+                self._json(202, {"id": match[1]})
             elif path in {"/api/eval/settings", "/api/eval/settings/test"}:
                 connection = self._local_eval_settings()
                 data = self._body()

@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import stat
+import zipfile
 from contextlib import contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler
@@ -816,6 +817,7 @@ def test_mock_platform_lifecycle_and_wrapped_reads(eval_endpoint):
     with eval_endpoint(speed=2, clock=lambda: clock[0], faults="wrapped") as (url, mock):
         client = EvalPlatform(url)
         assert len(client.suites()) == 9 and sum(row["task_count"] for row in client.suites()) == 1482
+        assert client.model_windows()["gateway-demo-model"] == 1_000_000
         perf = {row["short_id"] for row in client.tasks("perf-acceptance")}
         assert len(perf) == 12 and {"perf-01", "perf-02", "perf-03", "perf-04", "expr-try-catch-errors"} <= perf
         assert len(client.versions()) == 4 and len(client.runs()) == 20
@@ -829,7 +831,7 @@ def test_mock_platform_lifecycle_and_wrapped_reads(eval_endpoint):
         selected = [task["short_id"] for task in client.tasks(_SUITE)[:3]]
         receipt = client.submit(_spec(tasks=selected))
         run = client.runs()[0]
-        assert run["id"] == receipt["id"] and mock.run_posts == 1
+        assert run["id"] == receipt["id"] and mock.run_posts == 1 and run["simulated"]
         evaluation = run["evaluation_id"]
         assert client.run(evaluation)["status"] == "queued" and client.attempts(evaluation) == []
         clock[0] = 1
@@ -839,8 +841,31 @@ def test_mock_platform_lifecycle_and_wrapped_reads(eval_endpoint):
         clock[0] = 4.5
         assert client.run(evaluation)["status"] == "done"
         assert [row["resolved"] for row in client.attempts(evaluation)] == [True, False, None]
+        assert all(row["simulated"] for row in client.attempts(evaluation))
         assert client.attempts(evaluation)[2]["status"] == "error"
         assert [event["event_type"] for event in client.events(evaluation)] == ["queued", "running", "judging", "done"]
+
+
+def test_mock_streams_agent_upload_and_discards_binary(tmp_path, eval_endpoint):
+    package = tmp_path / "agent"
+    with eval_endpoint() as (url, mock):
+        client = EvalPlatform(url)
+        version = client.register_version("pilot", "opencode")["id"]
+        package.write_bytes(b"small fixture")
+        client.upload_binary(str(version), package)
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("ases/runtime", bytes(range(256)) * 8192)
+            archive.writestr(f"ases/{abilities.CONFIG_FILE}", json.dumps({"abilities": ["map"]}))
+        result = client.upload_binary(str(version), package)
+        assert result["sha256"] == sha256(package.read_bytes()).hexdigest()
+        assert result["bytes"] == package.stat().st_size
+        assert mock.version_abilities[version] == ("map",)
+        assert version not in mock.uploads
+        # A truncated closing boundary must not replace the last valid version.
+        incomplete = b'--test\r\nContent-Disposition: form-data; name="file"\r\n\r\nabc\r\n--test-'
+        with pytest.raises(ValueError):
+            mock._post(f"/api/versions/{version}/artifacts", incomplete, "multipart/form-data; boundary=test")
+        assert mock.upload_posts == 2 and client.versions()[0]["file_sha256"] == result["sha256"]
 
 
 def test_content_limits_path_segments_and_literal_and_pattern_redaction(monkeypatch):

@@ -147,6 +147,7 @@ function mountLaunch() {
   const batchForm = mountBatchForm(request, choose);
   const batchView = mountBatchView(act);
   const platformView = mountEvalPlatform(request, choose);
+  const experiments = mountExperiments(request, choose);
   const evalView = mountEvalJob(request, (kind, id) => choose(kind, id, true), () => {
     evalFinished = undefined;
     return refresh();
@@ -250,9 +251,10 @@ function mountLaunch() {
     configureModelSources(fields.model_config, options.model_configs, selection?.model_config ?? previousConfig);
     setConfigProfiles(selection?.model_profile ?? (previousConfig === fields.model_config.value ? fields.model_profile.value : undefined));
     configureKernel(fields.kernel, byId('launch-kernel-hints'), options, fields.kernel.value);
-    editor.hidden = !options.can_edit_models || !platformPanel.hidden;
+    const remote = !platformPanel.hidden || !byId('experiment-builder').hidden;
+    editor.hidden = !options.can_edit_models || remote;
     for (const control of configureButtons) control.hidden = !options.can_edit_models;
-    byId('launch-first-run').hidden = !platformPanel.hidden || options.model_configs.some(source =>
+    byId('launch-first-run').hidden = remote || options.model_configs.some(source =>
       source.label !== 'models.example.json' && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
     fields.budget_usd.max = options.max_usd;
     if (first || fields.budget_usd.valueAsNumber > options.max_usd) {
@@ -547,7 +549,7 @@ function mountLaunch() {
           evalView.draw(job);
           evalKey = key;
         }
-        evalFinished = job.finished_at;
+        evalFinished = ['waiting', 'running'].includes(job.diagnosis?.status) ? undefined : job.finished_at;
         evalRead = Date.now();
       } else if (current?.kind === 'compare') {
         const job = await request(`/api/jobs/${current.id}`);
@@ -598,11 +600,13 @@ function mountLaunch() {
 
   function updateLaunchMode() {
     const batch = document.querySelector('[name="launch-mode"]:checked').value === 'batch';
-    const external = batch && document.querySelector('[name="suite-source"]:checked').value === 'eval-platform';
+    const source = batch && document.querySelector('[name="suite-source"]:checked').value;
+    const external = source === 'eval-platform' || source === 'experiment';
     byId('batch-source').hidden = !batch;
     form.hidden = batch;
     byId('batch-form').hidden = !batch || external;
-    platformView(external);
+    platformView(source === 'eval-platform');
+    experiments(source === 'experiment');
     editor.hidden = external || !options?.can_edit_models;
     const customModel = options?.model_configs.some(source => source.label !== 'models.example.json'
       && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
@@ -619,7 +623,7 @@ function mountLaunch() {
   // Once the company platform is connected, it is what people come here for.
   request('/api/eval/settings').then(saved => {
     if (!saved.configured || sourceChosen) return;
-    document.querySelector('[name="suite-source"][value="eval-platform"]').checked = true;
+    document.querySelector('[name="suite-source"][value="experiment"]').checked = true;
     updateLaunchMode();
   }).catch(() => {});
   fields.mode.addEventListener('change', updateMode);

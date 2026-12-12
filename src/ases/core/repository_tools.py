@@ -7,7 +7,9 @@ from typing import Unpack
 
 from ases import platform, tokens
 from ases.core.grep import DEFAULT_TOKENS, GrepOptions, search
+from ases.core.handoff import Address as LogAddress
 from ases.core.protocol import Action
+from ases.core.protocol_run import ToolResult
 from ases.java_source import read_java
 from ases.repository import repo_files, repo_path
 
@@ -76,13 +78,18 @@ def list_paths(root: Path, prefix: str = "", page: int = 1, *, omit: tuple[Path,
     return f"Files matching {prefix!r}: {len(paths)} (page {page})\n" + "\n".join(paths[start:start + 80])
 
 
-def read_file(root: Path, name: str, start: int, end: int, limit: int, *, omit: tuple[Path, ...] = ()) -> str:
+def read_file(root: Path, name: str, start: int, end: int, limit: int, *, omit: tuple[Path, ...] = (),
+              track: bool = False) -> str | ToolResult:
     path = repo_path(root, name, omit=omit)
     if path is None or not path.is_file():
         return f"No readable repository file: {name!r}"
     start = max(1, start)
     end = min(max(start, end), start + 239)
+    header = f"# {name}\n"
+    name = Path(name).as_posix()
     lines = []
+    rows, locations = [], []
+    offset, rendered = 0, len(header) - 1
     try:
         with (StringIO(read_java(path)) if path.suffix == ".java" else path.open(encoding="utf-8-sig")) as file:
             for number, line in enumerate(file, 1):
@@ -90,11 +97,23 @@ def read_file(root: Path, name: str, start: int, end: int, limit: int, *, omit: 
                     return f"File is not text: {name!r}"
                 if number >= start:
                     lines.append(f"{number}: {line[:4000].rstrip()}")
+                    if track:
+                        rendered += 1 + len(lines[-1])
+                        # A partial row cannot verify the complete line on the board.
+                        if len(line.rstrip()) <= 4000:
+                            span = offset, offset + len(line)
+                            rows.append((rendered, span))
+                            locations.append((LogAddress(name, number, number), span))
+                offset += len(line)
                 if number >= end:
                     break
     except (OSError, UnicodeError):
         return f"Could not read the text file: {name!r}"
-    return tokens.truncate_to(f"# {name}\n" + "\n".join(lines), limit)
+    text = tokens.truncate_to(header + "\n".join(lines), limit)
+    if not track:
+        return text
+    shown = len(text.removesuffix("\n[...truncated]"))
+    return ToolResult(text, name, rows=tuple(row for row in rows if row[0] <= shown), locations=tuple(locations))
 
 
 def grep(root: Path, pattern: str | None = None, *, omit: tuple[Path, ...] = (), skip_logs: bool = False,

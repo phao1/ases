@@ -1,0 +1,184 @@
+"""Company experiments pair individual repetitions and resample independent tasks."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from ases.abilities import ALL
+from ases.eval_bundle import VERSION
+from ases.eval_metrics import experiment_metrics, graded_result, matching_attempts
+
+
+def _experiment(count=30, repeats=(1,)):
+    plan = {"model": "myai/demo", "eval_set": "suite", "baseline_verified": True, "formal": True,
+            "tasks": [f"task-{i}" for i in range(count)], "repeats": list(repeats),
+            "arms": [{"key": "full", "window": 200_000, "abilities": list(ALL), "opencode": "scout"},
+                     {"key": "native", "window": 1_000_000, "abilities": [], "opencode": "native"}],
+            "comparisons": [{"key": "north", "name": "等效能力差", "left": 0, "right": 1}]}
+    arms, traces = [], {}
+    for index, arm in enumerate(plan["arms"]):
+        key = arm["key"]
+        traces[key] = {}
+        rows = []
+        for rep in repeats:
+            attempts = []
+            for i, task in enumerate(plan["tasks"]):
+                passed = i % 3 != 0 and index == 0
+                attempts.append({"id": i + 1, "task": {"short_id": task}, "status": "done", "resolved": passed,
+                                 "tokens_total": 100 if index else 180, "duration_ms": 1000 if index else 5000})
+                traces[key][rep, str(i + 1)] = {"ases": {**arm, "requested_window": arm["window"],
+                    "max_delivered_tokens": 6000, "unmetered": 0, "opencode_status": "succeeded",
+                    "opencode_steps": 2, "opencode_version": VERSION, "calls": {"opencode": 1, "main": 0 if index else 1}}}
+            rows.append({"rep": rep, "run": {"model": plan["model"], "version_label": key},
+                         "evaluation_id": index * 1000 + rep, "attempts": attempts})
+        arms.append({"id": key, "version": key, "status": "done", "rounds": rows})
+    return plan, arms, traces
+
+
+def _north(*args):
+    return experiment_metrics(*args)["comparisons"][0]
+
+
+def test_report_uses_portal_metric_titles_and_distinguishes_missing_measurements():
+    result = experiment_metrics(*_experiment(repeats=(1, 2)))
+    content = json.loads((Path(__file__).parents[1] / "docs/portal/content.json").read_text(encoding="utf-8"))
+    assert [row["title"] for row in result["metrics"]] == [row["title"] for row in content["design"]["metrics"]]
+    assert all(row["value"] is None and row["reason"] for row in result["metrics"][1:5])
+    assert "Token" in result["metrics"][-1]["value"]
+    row = result["comparisons"][0]
+    assert row["verdict"] == "cost_unknown" and row["baseline_verified"]
+    assert row["window_checked"] == row["window_expected"] == 120
+    assert row["tasks"] == 30 and row["pairs"] == 60
+    assert (row["wins"], row["losses"], row["ties"]) == (20, 0, 10)
+    assert row["ci"] == _north(*_experiment())["ci"]
+    assert row["ci"][0] > 0 and row["delta"] == row["left_rate"] == 2 / 3 and row["right_rate"] == 0
+    assert row["cost_basis"] == "tokens" and row["cost_ratio"] == 1.8 and row["time_ratio"] == 5
+    assert row["cost_tasks"] == row["time_tasks"] == 30
+    assert row["paired"][2] == {"task": "task-1", "rep": 1,
+                               "left": {"attempt": "2", "evaluation_id": 1, "status": "done", "passed": True},
+                               "right": {"attempt": "2", "evaluation_id": 1001, "status": "done", "passed": False}}
+
+
+def test_pairing_uses_only_matching_repetitions_and_weights_tasks_equally():
+    plan, arms, traces = _experiment(3, (1, 2))
+    a1, a2 = [row["attempts"] for row in arms[0]["rounds"]]
+    b1, b2 = [row["attempts"] for row in arms[1]["rounds"]]
+    a1[0].update(status="failed", resolved=None)
+    b1[0]["resolved"] = True
+    a2[0].update(status="error", resolved=True)
+    a1[2]["status"] = "aborted"
+    b2[2]["status"] = "error"
+    a2[1]["resolved"] = False
+    row = _north(plan, arms, traces)
+    assert row["verdict"] == "incomplete" and row["ci"] is None
+    assert row["tasks"] == 2 and row["pairs"] == 3 and row["expected_pairs"] == 6
+    assert row["win_tasks"] == ["task-1"] and row["loss_tasks"] == ["task-0"]
+    assert row["left_rate"] == .25 and row["right_rate"] == .5 and row["delta"] == -.25
+    assert graded_result({"status": "judging", "resolved": False}) is None
+
+
+def test_ambiguous_or_different_experiments_are_never_paired():
+    plan, arms, traces = _experiment(3, (1, 2, 3, 4, 5))
+    first, second, third, fourth, fifth = arms[0]["rounds"]
+    attempts = first["attempts"]
+    attempts.extend([dict(attempts[0]), dict(attempts[1], historical=True), {"short_id": "extra", "resolved": True}])
+    second["run"]["model"] = "other"
+    third["run"]["version_label"] = "other"
+    fourth["run"]["eval_set"] = "other"
+    fifth["evaluation_id"] = arms[1]["rounds"][4]["evaluation_id"]
+    assert ("task-0", 1) not in matching_attempts(plan, arms[0])
+    row = _north(plan, arms, traces)
+    assert row["verdict"] == "incomplete"
+    assert [(pair["task"], pair["rep"]) for pair in row["paired"]] == [("task-1", 1), ("task-2", 1)]
+
+
+@pytest.mark.parametrize("override", [{"window": 100_000}, {"requested_window": 100_000},
+                                      {"max_delivered_tokens": 200_001}, {"unmetered": 1}, {"abilities": []},
+                                      {"opencode": "native"}, {"opencode_status": "failed"},
+                                      {"calls": {}}, {"calls": {"opencode": 1, "main": 0}},
+                                      {"opencode_steps": 0}, {"opencode_version": "other"}])
+def test_actual_trace_must_prove_mode_window_and_metering(override):
+    plan, arms, traces = _experiment()
+    traces["full"][1, "1"]["ases"].update(override)
+    row = _north(plan, arms, traces)
+    assert row["window_checked"] == 59 and row["verdict"] == "unverified"
+
+
+def test_small_unverified_or_degenerate_groups_cannot_claim_equivalence():
+    plan, arms, traces = _experiment(5, (1, 2, 3, 4, 5, 6))
+    pilot = _north(plan, arms, traces)
+    assert pilot["ci"] is None and pilot["verdict"] == "pilot"
+    plan, arms, traces = _experiment()
+    plan["baseline_verified"] = False
+    assert _north(plan, arms, traces)["verdict"] == "unverified"
+    plan["baseline_verified"] = True
+    plan["capacity"] = 900_000
+    assert _north(plan, arms, traces)["verdict"] == "unverified"
+    plan["capacity"] = 1_000_000
+    arms[0]["status"] = "aborted"
+    assert _north(plan, arms, traces)["verdict"] == "incomplete"
+    arms[0]["status"] = "done"
+    for item in arms[0]["rounds"][0]["attempts"]:
+        item["resolved"] = False
+    tie = _north(plan, arms, traces)
+    assert tie["delta"] == 0 and tie["ci"] is None and tie["verdict"] == "unclear"
+    arms[0]["status"] = "running"
+    assert _north(plan, arms, traces)["verdict"] == "pending"
+
+
+def test_real_costs_and_genuine_runs_are_required_for_a_positive_conclusion():
+    plan, arms, traces = _experiment()
+    for i, arm in enumerate(arms):
+        for attempt in arm["rounds"][0]["attempts"]:
+            attempt["cost_usd"] = 2 if not i else 1
+    assert _north(plan, arms, traces)["verdict"] == "superior"
+    arms[0]["rounds"][0]["run"]["simulated"] = True
+    assert _north(plan, arms, traces)["verdict"] == "simulated"
+
+
+def test_costs_are_median_of_matched_task_ratios_and_never_inferred_from_run_totals():
+    plan, arms, traces = _experiment(repeats=(1, 2))
+    for index, arm in enumerate(arms):
+        for row in arm["rounds"]:
+            for i, item in enumerate(row["attempts"]):
+                item["cost_usd"] = 1 if index else (100 if i == 0 else row["rep"] * 3)
+    row = _north(plan, arms, traces)
+    assert row["cost_ratio"] == 4.5 and row["cost_basis"] == "usd" and row["verdict"] == "over_budget"
+    item = arms[0]["rounds"][0]["attempts"][1]
+    item.pop("cost_usd")
+    item.pop("tokens_total")
+    arms[0]["rounds"][0]["run"]["tokens_total"] = 1_000_000
+    missing = _north(plan, arms, traces)
+    assert missing["cost_tasks"] == missing["token_tasks"] == 29 and missing["verdict"] == "incomplete"
+    for key, cache in [("full", 3), ("native", 0)]:
+        traces[key][1, "2"].update(input_tokens=5, output_tokens=3, cached_tokens=cache, cache_write_tokens=2)
+    assert _north(plan, arms, traces)["cost_tasks"] == 30
+
+
+def test_ablation_without_opencode_baseline_does_not_fill_north_star():
+    plan, arms, traces = _experiment(2)
+    plan["comparisons"][0].update(key="experts", ability="experts")
+    traces["full"][1, "1"]["abilities"] = {"experts": 3}
+    traces["full"][1, "2"]["abilities"] = {}
+    result = experiment_metrics(plan, arms, traces)
+    assert result["metrics"][0]["value"] is None
+    row = result["comparisons"][0]
+    assert row["verdict"] == "exploratory" and row["traced_pairs"] == 2 and row["activated_pairs"] == 1
+    traces["full"][1, "1"]["abilities"] = {}
+    assert "没有观察到" in _north(plan, arms, traces)["reason"]
+
+
+def test_process_indicators_are_matched_counts_and_not_answer_level_rates():
+    plan, arms, traces = _experiment(3)
+    traces["full"][1, "1"]["ases"].update(expert_claims=4, retained_claims=3, board_claims=7, reviewed_claims=1)
+    traces["full"][1, "2"]["ases"].update(expert_claims=0, retained_claims=0, board_claims=0, reviewed_claims=0)
+    traces["full"][1, "3"]["ases"].update(expert_claims=10, retained_claims=3)
+    arms[1]["rounds"][0]["attempts"][2]["status"] = "error"
+    result = experiment_metrics(plan, arms, traces)
+    row = result["comparisons"][0]
+    assert row["left_diagnostics"]["handoff"] == {"numerator": 3, "denominator": 4, "attempts": 2, "rate": .75}
+    assert row["left_diagnostics"]["evidence"]["rate"] == 1 / 7
+    assert row["right_diagnostics"]["handoff"]["rate"] is None
+    assert result["metrics"][3]["value"] is None and "3/4" in result["metrics"][3]["reason"]
+    assert result["metrics"][4]["value"] is None and "1/7" in result["metrics"][4]["reason"]

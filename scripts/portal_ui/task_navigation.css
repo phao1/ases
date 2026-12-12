@@ -1,0 +1,18 @@
+/* Live task workspace. The standalone report keeps both original chapter headings. */
+.task-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .7rem 1.4rem; }
+.task-heading h2 { margin: 0; }
+.task-subtabs {
+  display: inline-flex; align-items: stretch; gap: .15rem; padding: .2rem;
+  background: var(--quiet); border-radius: .65rem;
+}
+.task-subtabs button {
+  padding: .4rem .8rem; border: 0; border-radius: .5rem; background: transparent;
+  font-size: .9rem; color: var(--secondary-ink);
+}
+.task-subtabs button:hover { color: var(--electric); }
+.task-subtabs [aria-selected="true"] {
+  color: var(--electric); background: var(--surface); font-weight: 650;
+  box-shadow: 0 1px 3px rgb(0 0 0 / .14);
+}
+#tasks > [role="tabpanel"] { scroll-margin-top: 14rem; }
+#tasks > #launch > .chapter-title, #tasks > #comparison > .chapter-title h2 { display: none; }

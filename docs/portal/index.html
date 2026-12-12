@@ -1102,6 +1102,109 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
   .eval-head, .eval-section, #launch-platform-eval, .eval-events { padding-inline: 1rem; }
   .event summary strong { min-width: 0; }
 }
+
+/* Live task workspace. The standalone report keeps both original chapter headings. */
+.task-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .7rem 1.4rem; }
+.task-heading h2 { margin: 0; }
+.task-subtabs {
+  display: inline-flex; align-items: stretch; gap: .15rem; padding: .2rem;
+  background: var(--quiet); border-radius: .65rem;
+}
+.task-subtabs button {
+  padding: .4rem .8rem; border: 0; border-radius: .5rem; background: transparent;
+  font-size: .9rem; color: var(--secondary-ink);
+}
+.task-subtabs button:hover { color: var(--electric); }
+.task-subtabs [aria-selected="true"] {
+  color: var(--electric); background: var(--surface); font-weight: 650;
+  box-shadow: 0 1px 3px rgb(0 0 0 / .14);
+}
+#tasks > [role="tabpanel"] { scroll-margin-top: 14rem; }
+#tasks > #launch > .chapter-title, #tasks > #comparison > .chapter-title h2 { display: none; }
+
+#experiment-builder { min-width: 0; font-size: .92rem; }
+#experiment-builder :is(header,footer), .experiment-heading, #experiment-analysis {
+  display: flex; align-items: center; gap: .65rem 1rem; flex-wrap: wrap;
+}
+#experiment-builder :is(header,footer) { margin-bottom: .9rem; }
+#experiment-builder :is(h3,footer p), .experiment-heading strong { margin: 0 auto 0 0; }
+#experiment-builder fieldset { margin: 0; padding: 0; min-width: 0; border: 0; }
+#experiment-builder summary { cursor: pointer; color: var(--electric); width: fit-content; }
+#experiment-builder :is(input[type=text],select) { display: block; margin-top: .35rem; width: 100%; min-width: 0; min-height: 2.35rem; }
+.experiment-choices { display: grid; gap: .65rem; grid-template-columns: 1fr 1.4fr 1.6fr; }
+.experiment-choices label { min-width: 0; font-size: .86rem; }
+.experiment-check { display: flex; gap: .4rem; align-items: center; margin-block: .75rem; }
+#experiment-analysis { font-size: .86rem; }
+#experiment-model-settings[open] { width: 100%; margin-bottom: .6rem; }
+#experiment-status { margin: .4rem 0 .8rem; }
+.experiment-scope { padding: 1rem; margin-bottom: 1rem; border: 1px solid var(--band-border); border-radius: .85rem; }
+.experiment-scope p { margin: .65rem 0; }
+.experiment-scope details { margin: .5rem 0; font-size: .86rem; }
+.experiment-scope small { color: var(--secondary-ink); }
+.experiment-scope .chip { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.experiment-heading { font-size: 1.06rem; }
+.experiment-arms { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem,100%),1fr)); gap: .45rem; margin: .9rem 0; }
+.experiment-arms div { display: grid; padding: .7rem .8rem; background: var(--idle-soft); border-radius: .5rem; }
+.experiment-arms div:first-child { color: var(--electric); background: var(--run-soft); }
+.experiment-suite, #experiment-total, .experiment-targets dt { font-weight: 600; }
+#experiment-start { min-height: 2.75rem; padding-inline: 1.45rem; border-radius: .6rem; }
+.experiment-targets { border-top: 1px solid var(--band-border); padding-top: .85rem; font-size: .86rem; }
+.experiment-targets dd { margin: .2rem 0 .65rem; color: var(--secondary-ink); }
+@media (max-width: 850px) { .experiment-choices { grid-template-columns: minmax(0, 1fr); } }
+
+.experiment-effect, .experiment-effect > div, .experiment-source {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .85rem;
+}
+.experiment-effect, .experiment-source { justify-content: space-between; margin: .5rem 0; }
+.experiment-effect { font-variant-numeric: tabular-nums; }
+.experiment-effect strong { font-size: 2rem; line-height: 1.2; }
+.experiment-effect > div:first-child { align-items: baseline; column-gap: .3rem; }
+.experiment-effect span:not(.pill), .experiment-source > span { color: var(--secondary-ink); font-size: .85rem; }
+.experiment-effect + p { font-size: .9rem; margin-bottom: .7rem; }
+.experiment-pairs, .experiment-goals { font-size: .86rem; font-variant-numeric: tabular-nums; }
+:is(.experiment-pairs, .experiment-goals) :is(th, td) { padding-block: .8rem; vertical-align: top; }
+:is(.experiment-pairs, .experiment-goals) small {
+  display: block; margin-top: .18rem; color: var(--secondary-ink); font-size: .78rem; font-weight: 400;
+}
+.experiment-pairs td { white-space: nowrap; }
+.experiment-pairs tbody th { min-width: 10rem; white-space: normal; }
+.experiment-pairs .experiment-warning { color: var(--warning); }
+.experiment-interval {
+  position: relative; display: block; min-width: 7rem; height: .75rem; margin: .4rem .25rem 0;
+  background: linear-gradient(var(--grid), var(--grid)) center / 100% 1px no-repeat;
+}
+.experiment-interval::before, .experiment-interval::after, .experiment-interval > span {
+  position: absolute; top: 50%; transform: translate(-50%, -50%); background: var(--electric);
+}
+.experiment-interval::before { content: ''; left: 50%; width: 1px; height: 100%; background: var(--axis); }
+.experiment-interval > span { height: 3px; transform: translateY(-50%); }
+.experiment-interval::after { content: ''; left: var(--estimate); width: .55rem; height: .55rem; border-radius: 50%; }
+.experiment-goals { margin-top: .45rem; }
+.experiment-goals th { white-space: nowrap; }
+.experiment-goals td { min-width: 11rem; white-space: normal; }
+.experiment-goals td:last-child { color: var(--secondary-ink); }
+.experiment-diagnosis { overflow-wrap: anywhere; font-size: .91rem; }
+.experiment-source button { font-size: .85rem; min-height: 2.1rem; }
+.experiment-source > span { margin-right: auto; }
+.experiment-source .launch-error { flex-basis: 100%; order: 1; }
+.experiment-finding { padding: .85rem 0; border-top: 1px solid var(--grid); }
+.experiment-finding p { margin: .35rem 0; }
+.experiment-finding p span { margin-inline-end: .6rem; font-size: .84rem; color: var(--secondary-ink); }
+.experiment-finding .link-button { margin-inline-end: .7rem; font-size: .82rem; overflow-wrap: anywhere; }
+.experiment-evidence, .experiment-cases { border: 0; padding: 0; margin: 0; border-radius: 0; }
+.experiment-cases > summary, .experiment-counts > summary { color: var(--electric); cursor: pointer; }
+.experiment-counts { font-weight: 400; font-size: .8rem; margin-top: .2rem; }
+.experiment-cases[open] { max-height: 18rem; min-width: 13rem; max-width: 17rem; overflow: auto; }
+.experiment-cases > div {
+  display: grid; gap: .15rem; padding: .55rem 0; white-space: normal; overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--grid);
+}
+.experiment-cases button { font-size: .8rem; }
+.experiment-evidence { background: var(--map-paper); font-size: .85rem; padding: .55rem .75rem; }
+.experiment-evidence + .experiment-evidence { border-top: 1px solid var(--grid); }
+.experiment-evidence > summary { cursor: pointer; color: var(--ink); }
+.experiment-evidence p { margin: .3rem 0; }
+.experiment-evidence button { font-size: .85rem; }
 </style>
 </head>
 <body>
@@ -1291,9 +1394,39 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
     </fieldset>
     <fieldset id="batch-source" class="segmented no-terms">
       <legend>评测集来源</legend>
+      <label><input type="radio" name="suite-source" value="experiment"> 本轮实验</label>
       <label><input type="radio" name="suite-source" value="local" checked> ASES 本机评测集</label>
       <label><input type="radio" name="suite-source" value="eval-platform"> 公司评测平台</label>
     </fieldset>
+    <section id="experiment-builder" class="card no-terms" aria-label="本轮实验" hidden>
+      <header><h3>公司平台实验</h3>
+        <button id="experiment-reload" type="button" class="link-button">刷新平台资源</button>
+        <button id="experiment-settings" type="button" class="link-button">平台连接</button></header>
+      <fieldset id="experiment-controls" disabled>
+        <div class="experiment-choices">
+          <label>实验方案<select id="experiment-recipe"></select></label>
+          <label hidden>复测能力<select id="experiment-focus"></select></label>
+          <label>平台评测集<select id="experiment-suite"></select></label>
+          <label>各组共用模型<select id="experiment-model"></select></label>
+          <label hidden>网关模型 ID<input type="text" id="experiment-custom" placeholder="myai/…" autocomplete="off"></label>
+        </div>
+        <label class="experiment-check" hidden><input type="checkbox" id="experiment-capacity">
+          <span id="experiment-capacity-label"></span></label>
+        <div id="experiment-analysis">
+          <label class="experiment-check"><input type="checkbox" id="experiment-inferhub" checked>
+            用本机 InferHub 分析失败证据</label>
+          <details id="experiment-model-settings"><summary>分析模型</summary>
+            <label>模型 ID<input id="experiment-analyst" type="text" maxlength="256" placeholder="留空使用本机模型列表第一项"></label>
+            <p>本机 127.0.0.1:8787 接收筛选后的证据摘要。连接失败时仍生成规则报告。</p>
+          </details>
+        </div>
+      </fieldset>
+      <p id="experiment-status" role="status"></p>
+      <div id="experiment-preview" hidden></div>
+      <footer><p id="experiment-total"></p>
+        <button type="button" id="experiment-start" class="primary" disabled>启动任务</button></footer>
+      <details class="experiment-targets"><summary>六项指标与合格线</summary><dl id="experiment-targets"></dl></details>
+    </section>
     <div class="card launch-first-run" id="launch-first-run" hidden>
       <h3>添加公司模型</h3>
       <p>点「配置连接」，填入代理地址、鉴权方式和模型信息，再保存并自检。</p>
@@ -1797,7 +1930,7 @@ function refreshTerms() {
   cancelAnimationFrame(termFrame);
   termFrame = requestAnimationFrame(() => {
     document.dispatchEvent(new Event('portal:terms'));
-    const panel = document.querySelector('[role="tabpanel"]:not([hidden])');
+    const panel = document.querySelector('main > [role="tabpanel"]:not([hidden])');
     if (panel) markFirstTerms(panel);
     if (byId('detail-panel').open) markFirstTerms(byId('detail-body'));
   });
@@ -1816,31 +1949,73 @@ function repoLink(path, text) {
   return link;
 }
 
+// Keep the static report and its local-service placeholder usable without the live app.
+function groupTaskTabs() {
+  const launch = byId('tab-launch');
+  const comparison = byId('tab-comparison');
+  const parent = element('button', '任务与对比');
+  parent.type = 'button';
+  parent.id = 'tab-tasks';
+  parent.setAttribute('role', 'tab');
+  parent.setAttribute('aria-controls', 'tasks');
+  comparison.before(parent);
+
+  const panel = element('section');
+  panel.id = 'tasks';
+  panel.setAttribute('role', 'tabpanel');
+  panel.setAttribute('aria-labelledby', parent.id);
+  const head = element('div', undefined, 'chapter-title task-heading no-terms');
+  const subnav = element('div', undefined, 'task-subtabs');
+  subnav.setAttribute('role', 'tablist');
+  subnav.setAttribute('aria-label', '任务与对比');
+  launch.textContent = '发起与跟踪';
+  comparison.textContent = '本机快照对比';
+  subnav.append(launch, comparison);
+  head.append(element('h2', '任务与对比'), subnav);
+  byId('comparison').before(panel);
+  panel.append(head, byId('launch'), byId('comparison'));
+  byId('comparison').querySelector('.chapter-title p').textContent =
+    '这里展示本机保存的对比结果。查看公司评测平台的结果和分析，请到「发起与跟踪」中选择历史任务。';
+  return [launch, comparison];
+}
+
 function mountTabs() {
-  const tabs = [...document.querySelectorAll('[role="tab"]')];
-  const targets = tabs.map(tab => tab.getAttribute('aria-controls'));
+  const subtabs = document.documentElement.dataset.portalMode === 'live' ? groupTaskTabs() : [];
+  const tabs = [...document.querySelectorAll('.portal-tabs [role="tab"]')];
+  const target = tab => tab.getAttribute('aria-controls');
+  const targets = [...tabs, ...subtabs].map(target);
+  let taskView = 'launch';
+
+  function select(group, id) {
+    for (const tab of group) {
+      const active = target(tab) === id;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      byId(target(tab)).hidden = !active;
+    }
+  }
 
   function activate(id, focus = false, setHash = true) {
     const next = targets.includes(id) ? id : targets[0];
-    tabs.forEach((tab, index) => {
-      const active = targets[index] === next;
-      tab.setAttribute('aria-selected', String(active));
-      tab.tabIndex = active ? 0 : -1;
-      byId(targets[index]).hidden = !active;
-      if (active && focus) tab.focus();
-    });
-    if (setHash && location.hash !== '#' + next) history.pushState(null, '', '#' + next);
-    document.dispatchEvent(new CustomEvent('portal:tab', {detail: next}));
+    const child = subtabs.some(tab => target(tab) === next);
+    if (child) taskView = next;
+    select(tabs, child ? 'tasks' : next);
+    select(subtabs, child || next === 'tasks' ? taskView : null);
+    if (focus) byId('tab-' + next).focus();
+    // Existing deep links and listeners (including replay) use the leaf id.
+    const view = next === 'tasks' ? taskView : next;
+    if (setHash && location.hash !== '#' + view) history.pushState(null, '', '#' + view);
+    document.dispatchEvent(new CustomEvent('portal:tab', {detail: view}));
   }
 
-  tabs.forEach((tab, index) => {
-    tab.addEventListener('click', () => activate(targets[index]));
+  for (const group of [tabs, subtabs]) group.forEach((tab, index) => {
+    tab.addEventListener('click', () => activate(target(tab)));
     tab.addEventListener('keydown', event => {
-      const keys = {ArrowLeft: (index + tabs.length - 1) % tabs.length,
-                    ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1};
+      const keys = {ArrowLeft: (index + group.length - 1) % group.length,
+                    ArrowRight: (index + 1) % group.length, Home: 0, End: group.length - 1};
       if (!Object.hasOwn(keys, event.key)) return;
       event.preventDefault();
-      activate(targets[keys[event.key]], true);
+      activate(target(group[keys[event.key]]), true);
     });
   });
   document.addEventListener('click', event => {
@@ -3904,7 +4079,7 @@ function evalOutcome(row) {
   return {tone: evalTone(row.status) === 'good' ? 'idle' : evalTone(row.status), mark: '…', text: evalStatus(row.status)};
 }
 
-const evalTaskName = row => String(row.task?.short_id || row.task?.name || row.short_id || row.task?.id || row.task_id || row.id || '—');
+const evalTaskName = row => String(row.task?.short_id || row.short_id || row.task_short_id || row.task?.name || row.task?.id || row.task_id || row.id || '—');
 const evalEngine = value => ({opencode: 'OpenCode', 'claude-code': 'Claude Code'})[value] ?? value;
 const evalPercent = value => value == null ? '—' : `${Math.round(value * 100)}%`;
 const evalCount = value => value == null ? '—' : value >= 1000000 ? `${decimals(value / 1000000, 1)}M`
@@ -4007,22 +4182,24 @@ function mountEvalJob(request, choose, reload) {
   }
 
   function drawHead(job) {
-    byId('eval-job-title').textContent = job.spec.label || (job.kind === 'ablation' ? `能力对比 · ${job.spec.eval_set}` : job.spec.eval_set);
+    byId('eval-job-title').textContent = job.experiment?.title || job.experiment_arm?.name || job.spec.label
+      || (job.kind === 'ablation' ? `能力对比 · ${job.spec.eval_set}` : job.spec.eval_set);
     status.className = `pill pill-${evalTone(job.status)}`;
     status.textContent = evalStatus(job.status);
     status.hidden = false;
-    report.hidden = false;
+    report.hidden = job.experiment?.formal === true;
     report.href = `/api/jobs/${job.id}/report`;
     stop.hidden = Boolean(job.finished_at);
     parent.hidden = !job.group;
     const tasks = job.spec.tasks?.length;
+    const program = job.spec.program === 'ases' ? `ASES（${job.spec.version}）` : `${evalEngine(job.spec.agent_engine)} · ${job.spec.version}`;
     byId('eval-job-meta').textContent = [
-      job.kind === 'ablation' ? null : job.spec.program === 'ases' ? `ASES（${job.spec.version}）`
-        : `${evalEngine(job.spec.agent_engine)} · ${job.spec.version}`,
-      job.spec.model, tasks ? `${tasks} 题` : '整套题',
+      job.kind === 'ablation' ? null : job.experiment_arm ? job.spec.version : program,
+      job.experiment && job.spec.eval_set, job.spec.model, tasks ? `${tasks} 题` : '整套题',
+      job.experiment && `${job.spec.repeats.length} 轮 · ${job.arms.length} 组`,
       new Date(job.created_at * 1000).toLocaleString('zh-CN', {dateStyle: 'medium', timeStyle: 'short'}) + ' 开始',
     ].filter(Boolean).join(' · ');
-    if (job.group && job.spec.abilities) {
+    if (job.group && job.spec.abilities && !job.experiment_arm) {
       const {name, note} = planName({abilities: job.spec.abilities});
       byId('eval-job-title').textContent = [name, note].filter(Boolean).join('，');
     }
@@ -4068,7 +4245,7 @@ function mountEvalJob(request, choose, reload) {
           const {tone, mark, text} = evalOutcome(row);
           const open = evalPill(tone, `${mark} ${text}`, 'button');
           open.setAttribute('aria-label', `${name} 第 ${round.rep} 轮 ${text}，看过程`);
-          open.addEventListener('click', () => detail.open(job, round, row));
+          open.addEventListener('click', () => detail.open(job, round, {...row, id: row.id ?? row.attempt_id}));
           return [open, element('span', '看过程', 'eval-more-hint')];
         }));
       }
@@ -4124,9 +4301,8 @@ function mountEvalJob(request, choose, reload) {
     return {tone: useful ? 'good' : 'bad', text: useful ? `${name}有用` : `${name}可能帮倒忙`};
   }
 
-  function drawComparison(job) {
+  function manualComparison(job) {
     const [reference] = job.arms;
-    const nodes = [];
     const runs = job.arms.reduce((total, arm) => total + arm.stats.runs, 0);
     const graded = job.arms.reduce((total, arm) => total + arm.stats.graded, 0);
     const ended = job.arms.reduce((total, arm) => total + arm.rounds.filter(round => ['done', 'partial', 'failed', 'aborted', 'agent_done'].includes(round.status)).length, 0);
@@ -4167,19 +4343,26 @@ function mountEvalJob(request, choose, reload) {
         element('small', [calls != null && `${Math.round(calls)} 次工具`, seconds != null && evalDuration(seconds)].filter(Boolean).join(' · '))];
       evalRow(summary.body, heading, [bar, change, pill, usage]);
     }
+    return evalSection('哪种方案更好', '点方案名，可以看它每道题的过程。结果不同的题少于 6 道时不下结论。', summary.wrap);
+  }
+
+  function drawComparison(job) {
+    const nameOf = arm => job.experiment?.arms[arm.index]?.name ?? planName(arm).name;
+    const nodes = [];
     const problems = new Map();
-    for (const arm of job.arms) for (const text of new Set(arm.errors)) problems.set(text, [...problems.get(text) ?? [], planName(arm).name]);
+    for (const arm of job.arms) for (const text of new Set(arm.errors)) problems.set(text, [...problems.get(text) ?? [], nameOf(arm)]);
     for (const [text, names] of problems) {
       nodes.push(element('p', `${names.length > 2 ? `${names.length} 种方案` : names.join('、')}：${text}`, 'eval-notice'));
     }
-    nodes.push(evalSection('哪种方案更好', '点方案名，可以看它每道题的过程。结果不同的题少于 6 道时不下结论。', summary.wrap));
+    if (job.experiment) nodes.push(...renderExperimentReport(job, choose, detail, request, reload));
+    else nodes.push(manualComparison(job));
 
-    const own = job.arms.filter(arm => arm.abilities);
+    const own = job.arms.filter(arm => arm.abilities && job.experiment?.arms[arm.index]?.opencode !== 'native');
     if (own.some(arm => arm.uses.traced)) {
       const used = evalTable(['方案', ...abilityIds.map(abilityName)], 'eval-uses');
       for (const arm of own) {
         const {traced, abilities} = arm.uses;
-        evalRow(used.body, [element('span', planName(arm).name), element('small', `已读 ${traced} 次日志`)], abilityIds.map(id => {
+        evalRow(used.body, [element('span', nameOf(arm)), element('small', `已读 ${traced} 次日志`)], abilityIds.map(id => {
           if (!arm.abilities.includes(id)) return element('span', '关', 'use use-off');
           if (!traced) return element('span', '…', 'use use-off');
           const count = abilities?.[id]?.runs ?? 0;
@@ -4193,11 +4376,11 @@ function mountEvalJob(request, choose, reload) {
           return cell;
         }));
       }
-      nodes.push(evalSection('能力真的用上了吗', '数字是「用到它的次数 / 做题次数」。标成「没用上」的能力开了也白开，分数变化多半和它无关。', used.wrap));
+      nodes.push(evalSection('能力调用覆盖', '分子为记录到该能力调用的答题次数，分母为已读取的做题日志数。有些能力也会直接改变提示词或索引。', used.wrap));
     }
 
     if (job.tasks.length) {
-      const grid = evalTable(['题目', ...job.arms.map(arm => planName(arm).name)], 'eval-grid');
+      const grid = evalTable(['题目', ...job.arms.map(nameOf)], 'eval-grid');
       for (const {task, cells} of job.tasks) {
         evalRow(grid.body, task, cells.map(cell => {
           if (!cell.graded) return element('span', cell.runs ? '…' : '—', 'note');
@@ -4557,6 +4740,467 @@ function mountEvalDetail(request) {
   };
 }
 
+// Preview and launch use the same frozen plan. Only the server determines capabilities and task IDs.
+function mountExperiments(request, choose) {
+  const el = key => byId('experiment-' + key);
+  const root = el('builder'), recipe = el('recipe'), suite = el('suite'), model = el('model');
+  const custom = el('custom'), focus = el('focus'), capacity = el('capacity'), analyst = el('analyst');
+  const preview = el('preview'), start = el('start'), controls = el('controls');
+  const path = '/api/eval/experiments';
+  let data, generation = 0, pending, busy = false, timer;
+  for (const metric of snapshot.content.design.metrics) {
+    el('targets').append(element('dt', metric.title), element('dd', metric.pass));
+  }
+
+  function message(text, error = false) {
+    el('status').textContent = text;
+    el('status').className = error ? 'launch-error' : '';
+    el('status').hidden = !text;
+  }
+  function invalidate() {
+    clearTimeout(timer);
+    pending = null;
+    start.disabled = preview.hidden = true;
+    el('total').textContent = '';
+    return ++generation;
+  }
+  function selectOptions(select, pairs, preferred) {
+    const value = select.value;
+    select.replaceChildren(...pairs.map(([id, name]) => new Option(name, id)));
+    for (const candidate of [value, preferred]) {
+      if (pairs.some(([id]) => candidate === id)) {
+        select.value = candidate;
+        break;
+      }
+    }
+  }
+  function updateChoices() {
+    const formal = recipe.value === 'formal';
+    focus.parentNode.hidden = recipe.value !== 'focus';
+    el('analysis').hidden = formal;
+    el('model-settings').hidden = !el('inferhub').checked;
+    custom.parentNode.hidden = !!model.value;
+    selectOptions(suite, data.suites.filter(row => data.acceptance.includes(row.slug) === formal)
+      .map(row => [row.slug, (row.name || row.slug) + (row.task_count ? ' · ' + row.task_count + ' 题' : '')]),
+      formal ? 'multi-swe-bench-java' : 'perf-acceptance');
+  }
+  function display(plan) {
+    const card = element('div', undefined, 'experiment-scope');
+    const title = element('div', undefined, 'experiment-heading');
+    title.append(element('strong', plan.title),
+      element('span', plan.formal ? '独立题集 · 仅报告结果' : '开发集 · 探索性结果', 'pill pill-run'));
+    const arms = element('div', undefined, 'experiment-arms');
+    for (const arm of plan.arms) {
+      const item = element('div');
+      item.append(element('strong', arm.name), element('small', arm.opencode === 'native' ?
+        '原生独立解题' : '只读探索 + ASES · ' + arm.abilities.length + ' 项'));
+      arms.append(item);
+    }
+    const label = element('p', plan.eval_set + ' · ' + plan.tasks.length + ' 题', 'experiment-suite');
+    const list = element('div', undefined, 'chips');
+    const chips = plan.tasks.map(task => element('code', task, 'chip'));
+    list.append(...chips.slice(0, 6));
+    card.append(title, arms, label, list);
+    if (chips.length > 6) {
+      const rest = element('details'), more = element('div', undefined, 'chips');
+      more.append(...chips.slice(6));
+      rest.append(element('summary', '另 ' + (chips.length - 6) + ' 题'), more);
+      card.append(rest);
+    }
+    const target = plan.comparisons[0];
+    if (plan.key === 'ablation' || plan.key === 'focus') {
+      card.append(element('p', '固定 200K。相邻两组只改变一项能力，估算它在已有能力上的增益。'));
+    } else {
+      card.append(element('p', target.name + '取 ASES 通过率减去 1M 对照组通过率。' + target.goal));
+    }
+    const details = element('details'), tests = element('ul');
+    for (const row of plan.comparisons) {
+      const line = element('li');
+      line.append(element('strong', plan.arms[row.left].name + ' − ' + plan.arms[row.right].name + '  '),
+        document.createTextNode(row.goal));
+      tests.append(line);
+    }
+    details.append(element('summary', '查看 ' + plan.comparisons.length + ' 项对比与预期'), tests);
+    card.append(details);
+    const desc = plan.capacity ? '网关标注上限 ' + number.format(plan.capacity) : plan.baseline_verified ?
+      '窗口由操作者确认' : '网关未声明窗口，结果将标记为待核实';
+    card.append(element('small', 'OpenCode ' + plan.opencode_version + ' · ' + desc));
+    preview.replaceChildren(card);
+    preview.hidden = false;
+    capacity.parentNode.hidden = !!plan.capacity;
+    el('capacity-label').textContent = '我已核实此模型支持 ' + number.format(plan.requested_window) + ' token';
+    el('total').textContent = plan.tasks.length + ' 题 × ' + plan.arms.length + ' 组 × ' +
+      plan.repeats.length + ' 轮，共 ' + number.format(plan.attempts) + ' 次作答';
+    message(plan.blocked, true);
+    start.disabled = !!plan.blocked;
+  }
+  async function prepare(gen) {
+    const selection = {key: recipe.value, suite: suite.value, model: model.value || custom.value.trim(),
+      focus: focus.value, confirmed_capacity: capacity.checked, inferhub: el('inferhub').checked && recipe.value !== 'formal',
+      analysis_model: analyst.value.trim()};
+    if (!selection.suite) return message('平台没有适用的题集，请切换方案或检查平台连接。', true);
+    if (!selection.model) return message('网关未返回可用的模型清单，请填写平台上的模型 ID。');
+    message('正在核对平台上的题单和模型…');
+    try {
+      const plan = await request(path + '/preview', selection);
+      if (generation !== gen) return;
+      display(plan);
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const request_id = Array.from(bytes, v => v.toString(16).padStart(2, '0')).join('');
+      pending = {selection, digest: plan.digest, request_id};
+    } catch (error) {
+      if (generation === gen) message(error.message, true);
+    }
+  }
+  async function load() {
+    if (busy) return;
+    const gen = invalidate();
+    controls.disabled = true;
+    capacity.checked = false;
+    capacity.parentNode.hidden = true;
+    message('正在读取公司评测平台资源…');
+    try {
+      const catalog = await request(path);
+      if (gen !== generation) return;
+      data = catalog;
+      selectOptions(recipe, data.recipes.map(row => [row.key, row.title]), 'pilot');
+      selectOptions(focus, data.focus.map(row => [row.id, row.title]), 'board');
+      const entries = Object.entries(data.windows).sort((a, b) => (b[1] || 0) - (a[1] || 0));
+      selectOptions(model, entries.map(([id, n]) => [id, id + (n ? ' · ' + number.format(n) : '')]));
+      updateChoices();
+      controls.disabled = false;
+      await prepare(gen);
+    } catch (error) {
+      if (generation === gen) message(error.message, true);
+    }
+  }
+  controls.addEventListener('input', event => {
+    if (busy || !data) return;
+    if ([recipe, model, custom].includes(event.target)) capacity.checked = false;
+    if (event.target === recipe || event.target === model || event.target === el('inferhub')) updateChoices();
+    const gen = invalidate();
+    timer = setTimeout(() => prepare(gen), event.target.type === 'text' ? 400 : 0);
+  });
+  el('reload').addEventListener('click', load);
+  el('settings').addEventListener('click', () => {
+    document.querySelector('[name="suite-source"][value="eval-platform"]').click();
+    byId('eval-connection').open = true;
+    byId('eval-connection').scrollIntoView({block: 'center'});
+  });
+  start.addEventListener('click', async () => {
+    if (!pending || busy || start.disabled) return;
+    const submission = pending;
+    busy = start.disabled = controls.disabled = el('reload').disabled = el('settings').disabled = true;
+    message('正在校验题单并打包各组程序。提交后可在任务历史中继续跟踪。');
+    try {
+      const job = await request(path, submission);
+      pending = null;
+      message('已提交，请在历史任务中查看结果。');
+      choose('ablation', job.id, true);
+      if (!root.hidden) {
+        busy = false;
+        load();
+      }
+    } catch (error) {
+      message(error.message, true);
+      if (error.status === 409) pending = null;
+      start.disabled = !pending;
+    } finally {
+      busy = controls.disabled = el('reload').disabled = el('settings').disabled = false;
+    }
+  });
+  return active => {
+    root.hidden = !active;
+    if (active) load();
+    else if (!busy) invalidate();
+  };
+}
+
+// Export only structured measurements and the diagnosis. Full logs stay in the attempt drawer.
+function experimentFeedback(job) {
+  const {experiment: plan, experiment_metrics: results, diagnosis = {}} = job;
+  return {
+    experiment: plan.key, job: job.id, suite: job.spec.eval_set, model: plan.model,
+    formal: plan.formal, repeats: plan.repeats, method: results.method, revision: plan.revision,
+    capacity: plan.capacity, requested_window: plan.requested_window, opencode_version: plan.opencode_version,
+    baseline_verified: plan.baseline_verified,
+    arms: job.arms.map(arm => ({
+      key: plan.arms[arm.index].key, window: plan.arms[arm.index].window, opencode: plan.arms[arm.index].opencode,
+      version: arm.version, abilities: arm.abilities, stats: arm.stats, uses: arm.uses,
+      rounds: arm.rounds.map(({rep, status, evaluation_id}) => ({rep, status, evaluation_id})),
+    })),
+    comparisons: results.comparisons.map(({paired, ...stats}) => stats),
+    metrics: results.metrics,
+    tasks: job.tasks.map(({task, cells}) => ({
+      task, results: cells.map(({passed, graded, runs}) => [passed, graded, runs]),
+    })),
+    result_columns: ['passed', 'graded', 'runs'],
+    diagnosis: {
+      status: diagnosis.status, source: diagnosis.source, model: diagnosis.model,
+      summary: diagnosis.summary, total_failures: diagnosis.total_failures,
+      evidence: diagnosis.evidence, findings: diagnosis.findings,
+    },
+  };
+}
+
+function downloadExperimentFeedback(job) {
+  const data = JSON.stringify(experimentFeedback(job), null, 2);
+  const link = element('a');
+  link.download = `ases-feedback-${job.id}.json`;
+  link.href = URL.createObjectURL(new Blob([data], {type: 'application/json'}));
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function renderExperimentReport(job, choose, detail, request, reload) {
+  const {experiment: plan, experiment_metrics: results, diagnosis} = job;
+  const name = index => plan.arms[index].name;
+  const rate = value => value == null ? '—' : `${decimals(value * 100, 2)}%`;
+  const points = value => value == null ? '—' : `${value > 0 ? '+' : ''}${decimals(value * 100, 2)}`;
+  const interval = item => item.ci ? `[${item.ci.map(points).join(', ')}]` : job.finished_at ? '样本不足' : '待估计';
+  const north = results.comparisons.find(row => row.key === 'north');
+  const primary = north ?? results.comparisons[0];
+  const single = Boolean(north) || results.comparisons.length === 1;
+  const finished = job.arms.flatMap(arm => arm.rounds).filter(round =>
+    ['done', 'partial', 'failed', 'aborted', 'agent_done'].includes(round.status)).length;
+  evalTiles([
+    ['已结束的运行', `${finished} / ${job.arms.length * plan.repeats.length}`, plan.formal ? '正式验收' : '探索实验'],
+    ...(single ? [
+      ['同题同轮配对', `${primary.pairs} / ${primary.expected_pairs}`, `覆盖 ${primary.tasks} / ${primary.expected_tasks} 题`],
+      [name(primary.left), rate(primary.left_rate), '配对通过率'],
+      [name(primary.right), rate(primary.right_rate), '配对通过率'],
+    ] : [
+      ['配对完整的比较', `${results.comparisons.filter(row => row.pairs === row.expected_pairs).length} / ${results.comparisons.length}`, '按题目与轮次核对'],
+      ['本轮评测', `${plan.attempts} 次`, `${plan.tasks.length} 题 × ${plan.arms.length} 组`],
+      ['每次调用的窗口', tokenSize(plan.requested_window), '所有组使用同一上限'],
+    ]),
+  ]);
+
+  function attemptLink(index, task, rep, attempt, title, outcome) {
+    const arm = job.arms[index];
+    if (!attempt) return button(title, () => choose('eval', arm.id, true), 'link-button');
+    const link = button(title, () => {
+      detail.open({...arm, spec: {eval_set: name(index)}}, {rep}, {id: attempt, short_id: task, ...outcome});
+    }, 'link-button');
+    link.setAttribute('aria-label', `查看${name(index)}的做题过程，${task}，第 ${rep} 轮`);
+    return link;
+  }
+
+  function discordantPairs(item) {
+    const pairs = item.paired.filter(pair => pair.left.passed !== pair.right.passed);
+    if (!pairs.length) return element('span', '—', 'note');
+    const box = element('details', undefined, 'experiment-cases');
+    box.dataset.key = `pairs-${item.key}`;
+    box.append(element('summary', `查看 ${pairs.length} 对`));
+    box.addEventListener('toggle', () => {
+      if (!box.open || box.children.length > 1) return;
+      for (const {task, rep, left, right} of pairs) {
+        const line = element('div');
+        line.append(element('span', `${task} · 第 ${rep} 轮`));
+        for (const [index, row] of [[item.left, left], [item.right, right]]) {
+          const text = `${name(index)} ${row.passed ? '通过' : '失败'}`;
+          line.append(attemptLink(index, task, rep, row.attempt, text, {resolved: row.passed, status: row.status}));
+        }
+        box.append(line);
+      }
+    });
+    return box;
+  }
+
+  function processCounts(item) {
+    const counts = element('details', undefined, 'experiment-counts');
+    counts.dataset.key = `counts-${item.key}`;
+    for (const [index, side] of [[item.left, item.left_diagnostics], [item.right, item.right_diagnostics]]) {
+      const shares = [];
+      for (const [label, entry] of [['最终上下文保留的专家陈述', side?.handoff], ['已核实或驳回的黑板条目', side?.evidence]]) {
+        if (entry?.rate != null) shares.push(`${label} ${entry.numerator}/${entry.denominator}`);
+      }
+      if (shares.length) counts.append(element('small', [name(index), ...shares].join(' · ')));
+    }
+    if (counts.children.length) {
+      counts.prepend(element('summary', '交接与核验记录'));
+      return counts;
+    }
+    return null;
+  }
+
+  function comparisons() {
+    const section = evalSection(north ? '等效能力差' : '逐项消融', '');
+    const labels = {
+      pending: ['run', '等待配对'], pilot: ['idle', '试跑'], incomplete: ['warn', '数据不全'],
+      unverified: ['warn', '配置待核验'], unclear: ['idle', '未决定'], inferior: ['bad', '低于合格线'],
+      non_inferior: ['good', '达到非劣标准'], superior: ['good', '优于对照'], over_budget: ['bad', '超过用量上限'],
+      exploratory: ['idle', '探索性对比'],
+    };
+    if (single) {
+      const summary = element('div', undefined, 'experiment-effect');
+      const delta = element('div');
+      delta.append(element('strong', points(primary.delta)), element('span', ' 个百分点'));
+      const note = element('div');
+      note.append(evalPill(...(labels[primary.verdict] ?? ['idle', primary.verdict])),
+        element('span', `95% 区间 ${interval(primary)}`));
+      summary.append(delta, note);
+      const direction = `${name(primary.left)} − ${name(primary.right)}`;
+      section.append(summary, element('p', `${direction}。 ${primary.reason}`));
+    } else {
+      section.append(element('p', '从基础工具开始，按顺序每次增加一项能力。每个差值只反映该步骤在前置能力已开启时带来的变化。'));
+    }
+    const capacity = plan.capacity ? `网关公布的模型上限为 ${tokenSize(plan.capacity)}`
+      : plan.baseline_verified ? `启动时手动确认模型至少支持 ${tokenSize(plan.requested_window)}` : '模型窗口上限待确认';
+    section.append(element('p', [plan.opencode_version && `OpenCode ${plan.opencode_version}`, capacity].filter(Boolean).join(' · '), 'note'));
+    const headings = ['比较方向', '配对 / 计划', '差值与 95% 区间', '胜 / 负 / 平（题）'];
+    if (!plan.formal) headings.push('结果不同的轮次');
+    const table = evalTable(headings, 'experiment-pairs');
+    const scale = Math.max(.03, ...results.comparisons.flatMap(row => (row.ci ?? [row.delta]).map(Math.abs)));
+    const position = value => `${50 * (1 + value / scale)}%`;
+    for (const item of results.comparisons) {
+      const heading = [element('strong', item.name), element('small', `${name(item.left)} − ${name(item.right)}`),
+        element('small', `${rate(item.left_rate)} − ${rate(item.right_rate)}`)];
+      const counts = processCounts(item);
+      if (counts) heading.push(counts);
+      if ((!single || item !== primary) && (item.verdict !== 'exploratory' || item.activated_pairs === 0 && item.traced_pairs > 0)) {
+        heading.push(element('small', item.reason, 'experiment-warning'));
+      }
+      const coverage = [`${item.pairs} / ${item.expected_pairs}`, element('small', `窗口核验 ${item.window_checked} / ${item.window_expected}`)];
+      if (item.ability && item.traced_pairs) {
+        coverage.push(element('small', `记录到调用 ${item.activated_pairs} / ${item.traced_pairs}`));
+      }
+      const delta = [element('strong', points(item.delta)), element('small', interval(item))];
+      if (item.delta != null) {
+        const track = element('span', undefined, 'experiment-interval');
+        track.setAttribute('aria-hidden', 'true');
+        track.style.setProperty('--estimate', position(item.delta));
+        if (item.ci) {
+          const line = element('span');
+          line.style.left = position(item.ci[0]);
+          line.style.width = `${50 * (item.ci[1] - item.ci[0]) / scale}%`;
+          track.append(line);
+        }
+        delta.push(track);
+      }
+      const cells = [coverage, delta, `${item.wins} / ${item.losses} / ${item.ties}`];
+      if (!plan.formal) cells.push(discordantPairs(item));
+      evalRow(table.body, heading, cells);
+    }
+    section.append(table.wrap, element('p', '每题只比较同轮结果，再对各题的通过率差取平均。蓝点在零线右侧时，前一方案通过率更高。窗口核验统计双方的答题记录。', 'note'));
+    if (!single) section.append(element('p', '各项消融用于筛选改进方向，尚未对多项检验校正。', 'note'));
+    return section;
+  }
+
+  function goals() {
+    const table = evalTable(['关键指标', '本轮测量', '合格线'], 'experiment-goals');
+    for (const metric of results.metrics) {
+      const source = snapshot.content.design.metrics.find(row => row.title === metric.title);
+      const title = element('span', metric.title);
+      if (source) {
+        title.dataset.value = source.how;
+        title.dataset.label = `远期目标 · ${source.goal}`;
+        title.tabIndex = 0;
+        title.className = 'arm-ability';
+      }
+      const value = element('strong', metric.value ?? '待测');
+      const measurement = metric.reason ? [value, element('small', metric.reason)] : value;
+      evalRow(table.body, title, [measurement, source?.pass ?? '—']);
+    }
+    return evalSection('目标与本轮结果', '', table.wrap);
+  }
+
+  function diagnoses() {
+    const section = evalSection('问题分析与下一轮验证', '');
+    section.classList.add('experiment-diagnosis');
+    if (!diagnosis || diagnosis.status === 'waiting' || diagnosis.status === 'running') {
+      const message = !job.finished_at ? '各组评测结束后自动分析。' :
+        diagnosis?.status === 'running' ? '正在分析判题与工具记录…' : '等待平台补齐做题记录…';
+      section.append(element('p', message, 'note'));
+      return section;
+    }
+    const save = button('下载反馈摘要', () => downloadExperimentFeedback(job));
+    save.id = 'experiment-feedback';
+    const actions = element('div', undefined, 'experiment-source');
+    const source = diagnosis.source === 'inferhub' ? `InferHub · ${diagnosis.model}` : '本地规则';
+    actions.append(element('span', diagnosis.status === 'failed' ? '分析未完成' : source));
+    if (job.finished_at && !plan.formal && plan.inferhub) {
+      const retry = button('重新分析', async () => {
+        retry.disabled = true;
+        retry.textContent = '正在提交分析…';
+        failure.hidden = true;
+        try {
+          await request(`/api/eval/experiments/${job.id}/diagnose`, {});
+          await reload();
+        } catch (error) {
+          failure.textContent = launchErrorText(error);
+          failure.hidden = false;
+        } finally {
+          retry.disabled = false;
+          retry.textContent = '重新分析';
+        }
+      });
+      retry.id = 'experiment-redo';
+      const failure = element('p', undefined, 'launch-error');
+      failure.setAttribute('role', 'alert');
+      failure.hidden = true;
+      actions.append(retry, failure);
+    }
+    actions.append(save);
+    section.append(actions);
+    if (diagnosis.summary) section.append(element('p', diagnosis.summary));
+    if (diagnosis.note) section.append(element('p', diagnosis.note, 'note'));
+    const cases = new Map((diagnosis.evidence ?? []).map(row => [row.id, row]));
+    const findings = diagnosis.findings ?? [];
+    for (const finding of findings) {
+      const block = element('article', undefined, 'experiment-finding');
+      block.append(element('strong', finding.title));
+      for (const [label, text] of [['原因假设', finding.hypothesis], ['验证建议', finding.suggestion]]) {
+        const paragraph = element('p');
+        paragraph.append(element('span', label), text);
+        block.append(paragraph);
+      }
+      for (const id of finding.evidence_ids) {
+        const row = cases.get(id);
+        if (!row) continue;
+        const link = button(`${id} · ${row.task}`, () => {
+          const proof = section.querySelector(`[data-key="evidence-${CSS.escape(id)}"]`);
+          proof.open = true;
+          proof.querySelector('summary').focus();
+        }, 'link-button');
+        block.append(link);
+      }
+      section.append(block);
+    }
+    for (const row of cases.values()) {
+      const box = element('details', undefined, 'experiment-evidence');
+      box.dataset.key = `evidence-${row.id}`;
+      box.append(element('summary', `${row.id} · ${row.task} · ${name(row.arm)} · 第 ${row.rep} 轮`));
+      for (const fact of row.facts) box.append(element('p', fact));
+      const title = row.attempt_id ? `查看做题日志 · ${row.attempt_id}` : '查看方案详情';
+      box.append(attemptLink(row.arm, row.task, row.rep, row.attempt_id, title, {status: row.status, resolved: row.passed}));
+      section.append(box);
+    }
+    return section;
+  }
+
+  function runs() {
+    const table = evalTable(['方案', '已通过 / 已判', '状态', '每题 token', '每题耗时'], 'eval-plans');
+    for (const arm of job.arms) {
+      const {stats} = arm;
+      const label = plan.formal ? element('strong', name(arm.index))
+        : button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
+      const heading = [label, element('small', arm.version)];
+      const count = [element('strong', `${stats.passed} / ${stats.graded}`), element('small', rate(stats.pass_rate))];
+      const status = [evalPill(evalTone(arm.status), evalStatus(arm.status))];
+      if (stats.broken) status.push(element('small', `${stats.broken} 次运行出错或停止`));
+      evalRow(table.body, heading, [count, status, evalCount(stats.tokens_per_run), evalDuration(stats.seconds_per_run)]);
+    }
+    return evalSection('各组运行记录', plan.formal ? '独立验收仅报告结果，问题分析使用开发集。'
+      : '各组按实际返回的题目汇总。点击方案名查看该组全部日志。', table.wrap);
+  }
+
+  const sections = [comparisons()];
+  if (!plan.formal) sections.push(diagnoses());
+  sections.push(goals(), runs());
+  return sections;
+}
+
 function showLaunchError(id, text = '') {
   const node = byId(id);
   node.textContent = text;
@@ -4706,6 +5350,7 @@ function mountLaunch() {
   const batchForm = mountBatchForm(request, choose);
   const batchView = mountBatchView(act);
   const platformView = mountEvalPlatform(request, choose);
+  const experiments = mountExperiments(request, choose);
   const evalView = mountEvalJob(request, (kind, id) => choose(kind, id, true), () => {
     evalFinished = undefined;
     return refresh();
@@ -4809,9 +5454,10 @@ function mountLaunch() {
     configureModelSources(fields.model_config, options.model_configs, selection?.model_config ?? previousConfig);
     setConfigProfiles(selection?.model_profile ?? (previousConfig === fields.model_config.value ? fields.model_profile.value : undefined));
     configureKernel(fields.kernel, byId('launch-kernel-hints'), options, fields.kernel.value);
-    editor.hidden = !options.can_edit_models || !platformPanel.hidden;
+    const remote = !platformPanel.hidden || !byId('experiment-builder').hidden;
+    editor.hidden = !options.can_edit_models || remote;
     for (const control of configureButtons) control.hidden = !options.can_edit_models;
-    byId('launch-first-run').hidden = !platformPanel.hidden || options.model_configs.some(source =>
+    byId('launch-first-run').hidden = remote || options.model_configs.some(source =>
       source.label !== 'models.example.json' && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
     fields.budget_usd.max = options.max_usd;
     if (first || fields.budget_usd.valueAsNumber > options.max_usd) {
@@ -5106,7 +5752,7 @@ function mountLaunch() {
           evalView.draw(job);
           evalKey = key;
         }
-        evalFinished = job.finished_at;
+        evalFinished = ['waiting', 'running'].includes(job.diagnosis?.status) ? undefined : job.finished_at;
         evalRead = Date.now();
       } else if (current?.kind === 'compare') {
         const job = await request(`/api/jobs/${current.id}`);
@@ -5157,11 +5803,13 @@ function mountLaunch() {
 
   function updateLaunchMode() {
     const batch = document.querySelector('[name="launch-mode"]:checked').value === 'batch';
-    const external = batch && document.querySelector('[name="suite-source"]:checked').value === 'eval-platform';
+    const source = batch && document.querySelector('[name="suite-source"]:checked').value;
+    const external = source === 'eval-platform' || source === 'experiment';
     byId('batch-source').hidden = !batch;
     form.hidden = batch;
     byId('batch-form').hidden = !batch || external;
-    platformView(external);
+    platformView(source === 'eval-platform');
+    experiments(source === 'experiment');
     editor.hidden = external || !options?.can_edit_models;
     const customModel = options?.model_configs.some(source => source.label !== 'models.example.json'
       && source.model_profiles.some(item => item.name !== 'deepseek-flash'));
@@ -5178,7 +5826,7 @@ function mountLaunch() {
   // Once the company platform is connected, it is what people come here for.
   request('/api/eval/settings').then(saved => {
     if (!saved.configured || sourceChosen) return;
-    document.querySelector('[name="suite-source"][value="eval-platform"]').checked = true;
+    document.querySelector('[name="suite-source"][value="experiment"]').checked = true;
     updateLaunchMode();
   }).catch(() => {});
   fields.mode.addEventListener('change', updateMode);

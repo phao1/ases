@@ -16,8 +16,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ases import config
-from ases.platform import atomic_replace
 from ases.abilities import ALL, CONFIG_FILE, validate
+from ases.eval_tools import prompt_window, tools_for
+from ases.platform import atomic_replace
 
 RUNTIME = config.REPO_ROOT / "runtime" / "ases-runtime-linux-x86_64"
 RUNTIME_SHA256 = "49012b502620d9d83eb6f2249fa1948aa4ca27817a06315819f1943f7b817218"
@@ -43,7 +44,30 @@ class AgentPackage:
         return f"{_LABEL_PREFIX}{self.sha256[:12]}"
 
 
-def _archive(sources: Path, abilities: tuple[str, ...] = ALL) -> bytes:
+@dataclass(frozen=True)
+class AgentSettings:
+    abilities: tuple[str, ...] = ALL
+    window: int | None = None
+    opencode: str | None = None
+
+    @classmethod
+    def validated(cls, selected: Sequence[str] | None, window: int | None, opencode: str | None) -> "AgentSettings":
+        if opencode not in (None, "native", "scout"):
+            raise ValueError("OpenCode 模式必须是 native 或 scout。")
+        if opencode == "native":
+            if selected:
+                raise ValueError("原生 OpenCode 对照组不能启用 ASES 能力。")
+            selected = ()
+        enabled = validate(selected)
+        if window is not None:
+            if type(window) is not int or window <= 0:
+                raise ValueError("上下文窗口必须是正整数。")
+            if opencode != "native" and prompt_window(window, tools_for(enabled)) <= 0:
+                raise ValueError("上下文窗口不足以容纳 ASES 工具定义与输出预算。")
+        return cls(enabled, window, opencode)
+
+
+def _archive(sources: Path, settings: AgentSettings) -> bytes:
     files = sorted((path.relative_to(sources.parent).as_posix(), path) for path in sources.rglob("*.py")
                    if "__pycache__" not in path.parts)
     buffer = io.BytesIO()
@@ -56,22 +80,31 @@ def _archive(sources: Path, abilities: tuple[str, ...] = ALL) -> bytes:
 
         for name, path in files:
             write(name, path.read_bytes().replace(b"\r\n", b"\n"))
-        if abilities != ALL:
-            write(f"ases/{CONFIG_FILE}", json.dumps({"abilities": abilities}, separators=(",", ":")).encode())
+        if settings != AgentSettings():
+            options: dict[str, object] = {"abilities": settings.abilities}
+            if settings.window is not None:
+                options["window"] = settings.window
+            if settings.opencode is not None:
+                from ases.eval_bundle import bundle_opencode
+
+                options["opencode"] = settings.opencode
+                bundle_opencode(archive)
+            write(f"ases/{CONFIG_FILE}", json.dumps(options, separators=(",", ":")).encode())
     return buffer.getvalue()
 
 
 def build(directory: Path, *, runtime: Path = RUNTIME, runtime_sha256: str = RUNTIME_SHA256,
-          sources: Path = _SOURCES, abilities: Sequence[str] | None = None) -> AgentPackage:
+          sources: Path = _SOURCES, abilities: Sequence[str] | None = None,
+          window: int | None = None, opencode: str | None = None) -> AgentPackage:
     """Write the program to `directory` and return it. An identical earlier package is reused."""
-    selected = validate(abilities)
+    settings = AgentSettings.validated(abilities, window, opencode)
     try:
         program = runtime.read_bytes()
     except OSError:
         raise ValueError(f"找不到 ASES 的 Linux 运行环境 {runtime}。请从 ASES 代码仓库目录启动，并更新到最新代码。") from None
     if hashlib.sha256(program).hexdigest() != runtime_sha256:
         raise ValueError(f"ASES 的 Linux 运行环境 {runtime} 内容不完整。请重新下载代码。")
-    program += _archive(sources, selected)
+    program += _archive(sources, settings)
     digest = hashlib.sha256(program).hexdigest()
     directory.mkdir(parents=True, exist_ok=True)
     package = AgentPackage(directory / f"ases-agent-{digest[:12]}", digest)

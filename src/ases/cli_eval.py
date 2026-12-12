@@ -40,8 +40,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     submit = commands.add_parser("submit", help="submit a platform evaluation")
     run_ases = commands.add_parser("run-ases", help="package, upload and evaluate the current ASES code")
     for configurable in (package, run_ases):
+        configurable.add_argument("--window", type=int, help="写入程序的每个 Agent 上下文上限，例如 200000。")
+        configurable.add_argument("--opencode", choices=("scout", "native"),
+                                  help="打包 OpenCode，作为只读前哨（scout）或独立对照（native）。")
         configurable.add_argument("--abilities", type=_abilities, metavar="a,b,c",
-                                  help="以逗号分隔的能力列表，留空字符串关闭全部能力，省略则开启全部。")
+                                  help="以逗号分隔的能力列表，留空字符串关闭全部能力。默认全部开启，native 模式禁用。")
     for run in (submit, run_ases):
         run.add_argument("--suite", required=True)
         run.add_argument("--model", required=True)
@@ -72,8 +75,8 @@ def _abilities(value: str) -> tuple[str, ...]:
 
 
 def _build(directory: Path, args: argparse.Namespace) -> agent_package.AgentPackage:
-    return (agent_package.build(directory) if args.abilities is None
-            else agent_package.build(directory, abilities=args.abilities))
+    settings = {key: value for key in ("abilities", "window", "opencode") if (value := getattr(args, key)) is not None}
+    return agent_package.build(directory, **settings)
 
 
 def _run(args: argparse.Namespace) -> None:

@@ -1,0 +1,29 @@
+#experiment-builder { min-width: 0; font-size: .92rem; }
+#experiment-builder :is(header,footer), .experiment-heading, #experiment-analysis {
+  display: flex; align-items: center; gap: .65rem 1rem; flex-wrap: wrap;
+}
+#experiment-builder :is(header,footer) { margin-bottom: .9rem; }
+#experiment-builder :is(h3,footer p), .experiment-heading strong { margin: 0 auto 0 0; }
+#experiment-builder fieldset { margin: 0; padding: 0; min-width: 0; border: 0; }
+#experiment-builder summary { cursor: pointer; color: var(--electric); width: fit-content; }
+#experiment-builder :is(input[type=text],select) { display: block; margin-top: .35rem; width: 100%; min-width: 0; min-height: 2.35rem; }
+.experiment-choices { display: grid; gap: .65rem; grid-template-columns: 1fr 1.4fr 1.6fr; }
+.experiment-choices label { min-width: 0; font-size: .86rem; }
+.experiment-check { display: flex; gap: .4rem; align-items: center; margin-block: .75rem; }
+#experiment-analysis { font-size: .86rem; }
+#experiment-model-settings[open] { width: 100%; margin-bottom: .6rem; }
+#experiment-status { margin: .4rem 0 .8rem; }
+.experiment-scope { padding: 1rem; margin-bottom: 1rem; border: 1px solid var(--band-border); border-radius: .85rem; }
+.experiment-scope p { margin: .65rem 0; }
+.experiment-scope details { margin: .5rem 0; font-size: .86rem; }
+.experiment-scope small { color: var(--secondary-ink); }
+.experiment-scope .chip { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.experiment-heading { font-size: 1.06rem; }
+.experiment-arms { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem,100%),1fr)); gap: .45rem; margin: .9rem 0; }
+.experiment-arms div { display: grid; padding: .7rem .8rem; background: var(--idle-soft); border-radius: .5rem; }
+.experiment-arms div:first-child { color: var(--electric); background: var(--run-soft); }
+.experiment-suite, #experiment-total, .experiment-targets dt { font-weight: 600; }
+#experiment-start { min-height: 2.75rem; padding-inline: 1.45rem; border-radius: .6rem; }
+.experiment-targets { border-top: 1px solid var(--band-border); padding-top: .85rem; font-size: .86rem; }
+.experiment-targets dd { margin: .2rem 0 .65rem; color: var(--secondary-ink); }
+@media (max-width: 850px) { .experiment-choices { grid-template-columns: minmax(0, 1fr); } }

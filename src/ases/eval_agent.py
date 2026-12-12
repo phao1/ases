@@ -18,13 +18,16 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ases import __version__, abilities, cli_eval, config, platform
+from ases.agent_package import AgentSettings
 from ases.bench.schema import Task
 from ases.cli_solve import solve_workspace
 from ases.core.bash import run_bash
+from ases.core.handoff import read_events
+from ases.core.handoff_context import FINAL_CONTEXT
 from ases.core.orchestrator import EditOptions, PromptOverflow
 from ases.core.protocol import Action
 from ases.eval_stream import EvalStream
-from ases.eval_tools import EvalToolClient, ToolExchange, prompt_window, tools_for
+from ases.eval_tools import MAX_OUTPUT, EvalToolClient, ToolExchange, prompt_window, tools_for
 from ases.eval_transport import attempt_transport
 from ases.gateway.client import BudgetExhausted
 from ases.ledger import Ledger, summarize
@@ -62,7 +65,7 @@ class _AttemptModel:
     anthropic: bool = False
 
 
-def _model(route: str | None, *, opencode_alias: bool = False) -> _AttemptModel:
+def _model(route: str | None, *, opencode_alias: bool = False, window: int | None = None) -> _AttemptModel:
     filename = os.environ.get("OPENCODE_CONFIG")
     path = Path(filename).resolve() if filename else None
     route = route or os.environ.get("ANTHROPIC_MODEL")
@@ -85,27 +88,45 @@ def _model(route: str | None, *, opencode_alias: bool = False) -> _AttemptModel:
         model, provider = provider, ""
     providers = cfg.get("provider", {})
     upstream_model = model if model and (provider == "myai" or isinstance(providers, dict) and provider in providers) else route
+    # Older injected runs use the environment alone. A locked experiment also needs the
+    # provider's declared capacity, including models stored under a local alias.
+    providers = {} if injected and window is None else _object(providers, "provider")
+    settings = _object(providers.get(provider, {}), "selected provider")
+    models = _object(settings.get("models", {}), "provider models")
+    definition = models.get(model, models.get(route))
+    if definition is None:
+        definition = next((entry for entry in models.values() if isinstance(entry, dict)
+                           and entry.get("id") in (model, route)), {})
+    definition = _object(definition, "model")
+    limits = _object(definition.get("limit", {}), "model limit")
+    context = limits.get("context", window or config.SMALL_WINDOW)
+    max_output = None
+    if window is not None:
+        if type(context) is not int or context < 1:
+            raise ValueError("Model context limit must be a positive integer")
+        context = min(window, context)
+        output = limits.get("output", MAX_OUTPUT)
+        if type(output) is not int or output < 1:
+            raise ValueError("Model output limit must be a positive integer")
+        max_output = min(output, MAX_OUTPUT)
+        if definition.get("id", route) != route:
+            upstream_model = definition["id"]
     if injected:
         anthropic = not openai_base
         key = os.environ.get("ANTHROPIC_AUTH_TOKEN" if anthropic else "OPENAI_API_KEY")
-        profile = ModelProfile("eval", completion_base_url(injected), upstream_model, config.SMALL_WINDOW, _source=path)
-        return _AttemptModel(profile, route, key, anthropic)
-    providers = _object(providers, "provider")
-    settings = _object(providers.get(provider, {}), "selected provider")
-    options = _object(settings.get("options", {}), "provider options")
-    models = _object(settings.get("models", {}), "provider models")
-    definition = _object(models.get(model, {}), "model")
-    limits = _object(definition.get("limit", {}), "model limit")
-    base = options.get("baseURL") or os.environ.get("ASES_UPSTREAM_BASE_URL")
-    if not base:
-        raise ValueError("Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL")
-    context = limits.get("context", config.SMALL_WINDOW)
-    if opencode_alias:
-        upstream_model = definition.get("id", upstream_model)
-    profile = ModelProfile("eval", completion_base_url(_setting(base, "baseURL")), upstream_model,
-                           context, _source=path)
-    key = os.environ.get("OPENAI_API_KEY") or _setting(options.get("apiKey", ""), "apiKey")
-    return _AttemptModel(profile, route, key or None)
+        base = injected
+    else:
+        anthropic = False
+        options = _object(settings.get("options", {}), "provider options")
+        base = options.get("baseURL") or os.environ.get("ASES_UPSTREAM_BASE_URL")
+        if not base:
+            raise ValueError("Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL")
+        base = _setting(base, "baseURL")
+        if opencode_alias:
+            upstream_model = definition.get("id", upstream_model)
+        key = os.environ.get("OPENAI_API_KEY") or _setting(options.get("apiKey", ""), "apiKey")
+    profile = ModelProfile("eval", completion_base_url(base), upstream_model, context, max_output=max_output, _source=path)
+    return _AttemptModel(profile, route, key or None, anthropic)
 
 
 def _attempt_secrets(*values: str | None) -> tuple[str, ...]:
@@ -113,24 +134,49 @@ def _attempt_secrets(*values: str | None) -> tuple[str, ...]:
                  if value and len(value) >= 12 and value.strip("/ ").casefold().replace("_", "-") not in _PLACEHOLDERS)
 
 
-def _package_abilities() -> tuple[str, ...]:
+def _handoff_counts(state_dir: Path, run_id: str) -> dict[str, int]:
+    """Measure claims retained and reviewed, without grading them or exporting their contents."""
+    counts = {}
+    board = state_dir / "board" / f"{run_id}.json"
+    if board.is_file():
+        entries = json.loads(board.read_text(encoding="utf-8"))["entries"]
+        reviewed = sum(entry["status"] in ("verified", "refuted") for entry in entries)
+        counts.update(board_claims=len(entries), reviewed_claims=reviewed)
+    path = state_dir / "handoffs" / f"{run_id}.jsonl"
+    if not path.is_file():
+        return counts
+    sent = set()
+    for event in read_events(path):
+        if event.kind != "claim":
+            continue
+        claims = {(claim.item, claim.evidence, claim.polarity) for claim in event.claims
+                  if claim.verdict != "dependency"}
+        if event.src.startswith("expert:") and event.dst in ("board", "orchestrator"):
+            sent.update(claims)
+        elif event.dst == FINAL_CONTEXT:
+            counts.update(expert_claims=len(sent), retained_claims=len(sent & claims))
+    return counts
+
+
+def _package_settings() -> AgentSettings:
     try:
         raw = pkgutil.get_data(__package__, abilities.CONFIG_FILE)
     except FileNotFoundError:
-        return abilities.ALL
+        return AgentSettings()
     except OSError as exc:
         if exc.errno == 0:  # zipimport uses errno 0 for an absent entry
-            return abilities.ALL
+            return AgentSettings()
         raise ValueError("无法读取打包的能力设置。请重新打包 ASES。") from None
     if raw is None:
-        return abilities.ALL
+        return AgentSettings()
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
         raise ValueError("打包的能力设置格式有误。请重新打包 ASES。") from None
-    if not isinstance(data, dict) or data.keys() != {"abilities"} or not isinstance(data["abilities"], list):
+    if (not isinstance(data, dict) or data.keys() - {"abilities", "window", "opencode"}
+            or not isinstance(data.get("abilities"), list)):
         raise ValueError("打包的能力设置格式有误。请重新打包 ASES。")
-    return abilities.validate(data["abilities"])
+    return AgentSettings.validated(data["abilities"], data.get("window"), data.get("opencode"))
 
 
 class _Output:
@@ -155,14 +201,16 @@ class _Output:
         self.part("step-start")
 
     def finish(self, text: str, totals: dict, *, ases: dict, error: bool = False, subtype: str | None = None) -> None:
+        telemetry = {"ases": ases} if "window" in ases or "opencode" in ases else {}
         if error:
             if self.json_lines:
-                self.event("error", error={"name": "UnknownError", "data": {"message": text}})
+                self.event("error", error={"name": "UnknownError", "data": {"message": text}}, **telemetry)
             return
         self.part("text", text=text)
-        self.part("step-finish", reason="stop", cost=totals.get("cost_usd", 0),
-                  tokens={"input": totals.get("cache_miss", 0), "output": totals.get("completion_tokens", 0),
-                          "reasoning": 0, "cache": {"read": totals.get("cache_hit", 0), "write": 0}})
+        written = totals.get("cache_write", 0)
+        self.part("step-finish", reason="stop", cost=totals.get("cost_usd", 0), **telemetry,
+                  tokens={"input": totals.get("cache_miss", 0) - written, "output": totals.get("completion_tokens", 0),
+                          "reasoning": 0, "cache": {"read": totals.get("cache_hit", 0), "write": written}})
 
 
 class _AttemptTerminated(BaseException):
@@ -205,9 +253,10 @@ def _run(args: argparse.Namespace) -> int:
     terminated = False
     previous = signal.signal(signal.SIGTERM, _terminate) if threading.current_thread() is threading.main_thread() else None
     try:
-        selected = _package_abilities()
+        settings = _package_settings()
+        selected = settings.abilities
         telemetry["abilities"] = list(selected)
-        exchange.tools = tools_for(selected)
+        exchange.tools = {} if settings.opencode == "native" else tools_for(selected)
         workdir = args.dir.resolve()
         if not workdir.is_dir():
             raise ValueError("Task workdir must be a directory")
@@ -216,8 +265,10 @@ def _run(args: argparse.Namespace) -> int:
             prompt = sys.stdin.read()
         if not prompt.strip():
             raise ValueError("Supply a task prompt as an argument or on stdin")
-        selection = _model(args.model, opencode_alias=args.format == "json")
+        selection = _model(args.model, opencode_alias=args.format == "json", window=settings.window)
         profile, key = selection.profile, selection.key
+        if settings.window is not None:
+            telemetry.update(requested_window=settings.window, window=profile.context_window)
         prefix = urlsplit(profile.base_url).path.removesuffix("/v1").rstrip("/")
         secrets = (*injected_secrets, *_attempt_secrets(key, prefix))
         redact = output.redact = SecretRedactor(None, base_url=profile.base_url, secrets=secrets)
@@ -234,7 +285,8 @@ def _run(args: argparse.Namespace) -> int:
                 exchange.observed(redact.text(result))
 
         output.start(workdir, selection.route)
-        window = prompt_window(profile.context_window, exchange.tools)
+        window = (profile.context_window if settings.opencode == "native"
+                  else prompt_window(profile.context_window, exchange.tools))
         if window <= 0:
             raise PromptOverflow("Model context window is too small for the 16384-token output allowance and tools")
         bash = partial(run_bash, private_values=tuple(value for value in (key, profile.base_url) if value),
@@ -244,6 +296,15 @@ def _run(args: argparse.Namespace) -> int:
                            tool_names=names, on_split=split)
         with TemporaryDirectory(prefix="ases-eval-") as temp:
             state_dir = Path(temp)
+            opencode = None
+            if settings.opencode:
+                from ases.eval_bundle import VERSION, extract_opencode
+                from ases.eval_opencode import OpenCodeRun
+                from ases.eval_patch import expose_new_files, untracked_files
+
+                telemetry.update(opencode=settings.opencode, opencode_version=VERSION)
+                opencode = OpenCodeRun(extract_opencode(state_dir), settings.opencode, stream)
+                before = untracked_files(workdir)
             ledger = Ledger(state_dir / "ledger.jsonl")
             ledger.set_run_caps(run_id, (MAX_CALLS, None))
             try:
@@ -255,16 +316,22 @@ def _run(args: argparse.Namespace) -> int:
                                                                     original_model=selection.route, max_calls=MAX_CALLS),
                                          client_factory=partial(EvalToolClient, exchange=exchange,
                                                                 context_window=profile.context_window),
-                                         on_action=on_action, edit_options=edit,
+                                         on_action=on_action, edit_options=edit, opencode=opencode,
                                          on_region_count=regions if "map" in selected else None,
                                          reply_redactor=SecretRedactor(None, secrets=secrets))
             finally:
+                if opencode is not None:
+                    telemetry.update(opencode_status=opencode.status, opencode_steps=opencode.steps)
                 try:
                     entries = ledger.entries(run_id, family=True)
                     usage = summarize(entries)
+                    if settings.window is not None:
+                        telemetry.update({field: usage[field] for field in ("unmetered", "rejected", "max_delivered_tokens")})
                     for entry in entries:
                         role = str(entry.get("run_id", "")).partition(".")[2] or "main"
                         calls[role] = calls.get(role, 0) + 1
+                    if settings.window is not None:
+                        telemetry.update(_handoff_counts(state_dir, run_id))
                 except Exception:
                     pass  # The ledger is diagnostic. It must not hide the outcome of the attempt.
             if error := result.meta.get("error"):
@@ -273,6 +340,8 @@ def _run(args: argparse.Namespace) -> int:
                 if error == "budget exhausted":
                     raise _MaxTurns("Model call limit reached")
                 raise ValueError(str(error))
+            if opencode is not None:
+                telemetry["new_files"] = expose_new_files(workdir, before)
         if previous is not None:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
         output.finish(redact.text(result.answer_text), usage, ases=telemetry)

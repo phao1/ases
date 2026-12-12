@@ -20,7 +20,7 @@ function evalOutcome(row) {
   return {tone: evalTone(row.status) === 'good' ? 'idle' : evalTone(row.status), mark: '…', text: evalStatus(row.status)};
 }
 
-const evalTaskName = row => String(row.task?.short_id || row.task?.name || row.short_id || row.task?.id || row.task_id || row.id || '—');
+const evalTaskName = row => String(row.task?.short_id || row.short_id || row.task_short_id || row.task?.name || row.task?.id || row.task_id || row.id || '—');
 const evalEngine = value => ({opencode: 'OpenCode', 'claude-code': 'Claude Code'})[value] ?? value;
 const evalPercent = value => value == null ? '—' : `${Math.round(value * 100)}%`;
 const evalCount = value => value == null ? '—' : value >= 1000000 ? `${decimals(value / 1000000, 1)}M`
@@ -123,22 +123,24 @@ function mountEvalJob(request, choose, reload) {
   }
 
   function drawHead(job) {
-    byId('eval-job-title').textContent = job.spec.label || (job.kind === 'ablation' ? `能力对比 · ${job.spec.eval_set}` : job.spec.eval_set);
+    byId('eval-job-title').textContent = job.experiment?.title || job.experiment_arm?.name || job.spec.label
+      || (job.kind === 'ablation' ? `能力对比 · ${job.spec.eval_set}` : job.spec.eval_set);
     status.className = `pill pill-${evalTone(job.status)}`;
     status.textContent = evalStatus(job.status);
     status.hidden = false;
-    report.hidden = false;
+    report.hidden = job.experiment?.formal === true;
     report.href = `/api/jobs/${job.id}/report`;
     stop.hidden = Boolean(job.finished_at);
     parent.hidden = !job.group;
     const tasks = job.spec.tasks?.length;
+    const program = job.spec.program === 'ases' ? `ASES（${job.spec.version}）` : `${evalEngine(job.spec.agent_engine)} · ${job.spec.version}`;
     byId('eval-job-meta').textContent = [
-      job.kind === 'ablation' ? null : job.spec.program === 'ases' ? `ASES（${job.spec.version}）`
-        : `${evalEngine(job.spec.agent_engine)} · ${job.spec.version}`,
-      job.spec.model, tasks ? `${tasks} 题` : '整套题',
+      job.kind === 'ablation' ? null : job.experiment_arm ? job.spec.version : program,
+      job.experiment && job.spec.eval_set, job.spec.model, tasks ? `${tasks} 题` : '整套题',
+      job.experiment && `${job.spec.repeats.length} 轮 · ${job.arms.length} 组`,
       new Date(job.created_at * 1000).toLocaleString('zh-CN', {dateStyle: 'medium', timeStyle: 'short'}) + ' 开始',
     ].filter(Boolean).join(' · ');
-    if (job.group && job.spec.abilities) {
+    if (job.group && job.spec.abilities && !job.experiment_arm) {
       const {name, note} = planName({abilities: job.spec.abilities});
       byId('eval-job-title').textContent = [name, note].filter(Boolean).join('，');
     }
@@ -184,7 +186,7 @@ function mountEvalJob(request, choose, reload) {
           const {tone, mark, text} = evalOutcome(row);
           const open = evalPill(tone, `${mark} ${text}`, 'button');
           open.setAttribute('aria-label', `${name} 第 ${round.rep} 轮 ${text}，看过程`);
-          open.addEventListener('click', () => detail.open(job, round, row));
+          open.addEventListener('click', () => detail.open(job, round, {...row, id: row.id ?? row.attempt_id}));
           return [open, element('span', '看过程', 'eval-more-hint')];
         }));
       }
@@ -240,9 +242,8 @@ function mountEvalJob(request, choose, reload) {
     return {tone: useful ? 'good' : 'bad', text: useful ? `${name}有用` : `${name}可能帮倒忙`};
   }
 
-  function drawComparison(job) {
+  function manualComparison(job) {
     const [reference] = job.arms;
-    const nodes = [];
     const runs = job.arms.reduce((total, arm) => total + arm.stats.runs, 0);
     const graded = job.arms.reduce((total, arm) => total + arm.stats.graded, 0);
     const ended = job.arms.reduce((total, arm) => total + arm.rounds.filter(round => ['done', 'partial', 'failed', 'aborted', 'agent_done'].includes(round.status)).length, 0);
@@ -283,19 +284,26 @@ function mountEvalJob(request, choose, reload) {
         element('small', [calls != null && `${Math.round(calls)} 次工具`, seconds != null && evalDuration(seconds)].filter(Boolean).join(' · '))];
       evalRow(summary.body, heading, [bar, change, pill, usage]);
     }
+    return evalSection('哪种方案更好', '点方案名，可以看它每道题的过程。结果不同的题少于 6 道时不下结论。', summary.wrap);
+  }
+
+  function drawComparison(job) {
+    const nameOf = arm => job.experiment?.arms[arm.index]?.name ?? planName(arm).name;
+    const nodes = [];
     const problems = new Map();
-    for (const arm of job.arms) for (const text of new Set(arm.errors)) problems.set(text, [...problems.get(text) ?? [], planName(arm).name]);
+    for (const arm of job.arms) for (const text of new Set(arm.errors)) problems.set(text, [...problems.get(text) ?? [], nameOf(arm)]);
     for (const [text, names] of problems) {
       nodes.push(element('p', `${names.length > 2 ? `${names.length} 种方案` : names.join('、')}：${text}`, 'eval-notice'));
     }
-    nodes.push(evalSection('哪种方案更好', '点方案名，可以看它每道题的过程。结果不同的题少于 6 道时不下结论。', summary.wrap));
+    if (job.experiment) nodes.push(...renderExperimentReport(job, choose, detail, request, reload));
+    else nodes.push(manualComparison(job));
 
-    const own = job.arms.filter(arm => arm.abilities);
+    const own = job.arms.filter(arm => arm.abilities && job.experiment?.arms[arm.index]?.opencode !== 'native');
     if (own.some(arm => arm.uses.traced)) {
       const used = evalTable(['方案', ...abilityIds.map(abilityName)], 'eval-uses');
       for (const arm of own) {
         const {traced, abilities} = arm.uses;
-        evalRow(used.body, [element('span', planName(arm).name), element('small', `已读 ${traced} 次日志`)], abilityIds.map(id => {
+        evalRow(used.body, [element('span', nameOf(arm)), element('small', `已读 ${traced} 次日志`)], abilityIds.map(id => {
           if (!arm.abilities.includes(id)) return element('span', '关', 'use use-off');
           if (!traced) return element('span', '…', 'use use-off');
           const count = abilities?.[id]?.runs ?? 0;
@@ -309,11 +317,11 @@ function mountEvalJob(request, choose, reload) {
           return cell;
         }));
       }
-      nodes.push(evalSection('能力真的用上了吗', '数字是「用到它的次数 / 做题次数」。标成「没用上」的能力开了也白开，分数变化多半和它无关。', used.wrap));
+      nodes.push(evalSection('能力调用覆盖', '分子为记录到该能力调用的答题次数，分母为已读取的做题日志数。有些能力也会直接改变提示词或索引。', used.wrap));
     }
 
     if (job.tasks.length) {
-      const grid = evalTable(['题目', ...job.arms.map(arm => planName(arm).name)], 'eval-grid');
+      const grid = evalTable(['题目', ...job.arms.map(nameOf)], 'eval-grid');
       for (const {task, cells} of job.tasks) {
         evalRow(grid.body, task, cells.map(cell => {
           if (!cell.graded) return element('span', cell.runs ? '…' : '—', 'note');

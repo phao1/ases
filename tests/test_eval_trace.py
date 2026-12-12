@@ -86,3 +86,16 @@ def test_cache_creation_is_included_in_total_input():
     summary = result["summary"]
     assert summary["total_input_tokens"] == 23
     assert [summary[key] for key in ("input_tokens", "cached_tokens", "cache_write_tokens")] == [11, 7, 5]
+
+
+def test_parse_preserves_cache_creation_and_only_known_experiment_fields():
+    fields = {"opencode": "scout", "opencode_steps": 2, "requested_window": 200_000,
+              "expert_claims": 4, "retained_claims": 2, "board_claims": 7, "reviewed_claims": 3}
+    cc = {"type": "result", "usage": {"input_tokens": 10, "cache_creation_input_tokens": 3},
+          "ases": {**fields, "window": -5, "unmetered": False, "opencode_status": "bad",
+                   "opencode_version": "not a version", "unexpected": "discard me"}}
+    opencode = {"type": "step_finish", "part": {"tokens": {"input": 10, "cache": {"write": 3}}, "ases": fields}}
+    for row in (cc, opencode):
+        result = parse(json.dumps(row))["summary"]
+        assert result["ases"] == fields
+        assert result["input_tokens"] == 10 and result["cache_write_tokens"] == 3

@@ -542,9 +542,11 @@ def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budget
         text = result.text
     else:
         text = result
-    if handoff is not None and not (context is not None and action.action in {
-        "read", "read_symbol", "ask_region", "sweep", "consult"
-    }):
+    tracked_by_protocol = context is not None and (
+        action.action in {"read", "read_symbol", "ask_region", "sweep", "consult"}
+        or action.action == "read_file" and isinstance(result, ToolResult)
+    )
+    if handoff is not None and not tracked_by_protocol:
         handoff.observe(len(st.observations), action.action, heading, result if isinstance(result, ToolResult) else None)
     st.observations.append(tokens.truncate_to(heading + text, b.obs_max))
     # A truncated pattern or selector can replay a different grep. Keep these arguments as JSON.
@@ -618,10 +620,6 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                 return repository_tools.list_paths(workdir, str(a.get("prefix", "")), int(a.get("page", 1)), omit=omit)
             name, start = str(a.get("file", "")), int(a.get("start_line", 1))
             end = int(a.get("end_line", start + 79))
-            if context is not None and track_file_reads:
-                start = max(1, start)
-                address = SourceAddress("lines", name, start=start, end=min(max(start, end), start + 239))
-                return context.read("read", {"address": str(address)}, g, budget)
             if view is not None and is_log(name):
                 start = max(1, start)
                 address = SourceAddress("log", Path(name).as_posix(), start=start, end=min(max(start, end), start + 239))
@@ -629,7 +627,8 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                     return context.read("read", {"address": str(address)}, g, budget)
                 page, source = resolve_page(workdir, address, max_tokens=budget, graph=g, omit=view.omit)
                 return ToolResult.source(source, page) if source is not None else page.text
-            return repository_tools.read_file(workdir, name, start, end, idx.budgets.obs_max, omit=omit)
+            return repository_tools.read_file(workdir, name, start, end, idx.budgets.obs_max, omit=omit,
+                                              track=context is not None and track_file_reads)
         except (TypeError, ValueError, OverflowError):
             return "Provide integer line numbers or a page number."
     if action.action == "read_symbol":
@@ -1265,8 +1264,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
                                    user_task=user_task, recorder=recorder, step=st.steps, context=context,
                                    techniques=techniques, paged_regions=flat, recursive=recursive,
-                                   track_file_reads=(tool_names is not None and "read" not in tool_names
-                                                     and techniques.verify == "on"),
+                                   track_file_reads=options.tool_mode and techniques.verify == "on",
                                    on_split=options.on_split)
             except LLMError as exc:
                 if not options.tool_mode:

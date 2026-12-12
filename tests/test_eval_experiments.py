@@ -1,0 +1,238 @@
+"""Preview, dispatch and recover an experiment without network or real builds."""
+
+import hashlib
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from ases import abilities, agent_package, eval_bundle, eval_tasks
+from ases.eval_experiments import ACCEPTANCE, LARGE, SMALL, preview
+from ases.eval_platform import EvalPlatform, EvalPlatformError
+from ases.eval_tasks import EvalTasks
+
+PILOT = {"key": "pilot", "suite": "perf-acceptance", "model": "demo"}
+FORMAL = {**PILOT, "key": "formal", "suite": ACCEPTANCE[0]}
+
+
+class Platform:
+    base_url = "https://example.invalid/eval"
+    submission = staticmethod(EvalPlatform.submission)
+
+    def __init__(self):
+        self.ids = [f"case-{n}" for n in range(29)] + ["expr-try-catch-errors"]
+        self.task_count = len(self.ids)
+        self.capacity = LARGE
+        self.builds = {}
+        self.payloads = []
+        self.now = 1000
+        self.logs_ready = True
+        self.diagnose = Mock(return_value={"note": "analysis"})
+
+    def model_windows(self):
+        return {"demo": self.capacity}
+
+    def tasks(self, suite):
+        return [{"short_id": task} for task in self.ids]
+
+    def suites(self):
+        return [{"slug": suite, "task_count": self.task_count} for suite in ACCEPTANCE]
+
+    def build(self, directory, *, abilities, window, opencode):
+        config = {"abilities": list(abilities), "window": window, "opencode": opencode}
+        content = json.dumps(config).encode()
+        sha = hashlib.sha256(content).hexdigest()
+        package = agent_package.AgentPackage(directory / f"ases-agent-{sha[:12]}", sha)
+        directory.mkdir(exist_ok=True)
+        package.path.write_bytes(content)
+        self.builds[package.label] = config
+        return package
+
+    def submit(self, payload):
+        self.payloads.append(self.submission(payload))
+        return {"evaluation_id": len(self.payloads)}
+
+    def run(self, eid):
+        spec = self.payloads[eid - 1]
+        return {"status": "done", "version_label": spec["version"], "model": spec["model"]}
+
+    def events(self, eid):
+        return []
+
+    def attempts(self, eid):
+        spec = self.payloads[eid - 1]
+        return [{"id": i, "task": {"short_id": task}, "status": "done", "resolved": spec["variant"] == "new"}
+                for i, task in enumerate(spec["tasks"], 1)]
+
+    def trace(self, client, eid, attempt, *, full):
+        assert client is self and full
+        if not self.logs_ready:
+            raise EvalPlatformError("late logs", status=404)
+        config = self.builds[self.payloads[eid - 1]["version"]]
+        audit = {**config, "requested_window": config["window"], "unmetered": 0, "max_delivered_tokens": 99,
+                 "opencode_version": eval_bundle.VERSION, "opencode_status": "succeeded", "opencode_steps": 1,
+                 "calls": {"opencode": 1, "main": int(config["opencode"] == "scout")}}
+        return {"summary": {"abilities": {}, "ases": audit}, "events_total": 1}
+
+
+@pytest.fixture
+def platform(monkeypatch):
+    stub = Platform()
+    monkeypatch.setattr(eval_tasks, "time", lambda: stub.now)
+    monkeypatch.setattr(agent_package, "build", stub.build)
+    monkeypatch.setattr(eval_tasks, "ensure_version", lambda client, pkg, confirmed_ref: pkg.label)
+    monkeypatch.setattr(eval_tasks.eval_observability, "trace", stub.trace)
+    monkeypatch.setattr(eval_tasks.eval_diagnosis, "diagnose", stub.diagnose)
+    return stub
+
+
+def _submit(tasks, selection):
+    plan = preview(tasks.client, selection)
+    return tasks.submit({"experiment": selection, "digest": plan["digest"]})
+
+
+def _sync(tasks):
+    for _ in range(250):
+        if not tasks.sync_once():
+            return
+    pytest.fail("Unexpected repeated work without clock advance")
+
+
+def test_preview_is_stable_and_uses_same_tasks_for_single_switch_retests(platform):
+    pilot = preview(platform, PILOT)
+    assert pilot["attempts"] == 18 and pilot["tasks"][0] == "expr-try-catch-errors"
+    assert [(a["opencode"], a["window"]) for a in pilot["arms"]] == [
+        ("scout", SMALL), ("native", LARGE), ("native", SMALL)]
+    platform.ids.reverse()
+    assert preview(platform, {**PILOT, "model": "myai/demo"}) == pilot
+    full = preview(platform, {**PILOT, "key": "ablation"})
+    assert full["tasks"][:6] == pilot["tasks"] and full["attempts"] == 108
+    assert {c["ability"] for c in full["comparisons"]} == set(abilities.ALL)
+    for comparison in full["comparisons"]:
+        arms = [full["arms"][comparison[side]] for side in ("right", "left")]
+        assert set(arms[1]["abilities"]) == set(arms[0]["abilities"]) | {comparison["ability"]}
+        assert comparison["ability"] not in arms[0]["abilities"]
+        focus = preview(platform, {**PILOT, "key": "focus", "focus": comparison["ability"]})
+        assert focus["arms"] == arms and focus["tasks"] == full["tasks"]
+        assert focus["repeats"] == [1, 2, 3] and focus["attempts"] == 72
+    repeat = preview(platform, {**PILOT, "key": "repeat"})
+    assert repeat["attempts"] == 270 and repeat["tasks"] == sorted(platform.ids)
+    platform.ids.append(platform.ids[0])
+    with pytest.raises(EvalPlatformError, match="重复"):
+        preview(platform, PILOT)
+
+
+def test_gateway_limit_cannot_be_overridden_by_operator(platform):
+    platform.capacity = SMALL
+    with pytest.raises(EvalPlatformError, match="1,000,000"):
+        preview(platform, {**PILOT, "confirmed_capacity": True})
+    assert preview(platform, {**PILOT, "key": "ablation"})["requested_window"] == SMALL
+    platform.capacity = None
+    assert not preview(platform, PILOT)["baseline_verified"]
+    assert preview(platform, FORMAL)["blocked"]
+    confirmed = preview(platform, {**FORMAL, "confirmed_capacity": True})
+    assert not confirmed["blocked"] and confirmed["baseline_verified"] and confirmed["capacity"] is None
+
+
+def test_formal_keeps_full_holdout_and_never_schedules_analysis(tmp_path, platform):
+    tasks = EvalTasks(tmp_path / "db", platform)
+    for suite in ACCEPTANCE:
+        with pytest.raises(EvalPlatformError, match="验收"):
+            preview(platform, {**PILOT, "suite": suite})
+    with pytest.raises(EvalPlatformError, match="验收"):
+        preview(platform, {**FORMAL, "suite": PILOT["suite"]})
+    platform.task_count += 1
+    with pytest.raises(EvalPlatformError, match="完整"):
+        _submit(tasks, FORMAL)
+    assert not platform.builds
+    platform.task_count -= 1
+    removed = platform.ids.pop()
+    platform.task_count -= 1
+    with pytest.raises(EvalPlatformError, match="30"):
+        _submit(tasks, FORMAL)
+    platform.ids.append(removed)
+    platform.task_count += 1
+    job = _submit(tasks, {**FORMAL, "inferhub": True, "analysis_model": "ignored"})
+    _sync(tasks)
+    result = tasks.get(job)
+    plan = result["experiment"]
+    assert not plan["inferhub"] and not plan["analysis_model"] and "diagnosis" not in result
+    assert plan["tasks"] == sorted(platform.ids) and plan["attempts"] == 180
+    assert [p["repeats"] for p in platform.payloads] == [[1], [1], [2], [2], [3], [3]]
+    assert result["experiment_metrics"]["comparisons"][0]["pairs"] == 90
+    assert not tasks.review_once()
+    with pytest.raises(EvalPlatformError, match="InferHub"):
+        tasks.retry_review(job)
+    platform.diagnose.assert_not_called()
+
+
+def test_digest_blocks_drift_but_request_replay_recovers_committed_job(tmp_path, platform):
+    tasks = EvalTasks(tmp_path / "db", platform)
+    plan = preview(platform, PILOT)
+    request = {"experiment": PILOT, "digest": plan["digest"]}
+    ident = "a" * 32
+    assert tasks.submit(request, request_id=ident) == ident
+    platform.ids.remove(plan["tasks"][0])
+    restarted = EvalTasks(tasks.database, platform)
+    assert restarted.submit(request, request_id=ident) == ident
+    assert restarted.get(ident)["experiment"] == plan
+    with pytest.raises(EvalPlatformError, match="预览") as drift:
+        restarted.submit(request, request_id="b" * 32)
+    assert drift.value.status == 409
+    with pytest.raises(EvalPlatformError, match="编号") as conflict:
+        restarted.submit({**request, "digest": preview(platform, PILOT)["digest"]}, request_id=ident)
+    assert conflict.value.status == 409
+    assert len(tasks.history()) == 1 and not platform.payloads
+
+
+def test_restart_collects_late_logs_then_reviews_persisted_metrics_once(tmp_path, platform):
+    tasks = EvalTasks(tmp_path / "db", platform)
+    platform.logs_ready = False
+    job = _submit(tasks, {**PILOT, "inferhub": True, "analysis_model": "review-model"})
+    assert not tasks.review_once()
+    _sync(tasks)
+    waiting = tasks.get(job)
+    assert waiting["status"] == "done" and waiting["diagnosis"]["status"] == "waiting"
+    assert not tasks.review_once() and waiting["experiment_metrics"]["comparisons"][0]["window_checked"] == 0
+    assert [p["variant"] for p in platform.payloads] == ["new", "baseline", "baseline"]
+    for spec, arm in zip(platform.payloads, waiting["experiment"]["arms"], strict=True):
+        assert spec["tasks"] == waiting["experiment"]["tasks"] and spec["model"] == "myai/demo"
+        assert spec["agent_engine"] == "opencode" and spec["start_judge"]
+        assert platform.builds[spec["version"]] == {k: arm[k] for k in ("window", "abilities", "opencode")}
+    platform.now += 60
+    platform.logs_ready = True
+    resumed = EvalTasks(tasks.database, platform)
+    _sync(resumed)
+    assert resumed.review_once() and not resumed.review_once()
+    platform.diagnose.assert_called_once()
+    options = platform.diagnose.call_args.kwargs
+    assert options["client"] is platform and options["model"] == "review-model" and options["inferhub"]
+    offline = EvalTasks(tasks.database, None).get(job)
+    assert offline["diagnosis"] == {"status": "ready", "note": "analysis"}
+    assert offline["experiment_metrics"] == options["metrics"]
+    north = offline["experiment_metrics"]["comparisons"][0]
+    assert north["wins"] == 6 and north["window_checked"] == 12 and north["baseline_verified"]
+    assert len(offline["experiment_metrics"]["metrics"]) == 6
+    resumed.retry_review(job)
+    assert resumed.review_once() and platform.diagnose.call_count == 2
+    assert not resumed.sync_once() and len(platform.payloads) == 3
+
+
+def test_exhausted_trace_retries_allow_analysis_and_stopped_jobs_skip_it(tmp_path, platform):
+    tasks = EvalTasks(tmp_path / "db", platform)
+    platform.ids = ["single"]
+    platform.logs_ready = False
+    skipped = _submit(tasks, PILOT)
+    assert tasks.stop(skipped) == "aborted"
+    assert tasks.get(skipped)["diagnosis"]["status"] == "skipped"
+    job = _submit(tasks, PILOT)
+    _sync(tasks)
+    for delay in eval_tasks._TRACE_RETRY:
+        assert not tasks.review_once()
+        platform.now += delay
+        _sync(tasks)
+    assert tasks.review_once() and not tasks.review_once()
+    assert not platform.diagnose.call_args.kwargs["inferhub"]
+    result = tasks.get(job)
+    assert result["diagnosis"]["status"] == "ready"
+    assert not result["experiment_metrics"]["comparisons"][0]["baseline_verified"]

@@ -11,10 +11,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from ases import abilities, cli, cli_solve, eval_agent, eval_tools, eval_transport, platform
+from ases import abilities, cli, cli_solve, eval_agent, eval_bundle, eval_opencode, eval_patch
+from ases import eval_tools, eval_trace, eval_transport, platform
 from ases.bench.schema import Task
 from ases.core import orchestrator
 from ases.core.bash import BashResult
+from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.techniques import Techniques
 from ases.gateway.chat import estimate_prompt
 from ases.gateway.client import ContextOverflow, FakeClient
@@ -274,6 +276,108 @@ def _user(body):
     return body["messages"][1]["content"]
 
 
+def _lock_window(monkeypatch, window, **options):
+    raw = json.dumps({"abilities": list(abilities.ALL), "window": window, **options}).encode()
+    monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: raw)
+
+
+def test_locked_window_meters_expert_and_main_calls_and_rejects_overflow(mock_attempt, monkeypatch, tmp_path):
+    _lock_window(monkeypatch, 200_000)
+    monkeypatch.setattr(eval_agent.config, "SMALL_WINDOW", 32_000)
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"provider": {"myai": {
+        "models": {"model": {"limit": {"context": 1_000_000}}}}}}))
+    requests, events, _ = mock_attempt([
+        lambda body: _function("ask_region", region=re.search(r"\br[0-9a-f]{12}\b", _user(body))[0],
+                               question="Where is value assigned?"),
+        _reply(text='{"kind":"finding","claims":[],"requests":[]}', input_tokens=195_000),
+        _reply(_call("Write", {"file": "should-not-exist", "content": "rejected"}), input_tokens=200_000),
+        _edit(), _done(),
+    ])
+    assert not (tmp_path / "should-not-exist").exists()
+    telemetry = events[-1]["ases"]
+    assert len(requests) == 5 and telemetry["calls"] == {"main": 4, "expert": 1, "consult": 0}
+    assert telemetry["requested_window"] == telemetry["window"] == 200_000
+    assert telemetry["max_delivered_tokens"] == 195_010
+    assert telemetry["unmetered"] == 0 and telemetry["rejected"] == 1
+    assert eval_trace.parse(json.dumps(events))["summary"]["ases"] == telemetry
+
+
+def test_locked_window_honors_smaller_provider_capacity_under_alias(mock_attempt, monkeypatch):
+    _lock_window(monkeypatch, 200_000)
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"provider": {"myai": {
+        "models": {"other-name": {"id": "model", "limit": {"context": 65_536, "output": 4096}}}}}}))
+    requests, events, _ = mock_attempt([_edit(), _done()])
+    assert all(req["model"] == "model" and req["max_tokens"] == 4096 for req in requests)
+    telemetry = events[-1]["ases"]
+    assert telemetry["requested_window"] == 200_000 and telemetry["window"] == 65_536
+
+
+def test_locked_profile_resolves_model_alias_and_bounds_both_engines_output(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://fixture.invalid/v1")
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"provider": {"myai": {
+        "models": {"short": {"id": "model", "limit": {"context": 1_000_000, "output": 65_536}}}}}}))
+    profile = eval_agent._model("myai/short", window=200_000).profile
+    assert (profile.model, profile.context_window, profile.max_output) == ("model", 200_000, eval_tools.MAX_OUTPUT)
+
+
+def test_locked_profile_flags_estimated_usage_in_opencode_json(mock_attempt, monkeypatch, capsys):
+    _lock_window(monkeypatch, 200_000)
+    reply = _edit()
+    del reply["usage"]
+    mock_attempt([reply, _done()], argv=["run", "--format", "json", "-m", "myai/model", "Fix"], capture=False)
+    summary = eval_trace.parse(capsys.readouterr().out)["summary"]
+    assert summary["ases"]["window"] == 200_000 and summary["ases"]["unmetered"] == 1
+    assert summary["failed"] is False
+
+
+@pytest.mark.parametrize("role,window", [("native", 1_000_000), ("scout", 200_000)])
+def test_packaged_opencode_role_and_patch_collection(mock_attempt, monkeypatch, tmp_path, role, window):
+    enabled = [] if role == "native" else list(abilities.ALL)
+    _lock_window(monkeypatch, window, opencode=role, abilities=enabled)
+    before = Mock(return_value=frozenset({"original"}))
+    expose = Mock(return_value=1)
+    monkeypatch.setattr(eval_patch, "untracked_files", before)
+    monkeypatch.setattr(eval_patch, "expose_new_files", expose)
+    monkeypatch.setattr(eval_bundle, "extract_opencode", lambda state: state / "opencode")
+
+    def run(self, prompt, workdir, state_dir, *, port, profile, run_id, redact):
+        assert self.path == state_dir / "opencode" and self.mode == role
+        assert profile.context_window == window and workdir == tmp_path
+        before.assert_called_once_with(workdir)
+        self.stream.opencode_tool("opencode_read", "oc", {"filePath": "value.py"}, "value = 1", False)
+        if self.mode == "scout":
+            self.stream.opencode_plan("Investigate value.py")
+        self.steps = 1
+        self.status = "succeeded"
+        return "Investigate value.py"
+
+    monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", run)
+    requests, events, _ = mock_attempt([_edit(), _done()])
+    expose.assert_called_once_with(tmp_path, before.return_value)
+    if role == "native":
+        assert requests == [] and events[0]["tools"] == []
+    else:
+        assert "Investigate value.py" in _user(requests[0])
+    summary = eval_trace.parse(json.dumps(events))["summary"]
+    assert summary["tools"]["opencode_read"] == 1 and "knowledge" not in summary["abilities"]
+    telemetry = summary["ases"]
+    assert telemetry["opencode"] == role and telemetry["opencode_version"] == eval_bundle.VERSION
+    assert telemetry["opencode_status"] == "succeeded" and telemetry["opencode_steps"] == 1
+    assert telemetry["abilities"] == enabled and telemetry["new_files"] == 1 and telemetry["window"] == window
+
+
+def test_handoff_counters_require_final_context_and_exact_claim_identity(tmp_path):
+    recorder = HandoffRecorder(tmp_path / "handoffs" / "r.jsonl", "r")
+    claim = Claim("initial assignment", (Address("value.py", 1, 1),), polarity="positive")
+    recorder.record("claim", step=1, src="expert:r0", dst="board",
+                    claims=(claim, replace(claim, polarity="negative"), replace(claim, item="dep", verdict="dependency")))
+    recorder.record("claim", step=2, src="expert:r1", dst="orchestrator", claims=(claim,))
+    assert eval_agent._handoff_counts(tmp_path, "r") == {}
+    recorder.record("claim", step=3, src="orchestrator", dst=eval_agent.FINAL_CONTEXT,
+                    claims=(replace(claim, verdict="retained"), replace(claim, item="new claim")))
+    assert eval_agent._handoff_counts(tmp_path, "r") == {"expert_claims": 2, "retained_claims": 1}
+
+
 def test_unusable_replies_are_observed_and_only_the_first_valid_call_is_replayed(mock_attempt, tmp_path):
     replies = [
         _reply(_call("Edit", {"file": "value.py", "old": "value = 1", "new": "value = 2", "scratchpad": "Plan retained"},
@@ -468,6 +572,28 @@ def test_plain_read_supports_board_review_without_map(mock_attempt, monkeypatch)
                                  _function("board", op="verify", id="c000001", reason="The source shows 1"), _edit(), _done()])
     results = [event["message"]["content"][0]["content"] for event in events if event["type"] == "user"]
     assert any("[verified]" in result for result in results)
+
+
+def test_full_agent_only_verifies_complete_lines_delivered_by_plain_read(mock_attempt, monkeypatch, tmp_path):
+    _lock_window(monkeypatch, 200_000)
+    (tmp_path / "rules.py").write_text("first = 1\nsecond = 2\n# " + "x" * 4100 + "\n")
+    verify = _function("board", op="verify", id="c000001", reason="Source checked")
+    claim = {"id": "fact", "text": "Rule", "addresses": ["rules.py:L2-2"], "confidence": "high", "basis": "read"}
+    _, events, _ = mock_attempt([
+        lambda body: _function("ask_region", region=re.search(r"\br[0-9a-f]{12}\b", _user(body))[0],
+                               question="What are the rules?"),
+        _reply(text=json.dumps({"kind": "finding", "claims": [claim], "requests": []})),
+        _function("Read", file="rules.py", start_line=1, end_line=1), verify,
+        _function("Read", file="./rules.py", start_line=2), verify,
+        _function("board", op="note", text="Long rule", addresses=["rules.py:L3-3"]),
+        _function("board", op="verify", id="c000002", reason="Source checked"), _edit(), _done(),
+    ])
+    results = [event["message"]["content"][0]["content"] for event in events if event["type"] == "user"]
+    assert "[verified]" not in results[2] and "[verified]" in results[4] and "[verified]" not in results[6]
+    assert "2: second = 2" in results[3]
+    telemetry = events[-1]["ases"]
+    assert telemetry["board_claims"] == 2 and telemetry["reviewed_claims"] == 1
+    assert telemetry["expert_claims"] == telemetry["retained_claims"] == 1
 
 
 @pytest.mark.parametrize("recursive", [True, False])

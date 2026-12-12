@@ -637,9 +637,39 @@ def launch(glossary: dict) -> str:
     </fieldset>
     <fieldset id="batch-source" class="segmented no-terms">
       <legend>评测集来源</legend>
+      <label><input type="radio" name="suite-source" value="experiment"> 本轮实验</label>
       <label><input type="radio" name="suite-source" value="local" checked> ASES 本机评测集</label>
       <label><input type="radio" name="suite-source" value="eval-platform"> 公司评测平台</label>
     </fieldset>
+    <section id="experiment-builder" class="card no-terms" aria-label="本轮实验" hidden>
+      <header><h3>公司平台实验</h3>
+        <button id="experiment-reload" type="button" class="link-button">刷新平台资源</button>
+        <button id="experiment-settings" type="button" class="link-button">平台连接</button></header>
+      <fieldset id="experiment-controls" disabled>
+        <div class="experiment-choices">
+          <label>实验方案<select id="experiment-recipe"></select></label>
+          <label hidden>复测能力<select id="experiment-focus"></select></label>
+          <label>平台评测集<select id="experiment-suite"></select></label>
+          <label>各组共用模型<select id="experiment-model"></select></label>
+          <label hidden>网关模型 ID<input type="text" id="experiment-custom" placeholder="myai/…" autocomplete="off"></label>
+        </div>
+        <label class="experiment-check" hidden><input type="checkbox" id="experiment-capacity">
+          <span id="experiment-capacity-label"></span></label>
+        <div id="experiment-analysis">
+          <label class="experiment-check"><input type="checkbox" id="experiment-inferhub" checked>
+            用本机 InferHub 分析失败证据</label>
+          <details id="experiment-model-settings"><summary>分析模型</summary>
+            <label>模型 ID<input id="experiment-analyst" type="text" maxlength="256" placeholder="留空使用本机模型列表第一项"></label>
+            <p>本机 127.0.0.1:8787 接收筛选后的证据摘要。连接失败时仍生成规则报告。</p>
+          </details>
+        </div>
+      </fieldset>
+      <p id="experiment-status" role="status"></p>
+      <div id="experiment-preview" hidden></div>
+      <footer><p id="experiment-total"></p>
+        <button type="button" id="experiment-start" class="primary" disabled>启动任务</button></footer>
+      <details class="experiment-targets"><summary>六项指标与合格线</summary><dl id="experiment-targets"></dl></details>
+    </section>
     <div class="card launch-first-run" id="launch-first-run" hidden>
       <h3>添加公司模型</h3>
       <p>点「配置连接」，填入代理地址、鉴权方式和模型信息，再保存并自检。</p>

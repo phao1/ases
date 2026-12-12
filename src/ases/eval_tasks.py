@@ -14,7 +14,7 @@ from threading import Event, Lock, Thread
 from time import time
 from uuid import uuid4
 
-from ases import abilities, agent_package, eval_ablation, eval_observability
+from ases import abilities, agent_package, eval_ablation, eval_diagnosis, eval_experiments, eval_metrics, eval_observability
 from ases.eval_platform import RUNS_PAGE_SIZE, EvalPlatform, EvalPlatformError
 from ases.eval_program import ensure_version
 
@@ -51,6 +51,17 @@ def _existing_program(data: dict, client: EvalPlatform) -> dict:
 
 
 def _submission(data: dict, client: EvalPlatform) -> tuple[list[tuple[dict, tuple[str, ...] | None]], dict | None]:
+    if data.keys() == {"experiment", "digest"}:
+        plan = eval_experiments.preview(client, data["experiment"])
+        if data["digest"] != plan["digest"]:
+            raise EvalPlatformError("题单、模型或实验设置已变化，请刷新预览后再启动。", status=409)
+        if plan["blocked"]:
+            raise EvalPlatformError(plan["blocked"])
+        shared = client.submission({"eval_set": plan["eval_set"], "model": plan["model"], "agent_engine": "opencode",
+                                    "tasks": plan["tasks"], "repeats": plan["repeats"], "start_judge": True,
+                                    "kind": "tuning", "label": "ases-" + plan["key"]}, version_required=False)
+        members = [({**shared, "variant": arm["variant"]}, _enabled(arm["abilities"])) for arm in plan["arms"]]
+        return members, {**shared, "experiment": plan, "label": f"{plan['title']} · {plan['eval_set']} · {plan['model']}"}
     if data.get("program") != "ases":
         if data.keys() & {"program", "arms", "abilities"}:
             raise EvalPlatformError("只有评测 ASES 时才能选择能力或创建消融对比。")
@@ -99,6 +110,7 @@ class EvalTasks:
             self._clients[client.base_url] = client
         self._wake, self._stop = Event(), Event()
         self._worker: Thread | None = None
+        self._reviewer: Thread | None = None
         with self._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -122,6 +134,9 @@ class EvalTasks:
                     due REAL, ticket TEXT, failures INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (job, rep, attempt)
                 );
                 CREATE INDEX IF NOT EXISTS eval_trace_due ON traces(due);
+                CREATE TABLE IF NOT EXISTS experiment_reviews (
+                    group_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'waiting', ticket TEXT, report TEXT
+                );
                 CREATE TABLE IF NOT EXISTS confirmed_uploads (
                     endpoint TEXT NOT NULL, sha256 TEXT NOT NULL, version_ref TEXT NOT NULL,
                     PRIMARY KEY (endpoint, sha256)
@@ -142,7 +157,7 @@ class EvalTasks:
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.database, timeout=10)
+        db = sqlite3.connect(self.database, timeout=60)
         db.row_factory = sqlite3.Row
         try:
             with db:
@@ -156,9 +171,12 @@ class EvalTasks:
                 # An upload interrupted by a restart continues now instead of after its lease.
                 db.execute("UPDATE rounds SET due=?, ticket=NULL WHERE phase='upload' AND due IS NOT NULL", (time(),))
                 db.execute("UPDATE traces SET due=?, ticket=NULL WHERE ticket IS NOT NULL", (time(),))
+                db.execute("UPDATE experiment_reviews SET state='waiting', ticket=NULL WHERE state='running'")
             self._stop.clear()
             self._worker = Thread(target=self._work, name="ases-eval-tasks", daemon=True)
             self._worker.start()
+            self._reviewer = Thread(target=self._review, name="ases-eval-reviews", daemon=True)
+            self._reviewer.start()
 
     @property
     def client(self) -> EvalPlatform | None:
@@ -182,6 +200,7 @@ class EvalTasks:
         with self._db() as db:
             return {row[0] for row in db.execute("""SELECT DISTINCT endpoint FROM jobs JOIN rounds ON rounds.job=jobs.id
                        WHERE rounds.due IS NOT NULL OR (? AND rounds.evaluation IS NOT NULL)
+                       OR group_id IN (SELECT group_id FROM experiment_reviews WHERE state IN ('waiting','running'))
                        OR EXISTS (SELECT 1 FROM traces WHERE traces.job=jobs.id AND traces.due IS NOT NULL)""",
                                                  (include_finished,))}
 
@@ -191,6 +210,9 @@ class EvalTasks:
         if self._worker:
             self._worker.join()
             self._worker = None
+        if self._reviewer:
+            self._reviewer.join(timeout=2)
+            self._reviewer = None
 
     def _work(self) -> None:
         while not self._stop.is_set():
@@ -210,8 +232,18 @@ class EvalTasks:
         job = uuid4().hex if request_id is None else request_id
         if not isinstance(job, str) or not re.fullmatch(r"[0-9a-f]{32}", job):
             raise EvalPlatformError("请求编号须由 32 位数字或小写字母 a 至 f 组成。")
+        experiment = data.keys() == {"experiment", "digest"}
+        request = _encode(data) if experiment or data.get("program") == "ases" else None
+        if experiment:
+            # A lost HTTP response must be recoverable even when the remote catalog has since changed.
+            with self._db() as db:
+                existing = db.execute("SELECT endpoint,request FROM ablation_groups WHERE id=?", (job,)).fetchone()
+            if existing:
+                if existing["request"] != request or existing["endpoint"] != client.base_url:
+                    raise EvalPlatformError("该请求编号已用于其他任务设置。", status=409)
+                return job
         members, shared = _submission(data, client)
-        request = _encode(data) if data.get("program") == "ases" else None
+        plan = (shared or {}).get("experiment")
         with self._db() as db:
             # Serialize building and cleanup with job creation, including retries through another process.
             db.execute("BEGIN IMMEDIATE")
@@ -225,7 +257,9 @@ class EvalTasks:
                     raise EvalPlatformError("该请求编号已用于其他任务设置。", status=409)
                 return job
             try:
-                packages = [self._build(selected) if selected is not None else None for _, selected in members]
+                packages = [self._build(selected, arm=plan["arms"][i]) if plan else
+                            self._build(selected) if selected is not None else None
+                            for i, (_, selected) in enumerate(members)]
             except EvalPlatformError:
                 self._clean_packages(db)
                 raise
@@ -233,6 +267,8 @@ class EvalTasks:
             if shared is not None:
                 db.execute("INSERT INTO ablation_groups(id,endpoint,spec,created,request) VALUES(?,?,?,?,?)",
                            (job, client.base_url, _encode(shared), now, request))
+                if plan and not plan["formal"]:
+                    db.execute("INSERT INTO experiment_reviews(group_id) VALUES(?)", (job,))
             for index, ((spec, selected), package) in enumerate(zip(members, packages, strict=True)):
                 member_id = uuid4().hex if shared is not None else job
                 if package is not None:
@@ -253,8 +289,10 @@ class EvalTasks:
         self._wake.set()
         return job
 
-    def _build(self, selected: tuple[str, ...]) -> agent_package.AgentPackage:
+    def _build(self, selected: tuple[str, ...], *, arm: dict | None = None) -> agent_package.AgentPackage:
         try:
+            if arm:
+                return agent_package.build(self._package_dir, abilities=selected, window=arm["window"], opencode=arm["opencode"])
             if selected == abilities.ALL:
                 return agent_package.build(self._package_dir)
             return agent_package.build(self._package_dir, abilities=selected)
@@ -358,6 +396,7 @@ class EvalTasks:
         try:
             trace = eval_observability.trace(client, row["evaluation"], row["attempt"], full=True)
             stats = trace["summary"]
+            stats.update(eval_diagnosis.trace_markers(trace))
             if trace["events_total"] or any(stats[key] is not None for key in ("turns", "failed", "ases", "input_tokens")):
                 summary = _encode(stats)
         except EvalPlatformError:
@@ -522,6 +561,8 @@ class EvalTasks:
                        (now, *refs))
             db.execute("UPDATE jobs SET stop_requested=? WHERE (id=? OR group_id=?) AND stop_requested IS NULL",
                        (now, *refs))
+            db.execute("""UPDATE experiment_reviews SET state='skipped',ticket=NULL WHERE state IN ('waiting','running')
+                          AND group_id IN (SELECT group_id FROM jobs WHERE id=? OR group_id=?)""", refs)
             rounds = list(db.execute(f"SELECT phase,status,finished FROM rounds WHERE job IN ({members})", refs))
         self._wake.set()
         return self._round_status(rounds)["status"]
@@ -545,7 +586,7 @@ class EvalTasks:
                  "events_error": r["events_error"], "run": json.loads(r["detail"]),
                  "attempts": json.loads(r["attempts"]), "events": json.loads(r["events"])} for r in rounds]
 
-    def _group_view(self, db: sqlite3.Connection, group: sqlite3.Row) -> dict:
+    def _collect_group(self, db: sqlite3.Connection, group: sqlite3.Row) -> tuple[dict, dict]:
         members = list(db.execute("SELECT * FROM jobs WHERE group_id=? ORDER BY arm_index", (group["id"],)))
         rounds = defaultdict(list)
         for row in db.execute("""SELECT rounds.* FROM rounds JOIN jobs ON rounds.job=jobs.id WHERE group_id=?
@@ -568,10 +609,75 @@ class EvalTasks:
             arms.append({"index": index, "id": ident, "abilities": json.loads(member["abilities"]) if member["abilities"] else None,
                          "version": json.loads(member["spec"])["version"], "status": self._round_status(rounds[ident])["status"],
                          "errors": list(dict.fromkeys(row["error"] for row in rows if row["error"])),
-                         "rounds": [{key: row[key] for key in ("rep", "status", "evaluation_id")} for row in rows],
+                         "rounds": rows,
                          "stats": stats, "uses": uses, "versus": eval_ablation.versus(tasks[0], by_task) if tasks else None})
             tasks.append(by_task)
         result.update(arms=arms, tasks=eval_ablation.task_cells(spec.get("tasks", []), tasks))
+        if plan := spec.get("experiment"):
+            result["experiment"] = plan
+            review = db.execute("SELECT state,report FROM experiment_reviews WHERE group_id=?", (group["id"],)).fetchone()
+            if review:
+                result["diagnosis"] = {**json.loads(review["report"] or "{}"), "status": review["state"]}
+        return result, traces
+
+    def _review(self) -> None:
+        while not self._stop.is_set():
+            try:
+                if self.review_once():
+                    continue
+            except Exception:
+                _LOG.exception("Could not update experiment reviews")
+            self._stop.wait(2)
+
+    def review_once(self) -> bool:
+        """Run analysis off the polling thread. Wait for late traces or their final retry."""
+        ticket = uuid4().hex
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            group = db.execute("""SELECT g.* FROM ablation_groups g JOIN experiment_reviews r ON g.id=r.group_id
+                                  WHERE r.state='waiting' AND NOT EXISTS (
+                                      SELECT 1 FROM jobs j JOIN rounds a ON a.job=j.id
+                                      WHERE j.group_id=g.id AND a.due IS NOT NULL)
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM jobs j JOIN traces t ON t.job=j.id
+                                      WHERE j.group_id=g.id AND t.due IS NOT NULL)
+                                  ORDER BY g.created LIMIT 1""").fetchone()
+            if group is None:
+                return False
+            db.execute("UPDATE experiment_reviews SET state='running',ticket=? WHERE group_id=?", (ticket, group["id"]))
+        try:
+            with self._db() as db:
+                db.execute("BEGIN")
+                result, traces = self._collect_group(db, group)
+            plan, arms = result["experiment"], result["arms"]
+            metrics = eval_metrics.experiment_metrics(plan, arms, traces)
+            report = eval_diagnosis.diagnose(plan, arms, traces, metrics=metrics, client=self.client_for(group["endpoint"]),
+                                             inferhub=plan["inferhub"], model=plan["analysis_model"])
+            state = "ready"
+        except Exception:
+            _LOG.exception("Could not analyze experiment %s", group["id"])
+            state, report = "failed", {"note": "分析失败，原始评测结果已保存。"}
+        with self._db() as db:
+            db.execute("""UPDATE experiment_reviews SET state=?,report=?,ticket=NULL
+                          WHERE group_id=? AND ticket=?""", (state, _encode(report), group["id"], ticket))
+        return True
+
+    def retry_review(self, job_id: str) -> None:
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            group = db.execute("SELECT spec FROM ablation_groups WHERE id=?", (job_id,)).fetchone()
+            if not group or not json.loads(group["spec"]).get("experiment", {}).get("inferhub"):
+                raise EvalPlatformError("本次实验未启用 InferHub 分析。")
+            if not db.execute("""UPDATE experiment_reviews SET state='waiting' WHERE group_id=?
+                                 AND state IN ('ready','failed')""", (job_id,)).rowcount:
+                raise EvalPlatformError("分析尚未结束或实验已停止。", status=409)
+
+    @staticmethod
+    def _group_view(result: dict, traces: dict) -> dict:
+        if plan := result.get("experiment"):
+            result["experiment_metrics"] = eval_metrics.experiment_metrics(plan, result["arms"], traces)
+        for arm in result["arms"]:
+            arm["rounds"] = [{key: row[key] for key in ("rep", "status", "evaluation_id")} for row in arm["rounds"]]
         return result
 
     def get(self, job_id: str) -> dict:
@@ -582,14 +688,19 @@ class EvalTasks:
                 group = db.execute("SELECT * FROM ablation_groups WHERE id=?", (job_id,)).fetchone()
                 if group is None:
                     raise FileNotFoundError(job_id)
-                return self._group_view(db, group)
+                result, traces = self._collect_group(db, group)
+                db.commit()
+                return self._group_view(result, traces)
             rounds = list(db.execute("SELECT * FROM rounds WHERE job=? ORDER BY rep", (job_id,)))
+            parent = db.execute("SELECT spec FROM ablation_groups WHERE id=?", (job["group_id"],)).fetchone()
         result = self._summary(job, rounds)
         result["spec"] = json.loads(job["spec"])
         if job["package_sha256"] is not None:
             result["spec"].update(program="ases", sha256=job["package_sha256"])
         if job["group_id"] is not None:
             result["group"] = job["group_id"]
+            if parent and (plan := json.loads(parent["spec"]).get("experiment")):
+                result["experiment_arm"] = plan["arms"][job["arm_index"]]
         if job["group_id"] is not None or job["package_sha256"] is not None:
             result["spec"]["abilities"] = json.loads(job["abilities"]) if job["abilities"] is not None else None
         result["can_sync"] = self.client_for(job["endpoint"]) is not None

@@ -38,6 +38,14 @@ class EvalStream:
         self._line("user", parent_tool_use_id=None, message={"role": "user", "content": [block]})
         self.pending = ""
 
+    def opencode_tool(self, tool: str, ident: str, args: dict, result: str, error: bool) -> None:
+        self.pending = ident
+        self._assistant({"type": "tool_use", "id": ident, "name": tool, "input": args}, "tool_use")
+        self._tool_result(result, error=error)
+
+    def opencode_plan(self, text: str) -> None:
+        self._assistant({"type": "text", "text": "OpenCode scout\n" + text}, "end_turn")
+
     def action(self, action: Action, result: str | None) -> None:
         if result is None:
             self.turns += 1

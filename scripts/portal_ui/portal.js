@@ -175,7 +175,7 @@ function refreshTerms() {
   cancelAnimationFrame(termFrame);
   termFrame = requestAnimationFrame(() => {
     document.dispatchEvent(new Event('portal:terms'));
-    const panel = document.querySelector('[role="tabpanel"]:not([hidden])');
+    const panel = document.querySelector('main > [role="tabpanel"]:not([hidden])');
     if (panel) markFirstTerms(panel);
     if (byId('detail-panel').open) markFirstTerms(byId('detail-body'));
   });
@@ -194,31 +194,73 @@ function repoLink(path, text) {
   return link;
 }
 
+// Keep the static report and its local-service placeholder usable without the live app.
+function groupTaskTabs() {
+  const launch = byId('tab-launch');
+  const comparison = byId('tab-comparison');
+  const parent = element('button', '任务与对比');
+  parent.type = 'button';
+  parent.id = 'tab-tasks';
+  parent.setAttribute('role', 'tab');
+  parent.setAttribute('aria-controls', 'tasks');
+  comparison.before(parent);
+
+  const panel = element('section');
+  panel.id = 'tasks';
+  panel.setAttribute('role', 'tabpanel');
+  panel.setAttribute('aria-labelledby', parent.id);
+  const head = element('div', undefined, 'chapter-title task-heading no-terms');
+  const subnav = element('div', undefined, 'task-subtabs');
+  subnav.setAttribute('role', 'tablist');
+  subnav.setAttribute('aria-label', '任务与对比');
+  launch.textContent = '发起与跟踪';
+  comparison.textContent = '本机快照对比';
+  subnav.append(launch, comparison);
+  head.append(element('h2', '任务与对比'), subnav);
+  byId('comparison').before(panel);
+  panel.append(head, byId('launch'), byId('comparison'));
+  byId('comparison').querySelector('.chapter-title p').textContent =
+    '这里展示本机保存的对比结果。查看公司评测平台的结果和分析，请到「发起与跟踪」中选择历史任务。';
+  return [launch, comparison];
+}
+
 function mountTabs() {
-  const tabs = [...document.querySelectorAll('[role="tab"]')];
-  const targets = tabs.map(tab => tab.getAttribute('aria-controls'));
+  const subtabs = document.documentElement.dataset.portalMode === 'live' ? groupTaskTabs() : [];
+  const tabs = [...document.querySelectorAll('.portal-tabs [role="tab"]')];
+  const target = tab => tab.getAttribute('aria-controls');
+  const targets = [...tabs, ...subtabs].map(target);
+  let taskView = 'launch';
+
+  function select(group, id) {
+    for (const tab of group) {
+      const active = target(tab) === id;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      byId(target(tab)).hidden = !active;
+    }
+  }
 
   function activate(id, focus = false, setHash = true) {
     const next = targets.includes(id) ? id : targets[0];
-    tabs.forEach((tab, index) => {
-      const active = targets[index] === next;
-      tab.setAttribute('aria-selected', String(active));
-      tab.tabIndex = active ? 0 : -1;
-      byId(targets[index]).hidden = !active;
-      if (active && focus) tab.focus();
-    });
-    if (setHash && location.hash !== '#' + next) history.pushState(null, '', '#' + next);
-    document.dispatchEvent(new CustomEvent('portal:tab', {detail: next}));
+    const child = subtabs.some(tab => target(tab) === next);
+    if (child) taskView = next;
+    select(tabs, child ? 'tasks' : next);
+    select(subtabs, child || next === 'tasks' ? taskView : null);
+    if (focus) byId('tab-' + next).focus();
+    // Existing deep links and listeners (including replay) use the leaf id.
+    const view = next === 'tasks' ? taskView : next;
+    if (setHash && location.hash !== '#' + view) history.pushState(null, '', '#' + view);
+    document.dispatchEvent(new CustomEvent('portal:tab', {detail: view}));
   }
 
-  tabs.forEach((tab, index) => {
-    tab.addEventListener('click', () => activate(targets[index]));
+  for (const group of [tabs, subtabs]) group.forEach((tab, index) => {
+    tab.addEventListener('click', () => activate(target(tab)));
     tab.addEventListener('keydown', event => {
-      const keys = {ArrowLeft: (index + tabs.length - 1) % tabs.length,
-                    ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1};
+      const keys = {ArrowLeft: (index + group.length - 1) % group.length,
+                    ArrowRight: (index + 1) % group.length, Home: 0, End: group.length - 1};
       if (!Object.hasOwn(keys, event.key)) return;
       event.preventDefault();
-      activate(targets[keys[event.key]], true);
+      activate(target(group[keys[event.key]]), true);
     });
   });
   document.addEventListener('click', event => {

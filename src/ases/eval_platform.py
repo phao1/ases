@@ -327,14 +327,23 @@ class EvalPlatform:
 
     def models(self) -> list[str]:
         """Read the optional model list from the gateway on the platform's origin."""
+        return list(self.model_windows())
+
+    def model_windows(self) -> dict[str, int | None]:
+        """Model availability and advertised total context. An absent limit stays unknown."""
         try:
             data = self._object("/llm/v1/models", from_origin=True, timeout_s=min(self.timeout_s, _MODELS_TIMEOUT_S))
         except EvalPlatformError:
-            return []
+            return {}
         rows = data.get("data")
         if not isinstance(rows, list):
-            return []
-        return [row["id"].strip() for row in rows if isinstance(row, dict) and _nonempty_field(row, "id")]
+            return {}
+        result = {}
+        for row in rows:
+            if isinstance(row, dict) and _nonempty_field(row, "id"):
+                fields = ("context_window", "context_length", "max_model_len", "max_context_length")
+                result[row["id"].strip()] = next((n for field in fields if type(n := row.get(field)) is int and n > 0), None)
+        return result
 
     def register_version(self, label: str, engine: str, *, commit_sha: str | None = None,
                          notes: str | None = None) -> dict:
