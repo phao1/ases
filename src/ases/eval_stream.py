@@ -15,6 +15,7 @@ class EvalStream:
         self.exchange = exchange
         self.session = str(uuid4())
         self.started = time.monotonic()
+        self.emitted_ids: set[str] = set()
         self.turns = 0
         self.pending = ""
         self.model = ""
@@ -43,6 +44,9 @@ class EvalStream:
             if not self.exchange.call and action.action in {"done", "prose", "invalid"}:
                 return
             self.pending = self.exchange.call.get("id") or "toolu_" + uuid4().hex
+            while self.pending in self.emitted_ids:
+                self.pending = "toolu_" + uuid4().hex
+            self.emitted_ids.add(self.pending)
             schema = self.exchange.tools.get(action.action)
             name = schema["function"]["name"] if schema else action.action
             self._assistant({"type": "tool_use", "id": self.pending, "name": name, "input": action.args}, "tool_use")

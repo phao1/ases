@@ -149,7 +149,7 @@ function mountEvalArms(panel, changed) {
       byId('eval-goal').hidden = !known;
       if (!known) return;
       abilityRules.learn(abilities);
-      versions = rows.filter(row => !row.binary_missing && !/^ases-[0-9a-f]{12}$/.test(row.label));
+      versions = rows.filter(row => !row.binary_missing && !row.ases_package);
       if (arms.length) draw();
       else use('ends');
     },

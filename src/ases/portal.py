@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from ases import abilities, config, eval_observability
+from ases import eval_platform as platform_api
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
 from ases.agents.kernels import KernelUnavailable
 from ases.batch import ACTIVE, BatchJob, BatchSpec, batch_state, interrupt_batch, saved_progress, status_view
@@ -347,12 +348,15 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
         def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
             self._json(code, {"error": self.responses.get(code, ("Request failed",))[0]})
 
-        def _send(self, status: int, body: bytes, mime: str, *, filename: str | None = None) -> None:
+        def _send(self, status: int, body: bytes, mime: str, *, filename: str | None = None,
+                  clipped_at: int | None = None) -> None:
             self.send_response(status)
             self.send_header("Content-Type", mime if mime in {"application/zip", "application/octet-stream"}
                              else f"{mime}; charset=utf-8")
             if filename is not None:
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            if clipped_at is not None:
+                self.send_header("X-ASES-Clipped-At-Bytes", str(clipped_at))
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -584,7 +588,8 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 raise _RequestError(400, "评测记录的地址有误。")
             if download:
                 public = options.redact.bytes(redactor.bytes(content.data))
-                self._send(200, public, "application/octet-stream", filename=filename)
+                self._send(200, public, "application/octet-stream", filename=filename,
+                           clipped_at=platform_api.DOWNLOAD_BYTES if content.clipped else None)
             else:
                 self._json(200, content.preview())
 

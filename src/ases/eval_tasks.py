@@ -43,11 +43,18 @@ def _enabled(value: object) -> tuple[str, ...]:
         raise EvalPlatformError(str(exc)) from None
 
 
+def _existing_program(data: dict, client: EvalPlatform) -> dict:
+    spec = client.submission(data)
+    if agent_package.is_package_label(spec["version"]):
+        raise EvalPlatformError("所选版本是 ASES 程序包，请选择其他平台程序，或改为评测 ASES。")
+    return spec
+
+
 def _submission(data: dict, client: EvalPlatform) -> tuple[list[tuple[dict, tuple[str, ...] | None]], dict | None]:
     if data.get("program") != "ases":
         if data.keys() & {"program", "arms", "abilities"}:
             raise EvalPlatformError("只有评测 ASES 时才能选择能力或创建消融对比。")
-        return [(client.submission(data), None)], None
+        return [(_existing_program(data, client), None)], None
     if "version" in data or data.get("agent_engine", "opencode") != "opencode":
         raise EvalPlatformError("评测 ASES 时使用 OpenCode，程序版本由门户自动生成。")
     base = {key: value for key, value in data.items() if key not in {"program", "abilities", "arms"}}
@@ -57,15 +64,16 @@ def _submission(data: dict, client: EvalPlatform) -> tuple[list[tuple[dict, tupl
     arms = data["arms"]
     if "abilities" in data or not isinstance(arms, list) or not 2 <= len(arms) <= 12:
         raise EvalPlatformError("消融对比需要填写 2 至 12 组，请在各组内选择能力或平台版本。")
+    shared.pop("variant", None)
     members, distinct = [], set()
     for arm in arms:
         if isinstance(arm, dict) and arm.keys() == {"abilities"}:
             selected = _enabled(arm["abilities"])
-            spec = shared.copy()
+            spec = {**shared, "variant": "new"}
             key = ("ases", selected)
         elif isinstance(arm, dict) and arm.keys() == {"version", "agent_engine"}:
             selected = None
-            spec = client.submission({**shared, **arm})
+            spec = _existing_program({**shared, **arm, "variant": "baseline"}, client)
             key = (spec["agent_engine"], spec["version"])
         else:
             raise EvalPlatformError("每组请选择一套 ASES 能力，或填写平台版本及其运行方式。")

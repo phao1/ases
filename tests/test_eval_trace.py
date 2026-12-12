@@ -35,6 +35,7 @@ def test_cc_trace_matches_tools_across_messages_and_reads_final_usage():
     assert board["pending"] and not board["error"] and say["text"] == "Done"
     assert result["summary"] == {"turns": 3, "tools": {"Grep": 1, "ask_region": 1, "board": 1}, "errors": 1,
                                  "input_tokens": 90, "output_tokens": 40, "cached_tokens": 15, "seconds": 2.3,
+                                 "total_input_tokens": 105, "cache_write_tokens": None,
                                  "failed": False, "abilities": {"experts": 1, "board": 1, "verify": 1, "recursive": 1},
                                  "ases": telemetry}
 
@@ -46,7 +47,7 @@ def test_opencode_array_handles_updates_tokens_and_an_error():
             {"type": "tool_use", "part": {"tool": "Grep", "callID": "find", "state": {
                 "status": "error", "input": {"pattern": "value", "nested": {"a": ["b"]}}, "error": "No files"}}},
             {"type": "text", "part": {"text": "Checked"}},
-            {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": {"input": 4, "output": 1, "cache": {"read": 2}}}},
+            {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": {"input": 4, "output": 1, "cache": {"read": 2, "write": 5}}}},
             {"type": "step_finish", "part": {"reason": "stop", "tokens": {"input": 7, "output": 3, "cache": {"read": 1}}}},
             {"type": "error", "timestamp": 3000, "error": {"name": "went wrong"}}]
     trace = parse("noise before\n" + json.dumps(rows, indent=2) + "\nnoise after")
@@ -55,7 +56,7 @@ def test_opencode_array_handles_updates_tokens_and_an_error():
     assert tool["error"] and tool["result"] == "No files" and tool["input"] == {"pattern": "value", "nested": {"a": ["b"]}}
     assert not tool["pending"]
     assert trace["summary"] == {"turns": 2, "tools": {"Grep": 1}, "errors": 1, "input_tokens": 11,
-                                "output_tokens": 4, "cached_tokens": 3, "seconds": 2.5, "failed": True,
+                                "output_tokens": 4, "cached_tokens": 3, "total_input_tokens": 19, "cache_write_tokens": 5, "seconds": 2.5, "failed": True,
                                 "abilities": {}, "ases": None}
 
 
@@ -77,3 +78,11 @@ def test_noise_and_odd_fields_are_tolerated():
     assert not empty["events"] and empty["summary"]["turns"] is None and empty["summary"]["failed"] is None
     odd = parse(r'{"type":"tool_use","id":"x","name":"Read","input":{"list":["\udcff"],"value":1e3000}}')
     assert odd["events"][0]["input"] == {"list": ["?"], "value": None}
+
+
+def test_cache_creation_is_included_in_total_input():
+    result = parse(json.dumps({"type": "result", "usage": {"input_tokens": 11, "cache_read_input_tokens": 7,
+                                                            "cache_creation_input_tokens": 5}}))
+    summary = result["summary"]
+    assert summary["total_input_tokens"] == 23
+    assert [summary[key] for key in ("input_tokens", "cached_tokens", "cache_write_tokens")] == [11, 7, 5]

@@ -96,11 +96,12 @@ function mountEvalPlatform(request, choose) {
     byId('eval-program-field').hidden = automatic;
     byId('eval-arms').hidden = !comparing();
     byId('eval-program-choice').hidden = comparing();
+    fields.variant.closest('label').hidden = comparing();
     start.textContent = comparing() ? '开始比较' : automatic ? '开始评测 ASES' : '开始评测';
     updateHint();
     const versions = catalog.versions.filter(row => {
       const name = typeof row.engine === 'string' ? row.engine.toLowerCase() : '';
-      return !name || (name === 'cc' ? 'claude-code' : name) === engine;
+      return !row.ases_package && (!name || (name === 'cc' ? 'claude-code' : name) === engine);
     });
     const version = keepSelection && versions.some(row => row.label === fields.version.value && !row.binary_missing)
       ? fields.version.value : catalog.default_versions[engine] ?? '';
@@ -299,7 +300,10 @@ function mountEvalPlatform(request, choose) {
     updateProgramsAndModels(true);
   });
   for (const name of ['repeats', 'tasks']) fields[name].addEventListener('input', updateHint);
-  for (const radio of fields.program) radio.addEventListener('change', () => updateProgramsAndModels());
+  for (const radio of fields.program) radio.addEventListener('change', () => {
+    fields.variant.value = isAses() ? 'new' : 'baseline';
+    updateProgramsAndModels();
+  });
   fields.agent_engine.addEventListener('change', () => updateProgramsAndModels());
   fields.version.addEventListener('change', updateButtons);
   fields.model_choice.addEventListener('change', updateManualModel);
@@ -329,12 +333,16 @@ function mountEvalPlatform(request, choose) {
       const choice = fields.task_choice.value;
       const chosen = choice === manualTask ? split(fields.tasks.value) : choice ? [choice] : [];
       if (choice === manualTask && !chosen.length) throw new Error('请填写题目编号。');
+      if (!isAses() && catalog.versions.some(row => row.label === fields.version.value && row.ases_package)) {
+        throw new Error('所选版本是 ASES 程序包，请选择其他平台程序，或改为评测 ASES。');
+      }
       const program = isAses() ? {program: 'ases', agent_engine: 'opencode'}
         : {version: fields.version.value, agent_engine: fields.agent_engine.value};
       const data = {...program, source: 'eval-platform', suite: selection(),
-                    model: selectedModel(), variant: fields.variant.value, repeats: Array.from({length: rounds}, (_, index) => index + 1),
+                    model: selectedModel(), repeats: Array.from({length: rounds}, (_, index) => index + 1),
                     tasks: chosen, start_judge: fields.start_judge.checked};
       if (comparing()) data.arms = arms.value();
+      else data.variant = fields.variant.value;
       if (fields.label.value.trim()) data.label = fields.label.value.trim();
       if (!data.tasks.length) {
         const suite = catalog.suites.find(row => row.slug === data.suite);

@@ -584,3 +584,26 @@ def test_interrupted_upload_continues_as_soon_as_the_portal_restarts(tmp_path):
     with tasks._db() as db:
         row = db.execute("SELECT due, ticket FROM rounds").fetchone()
     assert row["due"] <= time.time() and row["ticket"] is None
+
+
+def test_existing_program_excludes_registered_packages_from_defaults_and_submissions(tmp_path, platform):
+    from ases.eval_catalog import catalog_defaults
+
+    label = agent_package.AgentPackage(tmp_path / "package", "abcdef" * 10).label
+    package = {"label": label, "id": 20, "engine": "opencode"}
+    existing = {"label": "stock", "id": 10, "engine": "opencode"}
+    for history in ([], [{"version_id": 20}], [{"version_label": label}]):
+        assert catalog_defaults([package, existing], history, [])["default_versions"] == {"opencode": "stock"}
+        assert catalog_defaults([package], history, [])["default_versions"] == {}
+    external = {"version": label, "agent_engine": "opencode"}
+    with pytest.raises(EvalPlatformError, match="ASES"):
+        eval_tasks._submission({k: v for k, v in _submission(**external).items() if k != "program"}, platform.client)
+    with pytest.raises(EvalPlatformError, match="ASES"):
+        eval_tasks._submission(_submission(arms=[{"abilities": []}, external]), platform.client)
+
+
+@pytest.mark.parametrize("variant", ["new", "baseline"])
+def test_comparison_assigns_platform_variant_per_program(platform, variant):
+    data = _submission(variant=variant, arms=[{"abilities": []}, {"version": "stock", "agent_engine": "opencode"}])
+    members, _ = eval_tasks._submission(data, platform.client)
+    assert [spec["variant"] for spec, _ in members] == ["new", "baseline"]

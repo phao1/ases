@@ -28,7 +28,7 @@ from ases.agents.kernels import Kernel
 from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task
 from ases.config import Budget
-from ases.core import repository_tools, tools
+from ases.core import git_patch, repository_tools, tools
 from ases.core.answer_review import AUDIT_TYPES, AnswerReview, Disputes
 from ases.core.bash import BashResult
 from ases.core.call_budget import CallBudget, account
@@ -1079,6 +1079,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         _git(workdir, "init", "-q")
         _git(workdir, "add", "-A")
         _git(workdir, "-c", "user.email=ases@local", "-c", "user.name=ases", "commit", "-qm", "base")
+    initial_paths = git_patch.initial_paths(workdir) if user_task or options.bash else None
     system = _system("edit", multi_agent, user_task=user_task, knowledge=idx.knowledge is not None,
                      protocol=techniques.protocol, consulting=techniques.consult == "on",
                      verifying=techniques.verify == "on", hierarchy=not flat, paged_regions=flat,
@@ -1180,6 +1181,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             shell = options.bash(workdir, a, limit, omit)
             out = shell.text
             if shell.changed:
+                git_patch.include_created(workdir, initial_paths, shell.changed)
                 edited = True
                 refresh_changed(set(shell.changed))
         elif action.action == "replace":
@@ -1229,6 +1231,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                     else:
                         out = f"Write failed: {exc}"
                 else:
+                    git_patch.include_created(workdir, initial_paths, [name])
                     out = f"Created {name}."
                 if created:
                     edited = True

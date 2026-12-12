@@ -221,7 +221,8 @@ class _Trace:
             if isinstance(usage, dict):
                 cache = usage.get("cache")
                 values = {"input_tokens": usage.get("input"), "output_tokens": usage.get("output"),
-                          "cached_tokens": cache.get("read") if isinstance(cache, dict) else None}
+                          "cached_tokens": cache.get("read") if isinstance(cache, dict) else None,
+                          "cache_write_tokens": cache.get("write") if isinstance(cache, dict) else None}
                 self.add_usage({key: n for key, value in values.items() if (n := _number(value)) is not None})
             if self.failed is None and part.get("reason") == "stop":
                 self.failed = False
@@ -256,11 +257,13 @@ class _Trace:
             failed = (False if subtype == "success" else True if isinstance(subtype, str) and subtype.startswith("error")
                       else self.failed)
         usage = self.usage | _cc_usage(self.result.get("usage"))
+        input_total = (usage["input_tokens"] + usage.get("cached_tokens", 0) + usage.get("cache_write_tokens", 0)
+                       if "input_tokens" in usage else None)
         return {"events": [*self.first, *self.last], "events_total": self.total,
                 "clipped": self.clipped or self.total > 400,
                 "summary": {"turns": turns if turns is not None else self.steps or self.turns or None,
-                            "tools": dict(self.tools), "errors": self.errors,
-                            **{key: usage.get(key) for key in ("input_tokens", "output_tokens", "cached_tokens")},
+                            "tools": dict(self.tools), "errors": self.errors, "total_input_tokens": input_total,
+                            **{key: usage.get(key) for key in ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens")},
                             "seconds": seconds, "failed": failed,
                             "abilities": {key: value for key, value in self.abilities.items() if value > 0}, "ases": ases}}
 
@@ -269,7 +272,8 @@ def _cc_usage(value: object) -> dict[str, int | float]:
     if not isinstance(value, dict):
         return {}
     fields = {"input_tokens": value.get("input_tokens"), "output_tokens": value.get("output_tokens"),
-              "cached_tokens": value.get("cache_read_input_tokens", value.get("cached_tokens"))}
+              "cached_tokens": value.get("cache_read_input_tokens", value.get("cached_tokens")),
+              "cache_write_tokens": value.get("cache_creation_input_tokens")}
     return {key: n for key, item in fields.items() if (n := _number(item)) is not None}
 
 

@@ -916,7 +916,12 @@ def test_portal_attempt_log_metadata_previews_download_and_partial_failure(eval_
             assert code == 200 and "[REDACTED]" in body and "synthetic-log-fixture" not in body
             assert headers["X-Content-Type-Options"] == "nosniff" and headers["Content-Type"] == "application/octet-stream"
             assert headers["Content-Disposition"].startswith('attachment; filename="')
+            assert "X-ASES-Clipped-At-Bytes" not in headers
         assert request("GET", round_path + "/log?download=1")[0] == request("GET", patch_path + "?download=1")[0] == 200
+        monkeypatch.setattr(eval_platform, "DOWNLOAD_BYTES", 32)
+        code, body, headers = request("GET", patch_path + "?download=1", include_headers=True)
+        assert code == 200 and len(body.encode()) == 32
+        assert headers["X-ASES-Clipped-At-Bytes"] == "32"
         code, missing = request("GET", round_path + "/attempts/1/trace")
         assert code == 404 and "日志" in missing["error"]
         assert request("GET", f"{attempt_path}/model-io/%2e%2e")[0] == 400

@@ -724,3 +724,28 @@ def test_rate_limits_and_server_errors_do_not_end_the_attempt(monkeypatch, statu
     else:
         with pytest.raises(eval_tools.LLMError):
             client.chat([], run_id="run", window=1)
+
+
+@pytest.mark.skipif(platform.WINDOWS, reason="Bash runs in a POSIX process group")
+def test_write_and_bash_new_files_appear_in_platform_patch(mock_attempt, tmp_path):
+    platform.run_git("init", "-q", cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("ignored.txt\n")
+    (tmp_path / "existing.txt").write_text("existing\n")
+    mock_attempt([_function("Write", file="written [1].txt", content="written by agent\n"),
+                  _function("Bash", command="echo shell > shell.txt && echo changed >> existing.txt && touch ignored.txt"),
+                  _done()])
+    diff = platform.run_git("diff", cwd=tmp_path, capture_output=True, text=True, check=True).stdout
+    assert diff.count("new file mode") == 2
+    assert "written [1].txt" in diff and "+written by agent" in diff
+    assert "shell.txt" in diff and "+shell" in diff
+    assert "existing.txt" not in diff and "ignored.txt" not in diff
+    assert not platform.run_git("diff", "--cached", cwd=tmp_path, capture_output=True, check=True).stdout
+
+
+def test_trace_counts_write_edit_done_with_reused_call_id(mock_attempt):
+    from ases.eval_trace import parse
+
+    _, records, _ = mock_attempt([_function("Write", file="new.txt", content="new"), _edit(), _done()])
+    trace = parse("\n".join(json.dumps(record) for record in records))
+    assert trace["summary"]["tools"] == {"Write": 1, "Edit": 1, "done": 1}
+    assert all(not event["pending"] for event in trace["events"] if event["kind"] == "tool")

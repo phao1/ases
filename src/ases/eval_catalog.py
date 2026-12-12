@@ -3,6 +3,7 @@
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 
+from ases.agent_package import is_package_label
 from ases.eval_platform import ENGINES
 
 _NO_DATE = datetime.min.replace(tzinfo=timezone.utc)
@@ -53,9 +54,11 @@ def catalog_defaults(versions: list[dict], history: list[dict], local_models: It
     programs, eligible = [], []
     for row in versions:
         program = {key: row[key] for key in ("label", "alias", "engine", "file_size") if key in row}
+        if is_package_label(row["label"]):
+            program["ases_package"] = True
         if _binary_missing(row):
             program["binary_missing"] = True
-        else:
+        elif not program.get("ases_package"):
             eligible.append(row)
         programs.append(program)
     runs = []

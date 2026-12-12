@@ -14,11 +14,32 @@ function mountEvalDetail(request) {
 
   const size = bytes => bytes == null ? '' : bytes >= 1048576 ? `${decimals(bytes / 1048576, 1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} 字节`;
 
-  function download(path, text = '下载') {
-    const link = element('a', text, 'button-link');
-    link.href = `${path}${path.includes('?') ? '&' : '?'}download=1`;
-    link.download = '';
-    return link;
+  function download(path) {
+    const note = element('span', '', 'note');
+    note.setAttribute('role', 'status');
+    const save = button('下载', async () => {
+      save.disabled = true;
+      note.textContent = '正在下载…';
+      try {
+        const response = await fetch(path + '?download=1');
+        if (!response.ok) throw new Error(`下载失败（HTTP ${response.status}）。`);
+        const blob = await response.blob();
+        const link = element('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1] ?? 'download';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+        const limit = response.headers.get('X-ASES-Clipped-At-Bytes');
+        note.textContent = limit ? `文件太大，只下载了前 ${number.format(Number(limit) / 1048576)} MB，完整文件请在平台上取` : '';
+      } catch (error) {
+        note.textContent = launchErrorText(error);
+      } finally {
+        save.disabled = false;
+      }
+    }, 'button-link');
+    const wrap = element('span');
+    wrap.append(save, note);
+    return wrap;
   }
 
   function chip(label, value, className = '') {
@@ -80,7 +101,9 @@ function mountEvalDetail(request) {
     head.append(chip('轮次', evalCount(summary.turns)),
       chip('调用工具', evalCount(Object.values(summary.tools).reduce((a, b) => a + b, 0))),
       chip('出错', evalCount(summary.errors), summary.errors ? 'chip-warn' : ''),
-      chip('输入 token', evalCount(summary.input_tokens == null ? null : summary.input_tokens + (summary.cached_tokens ?? 0))),
+      chip('输入 token', evalCount(summary.total_input_tokens)),
+      chip('普通输入', evalCount(summary.input_tokens)), chip('缓存读取', evalCount(summary.cached_tokens)),
+      chip('缓存写入', evalCount(summary.cache_write_tokens)),
       chip('输出 token', evalCount(summary.output_tokens)), chip('用时', evalDuration(summary.seconds)));
     const nodes = [head];
     const enabled = summary.ases?.abilities;
@@ -126,7 +149,7 @@ function mountEvalDetail(request) {
 
   async function content(path) {
     const file = await request(path);
-    if (file.clipped) file.note = element('p', `文件有 ${size(file.bytes)}，只显示开头一部分。完整内容请下载。`, 'note');
+    if (file.clipped) file.note = element('p', `${file.bytes == null ? '' : `文件有 ${size(file.bytes)}，`}只显示开头一部分。`, 'note');
     return file;
   }
 

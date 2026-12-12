@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -24,6 +25,13 @@ _SOURCES = Path(__file__).resolve().parent
 _ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 
 
+_LABEL_PREFIX = "ases-"
+
+
+def is_package_label(label: str) -> bool:
+    return re.fullmatch(_LABEL_PREFIX + r"[0-9a-f]{12}", label) is not None
+
+
 @dataclass(frozen=True)
 class AgentPackage:
     path: Path
@@ -32,7 +40,7 @@ class AgentPackage:
     @property
     def label(self) -> str:
         """The platform version name. It identifies the exact program."""
-        return f"ases-{self.sha256[:12]}"
+        return f"{_LABEL_PREFIX}{self.sha256[:12]}"
 
 
 def _archive(sources: Path, abilities: tuple[str, ...] = ALL) -> bytes:
