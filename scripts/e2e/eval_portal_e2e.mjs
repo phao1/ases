@@ -773,7 +773,7 @@ async function main() {
     await check(14, async () => {
       await page.close();
       await stop(portal.service);
-      const lateMock = await mockAt('no-versions,finished-fallback', false);
+      const lateMock = await mockAt('no-versions,finished-fallback,changed-inventory', false);
       portal = await portalAt(work, 0, lateMock);
       page = await browser.page(portal.address + '/#launch');
       await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 1 &&
@@ -802,11 +802,18 @@ async function main() {
       assert(row.format.finish_events === 1 && report.excluded_from_ases);
       assert(report.delivery.recorded.receipt_hash && report.delivery.current.hash_matches);
       assert(report.delivery.current.run_id_matches_version);
+      assert.equal(report.delivery.recorded.slot, 'present');
+      assert.equal(report.delivery.current.slot, 'missing');
+      assert.deepEqual(report.delivery.current.inventory.other_entries, [
+        {kind: 'binary', field: 'kind', hash_matches: true, size_matches: true, version_matches: true},
+      ]);
+      await page.wait(() => document.querySelector('.eval-delivery')?.textContent.includes('binary 与 ASES 程序的 SHA-256 相同'),
+        'the program was found under another type');
       assert(!report.check.loop_verified && !report.check.graded && !report.check.verified);
       assert.equal(result.arms[0].stats.graded, 0);
       assert.equal((await api(lateMock, '/_mock/status')).run_posts, 1);
       for (const value of [id, result.spec.model, result.spec.eval_set, 'attempt_id', 'evaluation_id', 'version_id',
-                            result.arms[0].version, 'private mock answer', 'private-model', 'private-file',
+                            result.arms[0].version, 'private mock answer', 'private-model', 'private-file', 'private-filename',
                             ...result.experiment.tasks]) assert(!json.includes(value), 'Execution export must omit internal data');
       await page.shot('13-execution-check.png');
     });
@@ -839,6 +846,10 @@ async function main() {
       assert(diagnostic.delivery.recorded.blocked);
       assert(diagnostic.check.preflight_blocked && !diagnostic.check.submitted && !diagnostic.check.analysis_ok);
       assert.equal(diagnostic.delivery.recorded.inventory.total, 0);
+      assert.equal(diagnostic.delivery.current.inventory.total, 0);
+      const counters = await api(fileMock, '/_mock/status');
+      assert.equal(counters.upload_posts, 1);
+      assert.equal(counters.run_posts, 0);
       await page.shot('14-preflight-check.png');
     });
   } finally {

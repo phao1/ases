@@ -10,7 +10,7 @@ from urllib.request import Request
 
 import pytest
 
-from ases import abilities, agent_package, cli, eval_delivery, eval_tasks
+from ases import abilities, agent_package, cli, eval_delivery, eval_program, eval_tasks
 from ases.eval_mock import MockEvalPlatform
 from ases.eval_platform import EvalPlatform, EvalPlatformError, platform_url
 from ases.eval_tasks import EvalTasks
@@ -318,6 +318,62 @@ def test_verified_file_with_unavailable_cli_stops_before_run_and_preserves_reaso
     assert state["hash_matches"] and state["receipt_hash"] and state["cli_hash_matches"] is None
     assert state["slot"] == ("unknown" if listing is None or expected.get("untyped") else "missing")
     assert expected.items() <= state["inventory"].items() and "private-" not in json.dumps(state)
+
+
+def test_matching_binary_in_wrong_slot_never_counts_as_cli_and_can_recheck_after_repair(
+        tmp_path, platform, packages, monkeypatch):
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    package, = packages[1]
+    respond = platform.respond
+    item = {"kind": "binary", "file_sha256": package.sha256, "bytes": package.path.stat().st_size,
+            "filename": "private", "version_id": 1}
+
+    def route(path, query, request):
+        if path == "/openapi.json":
+            return 200, {"paths": {"/api/versions/{id}/artifacts": {
+                "post": {"requestBody": {"content": {"multipart/form-data": {}}}},
+                "get": {"responses": {"200": {"content": {"application/json": {}}}}}}}}
+        if path.endswith("/artifacts") and request.get_method() == "GET":
+            return 200, [item]
+        return respond(path, query, request)
+
+    monkeypatch.setattr(platform, "respond", route)
+    _settle(tasks)
+    recorded = tasks.get(job)["rounds"][0]["delivery"]
+    assert recorded["blocked"] and recorded["hash_matches"] and recorded["slot"] == "missing"
+    assert recorded["cli_hash_matches"] is None
+    assert recorded["inventory"]["other_entries"] == [
+        {"kind": "binary", "field": "kind", "hash_matches": True, "size_matches": True, "version_matches": True}]
+    assert "private" not in json.dumps(recorded) and package.sha256 not in json.dumps(recorded)
+    platform.calls.clear()
+    assert tasks.inspect_delivery(job, 1)["slot"] == "missing"
+    item["kind"] = "cli_package"
+    current = tasks.inspect_delivery(job, 1)
+    assert current["slot"] == "present" and current["cli_hash_matches"]
+    assert tasks.get(job)["rounds"][0]["delivery"] == recorded
+    assert all(verb == "GET" for verb, _, _ in platform.calls)
+    assert not tasks.sync_once() and not platform.run_payloads and platform.mock.upload_posts == 1
+    with pytest.raises(EvalPlatformError):
+        tasks.round_connection(job, 1)
+    with pytest.raises(EvalPlatformError):
+        tasks.inspect_delivery(job, 2)
+
+
+def test_unrelated_metadata_is_bounded_and_cannot_change_program_identity(platform):
+    digest = "a" * 64
+    item = {"type": "private", "size": 5, "version_id": 2, "sha256": "b" * 64}
+    rows = [{**item, "historical": True}, "binary", *([item] * 12),
+            {"kind": "cli_package", "version_id": 1, "bytes": 6, "sha256": digest}]
+    result = eval_program.inspection(platform.client, {"id": 1, "file_size": 6, "artifacts": rows}, digest)
+    assert result["slot"] == "present" and result["cli_hash_matches"] and result["hash_matches"]
+    assert not result["version_conflict"] and not result["size_conflict"]
+    inventory = result["inventory"]
+    assert inventory["other"] == 13 and len(inventory["other_entries"]) == 8
+    assert inventory["other_entries"][0]["hash_matches"] is None
+    assert inventory["other_entries"][1] == {"kind": "custom", "field": "type", "hash_matches": False,
+                                              "size_matches": False, "version_matches": False}
+    assert "private" not in json.dumps(result)
 
 
 @pytest.mark.parametrize("receipt", [{"kind": "other"}, {"version_id": 42},

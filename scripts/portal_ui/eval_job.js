@@ -204,6 +204,19 @@ function mountEvalJob(request, choose, reload) {
     if (state.inventory?.http_status === 404) return '版本产物清单返回 HTTP 404，无法核实 cli_package。';
     if (state.receipt_slot === 'missing') return '上传回执未登记为 cli_package，请核对平台上传方式。';
     if (state.slot === 'missing') {
+      const others = state.inventory?.other_entries ?? [];
+      const matched = others.find(item => item.hash_matches && item.size_matches !== false && item.version_matches !== false);
+      if (matched) {
+        const kind = matched.kind === 'custom' ? '其他类型' : matched.kind;
+        return '清单中有一份 ' + kind + ' 与 ASES 程序的 SHA-256 相同，但缺少当前 cli_package。请平台核对产物类型映射。';
+      }
+      if (state.inventory?.total === 1 && others.length === 1) {
+        const other = others[0];
+        const kind = other.kind === 'custom' ? '其他类型的产物' : other.kind;
+        const result = other.version_matches === false ? '所属版本不一致' : other.size_matches === false ?
+          '文件大小与版本记录不一致' : other.hash_matches === false ? '哈希与 ASES 程序不一致' : '没有可核实的 SHA-256';
+        return '清单中只有一份 ' + kind + '，' + result + '。请平台核对 cli_package 登记。';
+      }
       const reason = state.inventory?.total === 0 ? '产物清单为空' : state.inventory?.historical_cli ?
         '只有历史 cli_package' : '没有当前 cli_package';
       return (state.hash_matches ? '版本文件哈希匹配，' : '') + reason + '。请平台核对上传后登记的产物类型。';
@@ -268,7 +281,7 @@ function mountEvalJob(request, choose, reload) {
       save.disabled = true;
       try {
         const recorded = publicDelivery(round.delivery ?? {});
-        const current = round.runner_fault ? publicDelivery(await inspect()) : undefined;
+        const current = round.runner_fault || blocked ? publicDelivery(await inspect()) : undefined;
         downloadEvalJson('ases-execution.json', {
           runner_fault: round.runner_fault, local_binary: round.delivery?.local_binary === true,
           delivery: {recorded, current},
@@ -282,8 +295,9 @@ function mountEvalJob(request, choose, reload) {
     save.disabled = reads.some(read => read.pending);
     if (!blocked && (round.status !== 'aborted' || reads.length)) box.append(refresh);
     box.append(save, failure, element('small', '只读取原任务，不重新下发或判题。' +
-      (round.runner_fault ? '诊断包含最新取包检查，补取日志不能恢复本轮成绩。' :
-        !blocked && (job.experiment || job.experiment_arm) ? '补取后按原方案更新分析。' : '') +
+      (blocked ? '下载时重新核对版本产物，不会上传文件。' :
+        round.runner_fault ? '诊断包含最新取包检查，补取日志不能恢复本轮成绩。' :
+        job.experiment || job.experiment_arm ? '补取后按原方案更新分析。' : '') +
       '执行诊断不含平台编号、题目和日志原文。'));
     panel.append(box);
   }
@@ -304,11 +318,26 @@ function mountEvalJob(request, choose, reload) {
         fault ? '执行器回退到了本地 OpenCode' : '程序与平台进度';
       const panel = evalSection(title, line.join(' · '));
       panel.classList.add('eval-delivery');
+      const finding = element('p', '', 'note');
+      async function inspect() {
+        finding.textContent = '正在核对当前版本产物…';
+        const current = await request('/api/eval/jobs/' + arm.id + '/' + round.rep + '/delivery')
+          .catch(() => ({error: 'readback_unavailable'}));
+        if (delivery.version_id != null && current.version_id != null && delivery.version_id !== current.version_id)
+          current.version_conflict = true;
+        const facts = publicDelivery(current);
+        const present = facts.slot === 'present' && !facts.version_conflict && !facts.size_conflict &&
+          facts.hash_matches !== false && facts.run_version_matches !== false && facts.run_id_matches_version !== false;
+        const hint = delivery.blocked ? '原任务未下发，需要另行启动评测。' : '是否运行 ASES 以执行日志为准。';
+        finding.textContent = '最新检查 · ' + (!fault && present ? '当前能查到 cli_package。' + hint : deliveryFinding(facts));
+        return current;
+      }
       if (delivery.blocked) {
         const reason = delivery.slot === 'missing' || delivery.inventory?.http_status === 404 ?
           deliveryFinding(delivery) : arm.errors?.[0] || round.error || deliveryFinding(delivery);
         panel.append(element('p', reason, 'eval-notice eval-notice-bad'));
-        executionPanel(panel, job, arm, round);
+        panel.append(finding);
+        executionPanel(panel, job, arm, round, inspect);
         panels.push(panel);
         continue;
       }
@@ -326,16 +355,8 @@ function mountEvalJob(request, choose, reload) {
       const slot = delivery.slot === 'present' ? '已查到 cli_package。' : delivery.slot === 'missing' ?
         '版本记录缺少 cli_package。' : '平台未提供可核实的 cli_package 记录。';
       const hint = fault ? '请平台同事核对版本编号、上传产物类型和执行器的下载来源。' : '是否运行 ASES 以执行日志为准。';
-      const finding = element('p', (delivery.source ? slot : '当时未记录上传检查。') + hint, 'note');
+      finding.textContent = (delivery.source ? slot : '当时未记录上传检查。') + hint;
       panel.append(finding);
-      async function inspect() {
-        finding.textContent = '正在核对当前版本产物…';
-        const current = await request('/api/eval/jobs/' + arm.id + '/' + round.rep + '/delivery')
-          .catch(() => ({error: 'readback_unavailable'}));
-        finding.textContent = '最新检查 · ' + (fault || current.slot !== 'present' ? deliveryFinding(publicDelivery(current)) :
-          '当前能查到 cli_package。是否运行 ASES 以执行日志为准。');
-        return current;
-      }
       const time = stamp => new Date(stamp * 1000).toLocaleTimeString('zh-CN');
       const clock = [synced && '上次同步 ' + time(synced), changed && '上次进展 ' + time(changed)].filter(Boolean);
       const counters = round.run ?? round;

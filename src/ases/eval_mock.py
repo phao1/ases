@@ -189,13 +189,18 @@ class MockEvalPlatform:
         if path == "/api/versions":
             limit = _number(query, "limit", 200, maximum=1000)
             return 200, list(reversed(self.versions))[:limit]
-        if "file-only" in self.faults:
+        if {"file-only", "changed-inventory"} & self.faults:
             if path == "/openapi.json":
                 upload = {"requestBody": {"content": {"multipart/form-data": {"schema": {"properties": {
                     "file": {"type": "string", "format": "binary"}}}}}}}
                 listing = {"responses": {"200": {"content": {"application/json": {}}}}}
                 return 200, {"paths": {"/api/versions/{ref}/artifacts": {"post": upload, "get": listing}}}
-            if _ARTIFACT_ROUTE.fullmatch(path):
+            if match := _ARTIFACT_ROUTE.fullmatch(path):
+                version = self._version(unquote(match[1]))
+                if "changed-inventory" in self.faults and version and version.get("file_sha256"):
+                    kind = "binary" if self.run_posts else "cli_package"
+                    return 200, {"artifacts": [{"kind": kind, "version_id": version["id"], "filename": "private-filename",
+                                                 "sha256": version["file_sha256"], "bytes": version["file_size"]}]}
                 return 200, {"artifacts": []}
         if path == "/api/runs":
             limit, page = _number(query, "limit", 50, maximum=500), _number(query, "page", 1)

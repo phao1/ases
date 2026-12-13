@@ -20,12 +20,13 @@ def inspection(client: EvalPlatform, version: dict, sha256: str) -> dict:
     """Return only diagnostic metadata. Do not persist remote paths, headers or the schema."""
     api = client.artifact_contract()
     ident = version.get("id")
-    slot, artifacts = package_evidence(version)
     listing = {}
+    slot, artifacts = package_evidence(version, listing=None if api.listing else listing, sha256=sha256)
     if api.listing:
         rows = client.version_artifacts(str(ident or version["label"]))
         listing["http_status"] = 404 if rows is None else 200
-        listed, entries = package_evidence({"artifacts": rows}, listing=listing)
+        listed, entries = package_evidence({"id": ident, "file_size": version.get("file_size"), "artifacts": rows},
+                                           listing=listing, sha256=sha256)
         if listed == "unknown" or slot != "missing":
             slot = listed
         artifacts.extend(entries)

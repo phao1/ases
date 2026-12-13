@@ -684,6 +684,28 @@ class EvalTasks:
             raise EvalPlatformError("无法连接这轮评测所在的平台，请检查连接设置。", status=503)
         return client, row["evaluation"]
 
+    def inspect_delivery(self, job_id: str, rep: int) -> dict:
+        """Check the original version even when the preflight prevented a run being created."""
+        with self._db() as db:
+            row = db.execute("""SELECT j.endpoint, j.spec, j.package_sha256, r.evaluation, r.delivery, r.detail
+                                FROM jobs j JOIN rounds r ON r.job=j.id WHERE j.id=? AND r.rep=?""",
+                             (job_id, rep)).fetchone()
+        if row is None or (row["evaluation"] is None and not json.loads(row["delivery"] or "{}").get("blocked")):
+            raise EvalPlatformError("这轮评测还没有可核对的上传记录。", status=404)
+        if not row["package_sha256"]:
+            raise EvalPlatformError("这轮评测没有通过门户上传 ASES 程序。", status=400)
+        client = self.client_for(row["endpoint"])
+        if client is None:
+            raise EvalPlatformError("无法连接这轮评测所在的平台，请检查连接设置。", status=503)
+        label = json.loads(row["spec"])["version"]
+        evidence = inspect_label(client, label, row["package_sha256"])
+        run = json.loads(row["detail"] or "{}")
+        if type(run.get("version_id")) is int:
+            evidence["run_version_id"] = run["version_id"]
+        if run.get("version_label"):
+            evidence["run_version_matches"] = run["version_label"] == label
+        return evidence
+
     def refresh_traces(self, job_id: str, rep: int) -> int:
         """Queue one read per current attempt. Even excluded rounds can be inspected."""
         client, eid = self.round_connection(job_id, rep)

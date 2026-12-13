@@ -5,6 +5,13 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 SLOT_FIELDS = ("kind", "artifact_kind", "slot", "artifact_type", "type")
+# Type names are remote input. Portable diagnostics never copy arbitrary
+# identifiers, archive paths, filenames or hashes from the artifact listing.
+_PUBLIC_KINDS = frozenset({
+    "binary", "binary_file", "cli_binary", "cli", "executable", "file", "agent_binary", "opencode",
+    "opencode_binary", "opencode_cli", "package", "agent_package", "cli-package", "source", "source_code",
+    "source_package", "archive", "config", "plugin", "bundle", "cli_bundle", "cli_archive",
+})
 
 
 @dataclass(frozen=True)
@@ -87,7 +94,21 @@ def artifact_api(schema: dict) -> ArtifactAPI:
     return ArtifactAPI(query, form, listing, bool(upload))
 
 
-def package_evidence(version: dict, *, listing: dict | None = None) -> tuple[str, list[dict]]:
+def _other_file(kind: str, field: str, item: object, version: dict, sha256: str | None) -> dict:
+    """Compare a non-CLI file independently. A byte match cannot grant it CLI status."""
+    row = item if isinstance(item, dict) else {}
+    digest = row.get("sha256") or row.get("file_sha256")
+    size = next((row[key] for key in ("bytes", "file_size", "size", "size_bytes")
+                 if type(row.get(key)) is int and row[key] >= 0), None)
+    ident = row.get("version_id")
+    valid_hash = isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+    return {"field": field, "kind": kind if kind in _PUBLIC_KINDS else "custom",
+            "hash_matches": digest.lower() == sha256 if valid_hash and sha256 else None,
+            "size_matches": size == version["file_size"] if size is not None and type(version.get("file_size")) is int else None,
+            "version_matches": str(ident) == str(version["id"]) if ident is not None and version.get("id") is not None else None}
+
+
+def package_evidence(version: dict, *, listing: dict | None = None, sha256: str | None = None) -> tuple[str, list[dict]]:
     """Use the same current entries for the presence check and the digest/size check."""
     def current(item: dict) -> bool:
         return str(item.get("historical", False)).strip().lower() in ("false", "0", "none")
@@ -111,9 +132,11 @@ def package_evidence(version: dict, *, listing: dict | None = None) -> tuple[str
         known, found = True, False
         counts = {"current_cli": 0, "historical_cli": 0, "other": 0, "untyped": 0}
         for item in rows:
+            field = "value"
             kind = item
             if isinstance(item, dict):
-                kind = next((item[key] for key in SLOT_FIELDS if isinstance(item.get(key), str) and item[key]), None)
+                field = next((key for key in SLOT_FIELDS if isinstance(item.get(key), str) and item[key]), "")
+                kind = item.get(field) if field else None
                 if not current(item):
                     if kind == "cli_package":
                         counts["historical_cli"] += 1
@@ -128,6 +151,8 @@ def package_evidence(version: dict, *, listing: dict | None = None) -> tuple[str
                 counts["untyped"] += 1
             else:
                 counts["other"] += 1
+                if listing is not None and counts["other"] <= 8:
+                    listing.setdefault("other_entries", []).append(_other_file(kind, field, item, version, sha256))
         if listing is not None:
             listing.update(shape="list", total=len(rows), **counts)
         if found or known:
