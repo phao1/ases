@@ -67,6 +67,13 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   const unknown = check?.runner_fault ? '已排除' : pending ? '等待中' : '未核实';
   const original = check?.runner_fault && job.arms[0].rounds[0].reads?.length === 1 ?
     job.arms[0].rounds[0].reads[0] : null;
+  if (check?.preflight_blocked) {
+    evalTiles([
+      ['打包与下发', '已拦截', '请核对版本产物'], ['执行记录', '未启动', '未提交评测'],
+      ['代码补丁', '无', '没有本次作答'], ['平台判题', '未判题', '未调用分析模型'],
+    ]);
+    return [];
+  }
   const patch = {nonempty: '非空', empty: '空补丁', listed: '未标大小', missing: '缺失', ambiguous: '多份记录'};
   evalTiles(check ? [
     ['打包与下发', check.submitted ? '已接收' : unknown, check.simulated ? '模拟数据' : '1 题 · 1 组 · 1 轮'],

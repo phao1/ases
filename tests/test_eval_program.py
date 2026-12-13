@@ -284,11 +284,67 @@ def test_missing_slot_overrides_matching_version_hash_before_submission(tmp_path
         assert row["delivery"]["listing"] and row["delivery"]["receipt_hash"]
     else:
         assert row["phase"] == "rejected" and "cli_package" in row["error"]
+        assert row["delivery"]["blocked"] and row["delivery"]["hash_matches"]
+        assert row["delivery"]["inventory"]["historical_cli"] == 1
+
+
+@pytest.mark.parametrize("listing,expected", [
+    ([], {"total": 0, "other": 0}),
+    ([{"kind": "private-name", "path": "private-path"}], {"total": 1, "other": 1}),
+    ([{"not_kind": "private-name"}], {"total": 1, "untyped": 1}),
+    (None, {"http_status": 404}),
+])
+def test_verified_file_with_unavailable_cli_stops_before_run_and_preserves_reason(
+        tmp_path, platform, packages, monkeypatch, listing, expected):
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    respond = platform.respond
+
+    def route(path, query, request):
+        if path == "/openapi.json":
+            route = {"post": {"requestBody": {"content": {"multipart/form-data": {}}}},
+                     "get": {"responses": {"200": {"content": {"application/json": {}}}}}}
+            return 200, {"paths": {"/api/versions/{ref}/artifacts": route}}
+        if path.endswith("/artifacts") and request.get_method() == "GET":
+            return (404, {}) if listing is None else (200, {"artifacts": {"items": listing}})
+        return respond(path, query, request)
+
+    monkeypatch.setattr(platform, "respond", route)
+    _settle(tasks)
+    row, = tasks.get(job)["rounds"]
+    state = row["delivery"]
+    assert row["phase"] == "rejected" and not row["evaluation_id"] and not platform.run_payloads
+    assert state["blocked"] and state["documented"] and state["listing"] and not state["form"] and not state["query"]
+    assert state["hash_matches"] and state["receipt_hash"] and state["cli_hash_matches"] is None
+    assert state["slot"] == ("unknown" if listing is None or expected.get("untyped") else "missing")
+    assert expected.items() <= state["inventory"].items() and "private-" not in json.dumps(state)
+
+
+@pytest.mark.parametrize("receipt", [{"kind": "other"}, {"version_id": 42},
+                                      {"cli_package": {"sha256": "0" * 64}}])
+def test_wrong_upload_receipt_is_blocked_even_when_file_matches(tmp_path, platform, packages, monkeypatch, receipt):
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    respond = platform.respond
+
+    def route(path, query, request):
+        status, body = respond(path, query, request)
+        if path.endswith("/artifacts"):
+            body.update(receipt)
+        return status, body
+
+    monkeypatch.setattr(platform, "respond", route)
+    _settle(tasks)
+    row, = tasks.get(job)["rounds"]
+    assert row["delivery"]["blocked"] and not platform.run_payloads and row["phase"] == "rejected"
 
 
 @pytest.mark.parametrize("wrong", [{"id": 2}, {"file_size": 42}, {"file_sha256": "a" * 64},
                                    {"has_cli_package": False}, {"artifacts": []},
                                    {"cli_package": {"sha256": "a" * 64}},
+                                   {"has_cli_package": True, "artifacts": {"items": []}},
+                                   {"artifacts": {"items": [{"kind": "cli_package", "version_id": 3}]}},
+                                   {"artifacts": {"data": [{"kind": "cli_package", "historical": "false", "sha256": "bad"}]}},
                                    {"artifacts": [{"kind": "cli_package", "bytes": 42}]}])
 def test_receipt_does_not_override_bad_version_readback(tmp_path, platform, packages, monkeypatch, wrong):
     tasks = EvalTasks(tmp_path / "db", platform.client)
@@ -336,6 +392,70 @@ def test_streaming_upload_obeys_only_declared_kind_fields(platform, tmp_path, mo
     assert eval_delivery.artifact_api(contract) == eval_delivery.ArtifactAPI(documented=True)
     upload["parameters"][0]["schema"] = {"anyOf": [{"type": "string"}, {"type": "null"}]}
     assert eval_delivery.artifact_api(contract).query == "kind"
+
+
+def test_slot_must_be_explicit_for_generic_parameter_names():
+    query = {"name": "slot", "in": "query", "schema": {"type": "string"}}
+    form = {"type": {"type": "string"}, "artifact_type": {"type": "string"}}
+    body = {"content": {"multipart/form-data": {"schema": {"properties": form}}}}
+    route = {"parameters": [{"$ref": "#/components/parameters/Slot"}],
+             "post": {"requestBody": {"$ref": "#/components/requestBodies/Upload"}}}
+    schema = {"paths": {"/api/versions/{ref}/artifacts": route},
+              "components": {"parameters": {"Slot": query}, "requestBodies": {"Upload": body}}}
+    assert eval_delivery.artifact_api(schema) == eval_delivery.ArtifactAPI(documented=True)
+    query["schema"]["enum"] = ["other", "cli_package"]
+    form["artifact_type"]["const"] = "cli_package"
+    assert eval_delivery.artifact_api(schema) == eval_delivery.ArtifactAPI("slot", "artifact_type", documented=True)
+
+
+@pytest.mark.parametrize("style", ["form", "path", "literal"])
+def test_documented_cli_upload_and_listing_before_one_run(tmp_path, platform, packages, monkeypatch, style):
+    """Exercise the full queue, with no selector on the general version upload operation."""
+    route = "/api/versions/{ref}/artifacts"
+    field = "cli_package" if style == "form" else "file"
+    multipart = {"properties": {field: {"type": "string", "format": "binary"}}, "required": [field]}
+    post = {"requestBody": {"content": {"multipart/form-data": {"schema": multipart}}}}
+    paths = {route: {"get": {"responses": {"200": {"content": {"application/json": {}}}}},
+                     "post": {"description": "plain binary"}}}
+    if style == "form":
+        paths[route]["post"] = post
+    else:
+        paths[route + ("/{kind}" if style == "path" else "/cli_package")] = {"post": post}
+    if style == "path":
+        post["parameters"] = [{"in": "path", "name": "kind", "required": True, "schema": {"type": "string"}}]
+        assert not eval_delivery.artifact_api({"paths": paths}).path_kind
+        post["parameters"][0]["schema"]["enum"] = ["cli_package", "other"]
+
+    respond = platform.respond
+    target = "/api/versions/1/artifacts" + ("" if style == "form" else "/cli_package")
+    uploads = []
+
+    def service(path, query, request):
+        if path == "/openapi.json":
+            return 200, {"paths": paths}
+        if path == "/api/versions/1/artifacts" and request.get_method() == "GET":
+            return 200, {"artifacts": {"items": uploads}}
+        if path.startswith("/api/versions/1/artifacts"):
+            assert path == target and not query
+            raw = b"".join(request.data)
+            assert int(request.get_header("Content-length")) == len(raw)
+            assert (f'name="{field}"; filename=').encode() in raw
+            package, = packages[1]
+            size = package.path.stat().st_size
+            assert raw.count(package.path.read_bytes()) == 1
+            uploads.append({"kind": "cli_package", "version_id": 1, "sha256": package.sha256, "bytes": size})
+            platform.mock.versions[0].update(file_size=size, file_sha256=package.sha256)
+            return 201, uploads[0]
+        return respond(path, query, request)
+
+    monkeypatch.setattr(platform, "respond", service)
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    _settle(tasks)
+    state = tasks.get(job)["rounds"][0]["delivery"]
+    assert len(uploads) == len(platform.run_payloads) == 1
+    assert state["slot"] == state["receipt_slot"] == "present" and state["cli_hash_matches"]
+    assert state["inventory"]["current_cli"] == 1
 
 
 def test_existing_job_migrates_events_and_rejects_stale_confirmation(tmp_path, platform, packages):

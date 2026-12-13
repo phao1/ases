@@ -405,8 +405,15 @@ class EvalTasks:
             self._fetch_trace(trace, clients[trace["endpoint"]], ticket)
             return True
         updates = {"due": time() + _POLL, "error": ""}
+        audit = {}
         try:
-            updates.update(self._advance(row, clients[row["endpoint"]]))
+            client = clients[row["endpoint"]]
+            if row["phase"] == "upload":
+                package = agent_package.AgentPackage(self._package_dir / row["package_file"], row["package_sha256"])
+                self._upload(client, package, audit)
+                updates.update(phase="queued", status="queued", due=time(), delivery=_encode(audit))
+            else:
+                updates.update(self._advance(row, client))
         except EvalPlatformError as exc:
             updates.update(error=str(exc), due=time() + 30)
             rejected = exc.status is not None and 400 <= exc.status < 500
@@ -418,6 +425,8 @@ class EvalTasks:
                     updates.update(phase="rejected", status="failed", finished=time(), due=None)
             elif row["phase"] == "upload" and rejected and exc.status not in {408, 409, 429}:
                 updates.update(phase="rejected", status="failed", finished=time(), due=None)
+                if audit:
+                    updates["delivery"] = _encode({**audit, "blocked": True})
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             stopping = db.execute("SELECT stop_requested FROM jobs WHERE id=?", (row["job"],)).fetchone()[0] is not None
@@ -478,23 +487,17 @@ class EvalTasks:
                       ON CONFLICT(endpoint,sha256) DO UPDATE SET version_ref=''""",
                    (row["endpoint"], row["package_sha256"]))
 
-    def _upload(self, client: EvalPlatform, package: agent_package.AgentPackage) -> dict:
+    def _upload(self, client: EvalPlatform, package: agent_package.AgentPackage, audit: dict) -> None:
         with self._db() as db:
             known = db.execute("SELECT version_ref FROM confirmed_uploads WHERE endpoint=? AND sha256=?",
                                (client.base_url, package.sha256)).fetchone()
-        audit = {}
         ref = ensure_version(client, package, confirmed_ref=known[0] if known else None, audit=audit)
         with self._db() as db:
             db.execute("""INSERT INTO confirmed_uploads(endpoint,sha256,version_ref) VALUES(?,?,?)
                           ON CONFLICT(endpoint,sha256) DO UPDATE SET version_ref=excluded.version_ref""",
                        (client.base_url, package.sha256, ref))
-        return audit
 
     def _advance(self, row: sqlite3.Row, client: EvalPlatform) -> dict:
-        if row["phase"] == "upload":
-            package = agent_package.AgentPackage(self._package_dir / row["package_file"], row["package_sha256"])
-            audit = self._upload(client, package)
-            return {"phase": "queued", "status": "queued", "due": time(), "delivery": _encode(audit)}
         spec = json.loads(row["spec"])
         if row["phase"] == "queued":
             receipt = client.submit({**spec, "repeats": [row["rep"]], "label": row["label"]})
@@ -845,8 +848,9 @@ class EvalTasks:
                     state = result.get("diagnosis", {}).get("status", "ready")
                     result["diagnosis"] = {**eval_diagnosis.delivery_issue(), "status": state}
                 diagnosis = result.get("diagnosis", {})
-                check["analysis_ok"] = diagnosis.get("status") == "ready" and (
-                    not plan.get("inferhub") or diagnosis.get("source") == "inferhub") and not check["runner_fault"]
+                eligible = not check["runner_fault"] and not check["preflight_blocked"]
+                check["analysis_ok"] = eligible and diagnosis.get("status") == "ready" and (
+                    not plan.get("inferhub") or diagnosis.get("source") == "inferhub")
                 check["loop_verified"] = check["verified"] and check["analysis_ok"]
         for arm in result["arms"]:
             fields = ("rep", "status", "evaluation_id", "synced_at", "progress_at", "runner_fault", "delivery",

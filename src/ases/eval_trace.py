@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from math import isfinite
 
 _ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
 _LINES = re.compile(r"[^\r\n]+")
+_STDOUT = re.compile(r"(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)\s+)?"
+                     r"(?:(?:\[stdout\]|stdout F|data:)\s*)?(?=[{\[])")
 _TEXT_LIMIT = 4_000
 _INPUT_LIMIT = 2_000
 _ABILITY = {"read_symbol": "map", "callers": "map", "impact": "map", "read": "knowledge",
@@ -36,19 +38,25 @@ def _float(value: str) -> float | None:
     return number if isfinite(number) else None
 
 
-def _records(text: str) -> Iterator[dict]:
+def records(text: str, *, shape: dict | None = None) -> Iterator[dict]:
+    """Read top-level events. Never search for JSON after arbitrary log text."""
+    text = strip_ansi(text)
     decoder = json.JSONDecoder(parse_constant=lambda _: None, parse_float=_float)
     end = 0
     for match in _LINES.finditer(text):
         if match.start() < end:
             continue
-        line = match[0].lstrip()
-        if not line or line[0] not in "{[":
+        line = match[0].lstrip("\ufeff \t")
+        if not (prefix := _STDOUT.match(line)):
             continue
         try:
-            value, end = decoder.raw_decode(text, match.end() - len(line))
+            value, end = decoder.raw_decode(text, match.end() - len(line) + prefix.end())
         except (ValueError, RecursionError):
             continue
+        if shape is not None:
+            shape["json_values"] = shape.get("json_values", 0) + 1
+            if prefix.end():
+                shape["prefixed"] = True
         if isinstance(value, dict):
             yield value
         elif isinstance(value, list):
@@ -294,8 +302,12 @@ def _cc_usage(value: object) -> dict[str, int | float]:
     return {key: n for key, item in fields.items() if (n := _number(item)) is not None}
 
 
-def parse(text: str) -> dict:
+def parse_records(events: Iterable[dict]) -> dict:
     trace = _Trace()
-    for record in _records(strip_ansi(text)):
+    for record in events:
         trace.record(record)
     return trace.snapshot()
+
+
+def parse(text: str) -> dict:
+    return parse_records(records(text))

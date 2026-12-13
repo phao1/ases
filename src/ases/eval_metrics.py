@@ -390,6 +390,7 @@ def _quick_check(plan: dict, arm: dict, traces: dict) -> dict:
     complete = (submitted and arm["status"] == "done" and not simulated and agent_ok
                 and score is not None and trace.get("patch") == "nonempty")
     return {"submitted": submitted, "simulated": simulated, "trace": bool(trace), "window_ok": window_ok,
+            "preflight_blocked": bool(row.get("delivery", {}).get("blocked")),
             "runner_fault": row.get("runner_fault") or "", "window_issues": issues if trace else [],
             "agent_ok": agent_ok, "timed_out": timed_out, "patch": trace.get("patch", read.get("patch")), "passed": score,
             "graded": score is not None, "verified": complete}

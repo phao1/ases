@@ -17,7 +17,7 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 from uuid import uuid4
 
-from ases.eval_delivery import ArtifactAPI, artifact_api
+from ases.eval_delivery import SLOT_FIELDS, ArtifactAPI, artifact_api
 from ases.models import parse_base_url
 from ases.privacy import SecretRedactor
 
@@ -337,14 +337,19 @@ class EvalPlatform:
             self._artifact_api = artifact_api(schema)
         return self._artifact_api
 
-    def version_artifacts(self, version: str) -> list:
+    def version_artifacts(self, version: str) -> list | dict | None:
         ref = _path_segment(version, "版本")
         try:
-            return self._observability_rows(f"/api/versions/{ref}/artifacts", "artifacts")
+            rows = self._read_observation(f"/api/versions/{ref}/artifacts", max_bytes=PREVIEW_BYTES)
         except EvalPlatformError as exc:
             if exc.http_status == 404:
-                return []
+                return None
             raise
+        if isinstance(rows, dict):
+            rows = rows.get("artifacts", rows)
+        if not isinstance(rows, (list, dict)):
+            raise EvalPlatformError("无法读取平台返回的版本产物清单。", status=502)
+        return rows
 
     def models(self) -> list[str]:
         """Read the optional model list from the gateway on the platform's origin."""
@@ -392,9 +397,10 @@ class EvalPlatform:
         with path.open("rb") as file:
             name = quote(path.name)
             boundary = uuid4().hex
-            begin = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+            field = "cli_package" if contract.file_field == "cli_package" else "file"
+            begin = (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{name}"\r\n'
                      'Content-Type: application/octet-stream\r\n\r\n').encode("ascii")
-            if contract.form in ("kind", "artifact_kind"):
+            if contract.form in SLOT_FIELDS:
                 begin = (f'--{boundary}\r\nContent-Disposition: form-data; name="{contract.form}"\r\n\r\n'
                          'cli_package\r\n').encode("ascii") + begin
             end = f"\r\n--{boundary}--\r\n".encode("ascii")
@@ -407,8 +413,9 @@ class EvalPlatform:
                 yield end
 
             headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(length)}
-            query = "?" + urlencode({contract.query: "cli_package"}) if contract.query else ""
-            return self._object(f"/api/versions/{ref}/artifacts{query}", file=chunks(), headers=headers)
+            query = "?" + urlencode({contract.query: "cli_package"}) if contract.query in SLOT_FIELDS else ""
+            suffix = "/cli_package" if contract.path_kind else ""
+            return self._object(f"/api/versions/{ref}/artifacts{suffix}{query}", file=chunks(), headers=headers)
 
     @staticmethod
     def submission(data: dict, *, version_required: bool = True) -> dict:

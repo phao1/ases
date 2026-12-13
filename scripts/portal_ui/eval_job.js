@@ -146,7 +146,10 @@ function mountEvalJob(request, choose, reload) {
       || (job.kind === 'ablation' ? `能力对比 · ${job.spec.eval_set}` : job.spec.eval_set);
     status.className = `pill pill-${evalTone(job.status)}`;
     status.textContent = evalStatus(job.status);
-    if (job.runner_fault) {
+    if (job.experiment_metrics?.check?.preflight_blocked) {
+      status.className = 'pill pill-bad';
+      status.textContent = '未下发';
+    } else if (job.runner_fault) {
       status.className = 'pill pill-bad';
       status.textContent = job.status === 'aborted' ? '取包异常 · 已停止' : '取包异常';
     } else if (job.experiment?.key === 'quick' && job.finished_at && ['waiting', 'running'].includes(job.diagnosis?.status)) {
@@ -181,27 +184,61 @@ function mountEvalJob(request, choose, reload) {
     for (const node of body.querySelectorAll('details[data-key]')) if (open.has(node.dataset.key)) node.open = true;
   }
 
-  function executionPanel(panel, job, arm, round) {
+  function publicDelivery(state) {
+    const keys = ['source', 'slot', 'receipt_slot', 'receipt_hash', 'size', 'expected_size', 'size_conflict',
+      'hash_matches', 'cli_hash_matches', 'version_conflict', 'documented', 'listing', 'inventory',
+      'query', 'form', 'path_kind', 'file_field', 'run_version_matches', 'error', 'blocked'];
+    const facts = Object.fromEntries(keys.filter(key => state[key] != null).map(key => [key, state[key]]));
+    if (state.run_version_id != null && state.version_id != null) {
+      facts.run_id_matches_version = state.run_version_id === state.version_id;
+    }
+    return facts;
+  }
+
+  function deliveryFinding(state) {
+    if (state.error) return '本次未能回读版本，请核对平台连接和版本记录。';
+    if (state.version_conflict || state.run_version_matches === false || state.run_id_matches_version === false)
+      return '所查版本与运行或产物不一致，请核对版本编号。';
+    if (state.hash_matches === false || state.receipt_hash === false || state.size_conflict)
+      return '文件校验不一致，请核对实际上传的程序。';
+    if (state.inventory?.http_status === 404) return '版本产物清单返回 HTTP 404，无法核实 cli_package。';
+    if (state.receipt_slot === 'missing') return '上传回执未登记为 cli_package，请核对平台上传方式。';
+    if (state.slot === 'missing') {
+      const reason = state.inventory?.total === 0 ? '产物清单为空' : state.inventory?.historical_cli ?
+        '只有历史 cli_package' : '没有当前 cli_package';
+      return (state.hash_matches ? '版本文件哈希匹配，' : '') + reason + '。请平台核对上传后登记的产物类型。';
+    }
+    if (state.slot === 'present') return '当前能查到 cli_package。请核对执行器当时查询的版本和下载来源。';
+    return '接口未提供可核实的 cli_package 信息，请平台核对版本产物记录。';
+  }
+
+  function executionPanel(panel, job, arm, round, inspect) {
     const reads = round.reads;
-    if (!job.finished_at || !reads || job.experiment?.formal || round.status === 'aborted' && !reads.length) return;
+    const blocked = round.delivery?.blocked;
+    if (!job.finished_at || !reads || job.experiment?.formal ||
+        round.status === 'aborted' && !reads.length && !round.runner_fault) return;
     const labels = {
       list_error: '无法读取产物清单', download_error: '下载做题日志失败', read_error: '读取失败',
       missing_log: '产物清单里没有 agent_log', historical_only: '只有历史日志，未采用',
       invalid_id: '做题日志缺少有效编号', ambiguous_log: '有多份当前日志，无法确认',
       wrong_attempt: '日志与本次答题编号不符', clipped: '日志过大，未能读取到末尾',
       empty_log: '日志为空', unrecognized: '日志格式无法识别', no_ases: '已读到事件，缺少 ASES 执行字段',
+      opencode_text: '检测到 OpenCode 终端输出，不能证明 ASES 已执行',
       parsed: '已读到 ASES 执行字段', legacy_unknown: '旧版未记录失败原因', not_collected: '尚未采集日志',
     };
     const patch = {nonempty: '补丁非空', empty: '补丁为空', listed: '补丁大小未知', missing: '未列出补丁', ambiguous: '多份补丁'};
     const box = element('div', undefined, 'eval-execution');
-    box.append(element('strong', '执行记录'));
-    if (!reads.length) box.append(element('p', '尚未收到可用的答题编号。可尝试从原运行补取。', 'note'));
+    if (!blocked) box.append(element('strong', '执行记录'));
+    if (!reads.length && !blocked && round.status !== 'aborted') {
+      box.append(element('p', '尚未收到可用的答题编号。可尝试从原运行补取。', 'note'));
+    }
+    const formats = {json: 'JSON', terminal: '终端文本', text: '普通文本', binary: '二进制', gzip: 'gzip 压缩文件'};
     for (const read of reads) {
       const parts = ['答题编号 ' + read.attempt, read.platform_passed == null ? '未判题' : read.platform_passed ?
         '平台判题通过' : '平台判题未通过', round.runner_fault && '不计入 ASES 成绩',
         read.pending ? '正在补取日志' : labels[read.code], read.http_status && 'HTTP ' + read.http_status,
         read.read_bytes != null && '读取 ' + number.format(read.read_bytes) + ' 字节',
-        patch[read.patch], read.failures && '累计未取全 ' + read.failures + ' 次',
+        formats[read.format?.kind], patch[read.patch], read.failures && '累计未取全 ' + read.failures + ' 次',
         read.checked_at && new Date(read.checked_at * 1000).toLocaleTimeString('zh-CN') + ' 检查'];
       const line = element('p', parts.filter(Boolean).join(' · '), 'note');
       const open = button('查看过程与文件', () => detail.open({...arm, spec: job.spec}, round,
@@ -227,14 +264,26 @@ function mountEvalJob(request, choose, reload) {
     refresh.classList.add('eval-read-again');
     refresh.disabled = !job.can_sync || reads.some(read => read.pending) ||
       ['running', 'waiting'].includes(job.diagnosis?.status);
-    const save = button('下载执行诊断', () => downloadEvalJson('ases-execution.json', {
-      runner_fault: round.runner_fault, local_binary: round.delivery?.local_binary === true,
-      reads: reads.map(({attempt, checked_at, ...facts}) => facts),
-      check: job.experiment_metrics?.check, analysis: job.diagnosis?.source,
-    }));
+    const save = button('下载执行诊断', async () => {
+      save.disabled = true;
+      try {
+        const recorded = publicDelivery(round.delivery ?? {});
+        const current = round.runner_fault ? publicDelivery(await inspect()) : undefined;
+        downloadEvalJson('ases-execution.json', {
+          runner_fault: round.runner_fault, local_binary: round.delivery?.local_binary === true,
+          delivery: {recorded, current},
+          reads: reads.map(({attempt, checked_at, ...facts}) => facts),
+          check: job.experiment_metrics?.check, analysis: job.diagnosis?.source,
+          excluded_from_ases: Boolean(round.runner_fault || blocked),
+        });
+      } finally { save.disabled = false; }
+    });
     save.classList.add('eval-execution-save');
-    box.append(refresh, save, failure, element('small', '只读取原任务，不重新下发或判题。' +
-      (round.runner_fault ? '取包异常的结果仍会排除。' : job.experiment || job.experiment_arm ? '随后按原方案更新分析。' : '') +
+    save.disabled = reads.some(read => read.pending);
+    if (!blocked && (round.status !== 'aborted' || reads.length)) box.append(refresh);
+    box.append(save, failure, element('small', '只读取原任务，不重新下发或判题。' +
+      (round.runner_fault ? '诊断包含最新取包检查，补取日志不能恢复本轮成绩。' :
+        !blocked && (job.experiment || job.experiment_arm) ? '补取后按原方案更新分析。' : '') +
       '执行诊断不含平台编号、题目和日志原文。'));
     panel.append(box);
   }
@@ -244,16 +293,25 @@ function mountEvalJob(request, choose, reload) {
     const quick = job.experiment?.key === 'quick';
     for (const arm of job.arms ?? [job]) for (const round of arm.rounds) {
       const {runner_fault: fault, delivery = {}, evaluation_id: eid, progress_at: changed, synced_at: synced} = round;
-      if (!eid || (!fault && !quick && (job.arms || job.spec.program !== 'ases'))) continue;
+      if (!delivery.blocked && (!eid || (!fault && !quick && (job.arms || job.spec.program !== 'ases')))) continue;
       const version = arm.version ?? job.spec.version;
-      const line = ['平台编号 ' + eid, '第 ' + round.rep + ' 轮', '平台状态 · ' + evalStatus(round.status), version];
+      const line = [eid ? '平台编号 ' + eid : '未提交评测', '第 ' + round.rep + ' 轮', version];
+      if (eid) line.push('平台状态 · ' + evalStatus(round.status));
       if (delivery.version_id) line.push('版本编号 ' + delivery.version_id);
       if (delivery.size) line.push(number.format(delivery.size) + ' 字节');
       if (delivery.hash_matches != null) line.push(delivery.hash_matches ? '文件哈希一致' : '文件哈希不一致');
-      const title = fault === 'missing_cli_package' ? '执行器找不到 cli_package' :
+      const title = delivery.blocked ? '程序未通过下发前检查' : fault === 'missing_cli_package' ? '执行器找不到 cli_package' :
         fault ? '执行器回退到了本地 OpenCode' : '程序与平台进度';
       const panel = evalSection(title, line.join(' · '));
       panel.classList.add('eval-delivery');
+      if (delivery.blocked) {
+        const reason = delivery.slot === 'missing' || delivery.inventory?.http_status === 404 ?
+          deliveryFinding(delivery) : arm.errors?.[0] || round.error || deliveryFinding(delivery);
+        panel.append(element('p', reason, 'eval-notice eval-notice-bad'));
+        executionPanel(panel, job, arm, round);
+        panels.push(panel);
+        continue;
+      }
       if (fault) {
         let action = '';
         if (round.abort_failed) action = '停止请求未成功，请到平台核对。';
@@ -262,12 +320,22 @@ function mountEvalJob(request, choose, reload) {
             delivery.auto_stop ? '即将请求停止这次联调。' : '建议停止本轮，保留记录。';
         }
         const reason = delivery.local_binary ? '平台已回退到本地程序。' : '无法确认本轮使用了上传的程序。';
-        panel.append(element('p', reason + '结果已排除。' + action, 'eval-notice eval-notice-bad'));
+        panel.append(element('p', reason + '结果已排除。' + action +
+          (quick ? '本次不做 ASES 模型分析。' : ''), 'eval-notice eval-notice-bad'));
       }
       const slot = delivery.slot === 'present' ? '已查到 cli_package。' : delivery.slot === 'missing' ?
         '版本记录缺少 cli_package。' : '平台未提供可核实的 cli_package 记录。';
       const hint = fault ? '请平台同事核对版本编号、上传产物类型和执行器的下载来源。' : '是否运行 ASES 以执行日志为准。';
-      panel.append(element('p', slot + hint, 'note'));
+      const finding = element('p', (delivery.source ? slot : '当时未记录上传检查。') + hint, 'note');
+      panel.append(finding);
+      async function inspect() {
+        finding.textContent = '正在核对当前版本产物…';
+        const current = await request('/api/eval/jobs/' + arm.id + '/' + round.rep + '/delivery')
+          .catch(() => ({error: 'readback_unavailable'}));
+        finding.textContent = '最新检查 · ' + (fault || current.slot !== 'present' ? deliveryFinding(publicDelivery(current)) :
+          '当前能查到 cli_package。是否运行 ASES 以执行日志为准。');
+        return current;
+      }
       const time = stamp => new Date(stamp * 1000).toLocaleTimeString('zh-CN');
       const clock = [synced && '上次同步 ' + time(synced), changed && '上次进展 ' + time(changed)].filter(Boolean);
       const counters = round.run ?? round;
@@ -282,8 +350,7 @@ function mountEvalJob(request, choose, reload) {
       const save = button('下载取包诊断', async () => {
         save.disabled = true;
         try {
-          const current = await request('/api/eval/jobs/' + arm.id + '/' + round.rep + '/delivery')
-            .catch(() => ({error: 'readback_unavailable'}));
+          const current = await inspect();
           downloadEvalJson('ases-delivery-' + eid + '.json', {
             evaluation_id: eid, version, status: round.status, runner_fault: fault, recorded: delivery, current,
             synced_at: synced, progress_at: changed, abort_attempted: round.abort_attempted, abort_failed: round.abort_failed,
@@ -292,7 +359,7 @@ function mountEvalJob(request, choose, reload) {
       });
       save.classList.add('eval-delivery-save');
       panel.append(log, save, element('small', '诊断文件仅含版本、运行编号及检查结果，供平台同事排查。'));
-      executionPanel(panel, job, arm, round);
+      executionPanel(panel, job, arm, round, inspect);
       panels.push(panel);
     }
     return panels;
@@ -315,7 +382,8 @@ function mountEvalJob(request, choose, reload) {
       ['总用时', evalDuration((job.finished_at ?? Date.now() / 1000) - job.created_at), job.finished_at ? '' : '还在进行'],
     ]);
 
-    const problems = job.rounds.flatMap(round => [round.error, round.run.error].filter(Boolean).map(text => [round, text]));
+    const problems = job.rounds.flatMap(round => round.delivery?.blocked ? [] :
+      [round.error, round.run.error].filter(Boolean).map(text => [round, text]));
     const nodes = problems.map(([round, text]) => element('p', `第 ${round.rep} 轮：${text}`, round.phase === 'active' || round.phase === 'confirm'
       ? 'eval-notice' : 'eval-notice eval-notice-bad'));
 
@@ -437,7 +505,10 @@ function mountEvalJob(request, choose, reload) {
     const nameOf = arm => job.experiment?.arms[arm.index]?.name ?? planName(arm).name;
     const nodes = deliveryPanels(job);
     const problems = new Map();
-    for (const arm of job.arms) for (const text of new Set(arm.errors)) problems.set(text, [...problems.get(text) ?? [], nameOf(arm)]);
+    for (const arm of job.arms) {
+      if (arm.rounds.length === 1 && arm.rounds[0].delivery?.blocked) continue;
+      for (const text of new Set(arm.errors)) problems.set(text, [...problems.get(text) ?? [], nameOf(arm)]);
+    }
     for (const [text, names] of problems) {
       nodes.push(element('p', `${names.length > 2 ? `${names.length} 种方案` : names.join('、')}：${text}`, 'eval-notice'));
     }

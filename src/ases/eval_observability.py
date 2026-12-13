@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable, Iterator
 
 from ases import eval_trace
 from ases.eval_platform import EvalPlatform, EvalPlatformError, observation_segment
@@ -122,26 +122,59 @@ class TraceReadError(EvalPlatformError):
         self.details = {**details, "code": code, "http_status": http_status}
 
 
-def _log_text(text: str, evaluation_id: int, aid: str, details: dict) -> str:
-    # A complete JSON envelope may contain stdout. Never mine tool arguments,
-    # model messages or other nested text for what looks like a result.
-    text = text.lstrip("\ufeff \t\r\n")
-    if not text.startswith("{"):
-        return text
-    try:
-        wrapper = json.loads(text)
-    except (ValueError, RecursionError):
-        return text
-    if "type" in wrapper or "part" in wrapper:
-        return text
-    for key in ("log", "stdout"):
-        if isinstance(wrapper.get(key), str):
-            if (str(wrapper.get("evaluation_id", evaluation_id)) != str(evaluation_id)
-                    or str(wrapper.get("attempt_id", aid)) != aid or _flag(wrapper.get("historical"))):
-                raise TraceReadError("wrong_attempt", "日志与当前答题记录不符。", details, status=422)
-            details["envelope"] = key
-            return wrapper[key].lstrip("\ufeff")
-    return text
+_BANNER = re.compile(r"(?m)^[ \t]*> (?:build|plan) · [^\r\n]+")
+_CONSOLE_TOOL = re.compile(r"(?m)^[ \t]*[→←•✓✗][ \t]+(?:Read|Edit|Write|Grep|Glob|Bash|Task)\b")
+_TRANSPORT_KEYS = {"log", "stdout", "stderr", "events", "time", "timestamp", "stream", "exit_code",
+                   "evaluation_id", "attempt_id", "historical", "artifact_id", "kind", "id", "bytes"}
+
+
+def _log_events(text: str, evaluation_id: int, aid: str, details: dict) -> Iterator[dict]:
+    """Describe the transport without retaining any lines, tool arguments or user-defined keys."""
+    shape = details["format"] = {"lines": text.count("\n") + int(not text.endswith("\n")),
+                                "ansi": "\x1b" in text, "json_values": 0, "events": 0, "finish_events": 0}
+
+    def validate(row: dict) -> None:
+        if (str(row.get("evaluation_id", evaluation_id)) != str(evaluation_id)
+                or str(row.get("attempt_id", aid)) != aid or _flag(row.get("historical"))):
+            raise TraceReadError("wrong_attempt", "日志与当前答题记录不符。", details, status=422)
+
+    def stream(value: str) -> Iterator[dict]:
+        # Native OpenCode's console mixes answers and file contents with tool output.
+        # An example JSON result printed there must never attest to a run.
+        if _BANNER.search(eval_trace.strip_ansi(value[:4096])):
+            shape["kind"] = "opencode_text"
+            shape["tool_lines"] = sum(1 for _ in _CONSOLE_TOOL.finditer(eval_trace.strip_ansi(value)))
+            return
+        yield from eval_trace.records(value, shape=shape)
+
+    empty = False
+    for row in stream(text):
+        validate(row)
+        events: Iterable[dict] = (row,)
+        # Unwrap at most one transport layer. Do not recurse into a message or a tool result.
+        if row.get("stream") == "stderr":
+            continue
+        if row.keys() <= _TRANSPORT_KEYS:
+            if isinstance(row.get("events"), list):
+                details["envelope"] = "events"
+                events = (item for item in row["events"] if isinstance(item, dict))
+            elif key := next((k for k in ("log", "stdout") if isinstance(row.get(k), str)), None):
+                details["envelope"] = key
+                value = row[key].lstrip("\ufeff \t\r\n")
+                if value.strip() in ("", "(no log)"):
+                    empty = True
+                    continue
+                events = stream(value)
+        for event in events:
+            validate(event)
+            if event.get("type") in ("result", "step_finish", "step-finish"):
+                shape["finish_events"] += 1
+            if isinstance(event.get("type"), str):
+                shape["events"] += 1
+            yield event
+    if empty and shape["json_values"] == 1:
+        raise TraceReadError("empty_log", "平台返回的做题日志为空。", details)
+    shape.setdefault("kind", "json" if shape["json_values"] else "terminal" if shape["ansi"] else "text")
 
 
 def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = False, verify_patch: bool = False) -> dict:
@@ -172,11 +205,16 @@ def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = Fa
         details.update(read_bytes=len(content.data), clipped=content.clipped)
         if full and content.clipped:
             raise TraceReadError("clipped", "日志超过完整下载上限，无法核对末尾执行记录。", details, status=422)
-        text = _log_text(content.text, evaluation_id, str(aid), details)
+        text = content.text.lstrip("\ufeff \t\r\n")
         if text.strip() in ("", "(no log)"):
             raise TraceReadError("empty_log", "平台返回的做题日志为空。", details)
-        parsed = eval_trace.parse(text)
+        if b"\x00" in content.data[:4096] or content.data.startswith(b"\x1f\x8b"):
+            details["format"] = {"kind": "gzip" if content.data.startswith(b"\x1f\x8b") else "binary"}
+            raise TraceReadError("unrecognized", "做题日志不是可直接核验的文本。", details, status=422)
+        parsed = eval_trace.parse_records(_log_events(text, evaluation_id, str(aid), details))
         stats = parsed["summary"]
+        if details["format"]["kind"] == "opencode_text":
+            raise TraceReadError("opencode_text", "日志含 OpenCode 终端输出，无法核验 ASES 执行记录。", details, status=422)
         if not parsed["events_total"] and all(stats[k] is None for k in ("turns", "failed", "ases", "input_tokens")):
             raise TraceReadError("unrecognized", "已下载日志，但未识别到支持的执行事件。", details, status=422)
     except TraceReadError as exc:

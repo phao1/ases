@@ -189,6 +189,14 @@ class MockEvalPlatform:
         if path == "/api/versions":
             limit = _number(query, "limit", 200, maximum=1000)
             return 200, list(reversed(self.versions))[:limit]
+        if "file-only" in self.faults:
+            if path == "/openapi.json":
+                upload = {"requestBody": {"content": {"multipart/form-data": {"schema": {"properties": {
+                    "file": {"type": "string", "format": "binary"}}}}}}}
+                listing = {"responses": {"200": {"content": {"application/json": {}}}}}
+                return 200, {"paths": {"/api/versions/{ref}/artifacts": {"post": upload, "get": listing}}}
+            if _ARTIFACT_ROUTE.fullmatch(path):
+                return 200, {"artifacts": []}
         if path == "/api/runs":
             limit, page = _number(query, "limit", 50, maximum=500), _number(query, "page", 1)
             suite = query.get("eval_set", [""])[0]
@@ -230,6 +238,8 @@ class MockEvalPlatform:
                         self.log_reads[aid] = self.log_reads.get(aid, 0) + 1
                         if self.log_reads[aid] == 1:
                             return 404, {"detail": "答题日志尚未生成"}
+                        if self.log_reads[aid] == 2:
+                            return 200, "\x1b[0m\n> build · private-model\n← Edit private-file.py\nprivate mock answer"
                         return 200, {"attempt_id": aid, "log": json.dumps({"type": "result", "is_error": False,
                                                                          "result": "private mock answer"})}
                     late = "late-logs" in self.faults or "late-logs" in query.get("fault", [""])[0].split(",")
@@ -370,7 +380,7 @@ class MockEvalPlatform:
                 faults = state.faults | set(query.get("fault", [""])[0].split(","))
                 path = url.path
                 with state._lock:
-                    if path in {"/eval", "/eval/", "/eval/_mock/status"} or path.startswith("/eval/api/"):
+                    if path in {"/eval", "/eval/", "/eval/_mock/status", "/eval/openapi.json"} or path.startswith("/eval/api/"):
                         path = path.removeprefix("/eval")
                     elif path != "/llm/v1/models" and not path.startswith("/api/"):
                         self._send(404, {"detail": "请使用 /eval"})

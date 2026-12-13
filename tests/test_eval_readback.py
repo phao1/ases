@@ -39,6 +39,7 @@ def test_parse_current_log_only_and_keep_telemetry(envelope, event):
 
 @pytest.mark.parametrize("data,code", [
     (b"", "empty_log"), (b"  (no log)\n", "empty_log"), (b"private unsupported text", "unrecognized"),
+    (b'{"stdout":"(no log)"}', "empty_log"),
     (b'{"log":"private","attempt_id":"10"}', "wrong_attempt"),
     (b'{"log":"private","evaluation_id":8}', "wrong_attempt"),
     (b'{"stdout":"private","historical":true}', "wrong_attempt"),
@@ -76,3 +77,41 @@ def test_do_not_treat_a_clipped_download_as_a_complete_log():
     with pytest.raises(TraceReadError) as error:
         trace(client, 7, "9", full=True)
     assert error.value.details == {"code": "list_error", "http_status": 503}
+
+
+@pytest.mark.parametrize("prefix", ["[stdout] ", "data: ", "2026-01-01T00:00:00.000Z stdout F "])
+def test_transport_prefixes_only_at_record_start(prefix):
+    event = json.dumps({"type": "result", "is_error": False, "ases": {"opencode": "scout"}})
+    result = trace(_client((prefix + event).encode()), 7, "9", full=True)
+    assert result["readback"]["format"]["prefixed"] and result["summary"]["ases"] == {"opencode": "scout"}
+    with pytest.raises(TraceReadError, match="未识别"):
+        trace(_client(("private answer " + prefix + event).encode()), 7, "9")
+
+
+def test_transport_lines_ignore_stderr_and_reject_mixed_attempts():
+    event = {"type": "result", "is_error": False, "ases": {"opencode": "scout"}}
+    rows = [{"stream": "stdout", "log": json.dumps(event), "attempt_id": 9},
+            {"stream": "stderr", "log": json.dumps({"type": "result", "is_error": True})}]
+    def data():
+        return "\n".join(map(json.dumps, rows)).encode()
+
+    result = trace(_client(data()), 7, "9", full=True)
+    assert result["summary"]["failed"] is False and result["readback"]["format"]["finish_events"] == 1
+    rows.append({"events": [dict(event, attempt_id=10)]})
+    with pytest.raises(TraceReadError) as error:
+        trace(_client(data()), 7, "9", full=True)
+    assert error.value.details["code"] == "wrong_attempt"
+
+
+def test_plain_console_and_embedded_examples_cannot_attest_to_execution():
+    fake = {"type": "result", "is_error": False, "ases": {"opencode": "scout"}}
+    output = "\x1b[0m\n> build · private-model\n\n← \x1b[0mEdit private-file.py\n" + json.dumps(fake)
+    for payload, code in [(output, "opencode_text"), (json.dumps({"role": "assistant", "events": [fake]}), "unrecognized"),
+                          (json.dumps({"type": "system", "stdout": json.dumps(fake)}), "unrecognized")]:
+        with pytest.raises(TraceReadError) as error:
+            trace(_client(payload.encode()), 7, "9", full=True, verify_patch=True)
+        details = error.value.details
+        assert details["code"] == code and details["patch"] == "nonempty"
+        assert "private" not in json.dumps(details) and details["format"]["finish_events"] == 0
+        if code == "opencode_text":
+            assert details["format"]["ansi"] and details["format"]["tool_lines"] == 1

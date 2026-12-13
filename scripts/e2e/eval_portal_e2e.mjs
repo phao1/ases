@@ -32,6 +32,7 @@ const checks = [
   ['M', 'The six-task paired pilot remains available by explicit selection'],
   ['N', 'Missing cli_package stops only the new check and exports delivery evidence without raw logs'],
   ['O', 'A completed fallback can inspect a late log without another run or an ASES score'],
+  ['P', 'A matching version hash and empty CLI listing block dispatch with exportable evidence'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -786,6 +787,9 @@ async function main() {
       await page.wait(() => document.querySelector('.eval-execution')?.textContent.includes('HTTP 404') &&
         !document.querySelector('.eval-read-again').disabled, 'a specific download failure');
       await page.click('.eval-read-again');
+      await page.wait(() => document.querySelector('.eval-execution')?.textContent.includes('OpenCode 终端输出') &&
+        !document.querySelector('.eval-read-again').disabled, 'console output kept out of ASES metrics');
+      await page.click('.eval-read-again');
       await page.wait(() => document.querySelector('.eval-execution')?.textContent.includes('缺少 ASES 执行字段'),
         'the recovered log without ASES telemetry');
       await page.click('.eval-execution-save');
@@ -795,12 +799,47 @@ async function main() {
       const report = JSON.parse(json);
       const row = report.reads[0];
       assert(row.platform_passed && row.code === 'no_ases' && row.envelope === 'log');
+      assert(row.format.finish_events === 1 && report.excluded_from_ases);
+      assert(report.delivery.recorded.receipt_hash && report.delivery.current.hash_matches);
+      assert(report.delivery.current.run_id_matches_version);
       assert(!report.check.loop_verified && !report.check.graded && !report.check.verified);
       assert.equal(result.arms[0].stats.graded, 0);
       assert.equal((await api(lateMock, '/_mock/status')).run_posts, 1);
-      for (const value of [id, result.spec.model, result.spec.eval_set, 'attempt_id', 'evaluation_id', 'private mock answer',
+      for (const value of [id, result.spec.model, result.spec.eval_set, 'attempt_id', 'evaluation_id', 'version_id',
+                            result.arms[0].version, 'private mock answer', 'private-model', 'private-file',
                             ...result.experiment.tasks]) assert(!json.includes(value), 'Execution export must omit internal data');
       await page.shot('13-execution-check.png');
+    });
+    await check(15, async () => {
+      await page.close();
+      await stop(portal.service);
+      const fileMock = await mockAt('no-versions,file-only', false);
+      portal = await portalAt(work, 0, fileMock);
+      page = await browser.page(portal.address + '/#launch');
+      await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 1 &&
+        !document.querySelector('#experiment-start').disabled, 'preflight check ready');
+      await page.click('#experiment-start');
+      const state = await until(async () => {
+        const status = await api(fileMock, '/_mock/status');
+        return status.upload_posts > 0 && status;
+      }, 'binary uploaded', 60000);
+      await page.wait(() => document.querySelector('.eval-delivery')?.textContent.includes('产物清单为空') &&
+        Boolean(document.querySelector('.eval-execution-save')), 'explain the missing slot before dispatch');
+      assert.equal(state.upload_posts, 1);
+      assert.equal((await api(fileMock, '/_mock/status')).run_posts, 0);
+      assert(!await page.evaluate(() => Boolean(document.querySelector('.eval-read-again'))));
+      assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未下发');
+      assert(!await page.evaluate(() => document.querySelector('#eval-job').textContent.includes('重新分析')));
+      const folder = join(work, 'preflight');
+      await mkdir(folder);
+      await browser.send('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: folder});
+      await page.click('.eval-execution-save');
+      const diagnostic = JSON.parse(await until(() => readFile(join(folder, 'ases-execution.json'), 'utf8')
+        .catch(error => { if (error.code !== 'ENOENT') throw error; }), 'blocked upload evidence'));
+      assert(diagnostic.delivery.recorded.blocked);
+      assert(diagnostic.check.preflight_blocked && !diagnostic.check.submitted && !diagnostic.check.analysis_ok);
+      assert.equal(diagnostic.delivery.recorded.inventory.total, 0);
+      await page.shot('14-preflight-check.png');
     });
   } finally {
     if (browser) {

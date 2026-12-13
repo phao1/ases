@@ -285,6 +285,9 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
                 "total_failures": None, "evidence": [], "findings": []}
     if metrics.get("check", {}).get("runner_fault"):
         return delivery_issue()
+    if metrics.get("check", {}).get("preflight_blocked"):
+        return {"source": "rules", "model": "", "summary": "程序未通过下发前检查，未提交评测。",
+                "note": "请查看取包检查。没有本轮作答可供分析。", "total_failures": None, "evidence": [], "findings": []}
     cases, total = _sample(plan, arms, metrics, traces)
     evidence, groups = [], defaultdict(list)
     for index, case in enumerate(cases):
