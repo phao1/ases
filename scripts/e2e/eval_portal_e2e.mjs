@@ -804,6 +804,8 @@ async function main() {
       assert(report.delivery.current.run_id_matches_version);
       assert.equal(report.delivery.recorded.slot, 'present');
       assert.equal(report.delivery.current.slot, 'missing');
+      assert.equal(report.delivery.current.method, 'POST');
+      assert.equal(report.delivery.current.raw, false);
       assert.deepEqual(report.delivery.current.inventory.other_entries, [
         {kind: 'binary', field: 'kind', hash_matches: true, size_matches: true, version_matches: true},
       ]);
@@ -816,6 +818,15 @@ async function main() {
                             result.arms[0].version, 'private mock answer', 'private-model', 'private-file', 'private-filename',
                             ...result.experiment.tasks]) assert(!json.includes(value), 'Execution export must omit internal data');
       await page.shot('13-execution-check.png');
+      await page.click('#launch-back');
+      await page.wait(() => !document.querySelector('#experiment-start').disabled, 'retry the same program');
+      await page.click('#experiment-start');
+      await page.wait(() => document.querySelector('.eval-delivery')?.textContent.includes('已跳过重复上传'),
+        'a matching binary alone cannot repair the CLI registration');
+      assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未下发');
+      const counts = await api(lateMock, '/_mock/status');
+      assert.equal(counts.upload_posts, 1);
+      assert.equal(counts.run_posts, 1);
     });
     await check(15, async () => {
       await page.close();

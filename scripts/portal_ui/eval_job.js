@@ -187,7 +187,7 @@ function mountEvalJob(request, choose, reload) {
   function publicDelivery(state) {
     const keys = ['source', 'slot', 'receipt_slot', 'receipt_hash', 'size', 'expected_size', 'size_conflict',
       'hash_matches', 'cli_hash_matches', 'version_conflict', 'documented', 'listing', 'inventory',
-      'query', 'form', 'path_kind', 'file_field', 'run_version_matches', 'error', 'blocked'];
+      'query', 'form', 'path_kind', 'file_field', 'method', 'raw', 'run_version_matches', 'error', 'blocked'];
     const facts = Object.fromEntries(keys.filter(key => state[key] != null).map(key => [key, state[key]]));
     if (state.run_version_id != null && state.version_id != null) {
       facts.run_id_matches_version = state.run_version_id === state.version_id;
@@ -195,10 +195,10 @@ function mountEvalJob(request, choose, reload) {
     return facts;
   }
 
-  function deliveryFinding(state) {
+  function deliveryFinding(state, presentHint = '请核对执行器当时查询的版本和下载来源。') {
     if (state.error) return '本次未能回读版本，请核对平台连接和版本记录。';
     if (state.version_conflict || state.run_version_matches === false || state.run_id_matches_version === false)
-      return '所查版本与运行或产物不一致，请核对版本编号。';
+      return '所查版本与运行或产物不一致，请核对版本编号和标签。';
     if (state.hash_matches === false || state.receipt_hash === false || state.size_conflict)
       return '文件校验不一致，请核对实际上传的程序。';
     if (state.inventory?.http_status === 404) return '版本产物清单返回 HTTP 404，无法核实 cli_package。';
@@ -208,6 +208,11 @@ function mountEvalJob(request, choose, reload) {
       const matched = others.find(item => item.hash_matches && item.size_matches !== false && item.version_matches !== false);
       if (matched) {
         const kind = matched.kind === 'custom' ? '其他类型' : matched.kind;
+        if (kind === 'binary' && !state.path_kind && !state.form && !state.query && state.file_field === 'file') {
+          const tip = state.blocked && state.source === 'preflight' ? '已跳过重复上传。' : '';
+          return '清单中有一份 binary 与 ASES 程序的 SHA-256 相同，但缺少当前 cli_package。' + tip +
+            '请平台确认单文件 CLI 的上传方式，确保上传后能查到 cli_package。';
+        }
         return '清单中有一份 ' + kind + ' 与 ASES 程序的 SHA-256 相同，但缺少当前 cli_package。请平台核对产物类型映射。';
       }
       if (state.inventory?.total === 1 && others.length === 1) {
@@ -221,7 +226,11 @@ function mountEvalJob(request, choose, reload) {
         '只有历史 cli_package' : '没有当前 cli_package';
       return (state.hash_matches ? '版本文件哈希匹配，' : '') + reason + '。请平台核对上传后登记的产物类型。';
     }
-    if (state.slot === 'present') return '当前能查到 cli_package。请核对执行器当时查询的版本和下载来源。';
+    if (state.slot === 'present' && !state.cli_hash_matches && (state.receipt_slot === 'binary' ||
+        state.inventory?.other_entries?.some(item => item.kind === 'binary' && item.hash_matches))) {
+      return '清单中有 cli_package，但只有 binary 的校验值可核对。请平台补充 cli_package 的 SHA-256。';
+    }
+    if (state.slot === 'present') return '当前能查到 cli_package。' + presentHint;
     return '接口未提供可核实的 cli_package 信息，请平台核对版本产物记录。';
   }
 
@@ -326,10 +335,8 @@ function mountEvalJob(request, choose, reload) {
         if (delivery.version_id != null && current.version_id != null && delivery.version_id !== current.version_id)
           current.version_conflict = true;
         const facts = publicDelivery(current);
-        const present = facts.slot === 'present' && !facts.version_conflict && !facts.size_conflict &&
-          facts.hash_matches !== false && facts.run_version_matches !== false && facts.run_id_matches_version !== false;
         const hint = delivery.blocked ? '原任务未下发，需要另行启动评测。' : '是否运行 ASES 以执行日志为准。';
-        finding.textContent = '最新检查 · ' + (!fault && present ? '当前能查到 cli_package。' + hint : deliveryFinding(facts));
+        finding.textContent = '最新检查 · ' + deliveryFinding(facts, fault ? undefined : hint);
         return current;
       }
       if (delivery.blocked) {

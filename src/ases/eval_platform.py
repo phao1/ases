@@ -345,8 +345,6 @@ class EvalPlatform:
             if exc.http_status == 404:
                 return None
             raise
-        if isinstance(rows, dict):
-            rows = rows.get("artifacts", rows)
         if not isinstance(rows, (list, dict)):
             raise EvalPlatformError("无法读取平台返回的版本产物清单。", status=502)
         return rows
@@ -395,6 +393,17 @@ class EvalPlatform:
         if not path.is_file():
             raise EvalPlatformError("找不到要上传的程序文件。", status=422)
         with path.open("rb") as file:
+            if contract.method not in ("POST", "PUT") or ((contract.method == "PUT" or contract.raw) and not contract.path_kind):
+                raise EvalPlatformError("平台上传方式不受支持。", status=422)
+            if contract.path_kind:
+                target = f"/api/versions/{ref}/artifacts/cli_package"
+            else:
+                query = "?" + urlencode({contract.query: "cli_package"}) if contract.query in SLOT_FIELDS else ""
+                target = f"/api/versions/{ref}/artifacts{query}"
+            if contract.raw:
+                headers = {"Content-Type": "application/octet-stream", "Content-Length": str(os.fstat(file.fileno()).st_size)}
+                return self._object(target, file=iter(lambda: file.read(1024 * 1024), b""), headers=headers,
+                                    method=contract.method, allow_empty=contract.listing)
             name = quote(path.name)
             boundary = uuid4().hex
             field = "cli_package" if contract.file_field == "cli_package" else "file"
@@ -413,9 +422,8 @@ class EvalPlatform:
                 yield end
 
             headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(length)}
-            query = "?" + urlencode({contract.query: "cli_package"}) if contract.query in SLOT_FIELDS else ""
-            suffix = "/cli_package" if contract.path_kind else ""
-            return self._object(f"/api/versions/{ref}/artifacts{suffix}{query}", file=chunks(), headers=headers)
+            return self._object(target, file=chunks(), headers=headers, method=contract.method,
+                                allow_empty=contract.listing and contract.selects_cli)
 
     @staticmethod
     def submission(data: dict, *, version_required: bool = True) -> dict:

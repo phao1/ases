@@ -22,6 +22,12 @@ class ArtifactAPI:
     documented: bool = False
     path_kind: bool = False
     file_field: str = "file"
+    method: str = "POST"
+    raw: bool = False
+
+    @property
+    def selects_cli(self) -> bool:
+        return bool(self.path_kind or self.query or self.form or self.file_field == "cli_package")
 
 
 def artifact_api(schema: dict) -> ArtifactAPI:
@@ -47,12 +53,12 @@ def artifact_api(schema: dict) -> ArtifactAPI:
                    or isinstance(item.get("enum"), list) and "cli_package" in item["enum"]
                    or not explicit and name in ("kind", "artifact_kind") and item.get("type") == "string"
                    and item.get("format") != "binary"
-                   and not item.keys() & {"enum", "const", "anyOf", "oneOf"}
+                   and not item.keys() & {"enum", "const", "anyOf", "oneOf", "pattern", "maxLength", "allOf"}
                    for item in variants)
 
-    def multipart(upload: dict) -> dict:
+    def body_schema(upload: dict, media: str) -> dict:
         content = obj(local(upload.get("requestBody")).get("content"))
-        return local(obj(content.get("multipart/form-data")).get("schema"))
+        return local(obj(content.get(media)).get("schema"))
 
     def parameters(route: dict, upload: dict) -> Iterator[dict]:
         for operation in (route, upload):
@@ -66,31 +72,41 @@ def artifact_api(schema: dict) -> ArtifactAPI:
     params = {item["name"]: item.get("schema") for item in parameters(route, upload)
               if upload and item.get("in") == "query" and item.get("name") in SLOT_FIELDS}
     query = next((name for name in SLOT_FIELDS if slot(name, params.get(name))), "")
-    body = multipart(upload)
+    body = body_schema(upload, "multipart/form-data")
     fields = obj(body.get("properties"))
     form = next((name for name in SLOT_FIELDS if slot(name, fields.get(name))), "")
     response = obj(obj(obj(route.get("get")).get("responses")).get("200"))
     listing = "application/json" in obj(response.get("content"))
     if local(fields.get("cli_package")).get("format") == "binary" and "file" not in fields:
         return ArtifactAPI(query, form, listing, True, file_field="cli_package")
-    # A separate POST for a named slot must document both the literal destination
-    # and a single binary file. Never substitute a free-form ID or an arbitrary URL.
+    # A typed download URL is not evidence of a write route. Use only the
+    # platform's own API description, never the download URL from an item.
     if not (query or form):
         for path, value in routes.items():
             match = re.fullmatch(base + r"/(?:cli_package|\{(\w+)\})", path)
             if not match:
                 continue
-            candidate = obj(obj(value).get("post"))
-            spec = multipart(candidate)
-            if (local(obj(spec.get("properties")).get("file")).get("format") != "binary"
-                    or spec.get("required", []) not in ([], ["file"])):
-                continue
-            path_params = list(parameters(obj(value), candidate))
-            if any(p.get("required") and p.get("in") != "path" for p in path_params):
-                continue
-            if not match[1] or any(p.get("in") == "path" and p.get("name") == match[1]
-                                   and slot(match[1], p.get("schema"), explicit=True) for p in path_params):
-                return ArtifactAPI(listing=listing, documented=True, path_kind=True)
+            endpoint = obj(value)
+            for method in ("post", "put"):
+                candidate = obj(endpoint.get(method))
+                if not candidate:
+                    continue
+                path_params = list(parameters(endpoint, candidate))
+                if any(p.get("required") and p.get("in") != "path" for p in path_params):
+                    continue
+                # A free-form {kind} must be shared with the typed download operation
+                # and backed by a list we can verify. Never use a free-form {id}.
+                shared = listing and isinstance(endpoint.get("get"), dict) and match[1] == "kind"
+                if match[1] and not any(p.get("in") == "path" and p.get("name") == match[1]
+                                        and slot(match[1], p.get("schema"), explicit=not shared) for p in path_params):
+                    continue
+                spec = body_schema(candidate, "multipart/form-data")
+                file = local(obj(spec.get("properties")).get("file"))
+                multipart = file.get("format") == "binary" and spec.get("required", []) in ([], ["file"])
+                raw = body_schema(candidate, "application/octet-stream")
+                if multipart or raw.get("format") == "binary" and raw.get("type") == "string":
+                    return ArtifactAPI(listing=listing, documented=True, path_kind=True,
+                                       method=method.upper(), raw=not multipart, file_field="file" if multipart else "")
     return ArtifactAPI(query, form, listing, bool(upload))
 
 
@@ -162,6 +178,12 @@ def package_evidence(version: dict, *, listing: dict | None = None, sha256: str 
 
 def package_slot(version: dict) -> str:
     return package_evidence(version)[0]
+
+
+def matching_binary(state: dict) -> bool:
+    """An exact match in the ordinary binary slot never proves runner selection."""
+    return any(row["kind"] == "binary" and row["hash_matches"] is True and row["version_matches"] is not False
+               and row["size_matches"] is not False for row in state["inventory"].get("other_entries", []))
 
 
 def _messages(events: list[dict]) -> Iterator[str]:

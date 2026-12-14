@@ -348,9 +348,17 @@ def test_matching_binary_in_wrong_slot_never_counts_as_cli_and_can_recheck_after
     assert "private" not in json.dumps(recorded) and package.sha256 not in json.dumps(recorded)
     platform.calls.clear()
     assert tasks.inspect_delivery(job, 1)["slot"] == "missing"
+    # Retrying the same program against the same file-only API cannot repair this.
+    repeated = tasks.submit(_submission())
+    _settle(tasks)
+    retry = tasks.get(repeated)["rounds"][0]
+    assert retry["phase"] == "rejected" and "未重复上传" in retry["error"]
     item["kind"] = "cli_package"
     current = tasks.inspect_delivery(job, 1)
     assert current["slot"] == "present" and current["cli_hash_matches"]
+    audit = {}
+    assert eval_program.ensure_version(platform.client, package, confirmed_ref="", audit=audit) == "1"
+    assert audit["source"] == "reuse"
     assert tasks.get(job)["rounds"][0]["delivery"] == recorded
     assert all(verb == "GET" for verb, _, _ in platform.calls)
     assert not tasks.sync_once() and not platform.run_payloads and platform.mock.upload_posts == 1
@@ -358,6 +366,119 @@ def test_matching_binary_in_wrong_slot_never_counts_as_cli_and_can_recheck_after
         tasks.round_connection(job, 1)
     with pytest.raises(EvalPlatformError):
         tasks.inspect_delivery(job, 2)
+
+
+@pytest.mark.parametrize("method,raw", [("POST", False), ("PUT", False), ("PUT", True), ("POST", True)])
+def test_repair_only_the_named_cli_and_verify_before_dispatch(tmp_path, platform, packages, monkeypatch, method, raw):
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    package, = packages[1]
+    payload = package.path.read_bytes()
+    platform.mock.versions.append({"id": 1, "label": package.label, "engine": "opencode",
+                                   "file_size": len(payload), "file_sha256": package.sha256})
+    listing = {"version_id": 1, "ref": "1", "label": package.label, "items": [
+        {"kind": "binary", "filename": "fixture", "sha256": package.sha256, "size": len(payload),
+         "mime": "application/octet-stream", "download": "https://other.invalid/api/versions/1/artifacts/binary"}]}
+    base = "/api/versions/{ref}/artifacts"
+    route = "/api/versions/1/artifacts"
+    file = {"type": "string", "format": "binary"}
+    form = {"multipart/form-data": {"schema": {"required": ["file"], "properties": {"file": file}}}}
+    upload = {"requestBody": {"content": {"application/octet-stream": {"schema": file}} if raw else form}}
+    schema = {"paths": {
+        base: {"get": {"responses": {"200": {"content": {"application/json": {}}}}},
+               "post": {"requestBody": {"content": form}}},
+        base + "/{kind}": {"get": {"description": "Download"}, method.lower(): upload, "parameters": [
+            {"name": "kind", "in": "path", "required": True, "schema": {"type": "string"}}]}}}
+    respond = platform.respond
+    actions = []
+
+    def service(path, query, request):
+        assert urlsplit(request.full_url).hostname == "first.example.invalid"
+        if path == "/openapi.json":
+            return 200, schema
+        if path == route:
+            assert request.get_method() == "GET"
+            actions.append("list")
+            return 200, listing
+        if path.startswith(route + "/"):
+            assert path == route + "/cli_package" and request.get_method() == method
+            content = b"".join(request.data)
+            assert int(request.get_header("Content-length")) == len(content)
+            if raw:
+                assert content == payload and request.get_header("Content-type") == "application/octet-stream"
+            else:
+                assert content.count(payload) == 1 and b'name="file"' in content
+            actions.append("upload")
+            entry = {"kind": "cli_package", "size": len(payload), "sha256": package.sha256}
+            listing["items"].append(entry)
+            return (204, "") if raw else (201, entry)
+        if path == "/api/runs" and request.get_method() == "POST":
+            actions.append("dispatch")
+        return respond(path, query, request)
+
+    monkeypatch.setattr(platform, "respond", service)
+    _settle(tasks)
+    state = tasks.get(job)["rounds"][0]["delivery"]
+    assert state["slot"] == "present" and state["cli_hash_matches"] and state["inventory"]["other"] == 1
+    assert actions == ["list", "upload", "list", "dispatch"]
+    assert len(platform.run_payloads) == 1
+
+
+@pytest.mark.parametrize("method,field,constraint", [
+    ("get", "kind", {}), ("put", "id", {}), ("post", "kind", {"enum": ["binary"]}),
+    ("put", "kind", {"pattern": "^binary$"}),
+])
+def test_download_or_incompatible_write_never_selects_cli(method, field, constraint):
+    base = "/api/versions/{ref}/artifacts"
+    data = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
+    endpoint = {"get": {}, "parameters": [
+        {"name": field, "in": "path", "required": True, "schema": {"type": "string", **constraint}}]}
+    if method != "get":
+        endpoint[method] = {"requestBody": {"content": data}}
+    schema = {"paths": {
+        base: {"get": {"responses": {"200": {"content": {"application/json": {}}}}}},
+        base + "/{" + field + "}": endpoint}}
+    api = eval_delivery.artifact_api(schema)
+    assert api.listing and not api.selects_cli
+
+
+@pytest.mark.parametrize("mismatch", [{"version_id": 2}, {"label": "unrelated"}])
+def test_check_artifact_list_identity_before_using_children(tmp_path, platform, packages, monkeypatch, mismatch):
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    package, = packages[1]
+    monkeypatch.setattr(platform.client, "artifact_contract", lambda: eval_delivery.ArtifactAPI(listing=True))
+    monkeypatch.setattr(platform.client, "version_artifacts", lambda ref: {
+        "version_id": 1, "label": package.label, "items": [{"kind": "cli_package", "sha256": package.sha256}], **mismatch})
+    _settle(tasks)
+    assert not platform.run_payloads and tasks.get(job)["rounds"][0]["delivery"]["version_conflict"]
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_binary_receipt_requires_independent_cli_proof(tmp_path, platform, packages, monkeypatch, verified):
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    package, = packages[1]
+    respond = platform.respond
+
+    def service(path, query, request):
+        status, body = respond(path, query, request)
+        if path.endswith("/artifacts"):
+            body["kind"] = "binary"
+            item = {"kind": "cli_package"}
+            if verified:
+                item["sha256"] = package.sha256
+            platform.mock.versions[0]["artifacts"] = [body, item]
+        return status, body
+
+    monkeypatch.setattr(platform, "respond", service)
+    _settle(tasks)
+    assert len(platform.run_payloads) == int(verified)
+    assert tasks.get(job)["rounds"][0]["delivery"]["receipt_slot"] == "binary"
+    if not verified:
+        retry = tasks.submit(_submission())
+        _settle(tasks)
+        assert tasks.get(retry)["rounds"][0]["phase"] == "rejected" and not platform.run_payloads
 
 
 def test_unrelated_metadata_is_bounded_and_cannot_change_program_identity(platform):
