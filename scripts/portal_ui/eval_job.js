@@ -148,7 +148,8 @@ function mountEvalJob(request, choose, reload) {
     status.textContent = evalStatus(job.status);
     if (job.experiment_metrics?.check?.preflight_blocked || blockedPair(job)) {
       status.className = 'pill pill-bad';
-      status.textContent = '未提交到平台';
+      status.textContent = job.arms?.some(arm => arm.rounds.some(r => r.delivery?.sync_retry)) ?
+        '平台未接收' : '未提交到平台';
     } else if (job.runner_fault) {
       status.className = 'pill pill-bad';
       status.textContent = job.status === 'aborted' ? '平台未能获取程序包 · 已停止' : '平台未能获取程序包';
@@ -188,7 +189,7 @@ function mountEvalJob(request, choose, reload) {
     const keys = ['source', 'slot', 'receipt_slot', 'receipt_hash', 'size', 'expected_size', 'size_conflict',
       'hash_matches', 'cli_hash_matches', 'version_conflict', 'documented', 'listing', 'inventory',
       'implicit_kind', 'json_base64', 'v1', 'download_matches', 'download_unavailable',
-      'theseus_sync', 'sync_status', 'sync_retry', 'registration_pending', 'guard_rejected',
+      'theseus_sync', 'sync_status', 'sync_retry', 'registration_pending', 'guard_rejected', 'guarded_submit',
       'query', 'form', 'path_kind', 'file_field', 'method', 'raw', 'run_version_matches', 'error', 'blocked'];
     const facts = Object.fromEntries(keys.filter(key => state[key] != null).map(key => [key, state[key]]));
     if (state.run_version_id != null && state.version_id != null) {
@@ -229,6 +230,8 @@ function mountEvalJob(request, choose, reload) {
     if (state.hash_matches === false || state.receipt_hash === false || state.size_conflict)
       return '文件校验不一致，请核对实际上传的程序。';
     if (state.guard_rejected) return '平台补传后仍返回执行侧缺少 cli_package，已停止重试。';
+    if (state.guarded_submit && state.sync_status === 'not_reported')
+      return '平台未返回同步状态。是否接收以运行编号为准，实际使用的程序请查看执行日志。';
     if (state.theseus_sync === false && state.blocked)
       return (state.sync_retry ? '补传后仍未确认执行侧同步。' : '平台未确认执行侧同步。') +
         '请检查上传回执 theseus_sync 以及执行侧的版本记录。';
@@ -243,7 +246,7 @@ function mountEvalJob(request, choose, reload) {
         const kind = matched.kind === 'custom' ? '其他类型' : matched.kind;
         if (kind === 'binary' && !state.path_kind && !state.form && !state.query && state.file_field === 'file') {
           if (state.source === 'upload' && state.implicit_kind && binaryOnly(state))
-            return '上传表单已发送 kind=cli_package。网页端显示的 binary 哈希一致，执行侧同步状态需看上传回执 theseus_sync。';
+            return '文件上传成功，哈希一致。没有记录到 theseus_sync，网页端的 binary 清单无法确认执行侧同步状态。';
           const tip = state.blocked && state.source === 'preflight' ? '已跳过重复上传。' : '';
           return '网页端 binary 与本次程序的 SHA-256 一致。' + tip + '这份清单无法确认执行侧是否拥有 cli_package。';
         }
@@ -352,13 +355,15 @@ function mountEvalJob(request, choose, reload) {
       const {runner_fault: fault, delivery = {}, evaluation_id: eid, progress_at: changed, synced_at: synced} = round;
       if (!delivery.blocked && (!eid || (!fault && !quick && (job.arms || job.spec.program !== 'ases')))) continue;
       const version = arm.version ?? job.spec.version;
-      const line = [eid ? '平台编号 ' + eid : '未提交评测', '第 ' + round.rep + ' 轮', version];
+      const line = [eid ? '平台编号 ' + eid : delivery.sync_retry ? '平台拒绝缺包请求（HTTP 422）' : '未提交评测',
+        '第 ' + round.rep + ' 轮', version];
       if (eid) line.push('平台状态 · ' + evalStatus(round.status));
       if (delivery.version_id) line.push('版本编号 ' + delivery.version_id);
       if (delivery.size) line.push(number.format(delivery.size) + ' 字节');
       if (delivery.download_matches != null) line.push(delivery.download_matches ? '下载文件校验通过' : '下载文件校验失败');
       else if (delivery.hash_matches != null) line.push(delivery.hash_matches ? '文件哈希一致' : '文件哈希不一致');
-      const title = delivery.blocked ? '程序未通过提交前检查' : fault === 'missing_cli_package' ? '平台找不到程序包（cli_package）' :
+      const title = delivery.blocked && delivery.sync_retry ? '缺包补传未能完成下发' :
+        delivery.blocked ? '程序未通过提交前检查' : fault === 'missing_cli_package' ? '平台找不到程序包（cli_package）' :
         fault ? '执行器回退到了本地 OpenCode' : '程序与平台进度';
       const panel = evalSection(title, line.join(' · '));
       panel.classList.add('eval-delivery');
@@ -367,14 +372,15 @@ function mountEvalJob(request, choose, reload) {
         finding.textContent = '正在核对当前版本产物…';
         const current = await readDelivery(arm, round);
         const facts = publicDelivery(current);
-        const hint = delivery.blocked ? '原任务未提交到平台，需要另行启动评测。' : '是否运行 ASES 以执行日志为准。';
+        const hint = delivery.blocked ? '原任务没有已接收的运行记录。' : '是否运行 ASES 以执行日志为准。';
         finding.textContent = '最新检查 · ' + deliveryFinding(facts, fault ? undefined : hint);
         return current;
       }
       if (delivery.blocked) {
-        const reason = delivery.slot === 'missing' || delivery.inventory?.http_status === 404 ?
-          deliveryFinding(delivery) : arm.errors?.[0] || round.error || deliveryFinding(delivery);
+        const reason = deliveryFinding(delivery);
         panel.append(element('p', reason, 'eval-notice eval-notice-bad'));
+        const error = round.error || arm.errors?.[0];
+        if (error && error !== reason) panel.append(element('p', error, 'note'));
         panel.append(finding);
         executionPanel(panel, job, arm, round, inspect);
         panels.push(panel);
@@ -565,23 +571,25 @@ function mountEvalJob(request, choose, reload) {
   function pairedDelivery(job, nameOf) {
     const pair = job.arms.map(arm => ({arm, round: arm.rounds[0], recorded: arm.rounds[0].delivery,
       latest: element('span', '尚未复查')}));
-    const table = evalTable(['方案与版本', '程序大小', '提交前检查', '最新清单'], 'eval-plans');
+    const table = evalTable(['方案与版本', '程序大小', '提交情况', '最新清单'], 'eval-plans');
     for (const {arm, recorded, latest} of pair) {
       const version = [recorded.version_id, arm.version].filter(Boolean).join(' · ');
       const size = recorded.expected_size ?? recorded.size;
       evalRow(table.body, [nameOf(arm), element('small', version)], [
         size ? number.format(size) + ' 字节' : '—',
-        binaryOnly(recorded) ? ['仅 binary', element('small', 'SHA-256 一致')] : '未通过', latest,
+        recorded.sync_retry ? ['平台拒绝（422）', element('small', recorded.guard_rejected ? '补传后仍缺包' : '补传未通过')] :
+          binaryOnly(recorded) ? ['仅 binary', element('small', 'SHA-256 一致')] : '未通过', latest,
       ]);
     }
     const panel = evalSection('两组均未进入评测队列', '没有已接收的运行记录，本次没有作答或判题结果。', table.wrap);
     panel.classList.add('eval-delivery');
     if (pair.every(({recorded}) => binaryOnly(recorded))) {
       const failed = pair.find(({recorded}) => recorded.guard_rejected || recorded.theseus_sync === false);
-      panel.append(element('p', failed ? deliveryFinding(failed.recorded) :
-        '网页端显示 binary，文件哈希一致。执行侧另存 kind=cli_package，旧任务未记录同步回执，单看网页端清单无法核实。', 'eval-notice'));
-      if (!job.delivery_retry && pair.every(({recorded}) => recorded.implicit_kind && recorded.version_id)) {
-        const retry = button('用原程序重新提交两组', async () => {
+      panel.append(element('p', failed ? deliveryFinding(failed.recorded) : job.can_retry_delivery ?
+        '两份文件的哈希都匹配。缺少执行侧同步回执 theseus_sync，门户在提交前停止。可以用原版本提交，由平台检查 cli_package。' :
+        pair[0].round.error || deliveryFinding(pair[0].recorded), 'eval-notice'));
+      if (job.can_retry_delivery) {
+        const retry = button('用原版本提交两组', async () => {
           retry.disabled = check.disabled = true;
           result.textContent = '正在核对原题、模型和两份本地程序…';
           try {
@@ -593,7 +601,7 @@ function mountEvalJob(request, choose, reload) {
           }
         }, 'primary');
         retry.id = 'eval-retry-pair';
-        panel.append(element('p', '将用原题 ' + job.experiment.tasks[0] + ' 和原模型新建一次对比，上传相同文件并提交评测。再次点击会打开同一条新任务。', 'note'), retry);
+        panel.append(element('p', '将按原题 ' + job.experiment.tasks[0] + ' 和原模型提交两组。只有平台明确拒绝缺包请求才补传一次。重复点击打开同一条任务。', 'note'), retry);
       }
     }
     const result = element('p', '复查只读取原版本清单，不上传文件，也不启动任务。', 'note');
@@ -622,7 +630,9 @@ function mountEvalJob(request, choose, reload) {
       result.textContent = '清单可核实的 CLI ' + count + ' / 2。' + (count === 2 ?
         '两份清单均有唯一且哈希匹配的 cli_package。可新建单题联调，启动时仍会检查程序。原任务未重发。' :
         '网页端的 binary 清单无法确认执行侧同步状态。复查不会下发任务。');
-      save.onclick = () => downloadEvalJson('ases-paired-delivery.json', {submitted: false, arms: rows});
+      save.onclick = () => downloadEvalJson('ases-paired-delivery.json', {
+        submitted: pair.some(({recorded}) => recorded.sync_retry), accepted: false, arms: rows,
+      });
       save.hidden = false;
       check.disabled = false;
     });
@@ -641,7 +651,7 @@ function mountEvalJob(request, choose, reload) {
       evalTiles([]);
       const original = element('details', undefined, 'card eval-events');
       original.dataset.key = 'original-delivery';
-      original.append(element('summary', '查看各组提交前检查和单组诊断'), ...nodes);
+      original.append(element('summary', '查看各组提交情况和单组诊断'), ...nodes);
       replaceBody([pairedDelivery(job, nameOf), original]);
       return;
     }

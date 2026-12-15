@@ -37,6 +37,16 @@ def _quick(row: sqlite3.Row) -> bool:
     return bool(row["group_spec"] and json.loads(row["group_spec"]).get("experiment", {}).get("key") == "quick")
 
 
+def _unsubmitted_upload(state: dict) -> bool:
+    """A legacy retry could itself stop before its first POST to the run endpoint."""
+    return bool(state.get("blocked") and state.get("version_id") and state.get("implicit_kind")
+                and state.get("slot") == "missing" and state.get("hash_matches") and matching_binary(state)
+                and not state.get("version_conflict") and not state.get("size_conflict")
+                and not state.get("sync_retry") and not state.get("guarded_submit") and "theseus_sync" not in state
+                and (state.get("source") == "preflight" or state.get("source") == "upload"
+                     and state.get("receipt_hash") is True and state.get("receipt_slot") == "unknown"))
+
+
 def _encode(data: object) -> str:
     return json.dumps(data, sort_keys=True, ensure_ascii=False)
 
@@ -276,8 +286,11 @@ class EvalTasks:
         if not group or not self.client or self.client.base_url != group["endpoint"]:
             raise EvalPlatformError("请先连接原任务使用的评测平台。", status=409)
         data = json.loads(group["request"])
-        if data.get("experiment", {}).get("key") != "smoke" or "retry_of" in data:
+        if data.get("experiment", {}).get("key") != "smoke":
             raise EvalPlatformError("只支持重新提交两组均未下发的原单题联调。", status=409)
+        # A previous client could create a retry group but never try to submit
+        # either arm. Preserve its own idempotency key, not the parent's.
+        data.pop("retry_of", None)
         request_id = uuid5(NAMESPACE_URL, "ases:retry-pair:" + source).hex
         return self.submit(data, request_id=request_id, retry_of=source)
 
@@ -291,11 +304,9 @@ class EvalTasks:
         packages, refs = [], []
         for row in rows:
             state = json.loads(row["delivery"] or "{}")
-            if (row["phase"] != "rejected" or row["registration"] or row["evaluation"] or not state.get("blocked")
-                    or not state.get("version_id") or state.get("slot") != "missing" or not state.get("implicit_kind")
-                    or not state.get("hash_matches") or state.get("version_conflict") or state.get("size_conflict")
-                    or not matching_binary(state)):
-                raise EvalPlatformError("原任务未通过版本核对，或已有评测记录，未重新提交。", status=409)
+            if (row["phase"] != "rejected" or row["registration"] or row["evaluation"]
+                    or not _unsubmitted_upload(state)):
+                raise EvalPlatformError("只支持两份程序都已核对、均未进入提交流程的单题联调。", status=409)
             digest = row["package_sha256"] or ""
             if not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise EvalPlatformError("找不到原程序的校验记录，请新建单题联调。", status=409)
@@ -464,12 +475,14 @@ class EvalTasks:
         audit = {}
         previous = json.loads(row["delivery"] or "{}")
         repairing = previous.get("sync_retry") is True
+        guard = "theseus_sync" in previous or previous.get("guarded_submit")
         try:
             client = clients[row["endpoint"]]
             if row["phase"] == "upload":
                 package = agent_package.AgentPackage(self._package_dir / row["package_file"], row["package_sha256"])
                 try:
-                    self._upload(client, package, audit, previous)
+                    plan = json.loads(row["group_spec"] or "{}").get("experiment", {})
+                    self._upload(client, package, audit, previous, paired=plan.get("key") == "smoke")
                 except RegistrationRequired:
                     # Queue only the actual requested run. Its normal persisted POST
                     # claim covers both a successful receipt and a lost response.
@@ -485,7 +498,7 @@ class EvalTasks:
             updates.update(error=str(exc), due=time() + 30)
             rejected = exc.status is not None and 400 <= exc.status < 500
             if row["phase"] == "queued":
-                if (row["package_sha256"] and previous.get("version_id") and "theseus_sync" in previous
+                if (row["package_sha256"] and previous.get("version_id") and guard
                         and missing_cli_rejection(exc)):
                     self._invalidate_sync(client, row["package_sha256"])
                     if not repairing:
@@ -495,7 +508,7 @@ class EvalTasks:
                         updates.update(phase="rejected", status="failed", finished=time(), due=None,
                                        error="平台补传后仍返回执行侧缺少 cli_package，未继续重试。",
                                        delivery=_encode({**previous, "blocked": True, "guard_rejected": True}))
-                elif exc.status == 408 and "theseus_sync" in previous:
+                elif exc.status == 408 and guard:
                     # Keep the persisted 'confirm' claim. A proxy timeout can hide acceptance.
                     updates["phase"] = "confirm"
                 elif exc.unsent or exc.status in {408, 429}:
@@ -573,13 +586,16 @@ class EvalTasks:
         with self._db() as db:
             db.execute("UPDATE confirmed_uploads SET synced=0 WHERE endpoint=? AND sha256=?", (client.base_url, digest))
 
-    def _upload(self, client: EvalPlatform, package: agent_package.AgentPackage, audit: dict, previous: dict) -> None:
+    def _upload(self, client: EvalPlatform, package: agent_package.AgentPackage, audit: dict, previous: dict,
+                *, paired: bool) -> None:
         with self._db() as db:
             known = db.execute("SELECT version_ref,synced FROM confirmed_uploads WHERE endpoint=? AND sha256=?",
                                (client.base_url, package.sha256)).fetchone()
-        options = {}
-        if previous.get("sync_retry") or previous.get("original_version"):
+        options = {"paired": True} if paired else {}
+        if previous.get("sync_retry"):
             options["resync_ref"] = str(previous["version_id"])
+        elif previous.get("original_version"):
+            options["original_ref"] = str(previous["version_id"])
         elif known and known["synced"]:
             options["synced_ref"] = known["version_ref"]
         ref = ensure_version(client, package, confirmed_ref=known[0] if known else None, audit=audit, **options)
@@ -889,6 +905,10 @@ class EvalTasks:
         result.update(arms=arms, tasks=eval_ablation.task_cells(spec.get("tasks", []), tasks))
         if plan := spec.get("experiment"):
             result["delivery_retry"] = "retry_of" in json.loads(group["request"])
+            result["can_retry_delivery"] = (
+                plan["key"] == "smoke" and len(arms) == 2 and all(len(arm["rounds"]) == 1 for arm in arms)
+                and all(row["phase"] == "rejected" and not row["registration_id"] and not row["evaluation_id"]
+                        and _unsubmitted_upload(row["delivery"]) for arm in arms for row in arm["rounds"]))
             result["experiment"] = plan
             review = db.execute("SELECT state,report FROM experiment_reviews WHERE group_id=?", (group["id"],)).fetchone()
             if review:
@@ -973,6 +993,8 @@ class EvalTasks:
         for arm in result["arms"]:
             fields = ("rep", "status", "evaluation_id", "synced_at", "progress_at", "runner_fault", "delivery",
                       "abort_attempted", "abort_failed", "events_error")
+            if plan and plan["key"] == "smoke":
+                fields += ("phase", "registration_id", "error")
             arm["rounds"] = [{**{key: row[key] for key in fields}, "reads": row.get("reads", []),
                               "tokens_total": row["run"].get("tokens_total"),
                               "tool_calls": row["run"].get("tool_calls")}

@@ -21,7 +21,9 @@ class VersionService(MockEvalPlatform):
             label = self._version(ref)["label"]
             if label in self.registered:
                 self.synced.add(label)
-                result["theseus_sync"] = True
+                # One upload omits the optional sync field even on success.
+                if self._version(ref)["id"] == 2:
+                    result["theseus_sync"] = True
             else:
                 result["theseus_sync"] = "failed: 404 version not found"
         return status, result
@@ -40,6 +42,9 @@ class VersionService(MockEvalPlatform):
                 return 200, {"items": []}
             items = [{"kind": "binary", "size": version["file_size"], "sha256": version["file_sha256"]}]
             stage = Path(sys.argv[1]).read_text(encoding="ascii")
+            if stage == "none":
+                # Simulate the old client recording an unqualified binary list.
+                return 200, {"items": items}
             cli = {**items[0], "kind": "cli_package"}
             if stage == "invalid":
                 if version["id"] == 1:

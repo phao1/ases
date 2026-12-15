@@ -967,7 +967,8 @@ async function main() {
       await until(() => page.evaluate(() => Boolean(document.querySelector('#eval-recheck-pair'))),
         'the blocked pair', 60000);
       assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未提交到平台');
-      assert(await page.evaluate(() => document.querySelector('#eval-job').textContent.includes('kind=cli_package')));
+      assert(await page.evaluate(() => document.querySelector('#eval-job').textContent.includes('theseus_sync')));
+      assert.equal(await page.evaluate(() => document.querySelector('#eval-retry-pair').textContent), '用原版本提交两组');
       assert(!await page.evaluate(() => Boolean(document.querySelector('#experiment-feedback'))));
       const versions = await api(address, '/api/versions');
       assert.equal(versions.length, 2);
@@ -994,7 +995,7 @@ async function main() {
       await writeFile(stage, 'auto');
       await page.click('#eval-retry-pair');
       await until(async () => (await api(address, '/_mock/status')).run_posts === 4, 'the explicit relaunch', 60000);
-      assert.deepEqual(await api(address, '/_mock/status'), {ready: true, upload_posts: 6, run_posts: 4});
+      assert.deepEqual(await api(address, '/_mock/status'), {ready: true, upload_posts: 4, run_posts: 4});
       assert.deepEqual(await api(address, '/api/versions'), versions);
       const runs = await api(address, '/api/runs');
       assert.equal(runs.length, 2);
@@ -1005,7 +1006,12 @@ async function main() {
         const job = await api(portal.address, '/api/jobs/' + rows.jobs[0].id);
         return job.delivery_retry && job.arms.every(a => a.rounds[0].evaluation_id) && job;
       }, 'both accepted versions');
-      assert(retry.arms.every(a => a.rounds[0].delivery.theseus_sync && a.rounds[0].delivery.sync_retry));
+      assert(retry.arms.every(a => a.rounds[0].delivery.sync_retry));
+      assert.deepEqual(retry.arms.map(a => a.rounds[0].delivery.sync_status).sort(), ['confirmed', 'not_reported']);
+      await page.wait(() => document.querySelector('#eval-job').textContent.includes('平台已接收，未返回同步状态') &&
+        document.querySelector('#eval-job').textContent.includes('补传后同步成功'), 'distinguish receipt from acceptance');
+      await until(() => page.evaluate(ids => ids.every(id => document.querySelector('.eval-plans').textContent
+        .includes('平台编号 ' + id)), retry.arms.map(a => a.rounds[0].evaluation_id)), 'the two accepted run IDs');
     });
   } finally {
     if (browser) {

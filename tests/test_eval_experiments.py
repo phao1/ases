@@ -7,7 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from ases import abilities, agent_package, eval_bundle, eval_observability, eval_tasks
+from ases import abilities, agent_package, eval_bundle, eval_observability, eval_program, eval_tasks
+from ases.eval_delivery import ArtifactAPI
 from ases.eval_experiments import ACCEPTANCE, LARGE, SMALL, catalog, preview
 from ases.eval_observability import trace as _real_trace
 from ases.eval_platform import EvalContent, EvalPlatform, EvalPlatformError
@@ -86,7 +87,7 @@ def platform(monkeypatch):
     stub = Platform()
     monkeypatch.setattr(eval_tasks, "time", lambda: stub.now)
     monkeypatch.setattr(agent_package, "build", stub.build)
-    monkeypatch.setattr(eval_tasks, "ensure_version", lambda client, pkg, confirmed_ref, audit: pkg.label)
+    monkeypatch.setattr(eval_tasks, "ensure_version", lambda client, pkg, confirmed_ref, audit, paired=False: pkg.label)
     monkeypatch.setattr(eval_tasks.eval_observability, "trace", stub.trace)
     monkeypatch.setattr(eval_tasks.eval_diagnosis, "diagnose", stub.diagnose)
     return stub
@@ -106,8 +107,10 @@ def _sync(tasks):
 
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_retry_pair_reuses_both_original_programs_or_neither(tmp_path, platform, monkeypatch, corrupt):
-    def reject(client, package, *, confirmed_ref, audit):
-        audit.update(implicit_kind=True, slot="missing", hash_matches=True,
+    def reject(client, package, *, confirmed_ref, audit, paired):
+        assert paired
+        audit.update(source="upload", receipt_hash=True, receipt_slot="unknown",
+                     implicit_kind=True, slot="missing", hash_matches=True,
                      version_id=1 + list(client.builds).index(package.label),
                      inventory={"other_entries": [{"kind": "binary", "hash_matches": True,
                                                    "size_matches": True, "version_matches": None}]})
@@ -118,6 +121,7 @@ def test_retry_pair_reuses_both_original_programs_or_neither(tmp_path, platform,
     original = _submit(tasks, {**PILOT, "key": "smoke"})
     _sync(tasks)
     before = tasks.get(original)
+    assert before["can_retry_delivery"]
     assert len(platform.builds) == 2 and not platform.payloads
     monkeypatch.setattr(agent_package, "build", Mock(side_effect=AssertionError("unexpected rebuild")))
     if corrupt:
@@ -134,6 +138,100 @@ def test_retry_pair_reuses_both_original_programs_or_neither(tmp_path, platform,
         with pytest.raises(EvalPlatformError, match="只支持"):
             tasks.retry_pair(new)
     assert tasks.get(original)["arms"] == before["arms"]
+
+
+@pytest.mark.parametrize("case", ["legacy_retry", "fresh", "accepted", "timeout", "again", "other_422",
+                                  "changed", "failed", "no_version_view"])
+def test_pair_without_sync_field(tmp_path, platform, monkeypatch, case):
+    """A web file match can trigger the run check, but never counts as a sync confirmation."""
+    tasks = EvalTasks(tmp_path / "db", platform)
+    versions, writes, posts = {}, [], []
+    registered = set()
+    accept = platform.submit
+    platform.artifact_contract = lambda: ArtifactAPI(documented=True, listing=True, implicit_kind=True)
+    platform.versions = lambda: list(versions.values())
+
+    def register(label, engine):
+        ref = str(len(versions) + 1)
+        versions[ref] = {"id": int(ref), "label": label, "engine": engine}
+        return versions[ref]
+
+    def listing(ref):
+        version = versions[ref]
+        item = {"kind": "binary", "sha256": version["file_sha256"], "size": version["file_size"]}
+        if case == "no_version_view":
+            return [item]
+        return {"version_id": int(ref), "label": version["label"], "items": [item]}
+
+    def upload(ref, path, *, contract):
+        writes.append("file")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        versions[ref].update(file_size=path.stat().st_size, file_sha256=digest)
+        receipt = {"sha256": digest, "bytes": path.stat().st_size}
+        if case == "failed" and versions[ref]["label"] in registered:
+            receipt["theseus_sync"] = "failed: 403"
+        return receipt
+
+    def submit(payload):
+        writes.append("run")
+        posts.append(payload)
+        if case == "other_422":
+            raise EvalPlatformError("无效任务", status=422, http_status=422)
+        if case == "timeout":
+            raise EvalPlatformError("timeout", status=408, http_status=408)
+        if case != "accepted" and (case == "again" or payload["version"] not in registered):
+            registered.add(payload["version"])
+            raise EvalPlatformError("该版本在执行侧无 cli_package artifact", status=422, http_status=422)
+        return accept(payload)
+
+    platform.register_version, platform.version_artifacts = register, listing
+    platform.upload_binary, platform.submit = upload, submit
+    platform.runs = Mock(return_value=[])
+
+    def old_upload(client, package, *, audit, confirmed_ref, paired, original_ref=None):
+        # The previous release required a top-level sync field even before registration.
+        return eval_program.ensure_version(client, package, audit=audit, resync_ref=original_ref)
+
+    monkeypatch.setattr(eval_tasks, "ensure_version", old_upload if case in ("legacy_retry", "changed")
+                        else eval_program.ensure_version)
+    group = _submit(tasks, {**PILOT, "key": "smoke"})
+    if case in ("legacy_retry", "changed"):
+        _sync(tasks)
+        blocked = tasks.retry_pair(group)
+        _sync(tasks)
+        before = tasks.get(blocked)
+        assert before["delivery_retry"] and before["can_retry_delivery"] and not posts
+        assert all(a["rounds"][0]["delivery"]["inventory"]["version_view"] for a in before["arms"])
+        writes.clear()
+        monkeypatch.setattr(eval_tasks, "ensure_version", eval_program.ensure_version)
+        group = tasks.retry_pair(blocked)
+        assert EvalTasks(tmp_path / "db", platform).retry_pair(blocked) == group
+        if case == "changed":
+            for row in versions.values():
+                row["file_sha256"] = "0" * 64
+    _sync(tasks)
+    result = tasks.get(group)
+    rounds = [arm["rounds"][0] for arm in result["arms"]]
+    if case == "legacy_retry":
+        assert writes == ["run", "file", "run"] * 2
+        assert tasks.get(blocked)["arms"] == before["arms"]
+    if case in ("legacy_retry", "fresh", "accepted"):
+        assert len(platform.payloads) == 2 and not result["can_retry_delivery"]
+        assert all(p["tasks"] == ["expr-try-catch-errors"] and p["repeats"] == [1] for p in posts)
+        assert all(row["delivery"]["sync_status"] == "not_reported" and
+                   "theseus_sync" not in row["delivery"] for row in rounds)
+        assert posts == [p for p in platform.payloads for _ in range(1 if case == "accepted" else 2)]
+    else:
+        assert not platform.payloads
+        if case == "timeout":
+            platform.now += 31
+            _sync(tasks)
+            assert len(posts) == 1 and rounds[0]["phase"] == "confirm"
+        else:
+            assert all(row["phase"] == "rejected" for row in rounds)
+            assert len(posts) == {"again": 4, "other_422": 2, "changed": 0, "failed": 2, "no_version_view": 0}[case]
+            if case == "again":
+                assert not result["can_retry_delivery"] and all(row["delivery"]["guard_rejected"] for row in rounds)
 
 
 def test_default_pair_previews_one_task_without_dispatch(platform):

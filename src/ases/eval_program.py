@@ -44,6 +44,14 @@ def _binary_view(state: dict, size: int) -> bool:
             and listing.get("current_cli") == 0 and matching_binary(state))
 
 
+def _paired_version_view(state: dict, size: int) -> bool:
+    """Recognize the web version projection, never an arbitrary binary-only service."""
+    listing = state["inventory"]
+    return (_binary_view(state, size) and state["documented"] and state["listing"]
+            and state["file_field"] == "file" and state["method"] == "POST"
+            and listing.get("version_view") is True and listing["other_entries"][0]["size_matches"] is True)
+
+
 def _find_version(client: EvalPlatform, label: str) -> dict | None:
     rows = [row for row in client.versions() if row["label"] == label]
     if len(rows) > 1:
@@ -158,7 +166,8 @@ def _missing_package(package: AgentPackage) -> EvalPlatformError:
 
 def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref: str | None = None,
                    progress: Callable[[str], None] | None = None, audit: dict | None = None,
-                   resync_ref: str | None = None, synced_ref: str | None = None) -> str:
+                   resync_ref: str | None = None, synced_ref: str | None = None,
+                   paired: bool = False, original_ref: str | None = None) -> str:
     """Return the platform version reference once the exact package is available."""
     if audit is None:
         audit = {}
@@ -172,7 +181,8 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
     if progress:
         progress(f"正在查找平台版本 {label}…")
     version = _find_version(client, label)
-    if resync_ref is not None and (not version or str(version.get("id")) != resync_ref):
+    expected_ref = original_ref or resync_ref
+    if expected_ref is not None and (not version or str(version.get("id")) != expected_ref):
         raise EvalPlatformError(f"原版本 {label} 的编号已变化或版本不存在，未重新上传。", status=422)
     created = False
     if version is None:
@@ -194,6 +204,14 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
         audit.update(state, source="preflight", expected_size=size)
         _check_artifact(state, label)
         projection = _binary_view(state, size)
+        if original_ref is not None:
+            # The snapshot has already been uploaded. The run endpoint creates
+            # the execution-side version *before* it checks for a CLI. Starting
+            # with another upload can never create that missing version.
+            if not paired or not _paired_version_view(state, size):
+                raise EvalPlatformError(f"原版本 {label} 的编号、文件或清单无法核实，未提交。", status=422)
+            audit.update(guarded_submit=True, sync_status="not_reported")
+            raise RegistrationRequired("已核实原版本，请由平台检查执行侧程序。", status=422)
         if resync_ref is not None and not projection:
             raise EvalPlatformError(f"原版本 {label} 的文件记录已变化，未重新上传。", status=422)
         if projection and resync_ref is None and synced_ref == ref and confirmed_ref == ref:
@@ -268,6 +286,15 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
                        cli_receipt=receipt if kinds and not binary_receipt else None)
     audit.update(state)
     _check_artifact(state, label)
+    if (paired and "theseus_sync" not in audit and audit["receipt_hash"] is True
+            and audit["receipt_slot"] == "unknown" and _paired_version_view(state, size)):
+        # Some web responses omit the sync field, including on successful
+        # uploads. Only the actual requested pair may use the run guard. Do
+        # not mark the file synced or cache a successful CLI confirmation.
+        audit.update(guarded_submit=True, sync_status="not_reported")
+        if resync_ref is None:
+            raise RegistrationRequired("上传回执未提供同步状态，请由平台检查执行侧程序。", status=422)
+        return ref
     if "theseus_sync" in audit or resync_ref is not None:
         if (not _binary_view(state, size) or audit.get("receipt_hash") is not True
                 or str(state["version_id"]) != ref):

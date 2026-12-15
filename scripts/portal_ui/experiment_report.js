@@ -96,11 +96,17 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     for (const arm of job.arms) {
       const cell = arms[arm.index];
       const link = button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
-      const delivery = arm.rounds[0]?.delivery;
-      const sync = delivery?.blocked ? '未提交' : delivery?.theseus_sync === true ?
+      const round = arm.rounds[0];
+      const delivery = round?.delivery;
+      const receipt = round?.evaluation_id ? '平台编号 ' + round.evaluation_id :
+        round?.registration_id ? '登记编号 ' + round.registration_id : '';
+      const sync = delivery?.blocked ? (delivery.sync_retry ? '平台未接收' : '未提交') : delivery?.theseus_sync === true ?
         (delivery.sync_retry ? '补传后同步成功' : '已同步到执行侧') :
-        delivery?.sync_retry && arm.status === 'uploading' ? '正在补传' : '';
-      evalRow(table.body, [link, element('small', [evalStatus(arm.status), sync].filter(Boolean).join(' · '))], [
+        delivery?.sync_retry && arm.status === 'uploading' ? '正在补传' :
+        delivery?.guarded_submit ? (receipt ? '平台已接收，未返回同步状态' :
+          round.phase === 'rejected' ? '平台已拒绝' : round.phase === 'confirm' ? '正在核对提交结果' :
+          round.phase === 'queued' ? '等待平台核对程序' : '未返回同步状态') : '';
+      evalRow(table.body, [link, element('small', [evalStatus(arm.status), receipt, sync].filter(Boolean).join(' · '))], [
         verdict(cell, arm), measured(count(cell?.tokens), cell?.tokens_source),
         measured(seconds(cell?.seconds), cell?.seconds_source), count(cell?.tool_calls),
         cell?.usd == null ? '—' : decimals(cell.usd, 4),
