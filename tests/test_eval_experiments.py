@@ -693,3 +693,22 @@ def test_exhausted_trace_retries_allow_analysis_and_stopped_jobs_skip_it(tmp_pat
     result = tasks.get(job)
     assert result["diagnosis"]["status"] == "ready"
     assert not result["experiment_metrics"]["comparisons"][0]["baseline_verified"]
+
+
+def test_smoke_reanalysis_refreshes_both_legacy_logs_without_resubmission(tmp_path, platform, monkeypatch):
+    tasks = EvalTasks(tmp_path / "db", platform)
+    job = _submit(tasks, {**PILOT, "key": "smoke", "inferhub": False})
+    _sync(tasks)
+    assert tasks.review_once() and len(platform.payloads) == 2
+    refresh = Mock(return_value={"summary": {"turns": 0, "failed": True, "ases": {}, "startup_code": "missing_base_url"},
+                                 "events_total": 0})
+    monkeypatch.setattr(eval_tasks.eval_observability, "trace", refresh)
+    tasks.retry_review(job)
+    assert not tasks.review_once()
+    _sync(tasks)
+    assert tasks.review_once() and not tasks.review_once()
+    assert {call.args[1] for call in refresh.call_args_list} == {1, 2}
+    assert refresh.call_count == 2 and all(call.kwargs["verify_patch"] for call in refresh.call_args_list)
+    pair = tasks.get(job)["experiment_metrics"]["comparisons"][0]
+    assert pair["pairs"] == 0 and all(row["startup_code"] == "missing_base_url" for row in pair["single_task"]["arms"])
+    assert len(platform.payloads) == len(platform.builds) == 2

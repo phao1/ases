@@ -12,6 +12,7 @@ from ases.eval_bundle import VERSION
 from ases.eval_catalog import _NO_DATE, _date
 from ases.eval_experiments import LARGE, SMALL
 from ases.eval_observability import _flag, attempt_id
+from ases.eval_trace import STARTUP_CODES
 
 _MIN_FORMAL_TASKS = 30
 _RESAMPLES = 2_000
@@ -56,6 +57,11 @@ def _resources(attempt: dict, trace: dict) -> dict:
 def execution_evidence(trace: dict) -> dict:
     """Only fixed fields and counters can enter the portable execution report."""
     result = {"patch": trace.get("patch"), "failed": trace.get("failed")}
+    if isinstance(code := trace.get("startup_code"), str) and code in STARTUP_CODES:
+        result["startup_code"] = code
+    for key in ("duration_ms", "duration_api_ms"):
+        if (value := _number(trace.get(key))) is not None:
+            result[key] = value
     if isinstance(ases := trace.get("ases"), dict):
         result["ases"] = {key: ases[key] for key in (
             "opencode", "opencode_version", "opencode_status", "opencode_steps", "requested_window", "window",
@@ -137,11 +143,17 @@ def matching_attempts(plan: dict, arm: dict) -> dict[tuple[str, int], tuple[dict
     return attempts
 
 
+def execution_failed(attempt: dict, trace: dict) -> bool:
+    code = attempt.get("agent_exit")
+    return (attempt.get("status") == "error" or trace.get("failed") is True
+            or type(code) is int and code != 0)
+
+
 def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
     observations = {}
     for key, (row, attempt) in matching_attempts(plan, arm).items():
         passed = graded_result(attempt)
-        if passed is None:
+        if passed is None and not (plan.get("key") == "smoke" and attempt.get("status") == "error"):
             continue
         ident = attempt_id(attempt)
         trace = traces.get((row["rep"], ident), {})
@@ -172,7 +184,12 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
                 cell["tokens"] = _first(run, "tokens_total", "total_tokens")
             tools = _first(attempt, "tool_calls", "tool_calls_total", "total_tool_calls")
             cell["tool_calls"] = tools if tools is not None else _first(run, "tool_calls", "tool_calls_total")
-            telemetry = execution_evidence(trace).get("ases", {})
+            info = execution_evidence(trace)
+            cell["execution_failed"] = execution_failed(attempt, trace)
+            cell["startup_code"] = info.get("startup_code")
+            cell["duration_ms"] = info.get("duration_ms")
+            cell["duration_api_ms"] = info.get("duration_api_ms")
+            telemetry = info.get("ases", {})
             cell["usage"] = {"input": _number(trace.get("total_input_tokens")),
                              "output": _number(trace.get("output_tokens")),
                              "peak": _number(telemetry.get("max_delivered_tokens")),
@@ -192,7 +209,8 @@ def _single_task(plan: dict, observations: list[dict], paired: bool) -> dict:
             rows.append(None)
             continue
         row = {"passed": cell["evidence"]["passed"], "window_ok": cell["window_ok"], "usage": cell["usage"],
-               "tool_calls": cell["tool_calls"], "usd": cell["usd"]}
+               "tool_calls": cell["tool_calls"], "usd": cell["usd"],
+               **{k: cell[k] for k in ("execution_failed", "startup_code", "duration_ms", "duration_api_ms")}}
         for metric in ("tokens", "seconds"):
             # Prefer the same source for both values, as in _ratio.
             source = metric
@@ -312,7 +330,7 @@ def _comparison(plan: dict, comparison: dict, observations: list[dict], arms: li
         for rep in repeats:
             a = observations[left].get((task, rep))
             b = observations[right].get((task, rep))
-            if not a or not b:
+            if not a or not b or a.get("execution_failed") or b.get("execution_failed"):
                 continue
             evaluation = a["evidence"]["evaluation_id"]
             if evaluation is not None and evaluation == b["evidence"]["evaluation_id"]:
@@ -449,7 +467,10 @@ def experiment_metrics(plan: dict, arms: list[dict], traces: dict[str, dict[tupl
     observations = [_observations(plan, i, arm, traces.get(arm["id"], {})) for i, arm in enumerate(arms)]
     comparisons = [_comparison(plan, spec, observations, arms) for spec in plan["comparisons"]]
     if plan.get("key") == "smoke":
-        comparisons[0]["single_task"] = _single_task(plan, observations, bool(comparisons[0]["pairs"]))
+        comparison = comparisons[0]
+        single = comparison["single_task"] = _single_task(plan, observations, bool(comparison["pairs"]))
+        if any(cell and cell["execution_failed"] for cell in single["arms"]):
+            comparison["reason"] = "有程序执行失败。本次不比较解题能力、Token、费用或耗时倍数。"
     return {"comparisons": comparisons, "metrics": _scorecard(plan, comparisons),
             "method": {"unit": "task", "resamples": _RESAMPLES, "seed": _SEED,
                        "min_tasks": _MIN_FORMAL_TASKS, "confidence": 0.95}}

@@ -189,3 +189,88 @@ def test_no_model_or_unverifiable_references_retain_the_local_diagnosis(monkeypa
     assert "InferHub" in result["note"]
     expected = "无法连接" if isinstance(reply, Exception) else "证据编号" if reply else "格式"
     assert expected in result["note"]
+
+
+_ADDRESS = "Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL"
+
+
+def _smoke():
+    plan, arms = _experiment(["private-case"])
+    plan.update(key="smoke", formal=False, arms=plan["arms"][1::-1],
+                comparisons=[{"key": "north", "left": 0, "right": 1}])
+    arms = arms[1::-1]
+    for arm in arms:
+        arm["rounds"][0]["attempts"][0].update(status="failed", agent_exit=1, duration_seconds=56)
+    terminal = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                "result": _ADDRESS, "duration_ms": 1, "duration_api_ms": 0, "num_turns": 0,
+                "usage": {"input_tokens": 0, "output_tokens": 0}, "session_id": "private-session",
+                "ases": {"calls": {"main": 0, "expert": 0, "consult": 0, "private-role": 0}}}
+    trace = eval_trace.parse(json.dumps(terminal) + " ases-agent: " + _ADDRESS)["summary"]
+    return plan, arms, {"full": {(1, "200"): trace}}
+
+
+def test_smoke_terminal_error_beats_exit_code_and_platform_timing_and_does_not_blame_peer():
+    plan, arms, traces = _smoke()
+    report = _run(plan, arms, traces)
+    assert report["total_failures"] == 2 and "同一启动错误" not in report["summary"]
+    first, other = report["evidence"]
+    assert first["arm"] == 0 and other["arm"] == 1
+    facts = "".join(first["facts"])
+    assert all(s in facts for s in (_ADDRESS, "平台记录时长 56 秒", "程序耗时 1 毫秒", "API 耗时 0 毫秒",
+                                    "主控 0 次", "输入（含缓存） 0 Token", "agent_exit 为 1"))
+    assert "原生 OpenCode" in "".join(other["facts"]) and _ADDRESS not in "".join(other["facts"])
+    confirmed, unknown = report["findings"]
+    assert confirmed["confirmed"] and confirmed["evidence_ids"] == ["E1"]
+    assert not unknown["confirmed"] and unknown["evidence_ids"] == ["E2"]
+    comparison = experiment_metrics(plan, arms, traces)["comparisons"][0]
+    assert comparison["pairs"] == comparison["ties"] == 0
+    assert all(comparison[k] is None for k in ("delta", "time_ratio", "token_ratio", "cost_ratio"))
+    a, b = comparison["single_task"]["arms"]
+    assert a["seconds"] == b["seconds"] == 56 and a["duration_ms"] == 1 and a["duration_api_ms"] == 0
+    assert a["startup_code"] == "missing_base_url" and not b["startup_code"]
+    assert a["execution_failed"] and b["execution_failed"]
+
+
+def test_smoke_only_group_matching_terminal_errors_and_keep_them_when_analysis_fails(monkeypatch):
+    plan, arms, traces = _smoke()
+    event = {"type": "error", "error": {"data": {"message": _ADDRESS}}}
+    traces["reference"] = {(1, "100"): eval_trace.parse(json.dumps(event))["summary"]}
+    http = Mock()
+    http.return_value.getresponse.return_value.status = 404
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    report = _run(plan, arms, traces, inferhub=True, model="analyst")
+    assert report["source"] == "rules" and "同一启动错误" in report["summary"]
+    assert "事后分析" in report["note"] and "404" in report["note"]
+    assert len(report["findings"]) == 1 and report["findings"][0]["evidence_ids"] == ["E1", "E2"]
+    assert http.call_count == 2
+
+
+@pytest.mark.parametrize("extra", [{"is_error": False}, {"num_turns": 1}, {"duration_api_ms": 9},
+                                   {"result": _ADDRESS + " private"}, {"result": {"message": _ADDRESS}},
+                                   {"usage": {"output_tokens": 1}}, {"ases": {"calls": {"main": 1}}}])
+def test_only_exact_terminal_startup_errors_are_recognized(extra):
+    event = {"type": "result", "is_error": True, "result": _ADDRESS, **extra}
+    summary = eval_trace.parse(json.dumps(event))["summary"]
+    assert "startup_code" not in summary and "private" not in str(summary)
+    assistant = {"type": "assistant", "message": {"content": _ADDRESS}}
+    assert "startup_code" not in eval_trace.parse(json.dumps(assistant))["summary"]
+
+
+def test_smoke_responses_fallback_preserves_confirmed_facts_and_keeps_raw_text_local(monkeypatch):
+    plan, arms, traces = _smoke()
+    finding = {"title": "unsupported", "hypothesis": "inference", "suggestion": "test", "evidence_ids": ["E1"]}
+    second = Mock(status=200)
+    second.read.return_value = json.dumps({"output": [{"type": "message", "content": [
+        {"type": "output_text", "text": json.dumps({"findings": [finding]})}]}]}).encode()
+    http = Mock()
+    http.return_value.getresponse.side_effect = [Mock(status=404), second]
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    report = _run(plan, arms, traces, inferhub=True, model="analyst")
+    chat, responses = http.return_value.request.call_args_list
+    assert chat.args[1] == "/v1/chat/completions" and responses.args[1] == "/v1/responses"
+    one, two = [json.loads(call.kwargs["body"]) for call in (chat, responses)]
+    assert two["input"] == one["messages"][1]["content"] and two["store"] is False
+    assert json.loads(two["input"]) == {row["id"]: row["facts"] for row in report["evidence"]}
+    assert "private" not in str(two) and "同因" in two["instructions"]
+    assert report["source"] == "inferhub" and report["route"] == "/v1/responses"
+    assert report["findings"][0]["confirmed"] and "unsupported" not in str(report)

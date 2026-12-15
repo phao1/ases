@@ -19,6 +19,22 @@ _ABILITY = {"read_symbol": "map", "callers": "map", "impact": "map", "read": "kn
             "ask_region": "experts", "expand": "overview", "board": "board", "consult": "consult"}
 
 
+# Only exact, pre-request errors are portable. Never retain arbitrary error text.
+_STARTUP_ERRORS = {
+    "Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL": "missing_base_url",
+    "Missing environment variable for baseURL": "missing_base_url_env",
+    "Missing environment variable for apiKey": "missing_key_env",
+    "Supply a model with --model provider/model": "missing_model",
+    "Supply a task prompt as an argument or on stdin": "missing_prompt",
+    "Task workdir must be a directory": "invalid_workdir",
+}
+STARTUP_CODES = frozenset(_STARTUP_ERRORS.values())
+
+
+def _startup_code(message: object) -> str | None:
+    return _STARTUP_ERRORS.get(message.strip()) if isinstance(message, str) else None
+
+
 def strip_ansi(text: str) -> str:
     return _ANSI.sub("", text)
 
@@ -137,6 +153,7 @@ class _Trace:
     finished: int | float | None = None
     result: dict = field(default_factory=dict)
     failed: bool | None = None
+    startup_code: str | None = None
 
     def add(self, kind: str, **fields: object) -> dict:
         self.total += 1
@@ -257,10 +274,14 @@ class _Trace:
             self.finished = timestamp if self.finished is None else max(self.finished, timestamp)
         if kind == "result":
             self.result = record
+            self.startup_code = _startup_code(record.get("result"))
         elif kind in ("assistant", "user") and isinstance(message := record.get("message"), dict):
             self.cc_message(kind, message)
         elif kind == "error":
             self.failed = True
+            error = record.get("error")
+            data = error.get("data") if isinstance(error, dict) else None
+            self.startup_code = _startup_code(data.get("message")) if isinstance(data, dict) else None
             if isinstance(record.get("ases"), dict):
                 self.result["ases"] = record["ases"]
         elif isinstance(part := record.get("part"), dict):
@@ -282,6 +303,17 @@ class _Trace:
             failed = (False if subtype == "success" else True if isinstance(subtype, str) and subtype.startswith("error")
                       else self.failed)
         usage = self.usage | _cc_usage(self.result.get("usage"))
+        details = {}
+        if (api := _number(self.result.get("duration_api_ms"))) is not None:
+            details["duration_api_ms"] = api
+        if millis is not None and (api is not None or failed is True):
+            details["duration_ms"] = millis
+        if failed is True:
+            if self.result.get("subtype") in ("error_during_execution", "error_max_turns"):
+                details["subtype"] = self.result["subtype"]
+            if self.startup_code and not (turns or self.turns or self.steps or self.total or api
+                                          or any(usage.values()) or any((ases or {}).get("calls", {}).values())):
+                details["startup_code"] = self.startup_code
         input_total = (usage["input_tokens"] + usage.get("cached_tokens", 0) + usage.get("cache_write_tokens", 0)
                        if "input_tokens" in usage else None)
         return {"events": [*self.first, *self.last], "events_total": self.total,
@@ -289,7 +321,7 @@ class _Trace:
                 "summary": {"turns": turns if turns is not None else self.steps or self.turns or None,
                             "tools": dict(self.tools), "errors": self.errors, "total_input_tokens": input_total,
                             **{key: usage.get(key) for key in ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens")},
-                            "seconds": seconds, "failed": failed,
+                            "seconds": seconds, "failed": failed, **details,
                             "abilities": {key: value for key, value in self.abilities.items() if value > 0}, "ases": ases}}
 
 

@@ -1,4 +1,4 @@
-"""Explain a bounded sample of completed ASES attempts, with traceable evidence."""
+"""Explain a bounded sample of evaluation attempts, with traceable evidence."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from collections import defaultdict
 from http.client import HTTPConnection, HTTPException
 
 from ases import eval_experiments, eval_observability
-from ases.eval_metrics import graded_result, matching_attempts
+from ases.eval_metrics import _resources, execution_evidence, execution_failed, graded_result, matching_attempts
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 from ases.eval_tools import ACTIONS
 from ases.gateway.chat import encode_request, json_object, strip_thinking
@@ -21,11 +21,31 @@ _MODEL = re.compile(r"\w[\w./@+:-]{0,255}")
 _REDACT = SecretRedactor(None, credential_fields=True)
 _TOOL_NAMES = {*ACTIONS, "list_regions", "opencode_read", "opencode_glob", "opencode_grep"}
 _LABELS = {row["id"]: row["title"] for row in eval_experiments.options()["focus"]}
+_STARTUP = {
+    "missing_base_url": (
+        "启动失败 · 缺少模型服务地址",
+        "程序读取模型配置时没有找到可用的地址，在首次模型请求前退出。题面已通过非空检查。",
+        "请 Eval 执行器维护者检查答题容器内启动进程的 OPENAI_BASE_URL 或 ANTHROPIC_BASE_URL，"
+        "或所选 provider 的 options.baseURL。应指向本次答题的实录代理。只核对是否设置，不输出值。"
+        "修复后重新发起单题联调，确认两组各有首条模型请求。"),
+    "missing_base_url_env": ("启动失败 · 模型地址变量缺失", "provider 的 baseURL 引用了空或未设置的环境变量。",
+                             "在答题容器中核对该变量是否已注入，修复后确认出现首次模型请求。"),
+    "missing_key_env": ("启动失败 · 鉴权变量缺失", "provider 的 apiKey 引用了空或未设置的环境变量。",
+                        "请平台核对答题进程的变量注入，只核对是否设置，勿输出值。"),
+    "missing_model": ("启动失败 · 缺少模型标识", "启动参数和生效的配置均未指定模型。",
+                      "核对执行器传入的 --model 和所选 provider。"),
+    "missing_prompt": ("启动失败 · 题面为空", "启动参数和标准输入都未提供有效题面。",
+                       "核对执行器是否将完整题面作为一个参数传给程序。"),
+    "invalid_workdir": ("启动失败 · 工作目录无效", "程序找不到指定的题目工作目录。",
+                        "核对答题容器中的工作树挂载位置和启动目录。"),
+}
 _RULES = {
+    **_STARTUP,
     "timeout": ("联调时间已用完", "本次在限定时间内未完成。", "核对最后一次模型请求和工具调用耗时，再决定是否用标准时限复测。"),
     "scout": ("OpenCode 探查失败", "只读探查阶段可能没有交付可用计划。", "先核对探查退出状态、工具记录与模型回执，再复测探查完成率和同题通过率。"),
     "window": ("上下文超窗", "请求被拒后，压缩上下文时可能漏掉关键证据。", "核对首次超窗前后的原文地址，在相同窗口下只调整保留策略，比较超窗次数与同题通过率。"),
-    "execution": ("执行异常", "程序可能在提交可判分的修改前退出。", "先核对退出码与末轮日志，再固定版本和模型复跑，单独统计异常退出率。"),
+    "execution": ("执行失败 · 原因待核实", "有异常退出记录，现有摘要无法确定直接原因。",
+                  "查看本组做题日志最后的 result.result 或 error.data.message，并对照模型请求记录。不能仅凭零用量认定缺少配置。"),
     "patch": ("空补丁", "修改可能没有进入平台采集的差异。", "核对工作树中新增和已跟踪文件的差异，复跑后比较空补丁率与通过率。"),
     "handoff": ("专家陈述未全部保留", "最终上下文可能遗漏了与修改相关的专家陈述。", "按原文地址核对未保留的陈述，在开发题上只改变交接保留策略，比较陈述保留率与同题成功率。"),
     "review_claims": ("黑板条目尚未复核", "部分与修改相关的黑板条目可能缺少核实。", "先核对这些条目是否被用于修改，再在开发题上只切换复核，比较复核覆盖率与同题成功率。"),
@@ -63,22 +83,23 @@ def _winners(metrics: dict) -> dict:
 
 
 def _sample(plan: dict, arms: list[dict], metrics: dict, traces: dict) -> tuple[list[dict], int]:
+    smoke = plan.get("key") == "smoke"
     winners = _winners(metrics)
     cases = []
     for index, arm in enumerate(arms):
         planned = plan["arms"][index]
-        if planned.get("abilities") is None or planned.get("opencode") == "native":
+        if planned.get("abilities") is None or (planned.get("opencode") == "native" and not smoke):
             continue
         full = planned["key"] == "full"
         for (task, rep), (row, attempt) in matching_attempts(plan, arm).items():
             if (graded_result(attempt) is not False and attempt.get("status") != "error"
-                    and not (plan.get("key") == "quick" and graded_result(attempt) is True)):
+                    and not ((smoke or plan.get("key") == "quick") and graded_result(attempt) is True)):
                 continue
             aid = eval_observability.attempt_id(attempt)
             peers = winners[index, task, rep, aid]
             trace = traces.get(arm["id"], {}).get((rep, aid))
             priority = (not any(key == "north" for key, _ in peers), not peers, not full, trace is None)
-            cases.append({"arm": index, "task": task, "rep": rep, "evaluation_id": row.get("evaluation_id"),
+            cases.append({"arm": index, "smoke": smoke, "task": task, "rep": rep, "evaluation_id": row.get("evaluation_id"),
                           "attempt_id": aid, "attempt": attempt, "trace": trace, "peers": peers, "priority": priority})
     # Give different tasks a chance to appear before a second repetition of the same task.
     ordered = sorted(cases, key=lambda case: (*case["priority"], case["task"], case["rep"], case["arm"]))
@@ -122,6 +143,30 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
     if errors := trace.get("tool_errors"):
         locations = "、".join(f"#{row['n']} {row['tool']}" for row in errors)
         facts.append(f"可回放的报错事件有 {locations}。")
+    execution = execution_evidence(trace)
+    if trace.get("subtype") in ("error_during_execution", "error_max_turns"):
+        facts.append(f"结束事件为 {trace['subtype']}。")
+    for key, label in (("duration_ms", "程序耗时"), ("duration_api_ms", "模型 API 耗时")):
+        if key in execution:
+            facts.append(f"{label} {execution[key]} 毫秒。")
+    calls = execution.get("ases", {}).get("calls", {})
+    roles = {"opencode": "OpenCode", "main": "主控", "expert": "专家", "consult": "会商"}
+    if calls:
+        counts = "、".join(f"{label} {calls[key]} 次" for key, label in roles.items() if key in calls)
+        facts.append(f"已记录的模型调用为{counts}。")
+    for key, label in (("total_input_tokens", "输入（含缓存）"), ("output_tokens", "输出")):
+        if type(value := trace.get(key)) in (int, float):
+            facts.append(f"{label} {value} Token。")
+    if isinstance(tools := trace.get("tools"), dict):
+        facts.append(f"记录到工具调用 {sum(n for n in tools.values() if type(n) is int)} 次。")
+    if (patch := trace.get("patch")) in ("nonempty", "empty", "missing", "listed", "ambiguous"):
+        label = {"nonempty": "非空", "empty": "为空", "missing": "未列出", "listed": "大小未知", "ambiguous": "有多份"}[patch]
+        facts.append(f"当前补丁{label}。")
+    if (code := execution.get("startup_code")) in _STARTUP:
+        facts.append(_STARTUP[code][1])
+        if code == "missing_base_url":
+            facts.append("启动报错匹配 Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL。")
+        return code
     ases = trace.get("ases") or {}
     if ases.get("timed_out"):
         facts.append("已触发最小联调的作答时限。")
@@ -168,15 +213,27 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
 
 def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform | None) -> tuple[dict, str]:
     attempt = case["attempt"]
-    error = attempt.get("status") == "error"
+    summary = case["trace"] or {}
+    error = execution_failed(attempt, summary)
     passed = graded_result(attempt)
-    facts = ["平台标记执行错误，缺少有效判分。" if error else
-             "平台判题通过。" if passed else "平台判题未通过。"]
-    current = configs[case["arm"]]["abilities"]
-    active = "、".join(label for name, label in _LABELS.items() if name in current)
-    facts.append(f"本组计划启用 {active}。" if active else "本组计划只用基础工具。")
+    planned = configs[case["arm"]]
+    current = planned["abilities"]
+    native = planned.get("opencode") == "native"
+    facts = []
+    if case["smoke"]:
+        facts.append("同题同轮，计划运行原生 OpenCode · 1M。" if native else "同题同轮，计划运行 ASES · 200K。")
+        if (seconds := _resources(attempt, summary)["seconds"]) is not None:
+            facts.append(f"平台记录时长 {seconds:g} 秒，计时范围与程序日志不同。")
+    facts.append("平台标记执行错误，缺少有效判分。" if attempt.get("status") == "error" else
+                 "平台将本次运行标记为失败。" if attempt.get("status") == "failed" else
+                 "平台判题通过。" if passed else "平台判题未通过。")
+    if not native:
+        active = "、".join(label for name, label in _LABELS.items() if name in current)
+        facts.append(f"本组计划启用 {active}。" if active else "本组计划只用基础工具。")
     for key, index in sorted(case["peers"], key=lambda peer: peer[0] != "north")[:2]:
-        if key in ("north", "system"):
+        if native and key == "north":
+            facts.append("同题同轮，计划窗口为 200K 的 ASES 组通过。")
+        elif key in ("north", "system"):
             window = "1M" if key == "north" else "200K"
             facts.append(f"同题同轮，计划窗口为 {window} 的原生 OpenCode 对照组通过。")
         else:
@@ -188,8 +245,7 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
             if changes:
                 facts.append(f"同题同轮，{'、'.join(changes)} 的对照组通过。")
     code = attempt.get("agent_exit")
-    if type(code) is int and code:
-        error = True
+    if type(code) is int:
         facts.append(f"agent_exit 为 {code}。")
     trace = _trace_facts(case["trace"], facts)
     detail = _detail(client, case, facts) if client and not error and not passed else None
@@ -198,12 +254,16 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
         issues.add("execution")
     issue = next((key for key in _RULES if key in issues), "review")
     evidence = {key: case[key] for key in ("arm", "task", "rep", "evaluation_id", "attempt_id")}
-    evidence.update(id=ident, facts=facts, status=attempt.get("status"), passed=graded_result(attempt))
+    evidence.update(id=ident, facts=facts, status=attempt.get("status"), passed=passed, execution_failed=error)
     return evidence, issue
 
 
 class _AnalysisError(ValueError):
     """Only fixed diagnostic messages may be surfaced to the user."""
+
+
+class _RouteError(_AnalysisError):
+    """A local model or route was unavailable at the selected API."""
 
 
 def _inferhub(path: str, payload: dict | None = None) -> dict:
@@ -214,7 +274,8 @@ def _inferhub(path: str, payload: dict | None = None) -> dict:
                      headers={"Content-Type": "application/json"})
         response = conn.getresponse()
         if response.status != 200:
-            raise _AnalysisError(f"InferHub {path} 返回 HTTP {response.status}。")
+            error = _RouteError if response.status in (404, 405) else _AnalysisError
+            raise error(f"InferHub {path} 返回 HTTP {response.status}。")
         body = response.read(_RESPONSE_BYTES + 1)
         if len(body) > _RESPONSE_BYTES:
             raise _AnalysisError("InferHub 响应超过读取上限。")
@@ -223,7 +284,30 @@ def _inferhub(path: str, payload: dict | None = None) -> dict:
         conn.close()
 
 
-def _infer(evidence: list[dict], model: str) -> tuple[str, list[dict]]:
+def _completion(model: str, instructions: str, data: str) -> tuple[str, str]:
+    chat = "/v1/chat/completions"
+    try:
+        response = _inferhub(chat, {"model": model, "temperature": 0, "max_tokens": 1800, "stream": False,
+                                     "messages": [{"role": "system", "content": instructions},
+                                                  {"role": "user", "content": data}]})
+    except _RouteError as first:
+        # Only a definite 404/405, never a timeout or an ambiguous response.
+        route = "/v1/responses"
+        try:
+            response = _inferhub(route, {"model": model, "instructions": instructions, "input": data,
+                                         "max_output_tokens": 1800, "stream": False, "store": False})
+        except _AnalysisError as second:
+            raise _AnalysisError(f"{first}{second}请核对本机代理的接口路径和分析模型。") from None
+        if isinstance(response.get("output_text"), str):
+            return route, response["output_text"]
+        parts = [part["text"] for msg in response.get("output", []) if isinstance(msg, dict)
+                 and msg.get("type") == "message" for part in msg.get("content", [])
+                 if isinstance(part, dict) and part.get("type") == "output_text"]
+        return route, "".join(parts)
+    return chat, response["choices"][0]["message"]["content"]
+
+
+def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
     if not model:
         rows = _inferhub("/v1/models").get("data")
         if not isinstance(rows, list):
@@ -236,16 +320,16 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, list[dict]]:
     # names, endpoint/attempt identifiers, tests, tool arguments, and source on this host.
     observations = {row["id"]: row["facts"] for row in evidence}
     instructions = (
-        '请用中文分析 ASES 做题记录。通过时说明已验证的环节与未覆盖项，不要推断有故障或性能提升。'
+        '请用中文逐组分析编程助手的做题记录。先定位最早有证据的失败环节（启动配置、模型请求、工具、补丁、判题），'
+        '再区分已知原因和待验证假设。已确认的启动错误优先，未发起模型请求时不得归因于题目、提示词、窗口或模型能力。'
+        '平台时长与程序及 API 耗时口径不同。没有记录不等于零。两组耗时接近或用量为零不能证明同因。'
+        '仅在各组均有直接证据时合并原因。通过时说明已验证的环节与未覆盖项，不要推断有故障或性能提升。'
         '只输出 JSON 对象 {"findings":[{"title":"环节","hypothesis":"待验证假设",'
         '"suggestion":"下一轮只改一个因素的实验与观测指标","evidence_ids":["E1"]}]}，最多 4 项。'
         '每项引用输入中直接支持该假设的证据编号。轨迹计数不代表通信内容或成功率，相关性不能证明原因。'
         '仅基于给定事实，证据不足时写明缺少什么。不得猜测代码、题意、具体模型或失败用例内容。'
         '提出可在独立开发题上验证的通用改进，避免针对判题答案调参。')
-    response = _inferhub("/v1/chat/completions", {"model": model, "temperature": 0, "max_tokens": 1800,
-                       "stream": False, "messages": [{"role": "system", "content": instructions},
-                                                      {"role": "user", "content": json.dumps(observations, ensure_ascii=False)}]})
-    content = response["choices"][0]["message"]["content"]
+    route, content = _completion(model, instructions, json.dumps(observations, ensure_ascii=False))
     if not isinstance(content, str):
         raise ValueError
     text = strip_thinking(content).strip().removeprefix("```json").removesuffix("```").strip()
@@ -264,7 +348,7 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, list[dict]]:
                 raise ValueError
             finding[field] = _REDACT.text(value.strip().encode("utf-8", errors="replace").decode())
         findings.append(finding)
-    return model, findings
+    return model, route, findings
 
 
 def legacy_fact(fact: str) -> str:
@@ -293,14 +377,22 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
     for index, case in enumerate(cases):
         row, issue = _evidence(case, plan["arms"], f"E{index + 1}", client if index < _DETAILS else None)
         evidence.append(row)
-        if row["passed"] is not True:
+        if row["passed"] is not True or row["execution_failed"]:
             groups[issue].append(row["id"])
     findings = []
     for issue, ids in groups.items():
         title, hypothesis, suggestion = _RULES[issue]
-        findings.append({"title": title, "hypothesis": hypothesis, "suggestion": suggestion, "evidence_ids": ids})
+        findings.append({"title": title, "hypothesis": hypothesis, "suggestion": suggestion, "evidence_ids": ids,
+                         "confirmed": issue in _STARTUP})
     summary = (f"ASES 各组共 {total} 次未通过或执行出错，选取 {len(cases)} 次，另有 {total - len(cases)} 次未展开。"
                if cases else "尚无可分析的 ASES 失败记录。")
+    if plan.get("key") == "smoke":
+        total = sum(map(len, groups.values()))
+        summary = f"单题联调取得 {len(evidence)}/2 组可分析记录，其中 {total} 组未通过或执行出错。"
+        if any(len(ids) == 2 and code in _STARTUP for code, ids in groups.items()):
+            summary += "两组日志均确认同一启动错误，请先查共用的执行器配置。"
+        elif any(row["execution_failed"] for row in evidence):
+            summary += "请分别核对两组的执行记录，执行失败不能用来判断解题能力。"
     if check := metrics.get("check"):
         total = sum(row["passed"] is not True for row in evidence)
         summary = ("本题判题通过。" if check["passed"] else "本题判题未通过。" if check["graded"]
@@ -316,16 +408,24 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
             if check["simulated"]:
                 facts.append("本次为模拟数据，不能据此判断真实平台能否运行。")
     result = {"source": "rules", "model": "", "summary": summary, "total_failures": total,
-              "evidence": evidence, "findings": findings, "note": "基于本机规则生成，假设需另行验证。"}
+              "evidence": evidence, "findings": findings, "note": "根据执行记录在本机分析。"}
     if inferhub and evidence:
         try:
-            selected, generated = _infer(evidence, model)
+            selected, route, generated = _infer(evidence, model)
         except _AnalysisError as exc:
-            result["note"] = f"{exc}已采用本机规则。"
+            result["note"] = f"事后分析未完成。{exc}已采用本机规则。此错误不影响做题或判题。"
         except (OSError, HTTPException):
             result["note"] = "无法连接本机 InferHub 或读取超时。已采用本机规则。"
         except (ValueError, KeyError, IndexError, TypeError, RecursionError):
             result["note"] = "InferHub 返回的分析内容格式不符合要求。已采用本机规则。"
         else:
-            result.update(source="inferhub", model=selected, findings=generated, note="模型提出的假设需另行验证。")
+            # A model hypothesis must never overwrite a confirmed configuration error.
+            confirmed = [item for item in findings if item["confirmed"]]
+            known = {key for item in confirmed for key in item["evidence_ids"]}
+            suggestions = [item for item in generated if known.isdisjoint(item["evidence_ids"])]
+            covered = {key for item in suggestions for key in item["evidence_ids"]}
+            missing = [item for item in findings if not item["confirmed"] and covered.isdisjoint(item["evidence_ids"])]
+            result.update(source="inferhub", model=selected, route=route,
+                          findings=confirmed + suggestions + (missing if plan.get("key") == "smoke" else []),
+                          note="启动错误由本机核实，模型提出的假设需另行验证。" if confirmed else "模型提出的假设需另行验证。")
     return result

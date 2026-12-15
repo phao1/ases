@@ -1008,11 +1008,20 @@ class EvalTasks:
             db.execute("BEGIN IMMEDIATE")
             group = db.execute("SELECT spec,endpoint FROM ablation_groups WHERE id=?", (job_id,)).fetchone()
             plan = json.loads(group["spec"]).get("experiment", {}) if group else {}
-            if not plan.get("inferhub"):
+            smoke = plan.get("key") == "smoke" and not plan.get("formal")
+            if not smoke and not plan.get("inferhub"):
                 raise EvalPlatformError("本次实验未启用 InferHub 分析。")
             if not db.execute("""UPDATE experiment_reviews SET state='waiting' WHERE group_id=?
                                  AND state IN ('ready','failed')""", (job_id,)).rowcount:
                 raise EvalPlatformError("分析尚未结束或实验已停止。", status=409)
+            if smoke and self.client_for(group["endpoint"]):
+                # Legacy summaries lost the terminal error. Refresh both logs once,
+                # including previously successful reads. No run or grading request.
+                db.execute("""UPDATE traces SET due=?,readback=? WHERE due IS NULL AND EXISTS (
+                                  SELECT 1 FROM jobs j JOIN rounds r ON r.job=j.id
+                                  WHERE j.group_id=? AND r.job=traces.job AND r.rep=traces.rep
+                                  AND r.evaluation IS NOT NULL AND r.runner_fault='')""",
+                           (time(), _encode({"manual": True}), job_id))
             if plan.get("key") == "quick" and self.client_for(group["endpoint"]):
                 # Re-check late evidence on request, without another upload, run or grading request.
                 db.execute("""UPDATE traces SET due=? WHERE job IN (SELECT id FROM jobs WHERE group_id=?)
