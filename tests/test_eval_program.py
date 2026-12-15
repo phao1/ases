@@ -137,7 +137,7 @@ def test_launch_snapshots_sources_and_posts_the_exact_run_payload(tmp_path, plat
     assert result["rounds"][0]["attempts"][0]["task"]["short_id"] == _TASK
 
 
-def test_older_platform_reuses_the_confirmed_upload_across_rounds_and_restarts(tmp_path, platform, packages, monkeypatch):
+def test_older_platform_reuses_rounds_across_restart_but_a_new_job_gets_a_new_version(tmp_path, platform, packages, monkeypatch):
     platform.reports_hash = False
     path = tmp_path / "eval.sqlite3"
     tasks = eval_tasks.EvalTasks(path, platform.client)
@@ -153,12 +153,17 @@ def test_older_platform_reuses_the_confirmed_upload_across_rounds_and_restarts(t
 
     monkeypatch.setattr(platform, "respond", check_concurrent_claim)
     assert tasks.sync_once()
+    monkeypatch.setattr(platform, "respond", respond)
     restarted = eval_tasks.EvalTasks(path, platform.client)
-    restarted.submit(_submission(label="第二次"))
     _settle(restarted)
-    assert platform.mock.upload_posts == 1
-    assert len(platform.mock.versions) == 1
+    assert platform.mock.upload_posts == len(platform.mock.versions) == 1
+    assert [run["version"] for run in platform.run_payloads] == [restarted.get(first)["spec"]["version"]] * 2
+    second = restarted.submit(_submission(label="第二次"))
+    _settle(restarted)
+    assert platform.mock.upload_posts == len(platform.mock.versions) == 2
     assert len(platform.run_payloads) == 3
+    assert restarted.get(first)["spec"]["sha256"] != restarted.get(second)["spec"]["sha256"]
+    assert platform.run_payloads[0]["version"] != platform.run_payloads[2]["version"]
 
     other = PlatformStub("http://second.example.invalid/eval")
     restarted.set_client(other.client)
@@ -803,10 +808,13 @@ def test_cli_package_is_offline_and_run_ases_prints_progress(tmp_path, platform,
     streams = capsys.readouterr()
     receipt = json.loads(streams.out)
     assert receipt["status"] == "queued" and receipt["label"] == "对照"
+    version = packages[1][-1].label
+    assert version != packaged["label"]
+    assert sha256(platform.mock.uploads[1]).hexdigest() == packages[1][-1].sha256
     assert [line.split()[0] for line in streams.err.splitlines()] == [
-        "正在打包", "正在查找平台版本", "正在登记版本", "正在上传", f"正在下发评测任务（{packaged['label']}）…",
+        "正在打包", "正在查找平台版本", "正在登记版本", "正在上传", f"正在下发评测任务（{version}）…",
     ]
-    assert platform.run_payloads == [{"version": packaged["label"], "agent_engine": "opencode", "eval_set": _SUITE,
+    assert platform.run_payloads == [{"version": version, "agent_engine": "opencode", "eval_set": _SUITE,
                                       "model": "myai/deepseek-v3.2", "tasks": [_TASK, "pro-v2-py-02"], "repeats": [3],
                                       "label": "对照", "start_judge": True, "variant": "baseline"}]
 
@@ -819,7 +827,7 @@ def test_cli_abilities_apply_to_package_and_run_ases(tmp_path, platform, package
         assert json.loads(archive.read("ases/agent_config.json")) == {"abilities": ["map", "board"]}
     monkeypatch.setattr(EvalPlatform, "from_env", lambda _: platform.client)
     assert cli.main(["eval", "run-ases", "--suite", _SUITE, "--model", "myai/model", "--abilities", "map,board"]) == 0
-    assert platform.run_payloads[0]["version"] == label
+    assert platform.run_payloads[0]["version"] == packages[1][-1].label != label
     assert platform.mock.version_abilities == {1: ("map", "board")}
 
 
@@ -1218,23 +1226,23 @@ class SplitVersionService:
 def test_runner_sync_uses_original_request_once_after_explicit_rejection(tmp_path, platform, packages, monkeypatch):
     service = SplitVersionService(platform, monkeypatch)
     tasks = EvalTasks(tmp_path / "db", platform.client)
-    job = tasks.submit(_submission(label="paired", variant="new", repeats=[1], start_judge=True))
+    job = tasks.submit(_submission(label="paired", variant="new", repeats=[1, 2], start_judge=True))
     assert tasks.sync_once() and tasks.sync_once()
-    row, = tasks.get(job)["rounds"]
+    row = tasks.get(job)["rounds"][0]
     assert row["phase"] == "upload" and row["delivery"]["sync_retry"]
     assert "private-service" not in json.dumps(row)
     tasks = EvalTasks(tmp_path / "db", platform.client)
     _settle(tasks)
-    row, = tasks.get(job)["rounds"]
+    row, other = tasks.get(job)["rounds"]
     assert service.posts[0] == service.posts[1] == platform.run_payloads[0]
     assert service.posts[0]["tasks"] == [_TASK] and service.posts[0]["repeats"] == [1]
     assert row["delivery"]["theseus_sync"] is True and row["delivery"]["sync_retry"]
     assert row["delivery"]["inventory"]["current_cli"] == 0 and not row["delivery"]["cli_hash_matches"]
-    assert len(platform.run_payloads) == 1 and platform.mock.upload_posts == 2
-    other = tasks.submit(_submission())
-    _settle(tasks)
-    assert tasks.get(other)["rounds"][0]["delivery"]["source"] == "reuse"
+    assert other["delivery"]["source"] == "reuse"
     assert platform.mock.upload_posts == 2 and len(platform.run_payloads) == 2
+    assert len(packages[1]) == 1
+    assert {post["version"] for post in service.posts} == {packages[1][0].label}
+    assert sha256(platform.mock.uploads[1]).hexdigest() == packages[1][0].sha256
 
 
 @pytest.mark.parametrize("failure", [False, "true", 1, "failed: 507 storage full", "failed: 403", "failed: timeout", None])

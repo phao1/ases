@@ -1,7 +1,8 @@
 """Package the current ASES sources as the Linux program that the evaluation platform runs.
 
 The program is a prebuilt Linux Python runtime with a zip of the sources appended, so it can be made on
-any operating system without Docker or a compiler. The same sources always give the same bytes.
+any operating system without Docker or a compiler. Each build has a fresh archive ID. The program
+and its digest are saved together so subsequent rounds and retries use the exact same bytes.
 """
 
 import hashlib
@@ -14,6 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import UUID, uuid4
 
 from ases import config
 from ases.abilities import ALL, CONFIG_FILE, validate
@@ -72,12 +74,16 @@ class AgentSettings:
         return cls(enabled, window, opencode, time_limit_s)
 
 
-def _archive(sources: Path, settings: AgentSettings) -> bytes:
+def _archive(sources: Path, settings: AgentSettings, build_id: UUID) -> bytes:
     files = sorted((path.relative_to(sources.parent).as_posix(), path) for path in sources.rglob("*.py")
                    if "__pycache__" not in path.parts)
     buffer = io.BytesIO()
     # Stored, not deflated: compressed bytes depend on the zlib build, which would change the checksum.
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+        # The comment is part of the bytes hashed by both sides, but changes
+        # neither the Python modules nor the agent's packaged settings.
+        archive.comment = b"ases-build:" + build_id.hex.encode("ascii")
+
         def write(name: str, data: bytes) -> None:
             entry = zipfile.ZipInfo(name, _ZIP_DATE)
             entry.create_system, entry.external_attr = 3, 0o644 << 16
@@ -102,8 +108,9 @@ def _archive(sources: Path, settings: AgentSettings) -> bytes:
 
 def build(directory: Path, *, runtime: Path = RUNTIME, runtime_sha256: str = RUNTIME_SHA256,
           sources: Path = _SOURCES, abilities: Sequence[str] | None = None,
-          window: int | None = None, opencode: str | None = None, time_limit_s: int | None = None) -> AgentPackage:
-    """Write the program to `directory` and return it. An identical earlier package is reused."""
+          window: int | None = None, opencode: str | None = None, time_limit_s: int | None = None,
+          build_id: UUID | None = None) -> AgentPackage:
+    """Build a fresh package, or reproduce one by explicitly pinning its build ID."""
     settings = AgentSettings.validated(abilities, window, opencode, time_limit_s)
     try:
         program = runtime.read_bytes()
@@ -111,7 +118,7 @@ def build(directory: Path, *, runtime: Path = RUNTIME, runtime_sha256: str = RUN
         raise ValueError(f"找不到 ASES 的 Linux 运行环境 {runtime}。请从 ASES 代码仓库目录启动，并更新到最新代码。") from None
     if hashlib.sha256(program).hexdigest() != runtime_sha256:
         raise ValueError(f"ASES 的 Linux 运行环境 {runtime} 内容不完整。请重新下载代码。")
-    program += _archive(sources, settings)
+    program += _archive(sources, settings, build_id if build_id is not None else uuid4())
     digest = hashlib.sha256(program).hexdigest()
     directory.mkdir(parents=True, exist_ok=True)
     package = AgentPackage(directory / f"ases-agent-{digest[:12]}", digest)

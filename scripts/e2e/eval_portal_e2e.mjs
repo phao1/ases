@@ -24,7 +24,7 @@ const checks = [
   ['E', 'Results collected with page closed, events and JSON download'],
   ['F', 'Connection, task and results survive portal restart'],
   ['G', 'ASES starts on a platform with no versions, uploads once, and finishes'],
-  ['H', 'A second ASES launch reuses the uploaded program'],
+  ['H', 'A second ASES launch uploads a new program version'],
   ['I', 'Recorded steps, code changes, grading and files of one task'],
   ['J', 'Ability comparison: choose plans, run them, see which abilities matter'],
   ['K', 'A comparison can be stopped'],
@@ -580,10 +580,11 @@ async function main() {
         return job.finished_at && job;
       }, 'the second ASES job to finish', 45000);
       assert.equal(result.status, 'done');
-      assert.equal(result.spec.version, asesJob.spec.version);
+      assert.notEqual(result.spec.version, asesJob.spec.version);
+      assert.notEqual(result.spec.sha256, asesJob.spec.sha256);
       const counts = await api(asesMock, '/_mock/status', mockHeaders);
       assert.equal(counts.run_posts, 2);
-      assert.equal(counts.upload_posts, 1);
+      assert.equal(counts.upload_posts, 2);
     });
 
     await check(8, async () => {
@@ -857,13 +858,15 @@ async function main() {
                             ...result.experiment.tasks]) assert(!json.includes(value), 'Execution export must omit internal data');
       await page.shot('13-execution-check.png');
       await page.click('#launch-back');
-      await page.wait(() => !document.querySelector('#experiment-start').disabled, 'retry the same program');
+      await page.wait(() => !document.querySelector('#experiment-start').disabled, 'launch a fresh version');
       await page.click('#experiment-start');
-      await page.wait(() => document.querySelector('.eval-delivery')?.textContent.includes('已跳过重复上传'),
-        'a matching binary alone cannot repair the CLI registration');
-      assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未提交到平台');
+      await page.wait(() => document.querySelector('#eval-job-status').textContent === '未提交到平台',
+        'a new binary alone still cannot attest to the runner package');
+      const versions = await api(lateMock, '/api/versions');
+      assert.equal(versions.length, 2);
+      assert.notEqual(versions[0].file_sha256, versions[1].file_sha256);
       const counts = await api(lateMock, '/_mock/status');
-      assert.equal(counts.upload_posts, 1);
+      assert.equal(counts.upload_posts, 2);
       assert.equal(counts.run_posts, 1);
     });
     await check(15, async () => {

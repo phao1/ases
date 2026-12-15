@@ -3,11 +3,13 @@
 import hashlib
 import json
 import sqlite3
+from functools import partial
 from unittest.mock import Mock
 
 import pytest
 
 from ases import abilities, agent_package, eval_bundle, eval_observability, eval_program, eval_tasks
+from ases.agent_package import build as _real_build
 from ases.eval_delivery import ArtifactAPI
 from ases.eval_diagnosis import diagnose as _real_diagnose
 from ases.eval_experiments import ACCEPTANCE, LARGE, SMALL, catalog, preview
@@ -104,6 +106,34 @@ def _sync(tasks):
         if not tasks.sync_once():
             return
     pytest.fail("Unexpected repeated work without clock advance")
+
+
+def test_new_smoke_jobs_build_four_distinct_packages_but_request_replay_keeps_them(tmp_path, platform, monkeypatch):
+    runtime = tmp_path / "runtime"
+    runtime.write_bytes(b"\x7fELF-test")
+    sources = tmp_path / "src" / "ases"
+    sources.mkdir(parents=True)
+    (sources / "__init__.py").write_bytes(b"")
+    monkeypatch.setattr(eval_bundle, "bundle_opencode", lambda archive: archive.writestr("opencode", b"stub"))
+    monkeypatch.setattr(agent_package, "build", partial(
+        _real_build, runtime=runtime, runtime_sha256=hashlib.sha256(runtime.read_bytes()).hexdigest(), sources=sources,
+    ))
+
+    tasks = EvalTasks(tmp_path / "db", platform)
+    selection = {**PILOT, "key": "smoke"}
+    request = {"experiment": selection, "digest": preview(platform, selection)["digest"]}
+    first, second = tasks.submit(request), tasks.submit(request)
+    assert first != second
+    resumed = EvalTasks(tasks.database, platform)
+    assert resumed.submit(request, request_id=first) == first
+
+    directory = tmp_path / "agent-packages"
+    with sqlite3.connect(tasks.database) as db:
+        rows = db.execute("SELECT package_file,package_sha256 FROM jobs").fetchall()
+    assert len(rows) == len({sha for _, sha in rows}) == len(list(directory.iterdir())) == 4
+    assert all(hashlib.sha256((directory / name).read_bytes()).hexdigest() == sha for name, sha in rows)
+    versions = {arm["version"] for job in (first, second) for arm in resumed.get(job)["arms"]}
+    assert versions == {f"ases-{sha[:12]}" for _, sha in rows}
 
 
 @pytest.mark.parametrize("corrupt", [False, True])

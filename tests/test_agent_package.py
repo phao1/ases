@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import zipfile
+from uuid import UUID
 
 import pytest
 
@@ -36,7 +37,31 @@ def test_package_is_runnable_and_contains_only_sources(tree, tmp_path):
     assert out.stdout.strip() == "41 ['ases/__init__.py', 'ases/core/__init__.py']"
 
 
-def test_same_sources_give_the_same_program_on_any_checkout(tree, tmp_path):
+@pytest.mark.parametrize("mode,window", [(None, None), ("scout", 200_000), ("native", 1_000_000)])
+def test_fresh_builds_change_only_the_archive_comment(tree, tmp_path, monkeypatch, mode, window):
+    def bundle(archive):
+        archive.writestr(zipfile.ZipInfo("ases/opencode.fixture"), b"pinned")
+
+    monkeypatch.setattr(eval_bundle, "bundle_opencode", bundle)
+    first, second = [agent_package.build(tmp_path, **tree, opencode=mode, window=window) for _ in range(2)]
+    assert first.path != second.path and first.label != second.label and first.sha256 != second.sha256
+    files = []
+    for package in (first, second):
+        raw = package.path.read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == package.sha256
+        assert package.label == "ases-" + package.sha256[:12]
+        with zipfile.ZipFile(package.path) as archive:
+            assert archive.comment.startswith(b"ases-build:") and archive.testzip() is None
+            build_id = UUID(hex=archive.comment.removeprefix(b"ases-build:").decode("ascii"))
+            assert build_id.version == 4
+            files.append(raw[:-len(archive.comment)])
+        replay = agent_package.build(tmp_path / "copy", **tree, opencode=mode, window=window, build_id=build_id)
+        assert replay.path.read_bytes() == raw
+    assert files[0] == files[1]
+
+
+def test_same_sources_and_build_id_give_the_same_program_on_any_checkout(tree, tmp_path):
+    tree["build_id"] = UUID(int=1)
     first = agent_package.build(tmp_path / "a", **tree)
     (tree["sources"] / "__init__.py").write_bytes(b"VALUE = 41\n")
     assert agent_package.build(tmp_path / "b", **tree).sha256 == first.sha256
@@ -46,9 +71,11 @@ def test_same_sources_give_the_same_program_on_any_checkout(tree, tmp_path):
     assert agent_package.build(tmp_path / "a", **tree).label != first.label
 
 
-def test_explicit_all_abilities_preserve_legacy_archive_and_other_packages_are_canonical(tree, tmp_path):
+def test_explicit_all_abilities_preserve_archive_entries_and_other_packages_are_canonical(tree, tmp_path):
+    tree["build_id"] = UUID(int=2)
     legacy = io.BytesIO()
     with zipfile.ZipFile(legacy, "w", zipfile.ZIP_STORED) as archive:
+        archive.comment = b"ases-build:" + tree["build_id"].hex.encode("ascii")
         for name, data in (("ases/__init__.py", b"VALUE = 41\n"), ("ases/core/__init__.py", b"")):
             entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
             entry.create_system, entry.external_attr = 3, 0o644 << 16
@@ -90,6 +117,8 @@ def test_repository_runtime_matches_its_pinned_checksum():
 
 
 def test_window_and_opencode_are_baked_into_the_version(tree, tmp_path, monkeypatch):
+    tree["build_id"] = UUID(int=3)
+
     def bundle(archive):
         archive.writestr(zipfile.ZipInfo("ases/opencode.fixture"), b"pinned")
 
