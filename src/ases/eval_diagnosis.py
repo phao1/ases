@@ -25,9 +25,11 @@ _STARTUP = {
     "missing_base_url": (
         "启动失败 · 缺少模型服务地址",
         "程序读取模型配置时没有找到可用的地址，在首次模型请求前退出。题面已通过非空检查。",
-        "请 Eval 执行器维护者检查答题容器内启动进程的 OPENAI_BASE_URL 或 ANTHROPIC_BASE_URL，"
+        "检查答题容器内启动进程的 OPENAI_BASE_URL 或 ANTHROPIC_BASE_URL，"
         "或所选 provider 的 options.baseURL。应指向本次答题的实录代理。只核对是否设置，不输出值。"
         "修复后重新发起单题联调，确认两组各有首条模型请求。"),
+    "invalid_default_config": ("启动失败 · 无法读取 OpenCode 默认配置", "程序读取或解析默认配置失败。",
+                               "在答题容器内检查配置文件的读取权限、UTF-8 编码和 JSON 或 JSONC 格式。勿粘贴配置内容。"),
     "missing_base_url_env": ("启动失败 · 模型地址变量缺失", "provider 的 baseURL 引用了空或未设置的环境变量。",
                              "在答题容器中核对该变量是否已注入，修复后确认出现首次模型请求。"),
     "missing_key_env": ("启动失败 · 鉴权变量缺失", "provider 的 apiKey 引用了空或未设置的环境变量。",
@@ -143,6 +145,15 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
     if errors := trace.get("tool_errors"):
         locations = "、".join(f"#{row['n']} {row['tool']}" for row in errors)
         facts.append(f"可回放的报错事件有 {locations}。")
+    config = (trace.get("ases") or {}).get("opencode_config")
+    config_facts = {
+        "default": "已从 OpenCode 默认配置读取模型服务地址。",
+        "no_default_file": "没有找到 OpenCode 默认配置文件。请在答题容器内核对 HOME、XDG_CONFIG_HOME 和 OPENCODE_CONFIG_DIR。",
+        "provider_not_found": "已读取 OpenCode 默认配置，但未匹配到所选 provider。请核对模型前缀和 provider 名称。",
+        "no_base_url": "已读取 OpenCode 默认配置，匹配的 provider 缺少 options.baseURL。",
+    }
+    if isinstance(config, str) and config in config_facts:
+        facts.append(config_facts[config])
     execution = execution_evidence(trace)
     if trace.get("subtype") in ("error_during_execution", "error_max_turns"):
         facts.append(f"结束事件为 {trace['subtype']}。")

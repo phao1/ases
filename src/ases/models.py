@@ -65,6 +65,7 @@ class ModelProfile:
     stream_only: bool = False
     modalities: tuple[str, ...] = ()
     _source: Path | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _config_sources: tuple[Path, ...] = field(default=(), repr=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _NAME.fullmatch(self.name):
@@ -206,7 +207,7 @@ class ModelProfile:
                 if (value := os.environ.get(raw[4:]) if raw.startswith("env:") else raw) is not None}
 
     def private_paths(self) -> tuple[Path, ...]:
-        paths = (self._source, self.api_key_file, self.ca_file)
+        paths = (self._source, *self._config_sources, self.api_key_file, self.ca_file)
         return tuple(dict.fromkeys(path for entry in paths if entry is not None
                                    for path in (entry, entry.resolve())))
 

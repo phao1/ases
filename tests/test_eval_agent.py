@@ -24,7 +24,12 @@ from ases.index.partition import Region
 
 
 @pytest.fixture(autouse=True)
-def clean_settings(monkeypatch):
+def clean_settings(monkeypatch, tmp_path):
+    # Never discover the developer's or CI runner's real OpenCode settings.
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path / "test-home"))
+    for name in ("XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR"):
+        monkeypatch.delenv(name, raising=False)
     for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENAI_BASE_URL", "OPENAI_API_KEY",
                  "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "ASES_MODEL", "ASES_UPSTREAM_BASE_URL",
                  "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"):
@@ -90,6 +95,109 @@ def test_inline_provider_and_env_only_routes(monkeypatch):
     selected = eval_agent._model(None)
     assert selected.profile.base_url == "http://messages.invalid/prefix"
     assert (selected.profile.model, selected.key, selected.anthropic) == ("default", "messages-test", True)
+
+
+def _default_provider(root, *, name="opencode.json", url="http://attempt.invalid/route/v1"):
+    root.mkdir(parents=True, exist_ok=True)
+    source = root / name
+    source.write_text(json.dumps({"provider": {"myai": {"options": {"baseURL": url}}}}), encoding="utf-8")
+    return source
+
+
+@pytest.mark.parametrize("location", ["xdg", "home", "dot", "custom"])
+def test_default_provider_locations_and_model_selection(tmp_path, monkeypatch, location):
+    home = tmp_path / "test-home"
+    if location == "xdg":
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        folder = tmp_path / "xdg" / "opencode"
+        _default_provider(home / ".config/opencode", url="http://unused.invalid")
+    elif location == "custom":
+        folder = tmp_path / "mounted"
+        monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(folder))
+    else:
+        folder = home / (".opencode" if location == "dot" else ".config/opencode")
+    path = _default_provider(folder)
+    selected = eval_agent._model("myai/team/model", window=200_000)
+    assert selected.profile.base_url == "http://attempt.invalid/route/v1"
+    assert selected.profile.model == "team/model" and path in selected.profile.private_paths()
+
+
+def test_default_files_merge_jsonc_and_preserve_url_strings(tmp_path, monkeypatch):
+    folder = tmp_path / "test-home/.config/opencode"
+    legacy = _default_provider(folder, name="config.json", url="http://obsolete.invalid")
+    config = _default_provider(folder)
+    overlay = folder / "opencode.jsonc"
+    overlay.write_text(r'''{
+        // OpenCode accepts JSONC, even with a final comma.
+        "model": "myai/short",
+        "provider": {"myai": {
+            "options": {"baseURL": "http://fixture.invalid/a//b/v1", "apiKey": "{env:MOCK_AUTH}",},
+            /* preserve comment characters inside quoted strings */
+            "models": {"short": {"id": "upstream", "limit": {"context": 64000, "output": 3000,},},},
+        }},
+        "ignored": "quote \" /* not a comment */ ,} //",
+    }''', encoding="utf-8-sig")
+    monkeypatch.setenv("MOCK_AUTH", "test-only")
+    selected = eval_agent._model(None, window=200_000)
+    assert (selected.route, selected.profile.model) == ("myai/short", "upstream")
+    assert selected.profile.base_url == "http://fixture.invalid/a//b/v1" and selected.key == "test-only"
+    assert (selected.profile.context_window, selected.profile.max_output) == (64_000, 3000)
+    assert {legacy, config, overlay} <= set(selected.profile.private_paths())
+    assert "test-only" not in repr(selected) and "fixture.invalid" not in repr(selected)
+
+
+@pytest.mark.parametrize("key", ["OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "ASES_UPSTREAM_BASE_URL",
+                                 "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG"])
+def test_explicit_endpoints_do_not_load_broken_user_defaults(tmp_path, monkeypatch, key):
+    default = _default_provider(tmp_path / "test-home/.config/opencode")
+    default.write_text("broken", encoding="utf-8")
+    endpoint = "https://explicit.invalid/attempt/v1"
+    if key.startswith("OPENCODE_"):
+        path = _default_provider(tmp_path / "explicit", url=endpoint)
+        monkeypatch.setenv(key, str(path) if key == "OPENCODE_CONFIG" else path.read_text(encoding="utf-8"))
+    else:
+        monkeypatch.setenv(key, endpoint)
+    selected = eval_agent._model("myai/route", window=1_000_000)
+    assert selected.profile.base_url == endpoint
+    assert selected.anthropic == (key == "ANTHROPIC_BASE_URL")
+    assert default not in selected.profile.private_paths()
+
+
+def test_provider_defaults_fill_partial_runner_config_without_crossing_endpoints(tmp_path, monkeypatch):
+    folder = tmp_path / "test-home/.config/opencode"
+    config = _default_provider(folder)
+    config.write_text(json.dumps({"provider": {"myai": {"options": {
+        "baseURL": "http://old.invalid/v1", "apiKey": "{env:UNAVAILABLE_ON_PURPOSE}"}}}}), encoding="utf-8")
+    _default_provider(folder, name="opencode.jsonc", url="{env:MOCK_ENDPOINT}")
+    monkeypatch.setenv("MOCK_ENDPOINT", "http://current.invalid/route/v1")
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"provider": {
+        "myai": {"models": {"short": {"id": "resolved", "limit": {"context": 55000}}}}}}))
+    selected = eval_agent._model("myai/short", window=200_000)
+    assert selected.profile.base_url == "http://current.invalid/route/v1" and selected.key is None
+    assert (selected.profile.model, selected.profile.context_window) == ("resolved", 55000)
+
+
+def test_user_config_errors_are_safe_and_checkout_cannot_redirect_requests(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    _default_provider(tmp_path)
+    _default_provider(tmp_path / ".opencode")
+    info = {}
+    with pytest.raises(ValueError, match="Supply OPENAI_BASE_URL"):
+        eval_agent._model("myai/model", telemetry=info)
+    assert info == {"opencode_config": "no_default_file"}
+    source = _default_provider(tmp_path / "test-home/.config/opencode")
+    with pytest.raises(ValueError, match="Supply OPENAI_BASE_URL"):
+        eval_agent._model("different/model", telemetry=info)
+    assert info["opencode_config"] == "provider_not_found"
+    source.write_text('{"provider":{"myai":{}}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="Supply OPENAI_BASE_URL"):
+        eval_agent._model("myai/model", telemetry=info)
+    assert info["opencode_config"] == "no_base_url"
+    source.write_text('{"private-marker":', encoding="utf-8")
+    assert eval_agent.main(["run", "--model", "myai/model", "Fix"]) == 1
+    out, err = capsys.readouterr()
+    assert "private-marker" not in out + err and str(source) not in out + err
+    assert eval_trace.parse(out)["summary"]["startup_code"] == "invalid_default_config"
 
 
 def test_missing_proxy_fails_before_solving(tmp_path, capsys):
@@ -346,7 +454,11 @@ def test_locked_profile_flags_estimated_usage_in_opencode_json(mock_attempt, mon
 
 
 @pytest.mark.parametrize("role,window", [("native", 1_000_000), ("scout", 200_000)])
-def test_packaged_opencode_role_and_patch_collection(mock_attempt, monkeypatch, tmp_path, role, window):
+@pytest.mark.parametrize("use_default", [False, True])
+def test_packaged_opencode_role_and_patch_collection(mock_attempt, monkeypatch, tmp_path, role, window, use_default):
+    if use_default:
+        monkeypatch.delenv("OPENAI_BASE_URL")
+        _default_provider(tmp_path / "test-home/.config/opencode", url="http://127.0.0.1/mock-attempt/fixture-route/v1")
     enabled = [] if role == "native" else list(abilities.ALL)
     _lock_window(monkeypatch, window, opencode=role, abilities=enabled)
     platform.run_git("init", "-q", cwd=tmp_path, check=True)
@@ -359,6 +471,7 @@ def test_packaged_opencode_role_and_patch_collection(mock_attempt, monkeypatch, 
     def run(self, prompt, workdir, state_dir, *, port, profile, run_id, redact):
         assert self.path == state_dir / "opencode" and self.mode == role
         assert profile.context_window == window and workdir == tmp_path
+        assert profile.base_url == "http://127.0.0.1/mock-attempt/fixture-route/v1"
         self.stream.opencode_tool("opencode_read", "oc", {"filePath": "value.py"}, "value = 1", False)
         if self.mode == "scout":
             before.assert_not_called()
@@ -387,6 +500,9 @@ def test_packaged_opencode_role_and_patch_collection(mock_attempt, monkeypatch, 
     summary = eval_trace.parse(json.dumps(events))["summary"]
     assert summary["tools"]["opencode_read"] == 1 and "knowledge" not in summary["abilities"]
     telemetry = summary["ases"]
+    if use_default:
+        assert telemetry["opencode_config"] == summary["ases"]["opencode_config"] == "default"
+        assert "mock-attempt" not in json.dumps(events)
     assert telemetry["opencode"] == role and telemetry["opencode_version"] == eval_bundle.VERSION
     assert telemetry["opencode_status"] == "succeeded" and telemetry["opencode_steps"] == 1
     assert telemetry["abilities"] == enabled and telemetry["window"] == window

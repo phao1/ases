@@ -209,6 +209,24 @@ def _smoke():
     return plan, arms, {"full": {(1, "200"): trace}}
 
 
+@pytest.mark.parametrize("source, expected", [
+    ("default", "已从 OpenCode 默认配置读取模型服务地址"),
+    ("no_default_file", "没有找到 OpenCode 默认配置文件"),
+    ("provider_not_found", "未匹配到所选 provider"),
+    ("no_base_url", "匹配的 provider 缺少 options.baseURL"),
+    ("private-value", None),
+])
+def test_provider_diagnostics_expose_only_known_states(source, expected):
+    event = {"type": "result", "ases": {"opencode_config": source}}
+    summary = eval_trace.parse(json.dumps(event))["summary"]
+    facts = []
+    eval_diagnosis._trace_facts(summary, facts)
+    if expected:
+        assert expected in "".join(facts)
+    else:
+        assert source not in str(summary) and not facts
+
+
 def test_smoke_terminal_error_beats_exit_code_and_platform_timing_and_does_not_blame_peer():
     plan, arms, traces = _smoke()
     report = _run(plan, arms, traces)

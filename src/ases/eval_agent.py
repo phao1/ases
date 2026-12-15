@@ -27,6 +27,7 @@ from ases.core.handoff import read_events
 from ases.core.handoff_context import FINAL_CONTEXT
 from ases.core.orchestrator import EditOptions, PromptOverflow
 from ases.core.protocol import Action
+from ases.eval_provider import parse_config, with_defaults
 from ases.eval_stream import EvalStream
 from ases.eval_tools import MAX_OUTPUT, EvalToolClient, ToolExchange, prompt_window, tools_for
 from ases.eval_transport import attempt_transport
@@ -66,9 +67,10 @@ class _AttemptModel:
     anthropic: bool = False
 
 
-def _model(route: str | None, *, opencode_alias: bool = False, window: int | None = None) -> _AttemptModel:
+def _model(route: str | None, *, opencode_alias: bool = False, window: int | None = None,
+           telemetry: dict | None = None) -> _AttemptModel:
     filename = os.environ.get("OPENCODE_CONFIG")
-    path = Path(filename).resolve() if filename else None
+    path = Path(filename).expanduser().resolve() if filename else None
     route = route or os.environ.get("ANTHROPIC_MODEL")
     openai_base, anthropic_base = os.environ.get("OPENAI_BASE_URL"), os.environ.get("ANTHROPIC_BASE_URL")
     injected = openai_base or anthropic_base
@@ -76,12 +78,18 @@ def _model(route: str | None, *, opencode_alias: bool = False, window: int | Non
     try:
         if raw is None and path is not None:
             raw = path.read_text(encoding="utf-8")
-        cfg = _object(json.loads(raw) if raw is not None else {}, "OpenCode config")
+        cfg = parse_config(raw) if raw is not None else {}
     except (OSError, ValueError):
         if not (injected and route):
             raise
         cfg = {}
     route = route or cfg.get("model") or os.environ.get("ASES_MODEL")
+    defaults: tuple[Path, ...] = ()
+    # Both packaged arms resolve their upstream here, before the isolated
+    # OpenCode child is given its own loopback-only configuration.
+    if not injected and not os.environ.get("ASES_UPSTREAM_BASE_URL"):
+        cfg, defaults = with_defaults(cfg, route)
+        route = route or cfg.get("model")
     if not isinstance(route, str) or not route.strip():
         raise ValueError("Supply a model with --model provider/model")
     provider, sep, model = route.partition("/")
@@ -121,12 +129,18 @@ def _model(route: str | None, *, opencode_alias: bool = False, window: int | Non
         options = _object(settings.get("options", {}), "provider options")
         base = options.get("baseURL") or os.environ.get("ASES_UPSTREAM_BASE_URL")
         if not base:
+            if telemetry is not None:
+                telemetry["opencode_config"] = ("no_default_file" if not defaults else
+                                                "provider_not_found" if provider not in providers else "no_base_url")
             raise ValueError("Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL")
         base = _setting(base, "baseURL")
         if opencode_alias:
             upstream_model = definition.get("id", upstream_model)
         key = os.environ.get("OPENAI_API_KEY") or _setting(options.get("apiKey", ""), "apiKey")
-    profile = ModelProfile("eval", completion_base_url(base), upstream_model, context, max_output=max_output, _source=path)
+    profile = ModelProfile("eval", completion_base_url(base), upstream_model, context, max_output=max_output,
+                           _source=path, _config_sources=defaults)
+    if defaults and telemetry is not None:
+        telemetry["opencode_config"] = "default"
     return _AttemptModel(profile, route, key or None, anthropic)
 
 
@@ -293,7 +307,8 @@ def _run(args: argparse.Namespace) -> int:
             prompt = sys.stdin.read()
         if not prompt.strip():
             raise ValueError("Supply a task prompt as an argument or on stdin")
-        selection = _model(args.model, opencode_alias=args.format == "json", window=settings.window)
+        selection = _model(args.model, opencode_alias=args.format == "json", window=settings.window,
+                           telemetry=telemetry)
         profile, key = selection.profile, selection.key
         if settings.window is not None:
             telemetry.update(requested_window=settings.window, window=profile.context_window)

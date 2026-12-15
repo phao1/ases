@@ -22,6 +22,7 @@ _ABILITY = {"read_symbol": "map", "callers": "map", "impact": "map", "read": "kn
 # Only exact, pre-request errors are portable. Never retain arbitrary error text.
 _STARTUP_ERRORS = {
     "Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL": "missing_base_url",
+    "Cannot read default OpenCode configuration as JSON or JSONC": "invalid_default_config",
     "Missing environment variable for baseURL": "missing_base_url_env",
     "Missing environment variable for apiKey": "missing_key_env",
     "Supply a model with --model provider/model": "missing_model",
@@ -98,6 +99,8 @@ def _telemetry(value: dict) -> dict:
                 "board_claims", "reviewed_claims")
     result = {key: value[key] for key in counters if key in value and
               (type(value[key]) is int and _number(value[key]) is not None or key == "regions" and value[key] is None)}
+    if value.get("opencode_config") in ("default", "no_default_file", "provider_not_found", "no_base_url"):
+        result["opencode_config"] = value["opencode_config"]
     if value.get("opencode") in ("scout", "native"):
         result["opencode"] = value["opencode"]
     if value.get("timed_out") is True:
