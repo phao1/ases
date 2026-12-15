@@ -56,8 +56,8 @@ function mountBatchForm(request, choose) {
       const hint = byId(`batch-hint-${input.value}`);
       input.disabled = input.value === 'C' || !count;
       if (input.disabled && input.value !== 'C') input.checked = false;
-      hint.textContent = !tasks ? '' : input.value === 'C' ? '每项任务都用它比较'
-        : !count ? '只做问答，所选题目里没有问答题' : count < tasks ? `只跑其中 ${count} 道问答题` : '';
+      hint.textContent = !tasks ? '' : input.value === 'C' ? '默认参加全部题目'
+        : !count ? '只做问答，所选题目里没有问答题' : count < tasks ? `只参与其中 ${count} 道问答题` : '';
     }
     const kernel = options?.kernels.find(value => value.name === fields.kernel.value);
     kernelLocal = kernel?.name !== 'pi-docker' && kernel?.resolved !== 'pi-docker';
@@ -71,7 +71,7 @@ function mountBatchForm(request, choose) {
       label.hidden = !custom;
       label.querySelector('input').disabled = !custom;
     }
-    byId('batch-window-hint').textContent = model ? `这个模型每次最多读写 ${tokenSize(model.window)} token。` : '';
+    byId('batch-window-hint').textContent = model ? `前一个数是小窗口，后一个是大窗口。模型每次最多处理 ${tokenSize(model.window)} token。` : '';
     const [small, big] = windowValues();
     const validWindows = model && small > 0 && small <= big && big <= model.window;
     if (model && !validWindows) byId('batch-window-hint').textContent += ' 请让小窗口不超过大窗口。';
@@ -315,7 +315,7 @@ function mountBatchView(act) {
     const active = element('ul', undefined, 'launch-hints');
     active.append(...job.running.map(item => element('li',
       `${item.task_id} · ${groupName(item.group)} · 第 ${item.rep + 1} 遍 · 已用 ${formatDuration(item.elapsed_s)}`)));
-    byId('batch-active').replaceChildren(job.running.length ? active : quiet('当前没有正在跑的题。'));
+    byId('batch-active').replaceChildren(job.running.length ? active : quiet('当前没有题目在运行。'));
     const key = `${job.id}/${job.report_version}`;
     if (key !== matrixKey) {
       matrixKey = key;
@@ -334,7 +334,7 @@ function mountBatchView(act) {
     const rows = job.tasks.flatMap(task => Array.from({length: job.spec.reps}, (_, rep) => [
       job.spec.reps === 1 ? task.id : `${task.id} · 第 ${rep + 1} 遍`, ...groups.map(group => {
         const row = matrix.get(`${task.id}/${group}/${rep}`);
-        if (!row) return task.groups.includes(group) ? '待跑' : '不适用';
+        if (!row) return task.groups.includes(group) ? '等待作答' : '不适用';
         const name = `${task.id} · ${groupName(group)} · 第 ${rep + 1} 遍`;
         const detail = `${name}，${row.reason}`;
         const mark = button(runStatus[row.status][0], () => {
@@ -378,8 +378,8 @@ function mountBatchView(act) {
         pair.interval.map(signed).join(' 至 '), pair.sign_p.toFixed(2), multiple(pair.seconds_multiple),
         multiple(pair.tokens_multiple), verdicts[pair.verdict]]);
       node.append(element('h5', 'ASES 与其他做法的同题比较'),
-        element('p', '耗时和用量是 ASES 相对各做法的倍数。', 'note'),
-        wrap(batchTable(['对照组', '同题数', '差（百分点）', '95% 区间', 'p 值', '耗时', 'token 用量', '判断'], rows), '同题比较'));
+        element('p', '成功率差用 ASES 减去对照组，正数表示 ASES 通过率更高。耗时和用量用 ASES 除以对照组，小于 1 表示用得更少。', 'note'),
+        wrap(batchTable(['对照组', '同题数', '成功率差（百分点）', '95% 区间', 'p 值', '耗时', 'token 用量', '判断'], rows), '同题比较'));
     }
     node.append(element('h5', '按题型查看'),
       wrap(batchTable(['题型', ...groups.map(groupName)], Object.entries(report.by_type).map(([kind, scores]) =>

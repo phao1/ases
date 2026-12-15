@@ -1,18 +1,64 @@
-/* Live task workspace. The standalone report keeps both original chapter headings. */
-.task-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .7rem 1.4rem; }
-.task-heading h2 { margin: 0; }
-.task-subtabs {
-  display: inline-flex; align-items: stretch; gap: .15rem; padding: .2rem;
-  background: var(--quiet); border-radius: .65rem;
+/* The same destinations and labels are used in the live portal and exported report. */
+.launch-title p, .report-title p { margin: 0; }
+.launch-title, .report-title { margin-bottom: 1.1rem; }
+.launch-title h2, .report-title h2 { font-size: clamp(1.5rem, 3vw, 1.85rem); }
+.history-jump { display: none; }
+.task-modes {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .55rem;
+  min-inline-size: 0; padding: 0; margin: 0; border: 0;
 }
-.task-subtabs button {
-  padding: .4rem .8rem; border: 0; border-radius: .5rem; background: transparent;
-  font-size: .9rem; color: var(--secondary-ink);
+.task-modes legend { padding: 0; font-size: 1rem; font-weight: 650; margin-bottom: .55rem; }
+.task-modes label {
+  display: grid; gap: .22rem; align-content: start; cursor: pointer; background: var(--surface);
+  border: 1px solid var(--band-border); padding: .75rem .8rem; border-radius: .65rem;
 }
-.task-subtabs button:hover { color: var(--electric); }
-.task-subtabs [aria-selected="true"] {
-  color: var(--electric); background: var(--surface); font-weight: 650;
-  box-shadow: 0 1px 3px rgb(0 0 0 / .14);
+.task-modes input { grid-column: 1; grid-row: 1; width: 1rem; height: 1rem; margin: .22rem 0 0; accent-color: var(--electric); }
+.task-modes strong { grid-area: 1 / 1; padding-left: 1.38rem; font-size: .95rem; }
+.task-modes label > span { color: var(--secondary-ink); font-size: .8rem; }
+.task-modes label:hover { border-color: var(--electric); }
+.task-modes label:has(:checked) { color: var(--electric); background: var(--run-soft); border-color: var(--electric); }
+.task-modes label:has(:focus-visible) { outline: 2px solid var(--electric); outline-offset: 2px; }
+#launch-new > * { min-width: 0; }
+.launch-main, .launch-fields label, .launch-form, .launch-groups { min-width: 0; }
+.launch-form h3 { margin-bottom: .3rem; }
+.launch-groups > .note { margin-bottom: .5rem; }
+.launch-form .note, .method-description { color: var(--secondary-ink); font-size: .86rem; }
+.launch-history .history-tip, .history-footer p, #launch-jobs > .empty {
+  margin: .25rem .4rem .7rem; color: var(--secondary-ink); font-size: .83rem;
 }
-#tasks > [role="tabpanel"] { scroll-margin-top: 14rem; }
-#tasks > #launch > .chapter-title, #tasks > #comparison > .chapter-title h2 { display: none; }
+.launch-history:has(.empty) .history-tip { display: none; }
+.history-footer { border-top: 1px solid var(--band-border); padding-top: .75rem; margin-top: .9rem; }
+.history-footer .link-button { margin-inline: .4rem; font-size: .88rem; }
+.history-footer p { margin-bottom: 0; }
+.report-source { display: flex; flex-wrap: wrap; gap: .45rem 1.2rem; font-size: .85rem; margin: .5rem 0; color: var(--secondary-ink); }
+.report-tabs { display: flex; gap: .36rem; border-bottom: 1px solid var(--band-border); margin-bottom: 1.15rem; }
+.report-tabs button { background: transparent; border: none; border-bottom: 2px solid transparent; color: var(--secondary-ink); border-radius: 0; padding: .5rem 1rem; }
+.report-tabs button[aria-selected="true"] { color: var(--electric); font-weight: 650; border-color: currentColor; }
+.report-tabs button:hover { background: var(--quiet); }
+#comparison, #dashboard { scroll-margin-top: 22rem; }
+#round-cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.round-card { gap: .25rem; font-size: .9rem; padding: .7rem; }
+.round-explain { margin-left: 1.15rem; }
+.round-context { margin: 0 0 1rem; font-size: .92rem; }
+.round-card:has(input:checked) { color: var(--electric); background: var(--run-soft); }
+.glossary-section[open] { grid-template-rows: auto auto minmax(0, 1fr); }
+#glossary-search { margin: 1rem; }
+.glossary-list { padding: 0 1rem 1.3rem; overflow-y: auto; }
+@media (max-width: 1100px) {
+  .task-modes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  :root[data-portal-mode="live"] .history-jump { display: inline-block; margin-top: .55rem; font-size: .9rem; }
+}
+@media (max-width: 640px) {
+  .page { padding-top: 1rem; }
+  .masthead > button { padding-inline: .5rem; }
+  .task-modes label { padding: .65rem; }
+  .task-modes strong { font-size: .86rem; }
+  .task-modes label > span { font-size: .78rem; }
+  #round-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .round-title { font-size: .82rem; }
+  .portal-tabs [role="tablist"] { gap: 0; justify-content: space-between; padding: 0; }
+  .portal-tabs button { padding-inline: .18rem; font-size: clamp(.76rem, 3.4vw, .9rem); }
+  .launch-fields, .launch-numbers { grid-template-columns: minmax(0, 1fr); }
+}

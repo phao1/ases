@@ -20,7 +20,7 @@ function launchErrorText(error) {
     const label = ['B', 'B0'].includes(group) ? '大窗口' : '小窗口';
     return `${label}设为 ${requested} token，所选模型上限为 ${limit} token。请调小窗口或换一个模型。`;
   }
-  if (error.status === 413) return '任务内容过长。请缩短需求或问题描述后再下发。';
+  if (error.status === 413) return '任务内容过长。请缩短需求或问题描述后再提交。';
   if (error.status === 403) return `门户拒绝了这个请求（HTTP 403）。请通过启动门户时显示的地址打开页面。${message}`;
   return error.status ? `门户返回 HTTP ${error.status}。${message}` : message;
 }
@@ -157,6 +157,7 @@ function mountLaunch() {
     for (const id of ['launch-job', 'batch-job', 'eval-job']) byId(id).hidden = true;
     byId('launch-back').hidden = true;
     byId('launch-new').hidden = false;
+    document.querySelector('[name="suite-source"]:checked').focus();
     refresh();
   });
   const modelConfig = () => options?.model_configs.find(item => item.id === fields.model_config.value);
@@ -182,6 +183,12 @@ function mountLaunch() {
     if (!qa) b0.checked = false;
     byId('launch-b0-hint').hidden = qa;
     byId('launch-answer-format').hidden = !qa;
+    fields.prompt.placeholder = qa
+      ? '例如，订单总价在哪里计算？请列出相关文件和函数。'
+      : '例如，修复空购物车结算时报错的问题，并补一个测试。';
+    byId('launch-mode-hint').textContent = qa
+      ? '只读代码并回答问题。选择「整仓一次读入」时，系统会把符合条件的源码和问题一起发给模型。'
+      : '各组在独立的仓库副本里修改代码。结果页会显示改动，原仓库保持不变。';
     updateConfirm();
     refreshTerms();
   }
@@ -229,7 +236,7 @@ function mountLaunch() {
     const source = modelConfig();
     configureModel(fields.model_profile, source.model_profiles, source.default_profile, previous);
     const hint = byId('launch-model-config-hint');
-    hint.textContent = source.label === 'models.example.json' ? '示例配置中的接口地址需要替换后才能联调。' : '';
+    hint.textContent = source.label === 'models.example.json' ? '示例配置使用占位地址。请先设置可用的模型接口。' : '';
     hint.hidden = !hint.textContent;
   }
 
@@ -337,7 +344,7 @@ function mountLaunch() {
     editorFields.connection_auth.value = storedKeyProfile ? 'file' : profile.api_key_env ? 'env' : 'none';
     updateConnectionAuth();
     return profile.builtin ? '填写本地代理地址和模型信息，保存为本地 Profile。'
-      : '已载入所选 Profile。保存后写到 models.local.json。';
+      : '已载入所选配置。保存后写到 models.local.json。';
   }
 
   for (const control of configureButtons) control.addEventListener('click', () => {
@@ -391,7 +398,7 @@ function mountLaunch() {
       name: editorFields.connection_name.value.trim(), model: editorFields.connection_model.value.trim(),
       context_window: window, update_shared: editorFields.connection_shared.checked,
     });
-    return '已保存到 models.local.json 并选中该 Profile。现在可以点「测一下」。';
+    return '已保存到 models.local.json 并选中该模型配置。现在可以点「测试模型」。';
   }));
 
   async function showEstimate() {
@@ -434,16 +441,16 @@ function mountLaunch() {
     historyKey = key;
     const list = byId('launch-jobs');
     if (!jobs.length) {
-      list.replaceChildren(quiet('暂无任务。'));
+      list.replaceChildren(quiet('这里还没有任务。启动第一条任务后，进度会显示在这里。'));
       return;
     }
     list.replaceChildren(...jobs.map(job => {
       const item = button(undefined, () => choose(job.kind, job.id, true), 'launch-history-item');
       item.setAttribute('aria-current', String((selected?.group ?? selected?.id) === job.id));
       const date = new Date(job.created_at * 1000).toLocaleString('zh-CN');
-      const kind = job.experiment_key === 'quick' ? '单次评测' : job.kind === 'ablation' ? '方案对比'
-        : job.kind === 'eval' ? '公司评测' : job.kind === 'batch' ? `批量任务 · ${job.task_count} 题` : '自己的任务';
-      const status = job.runner_fault ? '取包异常' : onPlatform(job.kind) ? evalStatus(job.status) : runStatus[job.status][1];
+      const kind = job.experiment_key ? '平台预设实验' : job.kind === 'ablation' ? '平台自选评测 · 方案对比'
+        : job.kind === 'eval' ? '平台自选评测' : job.kind === 'batch' ? `本机评测集 · ${job.task_count} 题` : '仓库任务';
+      const status = job.runner_fault ? '平台未能获取程序包' : onPlatform(job.kind) ? evalStatus(job.status) : runStatus[job.status][1];
       const tone = job.runner_fault ? 'bad' : onPlatform(job.kind) ? evalTone(job.status) : runTone[job.status] ?? 'run';
       const line = element('small', undefined, 'launch-history-status');
       line.append(element('span', status, 'dot dot-' + tone), document.createTextNode(kind));
@@ -476,7 +483,7 @@ function mountLaunch() {
     } else if (kind === 'batch') batchView.reset();
     else {
       compareKey = undefined;
-      byId('launch-job-title').textContent = '自己的任务';
+      byId('launch-job-title').textContent = '仓库任务';
       byId('launch-job-status').textContent = '正在读取任务';
       showLaunchError('launch-job-error');
       for (const name of ['launch-outcome', 'launch-cancel', 'launch-report-link']) byId(name).hidden = true;
@@ -491,7 +498,7 @@ function mountLaunch() {
     const cap = job.spec.budget_usd;
     const cost = job.ledger.cost_usd;
     const meter = byId('launch-cost-meter');
-    byId('launch-job-title').textContent = job.spec.source || '自己的任务';
+    byId('launch-job-title').textContent = job.spec.source || '仓库任务';
     const harness = options?.kernels.find(item => item.name === job.spec.kernel)?.label ?? job.spec.kernel;
     byId('launch-job-status').textContent = [runStatus[job.status][1], harness, job.spec.model_profile]
       .filter(Boolean).join(' · ');
@@ -601,12 +608,10 @@ function mountLaunch() {
   }
 
   function updateLaunchMode() {
-    const batch = document.querySelector('[name="launch-mode"]:checked').value === 'batch';
-    const source = batch && document.querySelector('[name="suite-source"]:checked').value;
+    const source = document.querySelector('[name="suite-source"]:checked').value;
     const external = source === 'eval-platform' || source === 'experiment';
-    byId('batch-source').hidden = !batch;
-    form.hidden = batch;
-    byId('batch-form').hidden = !batch || external;
+    form.hidden = source !== 'compare';
+    byId('batch-form').hidden = source !== 'local';
     platformView(source === 'eval-platform');
     experiments(source === 'experiment');
     editor.hidden = external || !options?.can_edit_models;
@@ -615,7 +620,7 @@ function mountLaunch() {
     byId('launch-first-run').hidden = external || !options || customModel;
     refreshTerms();
   }
-  for (const radio of document.querySelectorAll('[name="launch-mode"], [name="suite-source"]')) {
+  for (const radio of document.querySelectorAll('[name="suite-source"]')) {
     radio.addEventListener('change', updateLaunchMode);
   }
   updateLaunchMode();

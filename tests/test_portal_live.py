@@ -84,7 +84,7 @@ def test_live_mode_static_placeholder_and_api_validation(serve_portal, repo):
     with pytest.raises(ValueError, match="loopback"):
         portal.make_server("0.0.0.0", 0)
     static = (config.REPO_ROOT / "docs/portal/index.html").read_text(encoding="utf-8")
-    assert 'data-portal-mode="static"' in static and "需要本地运行服务" in static
+    assert 'data-portal-mode="static"' in static and "当前打开的是离线文件" in static
     assert 'id="technique-showcase"' in static
     with serve_portal() as request:
         status, live = request("GET", "/")

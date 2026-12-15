@@ -1,6 +1,6 @@
 const runStatus = {
   pass: ['✓', '通过'], fail: ['✗', '未通过'], infra: ['!', '运行服务故障'],
-  ungraded: ['·', '没有自动判分（未给测试命令）'],
+  ungraded: ['·', '未设置测试命令，需自行判断'],
   error: ['!', '运行失败'], queued: ['·', '排队中'], running: ['…', '运行中'], completed: ['✓', '已完成'],
   failed: ['!', '运行失败'], cancelling: ['…', '正在取消'], cancelled: ['·', '已取消'],
   budget_exhausted: ['!', '费用达到上限'], interrupted: ['!', '已中断'],
@@ -8,10 +8,10 @@ const runStatus = {
 const actions = {
   map: '看仓库地图', ask_region: '请区域专家阅读', read_symbol: '按名字读函数', grep: '全文搜索',
   callers: '查谁调用它', impact: '查改动影响面', calc: '精确计算', sweep: '全仓分头审计',
-  list_regions: '翻区域目录', delegate: '交给修改工人', replace: '直接改代码', run_tests: '跑测试',
+  list_regions: '翻区域目录', delegate: '交给编程助手', replace: '直接改代码', run_tests: '运行测试',
   answer: '作答', done: '完成', read_file: '读文件', invalid: '回复无法执行',
-  list_files: '列出文件', create_file: '新建文件', pi_start: '启动修改工人 Pi',
-  pi_end: '修改工人 Pi 结束', workspace: '准备仓库副本', assemble: '汇集仓库代码',
+  list_files: '列出文件', create_file: '新建文件', pi_start: '启动编程助手 Pi',
+  pi_end: '编程助手 Pi 结束', workspace: '准备仓库副本', assemble: '汇集仓库代码',
 };
 
 function disclosure(label, text, className = 'case-disclosure') {
@@ -134,7 +134,7 @@ function taskTakeaway(task, runs) {
     }
     if (run.status !== 'pass') return runStatus[run.status][1];
     if (['T6', 'R6'].includes(task.type) && Array.isArray(task.truth)) {
-      return `找全 ${task.truth.length} ${task.type === 'T6' ? '处违规' : '处故意改坏的函数'}`;
+      return `找全 ${task.truth.length} ${task.type === 'T6' ? '处违规' : '个有错误的函数'}`;
     }
     if (run.test) return testResult(run.test);
     return glossary.task_types[task.type].kind === '问答' ? '答对' : '通过测试';
@@ -170,7 +170,14 @@ function mountComparison(sets, jobs, exportReduced) {
   const replay = mountReplay();
   const rounds = new Map(snapshot.ratios.map(round => [round.id, round]));
   const caseSets = new Map(sets.map(set => [set.id, set]));
-  const order = [...caseSets.keys(), 'launched'];
+  const order = sets.filter(set => set.task_count || rounds.get(set.id)?.groups.length).map(set => set.id);
+  if (jobs.length) order.push('launched');
+  if (!order.length) {
+    byId('round-picker').hidden = byId('round-context').hidden = byId('case-controls').hidden = true;
+    byId('comparison-export').hidden = true;
+    empty.textContent = '这份报告没有收录逐题结果或仓库任务。新提交的任务请在「评测任务」的「任务历史」中查看。';
+    return;
+  }
   let traceRuns = [];
   let id = sets.find(set => set.tasks.length)?.id ?? (jobs.length ? 'launched' : order[0]);
   const fromLaunch = () => id === 'launched';
@@ -179,7 +186,7 @@ function mountComparison(sets, jobs, exportReduced) {
   function drawTraces() {
     const showMore = extras.open || byId('replay-extra').open;
     const traces = traceCards(traceRuns.filter(run => showMore || !referenceGroups.includes(run.group)));
-    byId('case-trace').replaceChildren(...(traces.length ? traces : [quiet('这道题没有编排器的操作记录。')]));
+    byId('case-trace').replaceChildren(...(traces.length ? traces : [quiet('没有收录这道题的解题步骤。')]));
   }
 
   function drawTask() {
@@ -188,7 +195,8 @@ function mountComparison(sets, jobs, exportReduced) {
     const selected = launched ? selectedJob() : set?.tasks[task.value];
     browser.hidden = !selected;
     empty.hidden = Boolean(selected);
-    empty.textContent = launched ? '暂无已完成的发起任务' : emptyText;
+    empty.textContent = exportReduced
+      ? '这份报告精简了逐题记录，可在汇总统计中查看已有成绩。' : '这轮实验没有收录逐题记录，请选择其他实验。';
     replay.stop();
     if (!selected) return;
 
@@ -200,7 +208,7 @@ function mountComparison(sets, jobs, exportReduced) {
     const description = element('span', glossary.task_types[type].explain, 'note');
     truth.replaceChildren(name, description);
     if (!launched) {
-      const truthLabel = {T2: '标准答案', T6: '应找出的违规函数', T3: '应修改的函数'}[type] || '故意改坏的函数';
+      const truthLabel = {T2: '标准答案', T6: '应找出的违规函数', T3: '应修改的函数'}[type] || '预先改动的函数';
       const details = element('div', undefined, 'case-expected');
       details.append(element('strong', truthLabel),
                      element('code', Array.isArray(selected.truth) ? selected.truth.join(' · ') : selected.truth ?? '未记录'));
@@ -242,8 +250,13 @@ function mountComparison(sets, jobs, exportReduced) {
   }
 
   function chooseRound() {
-    byId('launched-picker-label').hidden = !fromLaunch();
-    byId('case-controls').hidden = fromLaunch();
+    const launched = fromLaunch();
+    const info = glossary.rounds[id];
+    byId('round-context').textContent = info.question + info.explain;
+    byId('launched-picker-label').hidden = !launched || !jobs.length;
+    byId('case-controls').hidden = launched || !caseSets.get(id)?.tasks.length;
+    byId('case-title').textContent = launched ? '仓库任务详情' : '逐题查看答案';
+    byId('overview-title').textContent = launched ? '各组结果与用量' : '各组成绩与用量';
     legacy.checked = false;
     byId('overview-extra').open = false;
     const set = caseSets.get(id);
@@ -254,12 +267,12 @@ function mountComparison(sets, jobs, exportReduced) {
     };
     selectOptions(task, tasks.map((item, i) => [i, [`${glossary.task_types[item.type].name} · ${item.id}`,
       ...mainGroups.map(group => mark(item, group)).filter(Boolean)].join('  ·  ')]));
-    // Open on a question that shows the difference: ASES right, a main opponent wrong (audit questions first).
-    const shows = item => item.attempts.some(run => run.group === 'C' && run.status === 'pass')
-      && item.attempts.some(run => ['B', 'B0'].includes(run.group) && run.status === 'fail');
-    const best = tasks.findIndex(item => shows(item) && item.type === 'T6');
-    const fallback = tasks.findIndex(shows);
-    if (tasks.length) task.value = String(best >= 0 ? best : Math.max(fallback, 0));
+    // Start with a disagreement, whichever method passed.
+    const disagreement = tasks.findIndex(item => {
+      const outcomes = item.attempts.filter(run => mainGroups.includes(run.group) && run.status !== 'infra');
+      return outcomes.some(run => run.status === 'pass') && outcomes.some(run => run.status === 'fail');
+    });
+    if (tasks.length) task.value = String(Math.max(0, disagreement));
     drawRound();
     chooseTask();
   }
@@ -269,7 +282,8 @@ function mountComparison(sets, jobs, exportReduced) {
     return [i, `${job.source || job.id} · ${runStatus[job.status][1]} · ${date}`];
   }));
   picker.replaceChildren(...order.map(code => {
-    const {question, explain} = glossary.rounds[code];
+    const name = glossary.rounds[code].name;
+    const count = code === 'launched' ? jobs.length + ' 份' : caseSets.get(code).task_count + ' 题';
     const card = element('label', undefined, 'card round-card');
     const title = element('span', undefined, 'round-title');
     const input = element('input');
@@ -279,8 +293,8 @@ function mountComparison(sets, jobs, exportReduced) {
     input.checked = code === id;
     input.setAttribute('aria-label', glossary.rounds[code].name);
     input.addEventListener('change', () => { id = code; chooseRound(); });
-    title.append(input, namedLabel('rounds', code));
-    card.append(title, element('span', question, 'round-question'), element('span', explain, 'round-explain'));
+    title.append(input, element('span', name));
+    card.append(title, element('small', count, 'round-explain'));
     return card;
   }));
   byId('comparison-export').hidden = !exportReduced;

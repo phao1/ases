@@ -148,10 +148,10 @@ function mountEvalJob(request, choose, reload) {
     status.textContent = evalStatus(job.status);
     if (job.experiment_metrics?.check?.preflight_blocked) {
       status.className = 'pill pill-bad';
-      status.textContent = '未下发';
+      status.textContent = '未提交到平台';
     } else if (job.runner_fault) {
       status.className = 'pill pill-bad';
-      status.textContent = job.status === 'aborted' ? '取包异常 · 已停止' : '取包异常';
+      status.textContent = job.status === 'aborted' ? '平台未能获取程序包 · 已停止' : '平台未能获取程序包';
     } else if (job.experiment?.key === 'quick' && job.finished_at && ['waiting', 'running'].includes(job.diagnosis?.status)) {
       status.className = 'pill pill-run';
       status.textContent = job.diagnosis.status === 'waiting' ? '等待分析材料' : '正在分析';
@@ -303,9 +303,9 @@ function mountEvalJob(request, choose, reload) {
     save.classList.add('eval-execution-save');
     save.disabled = reads.some(read => read.pending);
     if (!blocked && (round.status !== 'aborted' || reads.length)) box.append(refresh);
-    box.append(save, failure, element('small', '只读取原任务，不重新下发或判题。' +
+    box.append(save, failure, element('small', '只读取原任务，不会重新提交或判题。' +
       (blocked ? '下载时重新核对版本产物，不会上传文件。' :
-        round.runner_fault ? '诊断包含最新取包检查，补取日志不能恢复本轮成绩。' :
+        round.runner_fault ? '诊断中可以查看平台能否取到程序包。即使后来取到日志，这轮成绩仍不计入结果。' :
         job.experiment || job.experiment_arm ? '补取后按原方案更新分析。' : '') +
       '执行诊断不含平台编号、题目和日志原文。'));
     panel.append(box);
@@ -323,7 +323,7 @@ function mountEvalJob(request, choose, reload) {
       if (delivery.version_id) line.push('版本编号 ' + delivery.version_id);
       if (delivery.size) line.push(number.format(delivery.size) + ' 字节');
       if (delivery.hash_matches != null) line.push(delivery.hash_matches ? '文件哈希一致' : '文件哈希不一致');
-      const title = delivery.blocked ? '程序未通过下发前检查' : fault === 'missing_cli_package' ? '执行器找不到 cli_package' :
+      const title = delivery.blocked ? '程序未通过提交前检查' : fault === 'missing_cli_package' ? '平台找不到程序包（cli_package）' :
         fault ? '执行器回退到了本地 OpenCode' : '程序与平台进度';
       const panel = evalSection(title, line.join(' · '));
       panel.classList.add('eval-delivery');
@@ -335,7 +335,7 @@ function mountEvalJob(request, choose, reload) {
         if (delivery.version_id != null && current.version_id != null && delivery.version_id !== current.version_id)
           current.version_conflict = true;
         const facts = publicDelivery(current);
-        const hint = delivery.blocked ? '原任务未下发，需要另行启动评测。' : '是否运行 ASES 以执行日志为准。';
+        const hint = delivery.blocked ? '原任务未提交到平台，需要另行启动评测。' : '是否运行 ASES 以执行日志为准。';
         finding.textContent = '最新检查 · ' + deliveryFinding(facts, fault ? undefined : hint);
         return current;
       }

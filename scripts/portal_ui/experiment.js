@@ -5,6 +5,16 @@ function mountExperiments(request, choose) {
   const custom = el('custom'), focus = el('focus'), capacity = el('capacity'), analyst = el('analyst');
   const preview = el('preview'), start = el('start'), controls = el('controls');
   const path = '/api/eval/experiments';
+  // The server's short names remain searchable in existing task records and guides.
+  const recipes = {
+    quick: ['用 1 道题检查流程', '只让 ASES 作答一次。即使答错，也能检查代码改动、自动判题和反馈是否正常。'],
+    pilot: ['用最多 6 道题比较三组', '同一批题交给 ASES 和两个窗口大小不同的 OpenCode。先找出哪些题的结果不同。'],
+    smoke: ['用 1 道题检查两组', '让 ASES 和大窗口 OpenCode 各做一次，检查两边能否返回可比较的记录。'],
+    ablation: ['逐项开启能力', '从基础工具开始，每组多开一项能力。比较相邻两组，观察多开这一项后答对了几道题。'],
+    focus: ['验证一项能力', '用同一批题做三轮。两组只相差选中的一项能力，查看差异能否重复出现。'],
+    repeat: ['用整套开发题复测', '让三组各做三轮，检查之前发现的差异是否稳定。开发题用于改进方案。'],
+    formal: ['用独立题集验收', '让 ASES 和大窗口 OpenCode 各做三轮。只汇总成绩，保留这套题用于独立验收。'],
+  };
   let data, generation = 0, pending, busy = false, timer;
   for (const metric of snapshot.content.design.metrics) {
     el('targets').append(element('dt', metric.title), element('dd', metric.pass));
@@ -20,6 +30,7 @@ function mountExperiments(request, choose) {
     pending = null;
     start.disabled = preview.hidden = true;
     el('total').textContent = '';
+    el('dispatch').hidden = true;
     return ++generation;
   }
   function selectOptions(select, pairs, preferred, reset = false) {
@@ -34,6 +45,8 @@ function mountExperiments(request, choose) {
   }
   function updateChoices(reset = false) {
     const formal = recipe.value === 'formal';
+    el('purpose').textContent = recipes[recipe.value]?.[1] ?? '';
+    el('title').textContent = recipes[recipe.value]?.[0] ?? recipe.selectedOptions[0]?.textContent;
     focus.parentNode.hidden = recipe.value !== 'focus';
     el('analysis').hidden = formal;
     el('model-settings').hidden = !el('inferhub').checked;
@@ -44,25 +57,25 @@ function mountExperiments(request, choose) {
     selectOptions(suite, suites, formal ? 'multi-swe-bench-java' : data.defaults.suite, reset);
   }
   function display(plan) {
-    el('title').textContent = plan.title;
+    el('title').textContent = recipes[plan.key]?.[0] ?? plan.title;
     const quick = plan.key === 'quick';
     const card = element('div', undefined, 'experiment-scope');
     const title = element('div', undefined, 'experiment-heading');
     const suiteName = data.suites.find(entry => entry.slug === plan.eval_set)?.name;
     title.append(element('strong', suiteName || plan.eval_set),
-      element('span', quick ? '目标 10 分钟内' : plan.formal ? '独立题集 · 仅报告结果' : '开发集 · 探索性结果', 'pill pill-run'));
+      element('span', quick ? '单题试跑' : plan.formal ? '独立验收' : '开发题集', 'pill pill-run'));
     const arms = element('div', undefined, 'experiment-arms');
     for (const arm of plan.arms) {
       const item = element('div');
       item.append(element('strong', arm.name), element('small', arm.opencode === 'native' ?
-        '原生独立解题' : '只读探索 + ASES · ' + arm.abilities.length + ' 项'));
+        'OpenCode 独立查找、修改和测试代码' : 'OpenCode 先查找线索，ASES 再修改和测试代码。已启用 ' + arm.abilities.length + ' 项能力。'));
       arms.append(item);
     }
-    const label = element('p', plan.eval_set + ' · ' + plan.tasks.length + ' 题', 'experiment-suite');
+    const label = element('p', '题目编号', 'experiment-suite');
     const list = element('div', undefined, 'chips');
     const chips = plan.tasks.map(task => element('code', task, 'chip'));
     list.append(...chips.slice(0, 6));
-    const modelLine = element('p', (quick ? '模型 · ' : '共用模型 · ') + plan.model, 'experiment-model-line');
+    const modelLine = element('p', (quick ? '答题模型　' : '各组共用模型　') + plan.model, 'experiment-model-line');
     if (data.model_source === 'history') modelLine.append('（沿用近期 OpenCode 记录）');
     card.append(title, modelLine, arms, label, list);
     if (chips.length > 6) {
@@ -71,17 +84,9 @@ function mountExperiments(request, choose) {
       rest.append(element('summary', '另 ' + (chips.length - 6) + ' 题'), more);
       card.append(rest);
     }
-    const target = plan.comparisons[0];
+    card.append(element('p', '窗口是模型一次能处理的输入和输出总量。200K 表示 20 万个 token（文本长度单位），1M 表示 100 万个。', 'note'));
     if (quick) {
-      card.append(element('p', '只跑一次 ASES，检查上传、做题、补丁、判题和反馈。不会自动启动对照组。'),
-        element('p', '作答限时 ' + plan.arms[0].time_limit_s / 60 + ' 分钟。排队和判题可能使总用时超过 10 分钟。执行器明确回退时将请求停止本次联调。', 'note'));
-    } else if (plan.key === 'smoke') {
-      card.append(element('p', '核对两组的模型、补丁、判题、用量与窗口记录。单题不作效果判断。'));
-    } else if (plan.key === 'ablation' || plan.key === 'focus') {
-      card.append(element('p', '固定 200K。相邻两组只改变一项能力，估算它在已有能力上的增益。'));
-      card.append(element('p', '优先复测有实际调用、净多解至少 1 题的能力。零触发时先补适用题。'));
-    } else {
-      card.append(element('p', target.name + '取 ASES 通过率减去 1M 对照组通过率。' + target.goal));
+      card.append(element('p', '作答限时 ' + plan.arms[0].time_limit_s / 60 + ' 分钟。加上排队和判题，总用时可能超过 10 分钟。', 'note'));
     }
     const details = element('details'), tests = element('ul');
     for (const row of plan.comparisons) {
@@ -92,16 +97,21 @@ function mountExperiments(request, choose) {
     }
     details.append(element('summary', '查看 ' + plan.comparisons.length + ' 项对比与预期'), tests);
     if (plan.comparisons.length) card.append(details);
-    const desc = plan.capacity ? '网关标注上限 ' + number.format(plan.capacity) : plan.baseline_verified ?
-      '窗口由操作者确认' : '网关未声明窗口，结果将标记为待核实';
+    const desc = plan.capacity ? '模型上限 ' + tokenSize(plan.capacity) + ' token' : plan.baseline_verified ?
+      '已手动确认窗口上限' : '未获取模型窗口上限，结果待核实';
     const review = plan.formal ? '只汇总成绩' : plan.inferhub ? 'InferHub 自动分析，离线时用本机规则' : '本机规则分析';
-    card.append(element('small', 'OpenCode ' + plan.opencode_version + ' · ' + desc + ' · 自动判题 · ' + review));
+    const more = element('details');
+    more.append(element('summary', '查看程序版本和运行规则'),
+      element('p', 'OpenCode ' + plan.opencode_version + ' · ' + desc + ' · 自动判题 · ' + review));
+    if (quick) more.append(element('p', '如果平台明确改用了本地程序，门户会请求停止这次试跑，结果不计入 ASES 成绩。'));
+    card.append(more);
     preview.replaceChildren(card);
     preview.hidden = false;
     capacity.parentNode.hidden = !!plan.capacity;
     el('capacity-label').textContent = '我已核实此模型支持 ' + number.format(plan.requested_window) + ' token';
     el('total').textContent = plan.tasks.length + ' 题 × ' + plan.arms.length + ' 组 × ' +
       plan.repeats.length + ' 轮，共 ' + number.format(plan.attempts) + ' 次作答';
+    el('dispatch').hidden = Boolean(plan.blocked);
     message(plan.blocked, true);
     if (plan.blocked) el('adjust').open = true;
     start.disabled = !!plan.blocked;
@@ -111,8 +121,8 @@ function mountExperiments(request, choose) {
       focus: focus.value, confirmed_capacity: capacity.checked, inferhub: el('inferhub').checked && recipe.value !== 'formal',
       analysis_model: analyst.value.trim()};
     if (initial && data.issue) return message(data.issue, true);
-    if (!selection.suite) return message('平台没有适用的题集，请刷新平台资源。', true);
-    if (!selection.model) return message('暂时无法匹配共用模型，请刷新平台资源。', true);
+    if (!selection.suite) return message('平台没有适用的题集，请点「刷新题目和模型」。', true);
+    if (!selection.model) return message('暂时无法匹配共用模型，请点「刷新题目和模型」。', true);
     message('正在核对平台上的题单和模型…');
     try {
       const same = initial && data.default_plan && Object.entries(data.defaults).every(([key, value]) => selection[key] === value);
@@ -132,7 +142,7 @@ function mountExperiments(request, choose) {
     controls.disabled = true;
     capacity.checked = false;
     capacity.parentNode.hidden = true;
-    message('正在读取公司评测平台资源…');
+    message('正在读取公司平台的题目和模型…');
     try {
       const catalog = await request(path);
       if (gen !== generation) return;
@@ -144,18 +154,19 @@ function mountExperiments(request, choose) {
         analyst.value = defaults.analysis_model;
         custom.value = '';
       }
-      selectOptions(recipe, data.recipes.map(row => [row.key, row.title]), defaults.key, initial);
+      selectOptions(recipe, data.recipes.map(row => [row.key, recipes[row.key] ? recipes[row.key][0] + '（' + row.title + '）' : row.title]), defaults.key, initial);
       selectOptions(focus, data.focus.map(row => [row.id, row.title]), defaults.focus, initial);
       const entries = Object.entries(data.windows).sort((a, b) => (b[1] || 0) - (a[1] || 0));
-      const choices = entries.map(([id, n]) => [id, id + (n ? ' · ' + number.format(n) : '')]);
+      const choices = entries.map(([id, n]) => [id, id + (n ? ' · 最多 ' + tokenSize(n) + ' token' : '')]);
       if (!defaults.model) choices.unshift(['', '未匹配到可用模型']);
       selectOptions(model, choices, defaults.model, initial);
       updateChoices(initial);
+      el('adjust').hidden = false;
       controls.disabled = false;
       await prepare(gen, initial);
     } catch (error) {
       if (generation === gen) message(error.status === 503 ?
-        '暂未识别到评测平台。请连接公司网络后重新打开门户，或通过「平台连接」查看设置。' : error.message, true);
+        '尚未连接公司评测平台。请先连接公司网络，再点「设置平台连接」。也可以选择「本机评测集」。' : error.message, true);
     }
   }
   controls.addEventListener('input', event => {
@@ -179,7 +190,7 @@ function mountExperiments(request, choose) {
     try {
       const job = await request(path, submission);
       pending = null;
-      message('已提交，请在历史任务中查看结果。');
+      message('已提交，请在任务历史中查看结果。');
       choose('ablation', job.id, true);
       if (!root.hidden) {
         busy = false;

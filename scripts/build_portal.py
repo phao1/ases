@@ -907,7 +907,7 @@ def spend_tile(total: float | None, budget: float | None) -> str:
                         "meter-warning" if used > 0.9 else "")
                   + f'<span class="stat-note">{state_html(state)}</span>')
         rows = [(usd(total, 2), usd(budget, 2), f"{used:.1%}", state_html(state))]
-    return (f'<figure class="card"><figcaption><span class="stat-label">累计花费</span>'
+    return (f'<figure class="card"><figcaption><span class="stat-label">已用费用 / 预算</span>'
             f'<strong class="stat">{value}</strong></figcaption>{visual}'
             f'{table_view(table(("累计花费", "预算", "已用比例", "状态"), rows))}</figure>')
 
@@ -925,10 +925,10 @@ def kpis(data: Snapshot) -> str:
         state = ("warning", "?", "计量不完整")
     regions = next((region.regions for region in data.scale_smoke if region.label == "10M"), None)
     return ('<div class="grid kpis">'
-            f'{stat("已完成的窗口对比轮次", len(verified) if groups else None)}'
+            f'{stat("达到目标的窗口组合", len(verified) if groups else None, "同一对大小窗口只计一次")}'
             f'{stat("超出窗口的运行", violations if groups else None, state_html(state))}'
-            f'{spend_tile(data.spend_usd, data.budget_usd)}{stat("代码测试通过数", data.tests_passing)}'
-            f'{stat("10M 仓库分成的区域数", regions)}</div>')
+            f'{spend_tile(data.spend_usd, data.budget_usd)}{stat("ASES 项目自测通过数", data.tests_passing, "这项统计不计入答题成绩")}'
+            f'{stat("千万 token 仓库的分区数", regions)}</div>')
 
 
 def group_label(group: GroupMetrics, glossary: dict) -> str:
@@ -1226,11 +1226,10 @@ def footer(reports: Sequence[str]) -> str:
 
 
 def dashboard(data: Snapshot, glossary: dict, plain: PlainText) -> str:
-    generated = html(data.generated_at.replace("T", " ", 1))
     return f'''
 <div class="chapter-title dashboard-title">
-<h2>实验数据</h2><p class="goal">{html(plain(data.goal) or EMPTY)}</p>
-<span class="generated">生成于 <time datetime="{html(data.generated_at)}">{generated}</time></span>
+<p class="goal">这里汇总各轮实验，不含单独的仓库任务。成功率差按同一道题计算，正数表示 ASES 答对的比例更高。</p>
+<details><summary>实验目标</summary><p>{html(plain(data.goal) or EMPTY)}</p></details>
 </div>
 {hero(data.ratios, glossary)}
 {kpis(data)}
@@ -1285,8 +1284,9 @@ def render(data: Snapshot, content: dict, glossary: dict) -> str:
     displayed = display_content(content, plain)
     payload = snapshot_json(data, content, displayed, glossary, plain)
     chapters = (
-        views.architecture(displayed, glossary), views.techniques(displayed, data.showcase["copy"]), views.COMPARISON,
-        views.design_html(displayed["design"], glossary), dashboard(data, glossary, plain), views.launch(glossary),
+        views.launch(glossary), views.reports(data.generated_at, dashboard(data, glossary, plain)),
+        views.architecture(displayed, glossary), views.techniques(displayed, data.showcase["copy"]),
+        views.design_html(displayed["design"]),
     )
     panels = "\n".join(views.panel(key, chapter) for (key, _), chapter in zip(views.TABS, chapters, strict=True))
     style = "\n".join((ASSETS / name).read_text(encoding="utf-8") for name in
@@ -1306,7 +1306,7 @@ def render(data: Snapshot, content: dict, glossary: dict) -> str:
 <body>
 <div class="site-head"><div class="site-inner">
   <header class="masthead"><div><span class="brand-mark">{views.icon("brand")}</span><h1>ASES 技术门户</h1></div>
-  <button type="button" id="glossary-open" aria-controls="glossary-section">术语</button>
+  <button type="button" id="glossary-open" aria-controls="glossary-section" aria-haspopup="dialog">查术语</button>
   <button type="button" id="theme-toggle">切换主题</button></header>
   {views.navigation()}
 </div></div>
@@ -1316,6 +1316,7 @@ def render(data: Snapshot, content: dict, glossary: dict) -> str:
 </main>
 </div>
 <div class="tooltip" id="tooltip" role="tooltip" hidden><strong></strong><span></span></div>
+{views.glossary_html(glossary)}
 {views.DIALOG}
 <script type="application/json" id="data">{payload}</script>
 <script>{SCRIPT}</script>

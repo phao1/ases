@@ -332,7 +332,28 @@ async function main() {
       portal = await portalAt(work);
       browser = await startBrowser(work);
       page = await browser.page(portal.address);
-      await page.click('#tab-tasks');
+      await page.visible('#experiment-builder');
+      assert.deepEqual(await page.evaluate(() =>
+        [...document.querySelectorAll('.task-modes input')].map(input => input.value)),
+        ['experiment', 'eval-platform', 'local', 'compare']);
+      await page.click('[name="suite-source"][value="compare"]');
+      await page.visible('#launch-form');
+      assert(await page.evaluate(() => document.querySelector('#launch-form [value="B0"]').disabled));
+      await page.fill('#launch-form select[name="mode"]', 'qa');
+      await page.visible('#launch-answer-format');
+      await page.click('#glossary-open');
+      await page.fill('#glossary-search', 'B0');
+      assert(await page.evaluate(() => document.querySelector('#glossary-section dl > div:not([hidden])')
+        .textContent.includes('不能再查文件或改代码')));
+      await page.click('#glossary-section button');
+      await page.click('#tab-reports');
+      await page.visible('#comparison');
+      await page.click('#tab-dashboard');
+      await page.visible('#dashboard');
+      await page.click('.report-source [data-history]');
+      assert(await page.evaluate(() => document.activeElement.id === 'launch-history-title'
+        && !document.querySelector('#launch-form [value="B0"]').disabled
+        && document.querySelector('#launch-form select[name="mode"]').value === 'qa'));
       await page.click(platformSource);
       await page.wait(() => document.querySelector('#eval-platform-status').textContent.includes('第一次使用'),
         'the fresh connection message');
@@ -460,7 +481,7 @@ async function main() {
       await page.close();
       await until(async () => (await api(portal.address, '/api/jobs/' + jobId)).finished_at, 'background results', 45000);
       page = await browser.page(portal.address);
-      await page.click('#tab-tasks');
+      await page.click('#tab-launch');
       await page.click(platformSource);
       await page.click('#launch-jobs .launch-history-item');
       await page.wait(() => document.querySelectorAll('#eval-job-rounds .eval-results button').length === 2 &&
@@ -483,7 +504,7 @@ async function main() {
       portal = await portalAt(work, portal.port);
       page = await browser.page(portal.address);
       await page.visible('#experiment-preview');
-      assert(await page.evaluate(() => document.querySelector('#tab-tasks').getAttribute('aria-selected') === 'true'));
+      assert(await page.evaluate(() => document.querySelector('#tab-launch').getAttribute('aria-selected') === 'true'));
       await page.click(platformSource);
       await page.visible(formSelector('eval_set'));
       await page.click('#eval-connection summary');
@@ -751,7 +772,7 @@ async function main() {
       assert(!job.experiment_metrics.check.verified);
       const [round] = job.arms[0].rounds;
       assert(round.abort_attempted && !round.abort_failed && round.delivery.auto_stop);
-      await page.wait(() => document.querySelector('#eval-job-status').textContent.includes('取包异常 · 已停止'),
+      await page.wait(() => document.querySelector('#eval-job-status').textContent.includes('平台未能获取程序包 · 已停止'),
         'quarantined run');
       await page.click('.eval-delivery button');
       await page.wait(() => document.querySelector('#eval-drawer-body').textContent.includes('平台还没有返回程序日志'),
@@ -823,7 +844,7 @@ async function main() {
       await page.click('#experiment-start');
       await page.wait(() => document.querySelector('.eval-delivery')?.textContent.includes('已跳过重复上传'),
         'a matching binary alone cannot repair the CLI registration');
-      assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未下发');
+      assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未提交到平台');
       const counts = await api(lateMock, '/_mock/status');
       assert.equal(counts.upload_posts, 1);
       assert.equal(counts.run_posts, 1);
@@ -846,7 +867,7 @@ async function main() {
       assert.equal(state.upload_posts, 1);
       assert.equal((await api(fileMock, '/_mock/status')).run_posts, 0);
       assert(!await page.evaluate(() => Boolean(document.querySelector('.eval-read-again'))));
-      assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未下发');
+      assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未提交到平台');
       assert(!await page.evaluate(() => document.querySelector('#eval-job').textContent.includes('重新分析')));
       const folder = join(work, 'preflight');
       await mkdir(folder);

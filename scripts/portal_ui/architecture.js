@@ -20,7 +20,7 @@ function mountArchitecture(content) {
   const wide = matchMedia('(min-width: 760px)');
   let frame, timer, active, playing = false;
 
-  function stop(message = '播放 ' + groupName('C') + ' 解题的示例步骤。') {
+  function stop(message = '选择题型后播放，图中会依次标出每一步用到的模块。') {
     window.cancelAnimationFrame(frame);
     window.clearTimeout(timer);
     active?.classList.remove('flow-active');
@@ -29,7 +29,7 @@ function mountArchitecture(content) {
     playing = false;
     wire.setAttribute('hidden', '');
     caption.textContent = message;
-    play.textContent = '播放一个任务';
+    play.textContent = '播放解题示例';
   }
 
   function drawEdges() {

@@ -30,3 +30,16 @@
 #experiment-adjust, .experiment-targets { font-size: .86rem; margin-top: .65rem; }
 .experiment-targets dd { margin: .2rem 0 .65rem; color: var(--secondary-ink); }
 @media (max-width: 850px) { .experiment-choices { grid-template-columns: minmax(0, 1fr); } }
+#experiment-builder .experiment-intro { margin: 0 0 .85rem; padding-bottom: .85rem; border-bottom: 1px solid var(--band-border); }
+#experiment-builder header { margin-bottom: .45rem; }
+#experiment-builder header > div { flex: 1 1 15rem; }
+#experiment-purpose { margin: 0; }
+#experiment-dispatch { margin: .25rem 0 .8rem; color: var(--secondary-ink); font-size: .84rem; }
+#experiment-preview .experiment-scope { padding: .85rem 1rem; margin: .75rem 0; background: var(--map-paper); border: none; border-radius: .6rem; }
+.experiment-scope .experiment-arms { margin: .6rem 0; }
+.experiment-scope .experiment-suite { display: inline; margin-right: .5rem; font-size: .82rem; }
+.experiment-scope > .chips { display: inline-flex; max-width: 100%; margin-bottom: 0; }
+.experiment-scope .note { color: var(--secondary-ink); font-size: .84rem; margin: .35rem 0; }
+.experiment-arms div { min-width: 0; overflow-wrap: anywhere; }
+.experiment-arms div:only-child { display: flex; flex-wrap: wrap; gap: .2rem 1rem; align-items: center; }
+#experiment-builder .experiment-choices select { color: var(--ink); }

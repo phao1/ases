@@ -28,7 +28,7 @@ function mountEvalPlatform(request, choose) {
   function updateButtons() {
     const saving = settingAction === 'save';
     start.disabled = saving || loading || submitting || !catalog || !selection() || (!isAses() && !fields.version.value)
-      || !selectedModel() || (comparing() && !arms.ready());
+      || !selectedModel() || taskCount() === 0 || (comparing() && !arms.ready());
     refreshCatalog.disabled = saving || loading;
     testConnection.disabled = Boolean(settingAction);
     saveConnection.disabled = Boolean(settingAction) || loading || submitting;
@@ -41,13 +41,23 @@ function mountEvalPlatform(request, choose) {
 
   function updateHint() {
     const hint = byId('eval-start-hint');
-    if (comparing()) {
-      const count = taskCount(), rounds = fields.repeats.valueAsNumber || 1, plans = arms.value().length;
+    const count = taskCount(), rounds = fields.repeats.valueAsNumber || 1;
+    byId('eval-goal-help').textContent = comparing()
+      ? '让各组用同一个模型做相同的题。可以只开关一项能力，观察它对通过率的影响。'
+      : '每轮都让所选程序把题目做一遍。需要测试平台已有的 OpenCode 或 Claude Code 时，在下方选择程序版本。';
+    if (count === 0) {
+      hint.textContent = fields.task_choice.value === manualTask
+        ? '请填写题目编号。多个编号用逗号或空格分开。' : '这套评测集里没有题目，请选择另一套。';
+    } else if (comparing()) {
+      const plans = arms.value().length;
       const total = count ? `，共做 ${number.format(plans * count * rounds)} 次` : '';
-      hint.textContent = `${plans} 种方案 × ${count || '整套'} 题 × ${rounds} 轮${total}。`
-        + (arms.problem() || (count && count < 6 ? '题目少于 6 道，看不出谁好谁坏，建议选整套题。' : ''));
-    } else hint.textContent = '会自动打包当前代码，上传到平台，然后开始评测。';
-    hint.hidden = !isAses();
+      hint.textContent = `${plans} 种方案 × ${count ?? '整套'} 题 × ${rounds} 轮${total}。`
+        + (arms.problem() || (count && count < 6 ? '题目少于 6 道，适合检查流程。比较效果时建议增加题量。' : ''));
+    } else {
+      const total = count ? `${count} 题 × ${rounds} 轮，共 ${number.format(count * rounds)} 次作答。` : '';
+      hint.textContent = total + (isAses() ? '启动时会打包当前 ASES 代码，上传或复用平台上的程序。'
+        : '只运行选定的平台程序，成绩归该程序。');
+    }
     updateButtons();
   }
 
@@ -153,9 +163,12 @@ function mountEvalPlatform(request, choose) {
   }
 
   function showSettings(saved) {
+    // A link from the experiment form may have opened settings while the request was in flight.
+    const requested = !settings && connection.open;
     settings = saved;
     connection.hidden = false;
-    connection.open = !saved.configured;
+    connection.open = requested || !saved.configured;
+    if (requested) connection.scrollIntoView({block: 'center'});
     settingsFields.base_url.value = saved.base_url;
     settingsFields.auth.value = saved.auth;
     settingsFields.ca_file.value = saved.ca_file;
@@ -329,7 +342,7 @@ function mountEvalPlatform(request, choose) {
     try {
       const rounds = fields.repeats.valueAsNumber;
       if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) {
-        throw new Error('每题做几轮须填写 1 到 10 的整数。');
+        throw new Error('每题重复轮数须填写 1 到 10 的整数。');
       }
       const choice = fields.task_choice.value;
       const chosen = choice === manualTask ? split(fields.tasks.value) : choice ? [choice] : [];

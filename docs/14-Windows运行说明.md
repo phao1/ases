@@ -64,7 +64,7 @@ $env:ASES_INTERNAL_MODEL_KEY = Read-Host '粘贴密钥'
 .\.venv\Scripts\ases.exe portal serve --kernel pi --model-profile internal-auth
 ```
 
-浏览器打开 <http://127.0.0.1:8765>，点「下发任务」→「跑一套评测集」，选「看懂代码与找问题·中」和「先试 3 题」，开始运行。
+浏览器打开 <http://127.0.0.1:8765>，进入「评测任务 → 本机评测集」，选「看懂代码与找问题·中」和「先试 3 题」，开始运行。
 
 不想用网页，也可以用命令。报告在 `runs\try-3\report.md`：
 

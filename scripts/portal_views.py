@@ -10,9 +10,10 @@ from portal_language import group_help, name_markup, window_phrase
 
 
 TABS = (
-    ("architecture", "架构图"), ("techniques", "关键技术"), ("comparison", "任务对比"),
-    ("design", "设计与进展"), ("dashboard", "实验数据"), ("launch", "下发任务"),
+    ("launch", "评测任务"), ("reports", "离线报告"), ("architecture", "架构图"),
+    ("techniques", "关键技术"), ("design", "设计与进展"),
 )
+REPORT_TABS = (("comparison", "逐题对比"), ("dashboard", "汇总统计"))
 STATUS = {"done": "已实现", "partial": "部分实现", "todo": "尚未实现"}
 VERIFICATION = {"verified": "已有实验证据", "implemented": "已实现，待实验验证", "partial": "部分实现", "todo": "尚未实现"}
 DESIGN_SECTIONS = (
@@ -38,17 +39,19 @@ def icon(kind: str, css: str = "") -> str:
             'stroke-linecap="round" stroke-linejoin="round"/></svg>')
 
 
-def navigation() -> str:
+def navigation(tabs: tuple[tuple[str, str], ...] = TABS) -> str:
     buttons = "".join(
         f'<button type="button" role="tab" id="tab-{key}" aria-controls="{key}" '
         f'aria-selected="{str(i == 0).lower()}" tabindex="{0 if i == 0 else -1}">{text}</button>'
-        for i, (key, text) in enumerate(TABS)
+        for i, (key, text) in enumerate(tabs)
     )
+    if tabs == REPORT_TABS:
+        return f'<div class="report-tabs" role="tablist" aria-label="查看报告">{buttons}</div>'
     return f'<nav class="portal-tabs" aria-label="门户导航"><div role="tablist">{buttons}</div></nav>'
 
 
 def panel(key: str, body: str) -> str:
-    hidden = "" if key == "architecture" else " hidden"
+    hidden = "" if key in {"launch", "comparison"} else " hidden"
     return f'<section id="{key}" role="tabpanel" aria-labelledby="tab-{key}"{hidden}>{body}</section>'
 
 
@@ -90,12 +93,12 @@ def architecture(content: dict, glossary: dict) -> str:
         f'<section><h4>{name_markup(glossary, "groups", code)}</h4>'
         f'<p class="group-role">{window_phrase(round_example[group["window"]])}</p>'
         f'<p>{escape(group["one_line"])}</p><p>{escape(group["explain"])}</p>'
-        f'{("<p id=b0-unavailable hidden>只能用于代码问答</p>" if code == "B0" else "")}</section>'
+        f'{("<p id=b0-unavailable hidden>仅适用于代码问答</p>" if code == "B0" else "")}</section>'
         for code in ("B", "B0") for group in (glossary["groups"][code],)
     )
     return f'''
 <div class="chapter-title">
-  <h2>一个任务如何流经 ASES</h2>
+  <h2>ASES 怎样读代码、改代码</h2>
   <p>{escape(content["intro"])}</p>
 </div>
 <div class="architecture-shell" id="architecture-shell">
@@ -107,7 +110,7 @@ def architecture(content: dict, glossary: dict) -> str:
       <summary>模块目录</summary><div class="directory-list">{"".join(directory)}</div>
     </details>
     <label class="check-control"><input id="progress-toggle" type="checkbox" role="switch">显示实现进度</label>
-    <label class="check-control"><input id="baseline-toggle" type="checkbox" role="switch" aria-controls="baseline-lane">看看对手怎么做</label>
+    <label class="check-control"><input id="baseline-toggle" type="checkbox" role="switch" aria-controls="baseline-lane">显示其他解题方法</label>
   </div>
   <div class="flow-toolbar">
     <div class="play-controls">
@@ -115,7 +118,7 @@ def architecture(content: dict, glossary: dict) -> str:
         <option value="qa">{escape(glossary["task_types"]["T6"]["name"])}</option>
         <option value="edit">{escape(glossary["task_types"]["T3"]["name"])}</option>
       </select>
-      <button type="button" class="primary" id="play-task">播放一个任务</button>
+      <button type="button" class="primary" id="play-task">播放解题示例</button>
     </div>
     <p id="flow-caption" role="status" aria-live="polite">播放 {escape(glossary["groups"]["C"]["name"])} 解题的示例步骤。</p>
   </div>
@@ -137,8 +140,8 @@ def architecture(content: dict, glossary: dict) -> str:
         <circle id="wire-dot" r="5"/>
       </svg>
     </div>
-    <aside class="baseline-lane" id="baseline-lane" aria-label="对手怎么做" hidden>
-      <h3>对手怎么做</h3>
+    <aside class="baseline-lane" id="baseline-lane" aria-label="其他方法如何解题" hidden>
+      <h3>其他方法如何解题</h3>
       <p>{name_markup(glossary, "rounds", "R2")}</p>
       {controls}
     </aside>
@@ -199,18 +202,17 @@ def techniques(content: dict, showcase: dict) -> str:
             f'<td class="{"hit" if q["id"] in tech.get("questions", []) else ""}">'
             f'{"●" if q["id"] in tech.get("questions", []) else ""}</td>' for tech in content["techniques"])
         rows.append(f'<tr><th scope="row"><span class="q-no">{q["id"]}</span>{escape(q["text"])}</th>{cells}</tr>')
-    head = "".join(f'<th scope="col">{"支撑点：" if tech.get("role") == "foundation" else ""}{escape(tech["title"])}</th>'
+    head = "".join(f'<th scope="col">{"评测方法 · " if tech.get("role") == "foundation" else ""}{escape(tech["title"])}</th>'
                    for tech in content["techniques"])
     matrix = (f'<details class="card question-matrix" open><summary>研究问题与关键技术的对应</summary>'
               f'<div class="matrix-scroll"><table><thead><tr><th scope="col">研究问题</th>{head}</tr></thead>'
               f'<tbody>{"".join(rows)}</tbody></table></div></details>') if questions else ""
     return ('<div class="chapter-title"><h2>关键技术</h2>'
-            '<p>ASES 是一套 harness（模型外面的系统软件）：不改模型、不改推理引擎，只靠组织多个有限的上下文窗口，'
-            f'做到单个大窗口能做的事。下面 {len(cards)} 项是它的关键技术，适用于代码、文档、需求等各类研发知识；'
-            '代码仓是第一个落地场景。每项都标明了实验证据和尚未完成的部分。</p></div>'
+            f'<p>代码太多，一次读不完，怎样分工才能少漏掉线索？这 {len(cards)} 项技术分别处理查找、分工和核对。'
+            '点开任意一项，查看实现步骤、实验依据和当前局限。</p></div>'
             f'<div class="tech-grid">{"".join(cards)}</div>'
-            + (('<h3 class="support-title">支撑点</h3><p class="support-note">不算关键技术，但所有结论都建立在它之上：'
-                '每次调用都不超窗口、可审计，比较规则事先锁定。</p>'
+            + (('<h3 class="support-title">怎样保证比较公平</h3><p class="support-note">'
+                '先确定评分规则，再逐次检查模型用量是否超过窗口。</p>'
                 f'<div class="tech-grid support-grid">{"".join(support)}</div>') if support else "")
             + matrix
             + f'<section class="section showcase" id="technique-showcase" aria-labelledby="showcase-title">'
@@ -230,7 +232,7 @@ def evidence_links(item: dict) -> str:
                                                   for ref in item["evidence"]) + '</p>'
 
 
-def design_html(chapter: dict, glossary: dict) -> str:
+def design_html(chapter: dict) -> str:
     sections = []
     for key, title in DESIGN_SECTIONS:
         items = []
@@ -244,7 +246,7 @@ def design_html(chapter: dict, glossary: dict) -> str:
             if commands := item.get("commands"):
                 detail += '<pre><code>' + escape("\n".join(commands)) + '</code></pre>'
             star = item.get("north_star") is True
-            badge = '<span class="north-star-badge">北极星</span>' if star else ""
+            badge = '<span class="north-star-badge">核心指标</span>' if star else ""
             items.append(f'<article class="card design-card{" north-star" if star else ""}"><h4>{badge}'
                          f'{escape(item["title"])}</h4>{detail}{evidence_links(item)}</article>')
         notes = ""
@@ -257,15 +259,22 @@ def design_html(chapter: dict, glossary: dict) -> str:
     return (f'<div class="chapter-title"><h2>{escape(chapter["title"])}</h2>'
             f'<p>{repository_link("docs/08-ASES总体设计与路线.md", "阅读设计原文")}</p></div>'
             + "".join(sections)
-            + f'<section class="design-section"><h3>页面收录的数据</h3><ul class="snapshot-notes">{notes}</ul></section>'
-            + glossary_html(glossary))
+            + f'<section class="design-section"><h3>页面收录的数据</h3><ul class="snapshot-notes">{notes}</ul></section>')
 
 
 def glossary_html(glossary: dict) -> str:
-    items = "".join(f'<div><dt>{escape(term)}</dt><dd>{escape(meaning)}</dd></div>'
-                    for term, meaning in glossary["terms"].items())
-    return ('<section class="design-section glossary-section" id="glossary-section" tabindex="-1" '
-            f'aria-labelledby="glossary-title"><h3 id="glossary-title">术语表</h3><dl>{items}</dl></section>')
+    methods = ((f"{item['name']}（{code}）", item["explain"]) for code, item in glossary["groups"].items())
+    terms = "".join(f'<div><dt>{escape(term)}</dt><dd>{escape(meaning)}</dd></div>'
+                    for term, meaning in (*glossary["terms"].items(), *methods))
+    return f"""
+<dialog id="glossary-section" class="detail-panel glossary-section" aria-labelledby="glossary-title">
+  <div class="detail-heading">
+    <h2 id="glossary-title">术语和解题方法</h2>
+    <form method="dialog"><button type="submit" aria-label="关闭术语表">×</button></form>
+  </div>
+  <input type="search" id="glossary-search" aria-label="搜索术语" placeholder="搜索实验、整仓一次读入、B0…" autofocus>
+  <div class="glossary-list"><dl>{terms}</dl><p id="glossary-empty" role="status" hidden>没有匹配的术语，请换个关键词。</p></div>
+</dialog>"""
 
 
 def techniques_markdown(content: dict) -> list[str]:
@@ -273,11 +282,11 @@ def techniques_markdown(content: dict) -> list[str]:
     questions = {q["id"]: q["text"] for q in content.get("questions", [])}
     lines = ["", "## 研究问题", "", *(f"{qid}. {text}" for qid, text in questions.items()),
              "", "## 关键技术（harness 层）", "",
-             "ASES 不改模型、不改推理引擎，只在模型外面组织多个有限的上下文窗口。以下 7 项关键技术适用于代码、文档、需求等各类研发知识，代码仓是第一个落地场景；最后一项是支撑点（评测方法），不算关键技术。",
+             "ASES 让多个助手分头读代码，各自遵守模型的窗口上限。以下 7 项技术说明如何分工、查找和核对。最后一项介绍怎样检查用量和比较成绩。",
              "", "| # | 关键技术 | 状态 | 回答的研究问题 |", "|---|---|---|---|"]
     for i, tech in enumerate(content["techniques"], 1):
         qs = "、".join(str(q) for q in tech.get("questions", []))
-        title = ("支撑点：" if tech.get("role") == "foundation" else "") + tech["title"]
+        title = ("评测方法 · " if tech.get("role") == "foundation" else "") + tech["title"]
         lines.append(f'| {i} | {title} | {VERIFICATION[tech["verification"]]} | {qs} |')
     for i, tech in enumerate(content["techniques"], 1):
         lines.extend(("", f'### {i}. {tech["title"]}：{tech["subtitle"]}', "",
@@ -308,7 +317,7 @@ def design_markdown(chapter: dict, content: dict | None = None) -> str:
             if key in {"next", "metrics"}:
                 fields = PLAN_FIELDS if key == "next" else METRIC_FIELDS
                 if item.get("north_star") is True:
-                    lines.extend(("**北极星指标**", ""))
+                    lines.extend(("**核心指标**", ""))
                 lines.extend(f'- **{label}**　{item[field]}' for field, label in fields)
             else:
                 lines.append(item["text"])
@@ -322,7 +331,7 @@ def design_markdown(chapter: dict, content: dict | None = None) -> str:
             lines.extend(("", " · ".join(links)))
         if key == "metrics" and chapter.get("metric_notes"):
             lines.extend(("", *(f"- {note}" for note in chapter["metric_notes"])))
-    lines.extend(("", "## 门户快照", "", *(f"- {note}" for note in chapter["snapshot"]), ""))
+    lines.extend(("", "## 离线报告收录范围", "", *(f"- {note}" for note in chapter["snapshot"]), ""))
     return "\n".join(lines)
 
 
@@ -333,31 +342,45 @@ CALL_KEY = """
   </div>
 """.strip("\n")
 
-COMPARISON = f"""
-<div class="chapter-title">
-  <h2>任务对比</h2>
-  <p>先看两个窗口相差多少，再看各组的答题效果、用量和花费。</p>
+def reports(generated_at: str, dashboard: str) -> str:
+    generated = escape(generated_at.replace("T", " ", 1))
+    return f"""
+<div class="chapter-title report-title no-terms">
+  <h2>离线报告</h2>
+  <p>这里保存了生成报告时的实验结果。查看报告不会调用模型。新任务的进度和结果请到「评测任务」查看。</p>
+  <div class="report-source"><span>数据生成于 <time datetime="{escape(generated_at)}">{generated}</time></span>
+    <button type="button" class="link-button" data-open-tab="launch" data-history>查看最新任务和进度 →</button>
+  </div>
 </div>
+{navigation(REPORT_TABS)}
+{panel("comparison", COMPARISON)}
+{panel("dashboard", dashboard)}
+"""
+
+
+COMPARISON = f"""
 <fieldset id="round-picker" class="round-picker">
-  <legend>选择一轮</legend><div id="round-cards"></div>
+  <legend>选择实验或仓库记录</legend><div id="round-cards"></div>
 </fieldset>
-<label id="launched-picker-label" class="job-picker" hidden>选择你发起的任务<select id="launched-picker"></select></label>
+<p id="round-context" class="round-context"></p>
+<label id="launched-picker-label" class="job-picker" hidden>选择报告收录的仓库任务<select id="launched-picker"></select></label>
 <section id="window-scale" class="card window-scale" aria-labelledby="window-scale-title" hidden>
-  <h3 id="window-scale-title">一次能读多少</h3>
+  <h3 id="window-scale-title">每次能处理多少内容</h3>
+  <p class="note">窗口限制一次请求和回复的总长度。长度用 token 计量，100K 是 10 万，1M 是 100 万。</p>
   <div id="scale-bars"></div><p id="scale-caption" class="note"></p>
 </section>
 <section id="round-overview" class="compare-section" aria-labelledby="overview-title" hidden>
-  <div class="overview-head"><h3 id="overview-title">本轮总览</h3>
-    <label class="check-control" id="legacy-field" hidden><input type="checkbox" id="legacy-toggle">显示旧版</label>
+  <div class="overview-head"><h3 id="overview-title">各组成绩与用量</h3>
+    <label class="check-control" id="legacy-field" hidden><input type="checkbox" id="legacy-toggle">显示旧版 ASES</label>
   </div>
   <p id="overview-summary" class="case-takeaway" hidden></p>
   <div id="overview-verdicts" class="overview-verdicts" hidden></div>
   <div id="overview-groups" class="comparison-groups"></div>
   <details id="overview-extra" class="case-disclosure" hidden>
-    <summary>看看同样用小窗口的其他做法</summary><div class="comparison-groups"></div>
+    <summary>查看其他小窗口方案</summary><div class="comparison-groups"></div>
   </details>
   <div id="overview-legacy" class="comparison-groups" hidden></div>
-  <p id="overview-meter-note" class="note" hidden>用量条上的短线标出小窗口上限。</p>
+  <p id="overview-meter-note" class="note" hidden>短线标出小窗口上限。各组只统计参与的题目，横向比较时请看两组共同作答的题。</p>
 </section>
 <section class="compare-section" aria-labelledby="case-title">
   <h3 id="case-title">逐题对比</h3>
@@ -366,16 +389,17 @@ COMPARISON = f"""
     <label id="repeat-field" hidden>第几次做这道题<select id="repeat-picker"></select></label>
   </div>
   <div id="case-browser" hidden>
-    <details id="case-prompt" class="card case-disclosure"><summary>题目</summary><pre></pre></details>
+    <details id="case-prompt" class="card case-disclosure"><summary>查看题目原文</summary><pre></pre></details>
     <div id="case-truth" class="card case-truth"></div>
     <p id="case-takeaway" class="case-takeaway"></p>
     <div id="case-report-details" hidden></div>
     <div id="primary-groups" class="comparison-groups"></div>
-    <details id="extra-groups" class="case-disclosure"><summary>看看同样用小窗口的其他做法</summary>
+    <details id="extra-groups" class="case-disclosure"><summary>查看其他小窗口方案</summary>
       <div class="comparison-groups"></div></details>
     <div id="legacy-groups" class="comparison-groups" hidden></div>
     <section class="compare-section" id="call-replay" aria-labelledby="replay-title">
-      <h3 id="replay-title">调用回放</h3>
+      <h3 id="replay-title">逐次查看模型用量</h3>
+      <p class="note">按下一步，查看各组第几次请求模型、用了多少 token。也可以按时间播放。</p>
       <div id="replay-player" class="card replay-player" hidden>
         <div class="replay-toolbar">
           <div class="replay-buttons">
@@ -392,18 +416,18 @@ COMPARISON = f"""
       </div>
       {CALL_KEY}
       <div id="replay-groups" class="comparison-groups"></div>
-      <details id="replay-extra" class="case-disclosure" hidden><summary>回放其他小窗口做法</summary>
+      <details id="replay-extra" class="case-disclosure" hidden><summary>回放其他小窗口方案</summary>
         <div class="comparison-groups"></div></details>
       <div id="replay-legacy" class="comparison-groups" hidden></div>
     </section>
     <section class="trace-section" aria-labelledby="trace-title">
-      <h3 id="trace-title">编排器的操作记录</h3>
-      <p class="note">下面是编排器每一步选择的动作。它和上面的调用回放不是一一对应的：请区域专家、交给修改工人等动作会触发额外的调用。</p>
+      <h3 id="trace-title">ASES 的解题步骤</h3>
+      <p class="note">这里记录 ASES 如何查找、核对和修改代码。一步操作可能请多位助手阅读文件，因此可能调用模型多次。</p>
       <div id="case-trace" class="comparison-groups"></div>
     </section>
   </div>
-  <p class="empty" id="comparison-empty" role="status">数据未在本机生成</p>
-  <p class="note" id="comparison-export" hidden>为控制文件大小，页面省略了部分调用、操作记录、文字或题目。</p>
+  <p class="empty" id="comparison-empty" role="status">这份报告没有收录逐题记录。</p>
+  <p class="note" id="comparison-export" hidden>这份报告只收录了部分调用、步骤、题目或原文。</p>
 </section>
 """
 
@@ -415,13 +439,15 @@ def batch_launch(glossary: dict) -> str:
         disabled = "checked disabled" if code == "C" else ""
         groups.append(
             f'<div class="launch-group"><label><input type="checkbox" name="groups" value="{code}" '
-            f'aria-describedby="batch-hint-{code}" {disabled}><span>{escape(item["name"])}</span></label>'
-            f'<p>{escape(item["portal_line"])}</p><small id="batch-hint-{code}"></small></div>'
+            f'aria-describedby="batch-method-{code} batch-hint-{code}" {disabled}><span>{escape(item["name"])}</span></label>'
+            f'<p id="batch-method-{code}">{escape(item["portal_line"])}</p><small id="batch-hint-{code}"></small></div>'
         )
     return f"""
 <form id="batch-form" class="card launch-form">
-  <fieldset class="launch-groups"><legend>评测集</legend><div id="batch-suites" class="launch-group-grid"></div></fieldset>
-  <fieldset class="launch-groups"><legend>跑多少</legend><div class="launch-choice-row">
+  <div><h3>用本机题目做评测</h3>
+    <p class="note">评测集是一套带评分规则的题目。第一次可以先试 3 题，确认能运行后再增加题量。题目在本机运行，代码会发给所选的模型服务。</p></div>
+  <fieldset class="launch-groups"><legend>选择评测集</legend><div id="batch-suites" class="launch-group-grid"></div></fieldset>
+  <fieldset class="launch-groups"><legend>题目数量</legend><div class="launch-choice-row">
     <label><input type="radio" name="amount" value="3" checked> 先试 3 题</label>
     <label><input type="radio" name="amount" value="10"> 10 题</label>
     <label><input type="radio" name="amount" value="all"> 全部</label>
@@ -429,15 +455,16 @@ def batch_launch(glossary: dict) -> str:
   <div class="launch-fields">
     <label>模型配置文件<select name="model_config" required></select></label>
     <label>模型<select name="model_profile" required></select></label>
-    <div class="launch-wide launch-actions"><button type="button" id="batch-model-test">测一下</button>
+    <div class="launch-wide launch-actions"><button type="button" id="batch-model-test">测试模型</button>
     <button type="button" data-configure-model hidden>配置连接</button></div>
     <div id="batch-model-result" class="launch-wide" role="status" hidden></div>
-    <label class="launch-wide">内核<select name="kernel" required></select></label>
+    <label class="launch-wide">执行程序（内核）<select name="kernel" required></select></label>
+    <p class="launch-wide note">模型负责回答问题，执行程序负责查文件和改代码。测试模型会发送少量请求，可能产生费用。</p>
     <ul class="launch-wide launch-hints" id="batch-kernel-hints" hidden></ul>
   </div>
-  <fieldset class="launch-groups"><legend>对照组</legend><div class="launch-group-grid">{"".join(groups)}</div></fieldset>
+  <fieldset class="launch-groups"><legend>要比较的解题方法</legend><p class="note">ASES 默认参加。多选一种方法，就会多做一遍适用的题目。</p><div class="launch-group-grid">{"".join(groups)}</div></fieldset>
   <div class="launch-fields">
-    <label class="launch-wide">窗口<select name="window_preset" aria-describedby="batch-window-hint">
+    <label class="launch-wide">每次调用的窗口上限<select name="window_preset" aria-describedby="batch-window-hint">
       <option value="100000,200000">100K 对 200K</option>
       <option value="200000,1000000">200K 对 1M</option>
       <option value="custom">自定义</option>
@@ -449,17 +476,17 @@ def batch_launch(glossary: dict) -> str:
   <details class="launch-advanced">
     <summary>更多设置</summary>
     <div class="launch-fields">
-      <label>同时运行几次<input name="concurrency" type="number" min="1" value="2" required></label>
-      <label>每题跑几遍<input name="reps" type="number" min="1" value="1" required></label>
+      <label>最多同时运行几道题<input name="concurrency" type="number" min="1" value="2" required></label>
+      <label>每组重复作答几轮<input name="reps" type="number" min="1" value="1" required></label>
       <p class="launch-wide note" id="batch-machine"></p>
-      <fieldset class="launch-groups launch-wide"><legend>ASES 的做法开关</legend><div id="batch-techniques" class="launch-fields"></div></fieldset>
+      <fieldset class="launch-groups launch-wide"><legend>选择 ASES 使用哪些能力</legend><div id="batch-techniques" class="launch-fields"></div></fieldset>
       <label>隔离<select name="isolation">
         <option value="auto">自动选择</option><option value="bwrap">使用系统隔离</option><option value="none">无隔离</option>
       </select></label>
     </div>
   </details>
   <div class="launch-fields" data-batch-price hidden>
-    <label>最多花多少（美元）<input name="budget_usd" type="number" min="0" step="any" value="1" disabled required></label>
+    <label>任务预算上限（美元）<input name="budget_usd" type="number" min="0" step="any" value="1" disabled required></label>
     <label class="check-control launch-wide"><input type="checkbox" name="confirm_cost" disabled>确认费用上限</label>
   </div>
   <p id="batch-summary" role="status"></p>
@@ -484,7 +511,7 @@ def batch_job() -> str:
   <p id="batch-counters"></p>
   <div id="batch-lanes" class="launch-group-grid"></div>
   <section class="card batch-section" aria-labelledby="batch-active-title">
-    <h4 id="batch-active-title">正在跑的题</h4><div id="batch-active"></div>
+    <h4 id="batch-active-title">正在作答的题目</h4><div id="batch-active"></div>
   </section>
   <section class="card batch-section" aria-labelledby="batch-results-title">
     <h4 id="batch-results-title">逐题结果</h4><p id="batch-result-detail" role="status"></p>
@@ -504,18 +531,19 @@ def batch_job() -> str:
 def eval_platform_form() -> str:
     return """
     <section id="launch-platform-eval" class="card launch-form no-terms" aria-label="公司评测集任务设置" hidden>
-      <div class="eval-form-head"><h3>公司评测平台</h3><p id="eval-platform-status" role="status"></p></div>
+      <div class="eval-form-head"><h3>自选公司平台上的题目</h3><p id="eval-platform-status" role="status"></p></div>
       <form id="eval-platform-form" class="launch-form" hidden>
         <fieldset class="segmented no-terms" id="eval-goal">
           <legend>这次要做什么</legend>
-          <label><input type="radio" name="goal" value="run" checked> 跑一次看成绩</label>
-          <label><input type="radio" name="goal" value="compare"> 比较各项能力的作用</label>
+          <label><input type="radio" name="goal" value="run" checked> 评测一个程序</label>
+          <label><input type="radio" name="goal" value="compare"> 对比多种方案</label>
         </fieldset>
+        <p class="note" id="eval-goal-help"></p>
         <div class="launch-fields eval-main-fields">
           <label><span>评测集</span><select name="eval_set" required></select></label>
           <label><span>题目</span><select name="task_choice"></select></label>
           <label><span>大模型</span><select name="model_choice"></select></label>
-          <label><span>每题做几轮</span><input type="number" name="repeats" value="1" min="1" max="10" step="1" required></label>
+          <label><span>每题重复几轮</span><input type="number" name="repeats" value="1" min="1" max="10" step="1" required></label>
           <label class="launch-wide" id="eval-manual-tasks" hidden><span>题目编号</span>
             <input name="tasks" autocomplete="off" placeholder="多个编号用逗号分隔" disabled>
           </label>
@@ -525,7 +553,7 @@ def eval_platform_form() -> str:
         </div>
         <div id="eval-arms" class="eval-arms" hidden>
           <div class="eval-arms-head">
-            <div><h4>比较哪几种方案</h4><p class="note">打勾的能力会打开。第一行是对照，其余方案都和它比。</p></div>
+            <div><h4>比较哪几种方案</h4><p class="note">勾选要启用的能力。第一行是对照组，其他行都与它做相同的题。</p></div>
             <div class="eval-presets" role="group" aria-label="常用方案">
               <button type="button" data-preset="ends">全开和全关</button>
               <button type="button" data-preset="off">逐项关掉</button>
@@ -545,8 +573,8 @@ def eval_platform_form() -> str:
         </div>
         <p id="eval-submit-error" class="launch-error" role="alert" hidden></p>
         <details class="launch-advanced" id="eval-more">
-          <summary>更多选项</summary>
-          <fieldset class="launch-groups" id="eval-program-choice"><legend>评测谁</legend><div class="launch-choice-row">
+          <summary>程序版本、分组和判题设置</summary>
+          <fieldset class="launch-groups" id="eval-program-choice"><legend>选择答题程序</legend><div class="launch-choice-row">
             <label><input type="radio" name="program" value="ases" checked> ASES</label>
             <label><input type="radio" name="program" value="platform"> 平台上已有的程序（做对比用）</label>
           </div></fieldset>
@@ -558,7 +586,7 @@ def eval_platform_form() -> str:
             <label id="eval-program-field" hidden><span>程序版本</span><select name="version" required disabled aria-describedby="eval-version-hint"></select>
               <span class="note" id="eval-version-hint" hidden>平台还没有登记这种程序。</span>
             </label>
-            <label><span>平台记录分组（new / baseline）</span><select name="variant"><option value="new">新方案（new）</option>
+            <label><span>平台分组标签</span><select name="variant"><option value="new">新方案（new）</option>
               <option value="baseline">对照（baseline）</option></select></label>
             <label><span>运行标签（可选）</span><input name="label" autocomplete="off"></label>
             <label class="check-control"><input type="checkbox" name="start_judge" checked> 自动判题</label>
@@ -571,7 +599,7 @@ def eval_platform_form() -> str:
         <p class="note" id="eval-connection-source" hidden></p>
         <form id="eval-connection-form" class="launch-form" method="post">
           <div class="launch-fields">
-            <label class="launch-wide"><span>平台地址（打开评测平台，把浏览器地址栏里的地址粘贴过来）</span>
+            <label class="launch-wide"><span>平台地址（可直接粘贴平台首页网址）</span>
               <input name="base_url" type="url" placeholder="https://你们的评测平台/eval" required></label>
           </div>
           <details class="launch-advanced" id="eval-connection-auth">
@@ -603,7 +631,7 @@ def launch(glossary: dict) -> str:
         item = glossary["groups"][code]
         window = item["window"]
         attrs = {"C": "checked disabled", "B": "checked", "B0": 'disabled aria-describedby="launch-b0-hint"'}
-        hint = '<small id="launch-b0-hint">只能用于代码问答</small>' if code == "B0" else ""
+        hint = '<small id="launch-b0-hint">仅适用于代码问答</small>' if code == "B0" else ""
         groups.append(
             f'<div class="launch-group"><div><label><input type="checkbox" name="groups" value="{code}" '
             f'{attrs.get(code, "")}>{name_markup(glossary, "groups", code, help_button=False)}</label>'
@@ -612,77 +640,85 @@ def launch(glossary: dict) -> str:
             f'<p>{escape(item["portal_line"])}</p>{hint}</div>'
         )
     return f"""
-<div class="chapter-title"><h2>下发任务</h2></div>
+<div class="chapter-title launch-title no-terms">
+  <h2>评测任务</h2>
+  <p>让 ASES 或其他编程助手做题，比较答对了多少、用了多久、花了多少钱。</p>
+  <button class="link-button history-jump" type="button" data-history>查看任务历史 ↓</button>
+</div>
 <div class="card launch-placeholder" id="launch-placeholder">
-  <h3>需要本地运行服务</h3>
-  <p>在本机门户选一套评测集或填写自己的任务。运行中可以看进度和逐题结果。</p>
-  <div class="launch-preview" role="group" aria-label="界面示意">
-    <p class="launch-preview-caption">界面示意</p>
+  <h3>当前打开的是离线文件</h3>
+  <p>新建任务、查看实时进度和最新结果，需要在运行 ASES 的电脑上打开本地门户。</p>
+  <div class="launch-preview" role="group" aria-label="任务进度示例">
+    <p class="launch-preview-caption">任务进度示例</p>
     <div class="launch-choice-row"><strong>{escape(glossary["suites"]["s0"]["name"])}</strong><span>先试 3 题</span></div>
     <label>{escape(glossary["groups"]["C"]["name"])} · 已完成 2 / 3 <progress value="2" max="3"></progress></label>
     <label>{escape(glossary["groups"]["B"]["name"])} · 已完成 1 / 3 <progress value="1" max="3"></progress></label>
   </div>
-  <p>在 ASES 仓库根目录运行 <code>.venv/bin/python -m ases portal serve</code>。</p>
+  <p>在 Windows 上双击 <code>start-portal.bat</code>，或在 ASES 仓库根目录运行 <code>.venv/bin/python -m ases portal serve</code>。</p>
   <p><a href="http://127.0.0.1:8765/#launch">打开本地门户</a></p>
-  <button type="button" data-open-tab="comparison">查看已完成的任务对比</button>
+  <button type="button" data-open-tab="comparison">先看离线报告</button>
 </div>
 <div id="launch-app" class="launch-layout" hidden>
   <div class="launch-main">
     <p id="launch-connection" class="note" role="status">正在连接本地服务</p>
     <button type="button" id="launch-back" class="link-button" hidden>← 新建任务</button>
     <div id="launch-new">
-    <fieldset class="segmented no-terms" aria-label="任务方式">
-      <label><input type="radio" name="launch-mode" value="batch" checked aria-controls="batch-form"> 跑一套评测集</label>
-      <label><input type="radio" name="launch-mode" value="compare" aria-controls="launch-form"> 跑一个自己的任务</label>
+    <fieldset class="task-modes no-terms">
+      <legend>新建任务</legend>
+      <label><input type="radio" name="suite-source" value="experiment" checked aria-controls="experiment-builder">
+        <strong>平台预设实验</strong><span>在公司平台试跑一道题</span></label>
+      <label><input type="radio" name="suite-source" value="eval-platform" aria-controls="launch-platform-eval">
+        <strong>平台自选评测</strong><span>在公司平台选题和程序</span></label>
+      <label><input type="radio" name="suite-source" value="local" aria-controls="batch-form">
+        <strong>本机评测集</strong><span>用内置题目比较解题方法</span></label>
+      <label><input type="radio" name="suite-source" value="compare" aria-controls="launch-form">
+        <strong>自己的仓库</strong><span>提一个问题或要求改代码</span></label>
     </fieldset>
-    <fieldset id="batch-source" class="segmented no-terms">
-      <legend>评测集来源</legend>
-      <label><input type="radio" name="suite-source" value="experiment" checked> 本轮实验</label>
-      <label><input type="radio" name="suite-source" value="local"> ASES 本机评测集</label>
-      <label><input type="radio" name="suite-source" value="eval-platform"> 公司评测平台</label>
-    </fieldset>
-    <section id="experiment-builder" class="card no-terms" aria-label="本轮实验" hidden>
+    <section id="experiment-builder" class="card no-terms" aria-label="平台预设实验" hidden>
+      <p class="experiment-intro"><strong>实验是什么？</strong> 让编程助手做一批题，看看用哪种方法答对得更多。每种方法算一组，各组都做一遍算一轮。一次实验在「任务历史」里记为一条任务。</p>
       <header>
-        <div><h3 id="experiment-title">最小联调</h3><p id="experiment-total"></p></div>
+        <div><h3 id="experiment-title">用 1 道题检查评测流程</h3><p id="experiment-total"></p></div>
         <button type="button" id="experiment-start" class="primary" disabled>启动任务</button>
       </header>
+      <p id="experiment-purpose">第一次使用，建议先让 ASES 做一道题，检查平台能否返回判题结果和反馈。</p>
+      <p class="note" id="experiment-dispatch" hidden>点击「启动任务」才会打包并上传或复用程序，提交后可在「任务历史」查看结果。</p>
       <p id="experiment-status" role="status"></p>
       <div id="experiment-preview" hidden></div>
-      <details id="experiment-adjust"><summary>调整实验方案</summary>
+      <details id="experiment-adjust" hidden><summary>更换实验方案、评测集或模型</summary>
       <fieldset id="experiment-controls" disabled>
         <div class="experiment-choices">
           <label>实验方案<select id="experiment-recipe"></select></label>
-          <label hidden>复测能力<select id="experiment-focus"></select></label>
+          <label hidden>要验证的能力<select id="experiment-focus"></select></label>
           <label>平台评测集<select id="experiment-suite"></select></label>
-          <label>各组共用模型<select id="experiment-model"></select></label>
+          <label>答题模型<select id="experiment-model"></select></label>
           <label hidden>网关模型 ID<input type="text" id="experiment-custom" placeholder="myai/…" autocomplete="off"></label>
         </div>
         <label class="experiment-check" hidden><input type="checkbox" id="experiment-capacity">
           <span id="experiment-capacity-label"></span></label>
         <div id="experiment-analysis">
           <label class="experiment-check"><input type="checkbox" id="experiment-inferhub" checked>
-            用本机 InferHub 分析失败证据</label>
+            用本机 InferHub 分析做题记录</label>
           <details id="experiment-model-settings"><summary>分析模型</summary>
             <label>模型 ID<input id="experiment-analyst" type="text" maxlength="256" placeholder="留空使用本机模型列表第一项"></label>
-            <p>本机 127.0.0.1:8787 接收筛选后的证据摘要。连接失败时仍生成规则报告。</p>
+            <p>门户将记录摘要发送到本机 127.0.0.1:8787。如果连接失败，仍会按本机规则生成分析。</p>
           </details>
         </div>
       </fieldset>
       </details>
-      <details class="experiment-targets"><summary>六项指标与合格线</summary><dl id="experiment-targets"></dl></details>
+      <details class="experiment-targets"><summary>如何判断实验结果</summary><p>单题试跑只检查流程。比较多组成绩时，先看同一批题的通过率差，再看费用和耗时。</p><dl id="experiment-targets"></dl></details>
       <footer>
-        <button id="experiment-reload" type="button" class="link-button">刷新平台资源</button>
-        <button id="experiment-settings" type="button" class="link-button">平台连接</button>
+        <button id="experiment-reload" type="button" class="link-button">刷新题目和模型</button>
+        <button id="experiment-settings" type="button" class="link-button">设置平台连接</button>
       </footer>
     </section>
     <div class="card launch-first-run" id="launch-first-run" hidden>
-      <h3>添加公司模型</h3>
-      <p>点「配置连接」，填入代理地址、鉴权方式和模型信息，再保存并自检。</p>
+      <h3>先连接一个模型</h3>
+      <p>在「配置模型连接」中填写接口地址和模型信息。保存后，点「测试模型」检查能否收到回复。</p>
     </div>
     <details class="card launch-form launch-advanced" id="launch-model-editor" hidden>
       <summary>配置模型连接</summary>
       <div class="launch-fields">
-        <label>Profile 名称<input name="connection_name" placeholder="例如 inferhub" autocomplete="off"></label>
+        <label>配置名称<input name="connection_name" placeholder="例如 inferhub" autocomplete="off"></label>
         <label>接口地址<input name="connection_url" placeholder="http://127.0.0.1:8787" autocomplete="off"></label>
         <label>模型 ID<input name="connection_model" list="launch-discovered-models" autocomplete="off"></label>
         <datalist id="launch-discovered-models"></datalist>
@@ -696,11 +732,11 @@ def launch(glossary: dict) -> str:
         <label id="launch-connection-key" hidden>API Key<input name="connection_key" type="password" autocomplete="new-password"></label>
         <label id="launch-connection-key-env" hidden>密钥环境变量名<input name="connection_key_env" placeholder="例如 INFERHUB_API_KEY" autocomplete="off"></label>
         <div class="launch-wide launch-choice-row">
-          <label><input type="checkbox" name="connection_stream">要求 SSE 流式</label>
-          <label><input type="checkbox" name="connection_shared">同时更新使用原地址的本地 Profile</label>
+          <label><input type="checkbox" name="connection_stream">使用流式回复（SSE）</label>
+          <label><input type="checkbox" name="connection_shared">同时更新使用原地址的本机配置</label>
         </div>
         <div class="launch-wide launch-actions">
-          <button type="button" id="launch-read-model">载入所选 Profile</button>
+          <button type="button" id="launch-read-model">载入所选配置</button>
           <button type="button" id="launch-find-models">读取模型列表</button>
           <button type="button" id="launch-import-models" hidden>导入全部模型</button>
           <button type="button" id="launch-save-model">保存到本地配置</button>
@@ -710,39 +746,43 @@ def launch(glossary: dict) -> str:
     </details>
 {batch_launch(glossary).strip()}
     <form id="launch-form" class="card launch-form" hidden>
-      <h3>发起对比任务</h3>
+      <div><h3>在自己的代码仓库上测试</h3><p class="note">每组使用一份相同的代码副本。运行时会把任务描述和相关代码发给所选模型，请确认可以分享这些内容。</p></div>
       <div class="launch-fields">
-        <label>代码仓库<input name="repo" required placeholder="本地路径或 Git 仓库地址" autocomplete="off"></label>
+        <label>代码仓库<input name="repo" required placeholder="门户所在电脑上的目录或 Git 地址" autocomplete="off"></label>
         <label>代码版本（可选）<input name="ref" placeholder="分支、标签或提交" autocomplete="off"></label>
-        <label>任务类型<select name="mode">
+        <label>任务类型<select name="mode" aria-describedby="launch-mode-hint">
           <option value="edit">{escape(glossary["task_types"]["U1"]["name"])}</option>
           <option value="qa">{escape(glossary["task_types"]["U2"]["name"])}</option>
         </select></label>
-        <label id="launch-answer-format" hidden>答复格式（可选）<input name="answer_format"></label>
+        <label id="launch-answer-format" hidden>答复格式（可选）<input name="answer_format" placeholder="例如，按文件分点列出"></label>
+        <p id="launch-mode-hint" class="launch-wide note"></p>
         <label class="launch-wide">需求或问题描述<textarea name="prompt" rows="5" required></textarea></label>
       </div>
       <fieldset class="launch-groups">
-        <legend>运行配置</legend>
+        <legend>模型和执行程序</legend>
         <div class="launch-fields">
-          <label>Harness（执行内核）<select name="kernel" required></select></label>
+          <label>执行程序（内核）<select name="kernel" required></select></label>
           <label>模型配置文件<select name="model_config" required aria-describedby="launch-model-config-hint"></select></label>
-          <label>模型 Profile<select name="model_profile" required></select></label>
-          <div class="launch-model-action launch-actions"><button type="button" id="launch-model-test" disabled>测一下</button>
+          <label>模型<select name="model_profile" required></select></label>
+          <div class="launch-model-action launch-actions"><button type="button" id="launch-model-test" disabled>测试模型</button>
           <button type="button" data-configure-model hidden>配置连接</button></div>
           <p class="launch-wide note" id="launch-model-config-hint" hidden></p>
+          <p class="launch-wide note">执行程序负责查文件和改代码。测试模型会发送少量请求，可能产生费用。估算费用不会调用模型。</p>
           <ul class="launch-wide launch-hints" id="launch-kernel-hints" hidden></ul>
           <div class="launch-wide" id="launch-model-result" role="status" hidden></div>
         </div>
       </fieldset>
-      <fieldset class="launch-groups"><legend>要比较的做法</legend>
+      <fieldset class="launch-groups"><legend>要比较的解题方法</legend>
         <div class="launch-group-grid">{"".join(groups)}</div>
       </fieldset>
+      <p class="note">窗口是一次请求和回复合计能用的 token 数。ASES 用小窗口，另一个助手可以用大窗口。两者都不能超过所选模型的上限。</p>
       <div class="launch-fields launch-numbers">
         <label>小窗口（token）<input name="small_window" required type="number" min="1" value="{round_example['small']}"></label>
         <label>大窗口（token）<input name="big_window" required type="number" min="1" value="{round_example['big']}"></label>
-        <label id="launch-price">最多花多少（美元）<input name="budget_usd" required type="number" min="0" step="any" value="1"></label>
-        <label class="launch-wide">测试命令（可选）<input name="test_command" placeholder="例如 python -m pytest -q" autocomplete="off"></label>
+        <label id="launch-price">任务预算上限（美元）<input name="budget_usd" required type="number" min="0" step="any" value="1"></label>
+        <label class="launch-wide">测试命令（可选）<input name="test_command" aria-describedby="test-hint" placeholder="例如 python -m pytest -q" autocomplete="off"></label>
       </div>
+      <p id="test-hint" class="note">填写后，系统会在原始副本和各组的副本上执行这条命令，按退出码判断是否通过。留空只展示答复和改动，需自行判断。</p>
       <label class="check-control" id="launch-confirm-control"><input type="checkbox" id="launch-confirm"><span id="launch-confirm-label"></span></label>
       <p id="launch-free-hint" class="note" hidden></p>
       <div class="launch-actions">
@@ -785,12 +825,16 @@ def launch(glossary: dict) -> str:
       {CALL_KEY}
       <div id="launch-lanes" class="comparison-groups"></div>
       <section class="trace-section" aria-labelledby="launch-trace-title">
-        <h3 id="launch-trace-title">编排器的操作记录</h3><div id="launch-trace"></div>
+        <h3 id="launch-trace-title">ASES 的解题步骤</h3><div id="launch-trace"></div>
       </section>
     </section>
   </div>
   <aside class="card launch-history no-terms" id="launch-history" aria-labelledby="launch-history-title">
-    <h3 id="launch-history-title">任务历史</h3><div id="launch-jobs"></div>
+    <h3 id="launch-history-title" tabindex="-1">任务历史</h3>
+    <p class="history-tip">选择任务，查看进度、逐题结果和报告。</p>
+    <div id="launch-jobs"></div>
+    <div class="history-footer"><button type="button" class="link-button" data-open-tab="comparison">浏览离线报告 →</button>
+      <p>回看页面生成时保存的结果，不会启动任务。</p></div>
   </aside>
 </div>
 <dialog id="eval-drawer" class="eval-drawer no-terms" aria-labelledby="eval-drawer-title">

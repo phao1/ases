@@ -36,7 +36,7 @@ function windowScale(round) {
   const {small, big, b0_prompt_tokens: measured, repo_tokens: estimated} = round;
   const size = measured ?? estimated;
   const ceiling = Math.max(small, big, size || 0);
-  const titles = [groupName('C') + ' 的窗口', '对手的窗口', '仓库大小'];
+  const titles = ['小窗口上限', '大窗口上限', '仓库大小'];
   const bars = [small, big, size].map((value, index) => {
     const row = element('div', undefined, 'scale-row');
     const amount = value == null ? '没有大小记录'
@@ -52,13 +52,13 @@ function windowScale(round) {
   });
   byId('scale-bars').replaceChildren(...bars);
 
-  let caption = '这一轮没有记录完整仓库的输入量。';
+  let caption = '没有记录完整仓库的输入量。';
   if (size != null) {
-    const source = measured != null ? `仓库大小按${groupName('B0')}的实际输入量计算，包含题目。` : '仓库大小为估算值。';
+    const source = measured != null ? `“${groupName('B0')}”把源码和问题一次发给模型。这里的仓库大小按这次输入估算，包含题目。` : '仓库大小为估算值。';
     const fraction = small * 3 < size ? '不到三分之一'
       : small * 2 < size ? '不到一半' : `约 ${decimals(small / size * 100, 0)}%`;
     const comparison = size <= small ? '两个窗口都能一次装下整个仓库。'
-      : size <= big ? `对手一次能装下整个仓库，${groupName('C')} 每次只能看到${fraction}。`
+      : size <= big ? `大窗口一次能读完，${groupName('C')} 每次只能看到${fraction}。`
         : '整个仓库比两个窗口都大，需要分次阅读。';
     caption = comparison + source;
   }
@@ -77,28 +77,28 @@ function overviewSentence(groups) {
     ?? groups.find(group => group.group === 'B0' && scored(group.outcome));
   if (!scored(first?.outcome)) return '';
   const name = groupName(first.group);
-  const parts = [`这一轮 ${name} ${successText(first.outcome)}`];
+  const parts = [`${name} ${successText(first.outcome)}`];
   if (other) {
     const opponent = groupName(other.group);
     parts.push(`${opponent} ${successText(other.outcome)}`);
     if (first.mean_usd != null && other.mean_usd > 0) {
-      parts.push(`${name} 每题平均花费 $${first.mean_usd.toFixed(4)}，是对方（$${other.mean_usd.toFixed(4)}）的 ${(first.mean_usd / other.mean_usd).toFixed(2)} 倍`);
+      parts.push(`${name} 每题平均花费 $${first.mean_usd.toFixed(4)}，${opponent} 为 $${other.mean_usd.toFixed(4)}`);
     }
   }
   const usage = first.usage;
   if (usage.maximum > 0 && first.token_runs === first.valid_runs
       && !usage.over_window_rows && !usage.unknown_rows && !usage.unmetered_calls) {
-    parts.push(`而且 ${name} 的每一次调用都没有超过 ${tokenSize(first.window)} token 的小窗口`);
+    parts.push(`${name} 每次调用均未超过 ${tokenSize(first.window)} token`);
   }
-  return parts.join('，') + '。';
+  return parts.join('。') + '。';
 }
 
 const verdictWords = {
-  'non-inferior': '不比对手差',
-  inferior: '比对手差',
+  'non-inferior': '通过率差达到预设标准',
+  inferior: '通过率差低于预设标准',
   inconclusive: '结果还不足以判断哪边更好',
-  'insufficient pairs': '一起做的题太少，暂不下结论',
-  uninformative: '两边都全对（或都全错），这批题分不出高下',
+  'insufficient pairs': '共同作答的题太少，暂不下结论',
+  uninformative: '两组都得满分或都得零分，无法判断差异',
 };
 
 function overviewVerdicts(comparisons) {
@@ -107,15 +107,14 @@ function overviewVerdicts(comparisons) {
     minimumFractionDigits: 1, maximumFractionDigits: 1, signDisplay: 'always',
   }).format(value * 100);
   const statements = comparisons.filter(comp => comp.pairs && mainGroups.includes(comp.second)).map(comp => {
-    const text = ['non-inferior', 'inferior'].includes(comp.verdict)
-      ? groupName('C') + ' ' + verdictWords[comp.verdict] : verdictWords[comp.verdict];
+    const text = verdictWords[comp.verdict];
     const flat = comp.verdict === 'uninformative';
-    const difference = comp.delta == null || flat ? '' : `差距 ${pp(comp.delta)} 个百分点`;
+    const difference = comp.delta == null || flat ? '' : `ASES 通过率减去该组为 ${pp(comp.delta)} 个百分点`;
     const interval = comp.ci && !flat ? `95% 区间 ${pp(comp.ci[0])} 到 ${pp(comp.ci[1])}` : '';
     const stats = [difference, interval].filter(Boolean).join('，');
     const row = element('p');
     row.append('与 ', namedLabel('groups', comp.second),
-               ` 比较 ${comp.pairs} 道两边都做过的题，${text}${stats ? '（' + stats + '）' : ''}。`);
+               ` 共同作答 ${comp.pairs} 题。${stats ? stats + '。' : ''}${text}。`);
     return row;
   });
   root.hidden = !statements.length;
@@ -127,18 +126,19 @@ function overviewCard(group, types, round) {
   article.dataset.group = group.group;
   const title = element('h4');
   title.append(namedLabel('groups', group.group));
-  article.append(title, element('p', windowPhrase(group.window), 'group-role'));
+  article.append(title, element('p', windowPhrase(group.window), 'group-role'),
+                 element('p', glossary.groups[group.group].portal_line ?? glossary.groups[group.group].one_line, 'method-description'));
 
   const outcome = element('div', undefined, 'overview-effect');
-  outcome.append(element('h5', '效果'));
+  outcome.append(element('h5', round.mode ? '测试结果' : '答题结果'));
   if (scored(group.outcome)) {
-    outcome.append(element('p', successText(group.outcome)),
+    outcome.append(element('p', round.mode ? runStatus[group.status][1] : successText(group.outcome)),
                    buildMeter(group.outcome.rate, 1, '成功率'));
     outcome.lastChild.setAttribute('aria-valuetext', rateText(group.outcome.rate));
   } else {
     outcome.append(quiet(group.status === 'ungraded' ? runStatus.ungraded[1] : '没有可用评分'));
   }
-  if (types.length) {
+  if (types.length && !round.mode) {
     const table = element('table', undefined, 'type-counts');
     table.setAttribute('aria-label', '各题型做对多少题');
     const body = table.createTBody();
@@ -149,7 +149,7 @@ function overviewCard(group, types, round) {
       name.append(namedLabel('task_types', type));
       const score = group.per_type[type];
       row.append(name);
-      row.insertCell().textContent = score?.runs ? `✓ ${score.successes} / ${score.runs}` : '—';
+      row.insertCell().textContent = score?.runs ? `${score.successes} / ${score.runs}` : '未参与';
     }
     outcome.append(table);
   }
@@ -171,14 +171,14 @@ function overviewCard(group, types, round) {
     meter.classList.toggle('over', maximum > group.window);
     peak.lastChild.append(meter);
   }
-  const total = entry('每题平均总用量', group.mean_tokens == null ? '—' : '约 ' + roughTokens(group.mean_tokens) + ' token');
+  const total = entry(round.mode ? '总用量' : '每题平均总用量', group.mean_tokens == null ? '—' : '约 ' + roughTokens(group.mean_tokens) + ' token');
   if (group.token_runs < group.valid_runs) {
     total.lastChild.append(element('small', `用量完整的运行 ${group.token_runs} / ${group.valid_runs}`));
   }
   if (unmetered || unknown) peak.lastChild.append(element('small', '有些调用缺少用量记录'));
-  stats.append(total, peak, entry('平均调用次数', group.mean_calls == null ? '—' : decimals(group.mean_calls)),
-               entry('每题平均费用', money(group.mean_usd)),
-               entry('每题平均耗时', group.mean_seconds == null ? '—' : decimals(group.mean_seconds) + ' 秒'));
+  stats.append(total, peak, entry(round.mode ? '调用次数' : '平均调用次数', group.mean_calls == null ? '—' : decimals(group.mean_calls)),
+               entry(round.mode ? '费用' : '每题平均费用', money(group.mean_usd)),
+               entry(round.mode ? '耗时' : '每题平均耗时', group.mean_seconds == null ? '—' : decimals(group.mean_seconds) + ' 秒'));
   resources.append(element('h5', '用量、费用与时间'), stats);
   article.append(resources);
   return article;
@@ -214,9 +214,9 @@ function drawOverview(round, old) {
   if (!round) return;
   const groups = round.groups;
   byId('legacy-field').hidden = !groups.some(group => legacyGroups.includes(group.group));
-  byId('overview-meter-note').hidden = !groups.length;
+  byId('overview-meter-note').hidden = !groups.length || Boolean(round.mode);
   const summary = byId('overview-summary');
-  summary.textContent = overviewSentence(groups);
+  summary.textContent = round.mode ? '' : overviewSentence(groups);
   summary.hidden = !summary.textContent;
   overviewVerdicts(round.comparisons);
   const render = group => overviewCard(group, round.task_types, round);

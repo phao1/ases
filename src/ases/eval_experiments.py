@@ -84,10 +84,10 @@ def catalog(client: EvalPlatform) -> dict:
                  "inferhub": True, "analysis_model": "", "confirmed_capacity": False}
     result = {**options(), "suites": suites, "windows": windows, "model_source": source, "defaults": selection}
     if not any(row["slug"] == PILOT_SUITE for row in suites):
-        result["issue"] = "平台暂未提供首轮题集 perf-acceptance，未切换到其他题集。请刷新平台资源。"
+        result["issue"] = "平台上没有默认评测集 perf-acceptance。请另选评测集，或点「刷新题目和模型」。"
     elif not model:
-        result["issue"] = ("平台清单中没有适合 200K 联调的模型。请刷新平台资源。" if windows else
-                           "暂时读不到可用的网关模型或近期 OpenCode 记录。请刷新平台资源。")
+        result["issue"] = ("平台上暂时没有支持 200K 窗口的可用模型。请点「刷新题目和模型」。" if windows else
+                           "暂时没有找到可用模型。请检查平台连接，再点「刷新题目和模型」。")
     else:
         try:
             result["default_plan"] = preview(client, selection, windows=windows)

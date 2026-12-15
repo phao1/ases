@@ -130,18 +130,28 @@ def test_builds_without_runs(portal_status):
     assert all(not ratio["tasks"] for ratio in data["task_comparisons"])
     assert data["launched_jobs"] == []
     assert {item["id"] for item in data["task_comparisons"]} >= {"R1", "R2", "S1"}
-    for name in ("架构图", "关键技术", "任务对比", "设计与进展", "实验数据", "下发任务"):
+    for name in ("架构图", "关键技术", "评测任务", "设计与进展", "离线报告", "逐题对比", "汇总统计"):
         assert name in document
     assert "ases portal serve" in document and "全仓分头审计" in document
-    assert "发起的任务" in document and "暂无已完成的发起任务" in document
+    assert "没有收录逐题结果或仓库任务" in document and "数据生成于" in document
+    assert re.findall(r'role="tab" id="tab-([^"]+)"', document) == [
+        "launch", "reports", "architecture", "techniques", "design", "comparison", "dashboard",
+    ]
+    assert all(label not in document for label in ("任务与对比", "发起与跟踪", "本机快照对比"))
+    assert 'id="glossary-search"' in document and 'id="glossary-section"' in document
 
 
 def test_launch_batch_markup_and_copy(portal_status):
     document = run_portal(portal_status).read_text(encoding="utf-8")
-    for copy in ("跑一套评测集", "跑一个自己的任务", "先试 3 题", "100K 对 200K", "200K 对 1M", "自定义",
+    for copy in ("平台预设实验", "平台自选评测", "本机评测集", "自己的仓库", "先试 3 题", "100K 对 200K", "200K 对 1M", "自定义",
                  "连接断开，正在重试", "继续剩余题目", "重试运行故障", "题数太少，不下结论", "下载结果压缩包"):
         assert copy in document
-    assert re.search(r'name="launch-mode" value="batch" checked', document)
+    assert re.findall(r'name="suite-source" value="([^"]+)"', document) == [
+        "experiment", "eval-platform", "local", "compare",
+    ]
+    assert 'name="suite-source" value="experiment" checked' in document
+    assert 'name="launch-mode"' not in document
+    assert "实验是什么" in document and "只回答一次" in document
     assert re.search(r'name="amount" value="3" checked', document)
     assert re.search(r'<form id="launch-form" [^>]*hidden', document)
     assert 'id="batch-matrix" class="table-wrap batch-tables" role="region"' in document
@@ -152,7 +162,8 @@ def test_launch_batch_markup_and_copy(portal_status):
     assert 'class="launch-preview"' in document
     assert 'setTimeout(refresh, 2000)' in document
     glossary = json.loads(payload(document))["glossary"]
-    assert {"评测集", "内核", "模型", "批量任务"} <= glossary["terms"].keys()
+    assert {"实验", "评测任务", "离线报告", "评测集", "内核", "模型", "批量任务"} <= glossary["terms"].keys()
+    assert "不能再查文件或改代码" in glossary["groups"]["B0"]["explain"]
 
 
 def test_portal_metrics_match_report(synthetic):
@@ -385,7 +396,7 @@ def test_content_schema_sources_and_generated_design(portal_status):
             nonempty_text(item[field])
     assert [item["title"] for item in design["metrics"] if item.get("north_star")] == ["等效能力差"]
     text_list(design["metric_notes"])
-    assert 'class="north-star-badge">北极星</span>等效能力差' in document
+    assert 'class="north-star-badge">核心指标</span>等效能力差' in document
     assert design_out.read_bytes() == (REPO / "docs/08-ASES总体设计与路线.md").read_bytes()
 
 
@@ -458,7 +469,8 @@ def test_same_task_comparison_is_attempt_scoped_bounded_and_public(comparisons):
     assert b["call_count"] == 451 and len(b["series"]) == 400 and b["max_delivered"] == 740_125
     assert {1, 301, 451} <= {call[0] for call in b["series"]}
     assert '<section id="comparison" role="tabpanel"' in document
-    assert "逐次调用记录" in document and "编排器的操作记录" in document
+    assert 'id="replay-title">逐次查看模型用量' in document
+    assert 'id="trace-title">ASES 的解题步骤' in document
 
     chart_guides = []
     for run in (c, b):

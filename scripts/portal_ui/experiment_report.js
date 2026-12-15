@@ -69,17 +69,17 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     job.arms[0].rounds[0].reads[0] : null;
   if (check?.preflight_blocked) {
     evalTiles([
-      ['打包与下发', '已拦截', '请核对版本产物'], ['执行记录', '未启动', '未提交评测'],
+      ['提交程序', '已拦截', '请核对上传的程序文件'], ['执行记录', '未启动', '未提交评测'],
       ['代码补丁', '无', '没有本次作答'], ['平台判题', '未判题', '未调用分析模型'],
     ]);
     return [];
   }
-  const patch = {nonempty: '非空', empty: '空补丁', listed: '未标大小', missing: '缺失', ambiguous: '多份记录'};
+  const patch = {nonempty: '有改动', empty: '无改动', listed: '未标大小', missing: '缺失', ambiguous: '多份记录'};
   evalTiles(check ? [
-    ['打包与下发', check.submitted ? '已接收' : unknown, check.simulated ? '模拟数据' : '1 题 · 1 组 · 1 轮'],
+    ['提交程序', check.submitted ? '已接收' : unknown, check.simulated ? '模拟数据' : '1 题 · 1 组 · 1 轮'],
     ['执行记录', check.timed_out ? '已超时' : check.agent_ok ? '已核实' : check.trace ? '待核实' : unknown,
       check.trace ? '已收到日志' : 'OpenCode 探查与 ASES 主控'],
-    ['代码补丁', patch[original?.patch ?? check.patch] ?? unknown, '仅检查本次产物'],
+    ['代码补丁', patch[original?.patch ?? check.patch] ?? unknown, '本次作答提交的改动'],
     ['平台判题', original?.platform_passed != null ? (original.platform_passed ? '通过' : '未通过') :
       check.graded ? check.passed ? '通过' : '未通过' : unknown,
       check.runner_fault ? '不计入 ASES 成绩' : reviewed ? '反馈已生成' : pending ? '等待分析' : '分析未完成'],
@@ -87,8 +87,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     ['已结束的运行', `${finished} / ${job.arms.length * plan.repeats.length}`, primary.simulated ? '模拟数据' : plan.formal ? '正式验收' : '探索实验'],
     ...(single ? [
       ['同题同轮配对', `${primary.pairs} / ${primary.expected_pairs}`, `覆盖 ${primary.tasks} / ${primary.expected_tasks} 题`],
-      [name(primary.left), rate(primary.left_rate), '配对通过率'],
-      [name(primary.right), rate(primary.right_rate), '配对通过率'],
+      [name(primary.left), rate(primary.left_rate), '共同作答题目的通过率'],
+      [name(primary.right), rate(primary.right_rate), '共同作答题目的通过率'],
     ] : [
       ['配对完整的比较', `${results.comparisons.filter(row => row.pairs === row.expected_pairs).length} / ${results.comparisons.length}`, '按题目与轮次核对'],
       ['本轮评测', `${plan.attempts} 次`, `${plan.tasks.length} 题 × ${plan.arms.length} 组`],
@@ -100,12 +100,12 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     const verified = check.loop_verified;
     const title = check.simulated ? '模拟联调' : verified ? '评测流程已跑通' :
       pending ? '正在检查评测流程' : check.verified ? '执行已核实，分析未完成' : '评测流程未核实';
-    const notes = [];
+    const notes = ['这里检查程序是否按计划运行。题目答得对不对，请看「平台判题」。'];
     if (check.simulated) notes.push('模拟结果仅用于验证门户，无法证明内网执行成功。');
     if (verified) notes.push('已核实 200K 执行记录、非空补丁、判题和' + (plan.inferhub ? ' InferHub 分析。' : '本地规则分析。'));
     if (check.timed_out) notes.push('已达到作答时限，请查看最后一条工具或模型记录。');
     if (!pending && !verified && !check.simulated) {
-      if (!check.submitted) notes.push('平台未返回运行编号，请查看下发记录。');
+      if (!check.submitted) notes.push('平台未返回运行编号，请查看提交记录。');
       else if (!check.trace) notes.push('没有取得可解析的做题日志。可点「补取执行记录」，无需重新跑题。');
       else if (check.window_issues?.length) notes.push('执行记录缺少或不符合计划的字段有 ' + check.window_issues.join('、') + '。');
       else if (!check.agent_ok && !check.timed_out) notes.push('请核对退出码、结束事件和作答时限。');
@@ -155,7 +155,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     counts.dataset.key = `counts-${item.key}`;
     for (const [index, side] of [[item.left, item.left_diagnostics], [item.right, item.right_diagnostics]]) {
       const shares = [];
-      for (const [label, entry] of [['最终上下文保留的专家陈述', side?.handoff], ['已核实或驳回的黑板条目', side?.evidence]]) {
+      for (const [label, entry] of [['作答前保留的助手结论', side?.handoff], ['已核实或驳回的黑板条目', side?.evidence]]) {
         if (entry?.rate != null) shares.push(`${label} ${entry.numerator}/${entry.denominator}`);
       }
       if (shares.length) counts.append(element('small', [name(index), ...shares].join(' · ')));
@@ -168,11 +168,11 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   }
 
   function comparisons() {
-    const section = evalSection(north ? '等效能力差' : '逐项消融', '');
+    const section = evalSection(north ? 'ASES 和大窗口 OpenCode 的通过率差' : '逐项开启能力后的变化', '');
     const labels = {
       pending: ['run', '等待配对'], pilot: ['idle', '试跑'], incomplete: ['warn', '数据不全'],
-      unverified: ['warn', '配置待核验'], unclear: ['idle', '未决定'], inferior: ['bad', '低于合格线'],
-      non_inferior: ['good', '达到非劣标准'], superior: ['good', '优于对照'], over_budget: ['bad', '超过用量上限'],
+      unverified: ['warn', '配置待核验'], unclear: ['idle', '证据不足'], inferior: ['bad', '低于合格线'],
+      non_inferior: ['good', '通过率差达到合格线'], superior: ['good', '优于对照'], over_budget: ['bad', '超过用量上限'],
       exploratory: ['idle', '探索性对比'],
       cost_unknown: ['warn', '待核实费用'], simulated: ['warn', '模拟数据'],
     };
@@ -230,8 +230,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       if (!plan.formal) cells.push(discordantPairs(item));
       evalRow(table.body, heading, cells);
     }
-    section.append(table.wrap, element('p', '每题只比较同轮结果，再对各题的通过率差取平均。蓝点在零线右侧时，前一方案通过率更高。窗口核验统计双方的答题记录。', 'note'));
-    if (!single) section.append(element('p', '各项消融用于筛选改进方向，尚未对多项检验校正。', 'note'));
+    section.append(table.wrap, element('p', '每题只比较同轮结果，再对各题的通过率差取平均。95% 区间越宽，差距越难确定。蓝点在零线右侧时，前一方案通过率更高。窗口核验统计双方的答题记录。', 'note'));
+    if (!single) section.append(element('p', '一次比较多项能力时，偶然出现差异的机会更大。建议单独复测有差异的能力。', 'note'));
     return section;
   }
 
@@ -254,7 +254,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   }
 
   function diagnoses() {
-    const section = evalSection('问题分析与下一轮验证', '');
+    const section = evalSection('哪些题出了问题，怎样复查', '');
     section.classList.add('experiment-diagnosis');
     if (diagnosis?.status === 'skipped') {
       section.append(element('p', '实验已停止，跳过自动分析。', 'note'));
@@ -303,7 +303,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     for (const finding of findings) {
       const block = element('article', undefined, 'experiment-finding');
       block.append(element('strong', finding.title));
-      for (const [label, text] of [['原因假设', finding.hypothesis], ['验证建议', finding.suggestion]]) {
+      for (const [label, text] of [['可能的原因', finding.hypothesis], ['验证建议', finding.suggestion]]) {
         const paragraph = element('p');
         paragraph.append(element('span', label), text);
         block.append(paragraph);
@@ -341,7 +341,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
         : button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
       const heading = [label, element('small', arm.version)];
       const count = [element('strong', `${stats.passed} / ${stats.graded}`), element('small', rate(stats.pass_rate))];
-      const status = [arm.rounds.some(row => row.runner_fault) ? evalPill('bad', '取包异常') :
+      const status = [arm.rounds.some(row => row.runner_fault) ? evalPill('bad', '平台未能获取程序包') :
         evalPill(evalTone(arm.status), evalStatus(arm.status))];
       if (stats.broken) status.push(element('small', `${stats.broken} 次运行出错或停止`));
       evalRow(table.body, heading, [count, status, evalCount(stats.tokens_per_run), evalDuration(stats.seconds_per_run)]);

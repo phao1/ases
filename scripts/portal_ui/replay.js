@@ -1,7 +1,7 @@
 const callStates = {delivered: '成功交付', rejected: '超窗拒绝', error: '错误', unmetered: '未计量'};
 const callerNames = {
   o: '编排器', e: '区域专家', i: '索引', l: '审计结果汇总',
-  a: 'Agent 自己', b: '一次性整仓', '?': '其他调用',
+  a: '单个助手', b: groupName('B0'), '?': '其他调用',
 };
 const nanosPerDollar = 1000000000;
 

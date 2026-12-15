@@ -3,7 +3,7 @@ const snapshot = JSON.parse(byId('data').textContent);
 const content = snapshot.display_content;
 const glossary = snapshot.glossary;
 const number = new Intl.NumberFormat('zh-CN');
-const emptyText = '数据未在本机生成';
+const emptyText = '这份报告没有收录相关数据。';
 const statusNames = { done: '已实现', partial: '部分实现', todo: '尚未实现' };
 const verificationNames = { verified: '已有实验证据', implemented: '已实现，待实验验证', partial: '部分实现', todo: '尚未实现' };
 
@@ -125,7 +125,8 @@ function mountTooltips() {
   window.addEventListener('resize', hide);
 }
 
-const termKeys = Object.fromEntries(Object.keys(glossary.terms).map(term => [term, term]));
+const explanations = {...glossary.terms, [groupName('B0')]: glossary.groups.B0.explain};
+const termKeys = Object.fromEntries(Object.keys(explanations).map(term => [term, term]));
 for (const term of Object.keys(glossary.terms)) {
   for (const alias of term.split(/ \/ |[（）]/).filter(Boolean)) termKeys[alias] ??= term;
 }
@@ -139,7 +140,7 @@ function markFirstTerms(root) {
     acceptNode(node) {
       const parent = node.parentElement;
       const detail = parent.closest('details:not([open])');
-      return !node.textContent.trim() || parent.closest('svg, pre, code, select, [hidden], [data-value], #glossary-section, .call-table, .named-label, .hero-value, .no-terms')
+      return !node.textContent.trim() || parent.closest('svg, pre, code, select, label, button, a, summary, [hidden], [data-value], #glossary-section, .call-table, .named-label, .hero-value, .no-terms')
         || (detail && parent.closest('summary')?.parentElement !== detail)
         ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     },
@@ -157,9 +158,9 @@ function markFirstTerms(root) {
       if (seen.has(key) || /·\s*$/.test(text.slice(0, match.index))) continue;
       seen.add(key);
       const mark = element('span', term, 'term-tip');
-      if (!node.parentElement.closest('button, a')) mark.tabIndex = 0;
+      mark.tabIndex = 0;
       mark.dataset.value = key;
-      mark.dataset.label = glossary.terms[key];
+      mark.dataset.label = explanations[key];
       fragment.append(text.slice(offset, match.index), mark);
       offset = match.index + term.length;
     }
@@ -194,42 +195,14 @@ function repoLink(path, text) {
   return link;
 }
 
-// Keep the static report and its local-service placeholder usable without the live app.
-function groupTaskTabs() {
-  const launch = byId('tab-launch');
-  const comparison = byId('tab-comparison');
-  const parent = element('button', '任务与对比');
-  parent.type = 'button';
-  parent.id = 'tab-tasks';
-  parent.setAttribute('role', 'tab');
-  parent.setAttribute('aria-controls', 'tasks');
-  comparison.before(parent);
-
-  const panel = element('section');
-  panel.id = 'tasks';
-  panel.setAttribute('role', 'tabpanel');
-  panel.setAttribute('aria-labelledby', parent.id);
-  const head = element('div', undefined, 'chapter-title task-heading no-terms');
-  const subnav = element('div', undefined, 'task-subtabs');
-  subnav.setAttribute('role', 'tablist');
-  subnav.setAttribute('aria-label', '任务与对比');
-  launch.textContent = '发起与跟踪';
-  comparison.textContent = '本机快照对比';
-  subnav.append(launch, comparison);
-  head.append(element('h2', '任务与对比'), subnav);
-  byId('comparison').before(panel);
-  panel.append(head, byId('launch'), byId('comparison'));
-  byId('comparison').querySelector('.chapter-title p').textContent =
-    '这里展示本机保存的对比结果。查看公司评测平台的结果和分析，请到「发起与跟踪」中选择历史任务。';
-  return [launch, comparison];
-}
-
 function mountTabs() {
-  const subtabs = document.documentElement.dataset.portalMode === 'live' ? groupTaskTabs() : [];
+  const live = document.documentElement.dataset.portalMode === 'live';
+  const subtabs = [...document.querySelectorAll('.report-tabs [role="tab"]')];
   const tabs = [...document.querySelectorAll('.portal-tabs [role="tab"]')];
   const target = tab => tab.getAttribute('aria-controls');
   const targets = [...tabs, ...subtabs].map(target);
-  let taskView = 'launch';
+  let reportView = 'comparison';
+  if (!live) document.querySelector('.report-source [data-history]').textContent = '如何打开本地门户 →';
 
   function select(group, id) {
     for (const tab of group) {
@@ -241,15 +214,19 @@ function mountTabs() {
   }
 
   function activate(id, focus = false, setHash = true) {
-    const next = targets.includes(id) ? id : targets[0];
+    // Keep links from the former task workspace working.
+    if (id === 'tasks') id = 'launch';
+    const next = targets.includes(id) ? id : live ? 'launch' : 'comparison';
     const child = subtabs.some(tab => target(tab) === next);
-    if (child) taskView = next;
-    select(tabs, child ? 'tasks' : next);
-    select(subtabs, child || next === 'tasks' ? taskView : null);
-    if (focus) byId('tab-' + next).focus();
+    const switchingReport = child && !byId('reports').hidden;
+    if (child) reportView = next;
+    select(tabs, child ? 'reports' : next);
+    select(subtabs, reportView);
+    if (focus) byId('tab-' + next).focus({preventScroll: true});
     // Existing deep links and listeners (including replay) use the leaf id.
-    const view = next === 'tasks' ? taskView : next;
+    const view = next === 'reports' ? reportView : next;
     if (setHash && location.hash !== '#' + view) history.pushState(null, '', '#' + view);
+    if (setHash && !switchingReport) window.scrollTo(0, 0);
     document.dispatchEvent(new CustomEvent('portal:tab', {detail: view}));
   }
 
@@ -266,10 +243,15 @@ function mountTabs() {
   document.addEventListener('click', event => {
     const trigger = event.target.closest('[data-open-tab]');
     if (trigger) activate(trigger.dataset.openTab, true);
+    if (live && event.target.closest('[data-history]')) {
+      const heading = byId('launch-history-title');
+      heading.focus({preventScroll: true});
+      heading.scrollIntoView({block: 'nearest'});
+    }
   });
-  const restore = () => activate(location.hash.slice(1) || (subtabs.length ? 'launch' : targets[0]), false, false);
+  const restore = () => activate(location.hash.slice(1), false, false);
   window.addEventListener('hashchange', restore);
-  window.addEventListener('popstate', restore);
+
   restore();
   return activate;
 }
@@ -311,7 +293,7 @@ function mountDetails(activate, openShowcase) {
   }
 
   function evidence(item) {
-    block('证据与依据', list(item.evidence.map(({ref, text}) => {
+    block('实验结果和资料来源', list(item.evidence.map(({ref, text}) => {
       if (!ref.startsWith('snapshot:')) return repoLink(ref, text);
       const value = lookupMetric(ref.slice('snapshot:'.length));
       const label = text + (typeof value === 'number' ? ' · ' + number.format(value) : ' · ' + (value ?? emptyText));
@@ -366,7 +348,7 @@ function mountDetails(activate, openShowcase) {
         return row;
       }));
     }
-    if (item.expected?.length) block('期待达到的效果', list(item.expected));
+    if (item.expected?.length) block('预期效果', list(item.expected));
     if (item.questions?.length) {
       const names = new Map((content.questions ?? []).map(q => [q.id, q.text]));
       block('回答哪些研究问题', list(item.questions.map(id => `${id}. ${names.get(id) ?? ''}`)));
@@ -406,11 +388,20 @@ function mountPortal() {
   document.addEventListener('portal:tab', refreshTerms);
   document.addEventListener('toggle', event => { if (event.target.matches('details')) refreshTerms(); }, true);
   const activate = mountTabs();
+  const terms = byId('glossary-section');
+  const search = byId('glossary-search');
+  search.addEventListener('input', () => {
+    const query = search.value.trim().toLowerCase();
+    for (const item of terms.querySelectorAll('dl > div')) {
+      item.hidden = !item.textContent.toLowerCase().includes(query);
+    }
+    byId('glossary-empty').hidden = Boolean(terms.querySelector('dl > div:not([hidden])'));
+    terms.querySelector('.glossary-list').scrollTop = 0;
+  });
   byId('glossary-open').addEventListener('click', () => {
-    activate('design');
-    const section = byId('glossary-section');
-    section.focus({preventScroll: true});
-    section.scrollIntoView({block: 'start'});
+    search.value = '';
+    search.dispatchEvent(new Event('input'));
+    terms.showModal();
   });
   mountDetails(activate, mountShowcase());
   mountArchitecture(content);
