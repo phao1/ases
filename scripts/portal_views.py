@@ -681,7 +681,7 @@ def launch(glossary: dict) -> str:
         <button type="button" id="experiment-start" class="primary" disabled>启动任务</button>
       </header>
       <p id="experiment-purpose">用同一模型比较 ASES 200K 和原生 OpenCode 1M 的判题结果、Token 消耗和耗时。</p>
-      <p class="note" id="experiment-dispatch" hidden>点击「启动任务」才会打包并上传或复用程序，提交后可在「任务历史」查看结果。</p>
+      <p class="note" id="experiment-dispatch" hidden>点击「启动任务」会为每组打包并上传新版本。即使代码没变，文件的 SHA-256 也会更新。补传或按原版本提交时沿用原文件。</p>
       <p id="experiment-status" role="status"></p>
       <div id="experiment-preview" hidden></div>
       <details id="experiment-adjust" hidden><summary>更换实验方案、评测集或模型</summary>

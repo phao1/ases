@@ -1326,7 +1326,7 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
         <button type="button" id="experiment-start" class="primary" disabled>启动任务</button>
       </header>
       <p id="experiment-purpose">用同一模型比较 ASES 200K 和原生 OpenCode 1M 的判题结果、Token 消耗和耗时。</p>
-      <p class="note" id="experiment-dispatch" hidden>点击「启动任务」才会打包并上传或复用程序，提交后可在「任务历史」查看结果。</p>
+      <p class="note" id="experiment-dispatch" hidden>点击「启动任务」会为每组打包并上传新版本。即使代码没变，文件的 SHA-256 也会更新。补传或按原版本提交时沿用原文件。</p>
       <p id="experiment-status" role="status"></p>
       <div id="experiment-preview" hidden></div>
       <details id="experiment-adjust" hidden><summary>更换实验方案、评测集或模型</summary>
@@ -3686,7 +3686,7 @@ function mountEvalPlatform(request, choose) {
         + (arms.problem() || (count && count < 6 ? '题目少于 6 道，适合检查流程。比较效果时建议增加题量。' : ''));
     } else {
       const total = count ? `${count} 题 × ${rounds} 轮，共 ${number.format(count * rounds)} 次作答。` : '';
-      hint.textContent = total + (isAses() ? '启动时会打包当前 ASES 代码，上传或复用平台上的程序。'
+      hint.textContent = total + (isAses() ? '每次新建任务都会打包并上传新版本。同一任务的多轮评测共用这份程序。'
         : '只运行选定的平台程序，成绩归该程序。');
     }
     updateButtons();

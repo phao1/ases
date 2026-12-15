@@ -55,7 +55,7 @@ function mountEvalPlatform(request, choose) {
         + (arms.problem() || (count && count < 6 ? '题目少于 6 道，适合检查流程。比较效果时建议增加题量。' : ''));
     } else {
       const total = count ? `${count} 题 × ${rounds} 轮，共 ${number.format(count * rounds)} 次作答。` : '';
-      hint.textContent = total + (isAses() ? '启动时会打包当前 ASES 代码，上传或复用平台上的程序。'
+      hint.textContent = total + (isAses() ? '每次新建任务都会打包并上传新版本。同一任务的多轮评测共用这份程序。'
         : '只运行选定的平台程序，成绩归该程序。');
     }
     updateButtons();

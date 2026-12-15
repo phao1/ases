@@ -353,11 +353,9 @@ def test_matching_binary_in_wrong_slot_never_counts_as_cli_and_can_recheck_after
     assert "private" not in json.dumps(recorded) and package.sha256 not in json.dumps(recorded)
     platform.calls.clear()
     assert tasks.inspect_delivery(job, 1)["slot"] == "missing"
-    # Retrying the same program against the same file-only API cannot repair this.
-    repeated = tasks.submit(_submission())
-    _settle(tasks)
-    retry = tasks.get(repeated)["rounds"][0]
-    assert retry["phase"] == "rejected" and "未重复上传" in retry["error"]
+    # Recheck the saved package itself. A new submission would build a different one.
+    with pytest.raises(EvalPlatformError, match="未重复上传"):
+        eval_program.ensure_version(platform.client, package, confirmed_ref="")
     item["kind"] = "cli_package"
     current = tasks.inspect_delivery(job, 1)
     assert current["slot"] == "present" and current["cli_hash_matches"]
@@ -481,6 +479,8 @@ def test_binary_receipt_requires_independent_cli_proof(tmp_path, platform, packa
     assert len(platform.run_payloads) == int(verified)
     assert tasks.get(job)["rounds"][0]["delivery"]["receipt_slot"] == "binary"
     if not verified:
+        # Exercise a retry with the already registered binary.
+        monkeypatch.setattr(agent_package, "build", lambda directory: package)
         retry = tasks.submit(_submission())
         _settle(tasks)
         assert tasks.get(retry)["rounds"][0]["phase"] == "rejected" and not platform.run_payloads
@@ -640,7 +640,7 @@ def test_documented_cli_upload_and_listing_before_one_run(tmp_path, platform, pa
     assert state["inventory"]["current_cli"] == 1
 
 
-def test_existing_job_migrates_events_and_rejects_stale_confirmation(tmp_path, platform, packages):
+def test_existing_job_migrates_events_and_rejects_stale_confirmation(tmp_path, platform, packages, monkeypatch):
     path = tmp_path / "db"
     tasks = EvalTasks(path, platform.client)
     job = tasks.submit(_submission())
@@ -658,9 +658,12 @@ def test_existing_job_migrates_events_and_rejects_stale_confirmation(tmp_path, p
     assert row["status"] == "done" and not row["abort_attempted"]
     assert row["runner_fault"] == "missing_cli_package" and row["delivery"]["source"] == "legacy"
     assert platform.mock.upload_posts == len(platform.run_payloads) == 1
+    # Simulate a legacy client offering the identical package after a runner fault.
+    monkeypatch.setattr(agent_package, "build", lambda directory: packages[1][0])
     restarted.submit(_submission())
     _settle(restarted)
     assert platform.mock.upload_posts == len(platform.run_payloads) == 2
+    assert len(platform.mock.versions) == 1
 
 
 def test_runner_requires_positive_evidence_of_local_selection():
