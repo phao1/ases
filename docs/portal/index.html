@@ -4335,7 +4335,7 @@ function mountEvalJob(request, choose, reload) {
       || (job.kind === 'ablation' ? `能力对比 · ${job.spec.eval_set}` : job.spec.eval_set);
     status.className = `pill pill-${evalTone(job.status)}`;
     status.textContent = evalStatus(job.status);
-    if (job.experiment_metrics?.check?.preflight_blocked) {
+    if (job.experiment_metrics?.check?.preflight_blocked || blockedPair(job)) {
       status.className = 'pill pill-bad';
       status.textContent = '未提交到平台';
     } else if (job.runner_fault) {
@@ -4385,6 +4385,28 @@ function mountEvalJob(request, choose, reload) {
     return facts;
   }
 
+  function blockedPair(job) {
+    return job.experiment?.key === 'smoke' && job.arms?.length === 2 && job.arms.every(arm =>
+      arm.rounds.length === 1 && arm.rounds[0].delivery?.blocked && !arm.rounds[0].evaluation_id &&
+      !arm.rounds[0].registration_id);
+  }
+
+  async function readDelivery(arm, round) {
+    const current = await request('/api/eval/jobs/' + arm.id + '/' + round.rep + '/delivery')
+      .catch(() => ({error: 'readback_unavailable'}));
+    const original = round.delivery?.version_id;
+    if (original != null && current.version_id != null && original !== current.version_id)
+      current.version_conflict = true;
+    return current;
+  }
+
+  function binaryOnly(state) {
+    return state.slot === 'missing' && !state.version_conflict && !state.size_conflict &&
+      state.hash_matches === true && state.inventory?.current_cli === 0 && state.inventory.total === 1 &&
+      state.inventory.other_entries?.some(entry => entry.kind === 'binary' && entry.hash_matches === true &&
+        entry.version_matches !== false && entry.size_matches !== false);
+  }
+
   function deliveryFinding(state, presentHint = '请核对执行器当时查询的版本和下载来源。') {
     if (state.error) return '本次未能回读版本，请核对平台连接和版本记录。';
     if (state.version_conflict || state.run_version_matches === false || state.run_id_matches_version === false)
@@ -4402,6 +4424,8 @@ function mountEvalJob(request, choose, reload) {
       if (matched) {
         const kind = matched.kind === 'custom' ? '其他类型' : matched.kind;
         if (kind === 'binary' && !state.path_kind && !state.form && !state.query && state.file_field === 'file') {
+          if (state.source === 'upload' && state.implicit_kind && binaryOnly(state))
+            return '上传表单已发送 kind=cli_package。平台只登记了 binary，文件哈希一致。请核对版本上传服务如何处理 kind。';
           const tip = state.blocked && state.source === 'preflight' ? '已跳过重复上传。' : '';
           return '清单中有一份 binary 与 ASES 程序的 SHA-256 相同，但缺少当前 cli_package。' + tip +
             '请平台确认单文件 CLI 的上传方式，确保上传后能查到 cli_package。';
@@ -4524,10 +4548,7 @@ function mountEvalJob(request, choose, reload) {
       const finding = element('p', '', 'note');
       async function inspect() {
         finding.textContent = '正在核对当前版本产物…';
-        const current = await request('/api/eval/jobs/' + arm.id + '/' + round.rep + '/delivery')
-          .catch(() => ({error: 'readback_unavailable'}));
-        if (delivery.version_id != null && current.version_id != null && delivery.version_id !== current.version_id)
-          current.version_conflict = true;
+        const current = await readDelivery(arm, round);
         const facts = publicDelivery(current);
         const hint = delivery.blocked ? '原任务未提交到平台，需要另行启动评测。' : '是否运行 ASES 以执行日志为准。';
         finding.textContent = '最新检查 · ' + deliveryFinding(facts, fault ? undefined : hint);
@@ -4723,9 +4744,76 @@ function mountEvalJob(request, choose, reload) {
     return evalSection('哪种方案更好', '点方案名，可以看它每道题的过程。结果不同的题少于 6 道时不下结论。', summary.wrap);
   }
 
+  // This is a read-only recheck of the original versions. A repaired listing
+  // cannot change the outcome of the original job or start a new one.
+  function pairedDelivery(job, nameOf) {
+    const pair = job.arms.map(arm => ({arm, round: arm.rounds[0], recorded: arm.rounds[0].delivery,
+      latest: element('span', '尚未复查')}));
+    const table = evalTable(['方案与版本', '程序大小', '提交前检查', '最新清单'], 'eval-plans');
+    for (const {arm, recorded, latest} of pair) {
+      const version = [recorded.version_id, arm.version].filter(Boolean).join(' · ');
+      const size = recorded.expected_size ?? recorded.size;
+      evalRow(table.body, [nameOf(arm), element('small', version)], [
+        size ? number.format(size) + ' 字节' : '—',
+        binaryOnly(recorded) ? ['仅 binary', element('small', 'SHA-256 一致')] : '未通过', latest,
+      ]);
+    }
+    const panel = evalSection('两组均未提交评测', '两组都在上传检查阶段停止，尚未排队、作答或判题。', table.wrap);
+    panel.classList.add('eval-delivery');
+    if (pair.every(({recorded}) => binaryOnly(recorded))) {
+      const sent = pair.every(({recorded}) => recorded.source === 'upload' && recorded.implicit_kind);
+      panel.append(element('p', (sent ? '两个上传表单都带了 kind=cli_package，平台只登记了 binary。' :
+        '两份程序都只登记为 binary。') + '请平台同事核对版本上传接口和执行器的取包规则，确认单文件 CLI 如何登记为 cli_package。', 'eval-notice'));
+    }
+    const result = element('p', '复查只读取原版本清单，不上传文件，也不启动任务。', 'note');
+    result.setAttribute('role', 'status');
+    const check = button('复查两组程序', async () => {
+      check.disabled = true;
+      save.hidden = true;
+      result.textContent = '正在核对两份版本清单…';
+      const rows = await Promise.all(pair.map(async ({arm, round, recorded, latest}) => {
+        latest.textContent = '查询中…';
+        const state = await readDelivery(arm, round);
+        const expected = recorded.expected_size ?? recorded.size;
+        const sameVersion = recorded.version_id != null && state.version_id === recorded.version_id;
+        const sameSize = expected != null && state.size === expected && !state.size_conflict;
+        const verified = sameVersion && sameSize && !state.error && !state.version_conflict &&
+          state.slot === 'present' && state.inventory?.current_cli === 1 &&
+          state.cli_hash_matches === true && state.hash_matches === true;
+        latest.textContent = verified ? 'cli_package 哈希一致' : binaryOnly(state) ? '仍只有 binary' :
+          state.error ? '未能读取清单' : !sameVersion || state.version_conflict ? '版本未核实' :
+          !sameSize ? '文件大小未核实' : state.inventory?.current_cli > 1 ? '多份 cli_package' :
+          state.slot !== 'present' ? '未查到有效 CLI' : 'CLI 哈希未核实';
+        return {opencode: job.experiment.arms[arm.index].opencode, recorded: publicDelivery(recorded),
+          current: publicDelivery(state), verified};
+      }));
+      const count = rows.filter(row => row.verified).length;
+      result.textContent = '复查通过 ' + count + ' / 2。' + (count === 2 ?
+        '两份清单均有唯一且哈希匹配的 cli_package。可新建单题联调，启动时仍会检查程序。原任务未重发。' :
+        '请先核实两组的 cli_package 登记，暂时无需重跑。');
+      save.onclick = () => downloadEvalJson('ases-paired-delivery.json', {submitted: false, arms: rows});
+      save.hidden = false;
+      check.disabled = false;
+    });
+    check.id = 'eval-recheck-pair';
+    const save = element('button', '下载两组诊断', 'eval-delivery-save');
+    save.type = 'button';
+    save.hidden = true;
+    panel.append(check, save, result);
+    return panel;
+  }
+
   function drawComparison(job) {
     const nameOf = arm => job.experiment?.arms[arm.index]?.name ?? planName(arm).name;
     const nodes = deliveryPanels(job);
+    if (blockedPair(job)) {
+      evalTiles([]);
+      const original = element('details', undefined, 'card eval-events');
+      original.dataset.key = 'original-delivery';
+      original.append(element('summary', '查看各组提交前检查和单组诊断'), ...nodes);
+      replaceBody([pairedDelivery(job, nameOf), original]);
+      return;
+    }
     const problems = new Map();
     for (const arm of job.arms) {
       if (arm.rounds.length === 1 && arm.rounds[0].delivery?.blocked) continue;

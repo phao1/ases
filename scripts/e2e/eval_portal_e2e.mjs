@@ -34,6 +34,7 @@ const checks = [
   ['O', 'A completed fallback can inspect a late log without another run or an ASES score'],
   ['P', 'A matching version hash and empty CLI listing block dispatch with exportable evidence'],
   ['Q', 'Default one-task pair reports grades, tokens, tool calls, durations and overlap'],
+  ['R', 'Read-only checks of blocked uploads and explicit relaunch reusing both repaired versions'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -895,6 +896,7 @@ async function main() {
       assert(diagnostic.check.preflight_blocked && !diagnostic.check.submitted && !diagnostic.check.analysis_ok);
       assert.equal(diagnostic.delivery.recorded.inventory.total, 0);
       assert.equal(diagnostic.delivery.current.inventory.total, 0);
+      await browser.send('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: join(work, 'downloads')});
       const counters = await api(fileMock, '/_mock/status');
       assert.equal(counters.upload_posts, 1);
       assert.equal(counters.run_posts, 0);
@@ -945,6 +947,56 @@ async function main() {
       for (const secret of [id, job.spec.model, job.spec.eval_set, 'evaluation_id', 'attempt_id', ...job.experiment.tasks]) {
         assert(!json.includes(secret), 'Paired feedback must omit internal identifiers');
       }
+    });
+    await check(17, async () => {
+      await page.close();
+      await stop(portal.service);
+      const stage = join(work, 'delivery-state');
+      await writeFile(stage, 'none');
+      const fixture = launch(python, ['scripts/e2e/eval_delivery_mock.py', stage], localEnv);
+      const address = await until(() => {
+        checkAlive(fixture, 'Binary-only version service');
+        return fixture.stdout.trim() || false;
+      }, 'the binary-only service');
+      portal = await portalAt(work, 0, address);
+      page = await browser.page(portal.address + '/#launch');
+      await page.wait(() => document.querySelector('#experiment-total').textContent.includes('共 2 次作答') &&
+        !document.querySelector('#experiment-start').disabled, 'the paired experiment');
+      await page.click('#experiment-start');
+      await until(() => page.evaluate(() => Boolean(document.querySelector('#eval-recheck-pair'))),
+        'the blocked pair', 60000);
+      assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未提交到平台');
+      assert(await page.evaluate(() => document.querySelector('#eval-job').textContent.includes('kind=cli_package')));
+      assert(!await page.evaluate(() => Boolean(document.querySelector('#experiment-feedback'))));
+      const versions = await api(address, '/api/versions');
+      assert.equal(versions.length, 2);
+      for (const [step, count] of [['none', 0], ['first', 1], ['invalid', 0], ['both', 2]]) {
+        await writeFile(stage, step);
+        await page.click('#eval-recheck-pair');
+        await until(() => page.evaluate(n => document.querySelector('#eval-job').textContent
+          .includes('复查通过 ' + n + ' / 2'), count), 'matching CLI count ' + count);
+        if (step === 'none') {
+          await page.shot('17-paired-delivery.png');
+          await page.click('.eval-delivery-save');
+          const json = await until(() => readFile(join(work, 'downloads', 'ases-paired-delivery.json'), 'utf8')
+            .catch(error => { if (error.code !== 'ENOENT') throw error; }), 'paired delivery evidence');
+          const report = JSON.parse(json);
+          assert.deepEqual(report.arms.map(a => a.opencode), ['scout', 'native']);
+          assert(report.arms.every(a => a.recorded.implicit_kind && a.current.inventory.current_cli === 0 &&
+            a.current.inventory.other_entries[0].hash_matches && !a.verified));
+          for (const forbidden of ['version_id', 'evaluation_id', address, ...versions.map(v => v.label)])
+            assert(!json.includes(forbidden), 'Delivery report must omit internal identifiers');
+        }
+      }
+      assert.deepEqual(await api(address, '/_mock/status'), {ready: true, upload_posts: 2, run_posts: 0});
+      assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未提交到平台');
+      await page.click('#launch-back');
+      await page.wait(() => document.querySelector('#experiment-recipe').value === 'smoke' &&
+        !document.querySelector('#experiment-start').disabled, 'the original plan');
+      await page.click('#experiment-start');
+      await until(async () => (await api(address, '/_mock/status')).run_posts === 2, 'the explicit relaunch', 60000);
+      assert.deepEqual(await api(address, '/_mock/status'), {ready: true, upload_posts: 2, run_posts: 2});
+      assert.deepEqual(await api(address, '/api/versions'), versions);
     });
   } finally {
     if (browser) {
