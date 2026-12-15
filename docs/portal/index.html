@@ -1311,7 +1311,7 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
     <fieldset class="task-modes no-terms">
       <legend>新建任务</legend>
       <label><input type="radio" name="suite-source" value="experiment" checked aria-controls="experiment-builder">
-        <strong>平台预设实验</strong><span>在公司平台试跑一道题</span></label>
+        <strong>平台预设实验</strong><span>在公司平台同题比较两组</span></label>
       <label><input type="radio" name="suite-source" value="eval-platform" aria-controls="launch-platform-eval">
         <strong>平台自选评测</strong><span>在公司平台选题和程序</span></label>
       <label><input type="radio" name="suite-source" value="local" aria-controls="batch-form">
@@ -1322,10 +1322,10 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
     <section id="experiment-builder" class="card no-terms" aria-label="平台预设实验" hidden>
       <p class="experiment-intro"><strong>实验是什么？</strong> 让编程助手做一批题，看看用哪种方法答对得更多。每种方法算一组，各组都做一遍算一轮。一次实验在「任务历史」里记为一条任务。</p>
       <header>
-        <div><h3 id="experiment-title">用 1 道题检查评测流程</h3><p id="experiment-total"></p></div>
+        <div><h3 id="experiment-title">用 1 道题比较两组</h3><p id="experiment-total"></p></div>
         <button type="button" id="experiment-start" class="primary" disabled>启动任务</button>
       </header>
-      <p id="experiment-purpose">第一次使用，建议先让 ASES 做一道题，检查平台能否返回判题结果和反馈。</p>
+      <p id="experiment-purpose">用同一模型比较 ASES 200K 和原生 OpenCode 1M 的判题结果、Token 消耗和耗时。</p>
       <p class="note" id="experiment-dispatch" hidden>点击「启动任务」才会打包并上传或复用程序，提交后可在「任务历史」查看结果。</p>
       <p id="experiment-status" role="status"></p>
       <div id="experiment-preview" hidden></div>
@@ -5138,7 +5138,7 @@ function mountExperiments(request, choose) {
   const recipes = {
     quick: ['用 1 道题检查流程', '只让 ASES 作答一次。即使答错，也能检查代码改动、自动判题和反馈是否正常。'],
     pilot: ['用最多 6 道题比较三组', '同一批题交给 ASES 和两个窗口大小不同的 OpenCode。先找出哪些题的结果不同。'],
-    smoke: ['用 1 道题检查两组', '让 ASES 和大窗口 OpenCode 各做一次，检查两边能否返回可比较的记录。'],
+    smoke: ['用 1 道题比较两组', '用同一模型比较 ASES 200K 和原生 OpenCode 1M 的判题结果、Token 消耗和耗时。'],
     ablation: ['逐项开启能力', '从基础工具开始，每组多开一项能力。比较相邻两组，观察多开这一项后答对了几道题。'],
     focus: ['验证一项能力', '用同一批题做三轮。两组只相差选中的一项能力，查看差异能否重复出现。'],
     repeat: ['用整套开发题复测', '让三组各做三轮，检查之前发现的差异是否稳定。开发题用于改进方案。'],
@@ -5192,7 +5192,7 @@ function mountExperiments(request, choose) {
     const title = element('div', undefined, 'experiment-heading');
     const suiteName = data.suites.find(entry => entry.slug === plan.eval_set)?.name;
     title.append(element('strong', suiteName || plan.eval_set),
-      element('span', quick ? '单题试跑' : plan.formal ? '独立验收' : '开发题集', 'pill pill-run'));
+      element('span', plan.key === 'smoke' ? '单题联调' : quick ? '单题试跑' : plan.formal ? '独立验收' : '开发题集', 'pill pill-run'));
     const arms = element('div', undefined, 'experiment-arms');
     for (const arm of plan.arms) {
       const item = element('div');
@@ -5214,6 +5214,12 @@ function mountExperiments(request, choose) {
       card.append(rest);
     }
     card.append(element('p', '窗口是模型一次能处理的输入和输出总量。200K 表示 20 万个 token（文本长度单位），1M 表示 100 万个。', 'note'));
+    if (plan.key === 'smoke') {
+      card.append(element('p', '两组各提交一次，平台可以并行调度。ASES 按需调用专家，各次模型调用的用量都会计入总量。', 'note'));
+      if (!plan.baseline_verified) {
+        card.append(element('p', '网关未公布窗口上限。请核实所选模型支持 1M，否则对照结果会标为待核实。', 'experiment-warning'));
+      }
+    }
     if (quick) {
       card.append(element('p', '作答限时 ' + plan.arms[0].time_limit_s / 60 + ' 分钟。加上排队和判题，总用时可能超过 10 分钟。', 'note'));
     }
@@ -5225,7 +5231,7 @@ function mountExperiments(request, choose) {
       tests.append(line);
     }
     details.append(element('summary', '查看 ' + plan.comparisons.length + ' 项对比与预期'), tests);
-    if (plan.comparisons.length) card.append(details);
+    if (plan.comparisons.length && plan.key !== 'smoke') card.append(details);
     const desc = plan.capacity ? '模型上限 ' + tokenSize(plan.capacity) + ' token' : plan.baseline_verified ?
       '已手动确认窗口上限' : '未获取模型窗口上限，结果待核实';
     const review = plan.formal ? '只汇总成绩' : plan.inferhub ? 'InferHub 自动分析，离线时用本机规则' : '本机规则分析';
@@ -5249,7 +5255,10 @@ function mountExperiments(request, choose) {
     const selection = {key: recipe.value, suite: suite.value, model: model.value || custom.value.trim(),
       focus: focus.value, confirmed_capacity: capacity.checked, inferhub: el('inferhub').checked && recipe.value !== 'formal',
       analysis_model: analyst.value.trim()};
-    if (initial && data.issue) return message(data.issue, true);
+    if (initial && data.issue) {
+      el('adjust').open = true;
+      return message(data.issue, true);
+    }
     if (!selection.suite) return message('平台没有适用的题集，请点「刷新题目和模型」。', true);
     if (!selection.model) return message('暂时无法匹配共用模型，请点「刷新题目和模型」。', true);
     message('正在核对平台上的题单和模型…');
@@ -5415,6 +5424,57 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       ['代码补丁', '无', '没有本次作答'], ['平台判题', '未判题', '未调用分析模型'],
     ]);
     return [];
+  }
+  if (plan.key === 'smoke' && primary?.single_task) {
+    const {arms, overlap_seconds: overlap, span_seconds: span} = primary.single_task;
+    const ratio = value => value == null ? '—' : decimals(value, 2) + '×';
+    const seconds = value => value == null ? '—' : decimals(value, 1) + ' 秒';
+    const count = value => value == null ? '—' : number.format(value);
+    const verdict = (cell, arm) => {
+      if (arm.rounds.some(r => r.runner_fault)) return '已排除';
+      if (arm.rounds.some(r => r.delivery?.blocked)) return '未提交';
+      return cell ? (cell.passed ? '通过' : '未通过') : job.finished_at ? '未核实' : evalStatus(arm.status);
+    };
+    const basis = primary.simulated ? '模拟数据' : primary.pairs ? 'ASES ÷ OpenCode' : '等待有效配对';
+    evalTiles([
+      ...job.arms.map(arm => [name(arm.index), verdict(arms[arm.index], arm),
+        primary.simulated ? '模拟数据' : arms[arm.index]?.window_ok ? '执行窗口已核实' : '执行窗口待核实']),
+      ['Token 用量比', ratio(primary.token_ratio), basis],
+      ['耗时比', ratio(primary.time_ratio), basis],
+    ]);
+    const table = evalTable(['方案', '判题', '总 Token', '作答耗时', '工具调用', '费用（美元）'], 'eval-plans');
+    const measured = (value, source) => source === 'trace' ? [value, element('small', '据执行日志')] : value;
+    for (const arm of job.arms) {
+      const cell = arms[arm.index];
+      const link = button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
+      evalRow(table.body, [link, element('small', evalStatus(arm.status))], [
+        verdict(cell, arm), measured(count(cell?.tokens), cell?.tokens_source),
+        measured(seconds(cell?.seconds), cell?.seconds_source), count(cell?.tool_calls),
+        cell?.usd == null ? '—' : decimals(cell.usd, 4),
+      ]);
+    }
+    const note = overlap == null ? '缺少两组完整的作答起止时间，暂时无法判断是否并行。'
+      : `从最早开始到最后结束共 ${seconds(span)}，两组作答时间重叠 ${seconds(overlap)}。`;
+    const section = evalSection('单题对比 · ' + plan.tasks[0], note, table.wrap);
+    section.append(element('p', primary.reason + ' 点击方案名查看日志。缺失的用量显示为「—」。', 'note'));
+    const usage = element('details');
+    usage.dataset.key = 'paired-usage';
+    usage.append(element('summary', '查看输入、输出和各角色的模型调用次数'));
+    const breakdown = evalTable(['方案', '输入（含缓存）', '输出', '单次最多 Token', 'OpenCode', '主控', '专家', '会商'], 'experiment-pairs');
+    for (const arm of job.arms) {
+      const data = arms[arm.index]?.usage;
+      evalRow(breakdown.body, name(arm.index), [count(data?.input), count(data?.output), count(data?.peak),
+        ...['opencode', 'main', 'expert', 'consult'].map(role => count(data?.calls?.[role]))]);
+    }
+    usage.append(breakdown.wrap, element('p', '明细取自执行日志，可能与平台的缓存计量方式不同。一个专家可以多次调用模型。', 'note'));
+    section.append(usage);
+    if (!plan.baseline_verified || primary.pairs && primary.window_checked < 2) {
+      section.append(element('p', '尚未核实模型的 1M 容量或两组实际执行窗口。', 'experiment-warning'));
+    }
+    const details = element('details');
+    details.dataset.key = 'paired-statistics';
+    details.append(element('summary', '查看配对统计和实验目标'), comparisons(), goals());
+    return [section, diagnoses(), details];
   }
   const patch = {nonempty: '有改动', empty: '无改动', listed: '未标大小', missing: '缺失', ambiguous: '多份记录'};
   evalTiles(check ? [

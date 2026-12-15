@@ -9,7 +9,7 @@ function mountExperiments(request, choose) {
   const recipes = {
     quick: ['用 1 道题检查流程', '只让 ASES 作答一次。即使答错，也能检查代码改动、自动判题和反馈是否正常。'],
     pilot: ['用最多 6 道题比较三组', '同一批题交给 ASES 和两个窗口大小不同的 OpenCode。先找出哪些题的结果不同。'],
-    smoke: ['用 1 道题检查两组', '让 ASES 和大窗口 OpenCode 各做一次，检查两边能否返回可比较的记录。'],
+    smoke: ['用 1 道题比较两组', '用同一模型比较 ASES 200K 和原生 OpenCode 1M 的判题结果、Token 消耗和耗时。'],
     ablation: ['逐项开启能力', '从基础工具开始，每组多开一项能力。比较相邻两组，观察多开这一项后答对了几道题。'],
     focus: ['验证一项能力', '用同一批题做三轮。两组只相差选中的一项能力，查看差异能否重复出现。'],
     repeat: ['用整套开发题复测', '让三组各做三轮，检查之前发现的差异是否稳定。开发题用于改进方案。'],
@@ -63,7 +63,7 @@ function mountExperiments(request, choose) {
     const title = element('div', undefined, 'experiment-heading');
     const suiteName = data.suites.find(entry => entry.slug === plan.eval_set)?.name;
     title.append(element('strong', suiteName || plan.eval_set),
-      element('span', quick ? '单题试跑' : plan.formal ? '独立验收' : '开发题集', 'pill pill-run'));
+      element('span', plan.key === 'smoke' ? '单题联调' : quick ? '单题试跑' : plan.formal ? '独立验收' : '开发题集', 'pill pill-run'));
     const arms = element('div', undefined, 'experiment-arms');
     for (const arm of plan.arms) {
       const item = element('div');
@@ -85,6 +85,12 @@ function mountExperiments(request, choose) {
       card.append(rest);
     }
     card.append(element('p', '窗口是模型一次能处理的输入和输出总量。200K 表示 20 万个 token（文本长度单位），1M 表示 100 万个。', 'note'));
+    if (plan.key === 'smoke') {
+      card.append(element('p', '两组各提交一次，平台可以并行调度。ASES 按需调用专家，各次模型调用的用量都会计入总量。', 'note'));
+      if (!plan.baseline_verified) {
+        card.append(element('p', '网关未公布窗口上限。请核实所选模型支持 1M，否则对照结果会标为待核实。', 'experiment-warning'));
+      }
+    }
     if (quick) {
       card.append(element('p', '作答限时 ' + plan.arms[0].time_limit_s / 60 + ' 分钟。加上排队和判题，总用时可能超过 10 分钟。', 'note'));
     }
@@ -96,7 +102,7 @@ function mountExperiments(request, choose) {
       tests.append(line);
     }
     details.append(element('summary', '查看 ' + plan.comparisons.length + ' 项对比与预期'), tests);
-    if (plan.comparisons.length) card.append(details);
+    if (plan.comparisons.length && plan.key !== 'smoke') card.append(details);
     const desc = plan.capacity ? '模型上限 ' + tokenSize(plan.capacity) + ' token' : plan.baseline_verified ?
       '已手动确认窗口上限' : '未获取模型窗口上限，结果待核实';
     const review = plan.formal ? '只汇总成绩' : plan.inferhub ? 'InferHub 自动分析，离线时用本机规则' : '本机规则分析';
@@ -120,7 +126,10 @@ function mountExperiments(request, choose) {
     const selection = {key: recipe.value, suite: suite.value, model: model.value || custom.value.trim(),
       focus: focus.value, confirmed_capacity: capacity.checked, inferhub: el('inferhub').checked && recipe.value !== 'formal',
       analysis_model: analyst.value.trim()};
-    if (initial && data.issue) return message(data.issue, true);
+    if (initial && data.issue) {
+      el('adjust').open = true;
+      return message(data.issue, true);
+    }
     if (!selection.suite) return message('平台没有适用的题集，请点「刷新题目和模型」。', true);
     if (!selection.model) return message('暂时无法匹配共用模型，请点「刷新题目和模型」。', true);
     message('正在核对平台上的题单和模型…');

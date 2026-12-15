@@ -74,6 +74,57 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     ]);
     return [];
   }
+  if (plan.key === 'smoke' && primary?.single_task) {
+    const {arms, overlap_seconds: overlap, span_seconds: span} = primary.single_task;
+    const ratio = value => value == null ? '—' : decimals(value, 2) + '×';
+    const seconds = value => value == null ? '—' : decimals(value, 1) + ' 秒';
+    const count = value => value == null ? '—' : number.format(value);
+    const verdict = (cell, arm) => {
+      if (arm.rounds.some(r => r.runner_fault)) return '已排除';
+      if (arm.rounds.some(r => r.delivery?.blocked)) return '未提交';
+      return cell ? (cell.passed ? '通过' : '未通过') : job.finished_at ? '未核实' : evalStatus(arm.status);
+    };
+    const basis = primary.simulated ? '模拟数据' : primary.pairs ? 'ASES ÷ OpenCode' : '等待有效配对';
+    evalTiles([
+      ...job.arms.map(arm => [name(arm.index), verdict(arms[arm.index], arm),
+        primary.simulated ? '模拟数据' : arms[arm.index]?.window_ok ? '执行窗口已核实' : '执行窗口待核实']),
+      ['Token 用量比', ratio(primary.token_ratio), basis],
+      ['耗时比', ratio(primary.time_ratio), basis],
+    ]);
+    const table = evalTable(['方案', '判题', '总 Token', '作答耗时', '工具调用', '费用（美元）'], 'eval-plans');
+    const measured = (value, source) => source === 'trace' ? [value, element('small', '据执行日志')] : value;
+    for (const arm of job.arms) {
+      const cell = arms[arm.index];
+      const link = button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
+      evalRow(table.body, [link, element('small', evalStatus(arm.status))], [
+        verdict(cell, arm), measured(count(cell?.tokens), cell?.tokens_source),
+        measured(seconds(cell?.seconds), cell?.seconds_source), count(cell?.tool_calls),
+        cell?.usd == null ? '—' : decimals(cell.usd, 4),
+      ]);
+    }
+    const note = overlap == null ? '缺少两组完整的作答起止时间，暂时无法判断是否并行。'
+      : `从最早开始到最后结束共 ${seconds(span)}，两组作答时间重叠 ${seconds(overlap)}。`;
+    const section = evalSection('单题对比 · ' + plan.tasks[0], note, table.wrap);
+    section.append(element('p', primary.reason + ' 点击方案名查看日志。缺失的用量显示为「—」。', 'note'));
+    const usage = element('details');
+    usage.dataset.key = 'paired-usage';
+    usage.append(element('summary', '查看输入、输出和各角色的模型调用次数'));
+    const breakdown = evalTable(['方案', '输入（含缓存）', '输出', '单次最多 Token', 'OpenCode', '主控', '专家', '会商'], 'experiment-pairs');
+    for (const arm of job.arms) {
+      const data = arms[arm.index]?.usage;
+      evalRow(breakdown.body, name(arm.index), [count(data?.input), count(data?.output), count(data?.peak),
+        ...['opencode', 'main', 'expert', 'consult'].map(role => count(data?.calls?.[role]))]);
+    }
+    usage.append(breakdown.wrap, element('p', '明细取自执行日志，可能与平台的缓存计量方式不同。一个专家可以多次调用模型。', 'note'));
+    section.append(usage);
+    if (!plan.baseline_verified || primary.pairs && primary.window_checked < 2) {
+      section.append(element('p', '尚未核实模型的 1M 容量或两组实际执行窗口。', 'experiment-warning'));
+    }
+    const details = element('details');
+    details.dataset.key = 'paired-statistics';
+    details.append(element('summary', '查看配对统计和实验目标'), comparisons(), goals());
+    return [section, diagnoses(), details];
+  }
   const patch = {nonempty: '有改动', empty: '无改动', listed: '未标大小', missing: '缺失', ambiguous: '多份记录'};
   evalTiles(check ? [
     ['提交程序', check.submitted ? '已接收' : unknown, check.simulated ? '模拟数据' : '1 题 · 1 组 · 1 轮'],

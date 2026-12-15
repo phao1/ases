@@ -28,11 +28,12 @@ const checks = [
   ['I', 'Recorded steps, code changes, grading and files of one task'],
   ['J', 'Ability comparison: choose plans, run them, see which abilities matter'],
   ['K', 'A comparison can be stopped'],
-  ['L', 'One-click single ASES check, grading, trace, analysis and feedback export'],
+  ['L', 'Optional single ASES check, grading, trace, analysis and feedback export'],
   ['M', 'The six-task paired pilot remains available by explicit selection'],
   ['N', 'Missing cli_package stops only the new check and exports delivery evidence without raw logs'],
   ['O', 'A completed fallback can inspect a late log without another run or an ASES score'],
   ['P', 'A matching version hash and empty CLI listing block dispatch with exportable evidence'],
+  ['Q', 'Default one-task pair reports grades, tokens, tool calls, durations and overlap'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -316,6 +317,16 @@ async function check(index, run) {
     entry.detail = String(error.message).replaceAll(token, '[redacted]').replace(/\s+/g, ' ');
     throw error;
   }
+}
+
+async function selectQuick(page) {
+  await page.wait(() => document.querySelector('#experiment-recipe').value === 'smoke' &&
+    !document.querySelector('#experiment-start').disabled, 'the paired default');
+  await page.click('#experiment-adjust summary');
+  await page.fill('#experiment-recipe', 'quick');
+  await page.wait(() => document.querySelector('#experiment-total').textContent.includes('共 1 次作答') &&
+    !document.querySelector('#experiment-start').disabled, 'the explicit single-arm check');
+  await page.click('#experiment-adjust summary');
 }
 
 async function main() {
@@ -679,6 +690,7 @@ async function main() {
       asesMock = pilotMock;
       portal = await portalAt(work, 0, pilotMock);
       page = await browser.page(portal.address + '/#launch');
+      await selectQuick(page);
       await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 1 &&
         document.querySelector('#experiment-total').textContent.includes('共 1 次作答'), 'the single task');
       assert.deepEqual(await page.evaluate(() => {
@@ -760,6 +772,7 @@ async function main() {
       const fallbackMock = await mockAt('no-versions,missing-cli-package', false);
       portal = await portalAt(work, 0, fallbackMock);
       page = await browser.page(portal.address + '/#launch');
+      await selectQuick(page);
       await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 1 &&
         !document.querySelector('#experiment-start').disabled, 'the default check');
       await page.click('#experiment-start');
@@ -798,6 +811,7 @@ async function main() {
       const lateMock = await mockAt('no-versions,finished-fallback,changed-inventory', false);
       portal = await portalAt(work, 0, lateMock);
       page = await browser.page(portal.address + '/#launch');
+      await selectQuick(page);
       await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 1 &&
         !document.querySelector('#experiment-start').disabled, 'a fresh check');
       await page.click('#experiment-start');
@@ -856,6 +870,7 @@ async function main() {
       const fileMock = await mockAt('no-versions,file-only', false);
       portal = await portalAt(work, 0, fileMock);
       page = await browser.page(portal.address + '/#launch');
+      await selectQuick(page);
       await page.wait(() => document.querySelectorAll('#experiment-preview code').length === 1 &&
         !document.querySelector('#experiment-start').disabled, 'preflight check ready');
       await page.click('#experiment-start');
@@ -884,6 +899,52 @@ async function main() {
       assert.equal(counters.upload_posts, 1);
       assert.equal(counters.run_posts, 0);
       await page.shot('14-preflight-check.png');
+    });
+    await check(16, async () => {
+      await page.close();
+      await stop(portal.service);
+      const paired = await mockAt('no-versions', false);
+      portal = await portalAt(work, 0, paired);
+      page = await browser.page(portal.address + '/#launch');
+      await page.wait(() => document.querySelector('#experiment-total').textContent.includes('共 2 次作答') &&
+        !document.querySelector('#experiment-start').disabled, 'the two-arm plan');
+      assert.equal(await page.evaluate(() => document.querySelector('#experiment-recipe').value), 'smoke');
+      assert.equal((await api(paired, '/_mock/status')).run_posts, 0);
+      await page.screenshot('15-paired.png', '#experiment-builder');
+      await page.click('#experiment-start');
+      const id = await until(async () => (await api(portal.address, '/api/jobs')).jobs
+        .find(row => row.experiment_key === 'smoke')?.id, 'the paired job', 45000);
+      const job = await until(async () => {
+        const result = await api(portal.address, '/api/jobs/' + id);
+        return result.diagnosis.status === 'ready' && result;
+      }, 'the matched results', 90000);
+      assert.equal((await api(paired, '/_mock/status')).run_posts, 2);
+      assert.deepEqual(job.experiment.arms.map(a => a.window), [200000, 1000000]);
+      const [item] = job.experiment_metrics.comparisons;
+      assert.equal(item.pairs, 1);
+      assert.equal(item.single_task.arms[0].tokens, 1804);
+      assert.equal(item.single_task.arms[1].tool_calls, 8);
+      assert.equal(item.time_ratio, 1);
+      assert.equal(item.token_ratio, 1);
+      await page.visible('#experiment-feedback');
+      await page.wait(() => document.querySelector('.eval-plans')?.querySelectorAll('tbody tr').length === 2 &&
+        document.querySelector('.eval-plans').textContent.includes('35 秒') &&
+        document.querySelector('#eval-job').textContent.includes('作答时间重叠'), 'one-task result table');
+      await page.shot('16-paired-report.png');
+      await page.click('[data-key="paired-usage"] summary');
+      await page.wait(() => document.querySelector('[data-key="paired-usage"] tbody').innerText.includes('284'),
+        'output tokens from the two traces');
+      await page.click('#experiment-feedback');
+      const json = await until(() => readFile(join(work, 'downloads', 'ases-feedback-smoke.json'), 'utf8')
+        .catch(error => { if (error.code !== 'ENOENT') throw error; }), 'paired feedback');
+      const summary = JSON.parse(json).comparisons[0].single_task;
+      assert.deepEqual(summary, item.single_task);
+      // Separate registrations have different start timestamps, even on the mock platform.
+      assert(summary.overlap_seconds > 0 && summary.overlap_seconds <= 35);
+      assert(Math.abs(summary.span_seconds + summary.overlap_seconds - 70) < 1e-6);
+      for (const secret of [id, job.spec.model, job.spec.eval_set, 'evaluation_id', 'attempt_id', ...job.experiment.tasks]) {
+        assert(!json.includes(secret), 'Paired feedback must omit internal identifiers');
+      }
     });
   } finally {
     if (browser) {

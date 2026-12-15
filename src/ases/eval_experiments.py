@@ -23,9 +23,9 @@ _ORDER = {
     "recursive": ("递归拆分", "核对区域数与实际拆分次数，未触发时保留结论。"),
 }
 RECIPES = {
+    "smoke": ("单题联调", 1, 1),
     "quick": ("最小联调", 1, 1),
     "pilot": ("首轮试跑", 6, 1),
-    "smoke": ("单题联调", 1, 1),
     "ablation": ("逐项消融", 12, 1),
     "focus": ("单项复测", 12, 3),
     "repeat": ("开发集复测", None, 3),
@@ -46,26 +46,27 @@ def _chat_model(model: object) -> bool:
             and not re.search(r"\s|embedding|rerank|(?:^|[-_/])(embed|tts|asr)(?:$|[-_/])", model, re.I))
 
 
-def _quick_model(windows: dict[str, int | None]) -> str:
-    """Prefer a confirmed window and the same model for the subsequent paired pilot."""
+def _paired_model(windows: dict[str, int | None]) -> str:
+    """Prefer 1M routes. Retain a known smaller route for explicit single-arm checks."""
     candidates = [name for name, size in windows.items()
                   if _chat_model(name) and (size is None or size >= SMALL)]
 
     def priority(name: str) -> tuple[bool, bool, bool, bool, str]:
         key = name.lower()
-        return ((windows[name] or 0) < LARGE, windows[name] is None, "deepseek-v4.1-flash" not in key,
+        size = windows[name]
+        return (size is not None and size < LARGE, size is None, "deepseek-v4.1-flash" not in key,
                 not any(tag in key for tag in ("codeagent", "codex", "coder")), key)
 
     return min(candidates, key=priority, default="")
 
 
 def catalog(client: EvalPlatform) -> dict:
-    """Prepare one end-to-end check. Upload and dispatch require a separate, explicit POST."""
+    """Preview a one-task pair. Upload and dispatch require a separate, explicit POST."""
     suites = [{key: row[key] for key in ("slug", "name", "task_count") if key in row} for row in client.suites()]
     windows = dict(client.model_windows())
     source = "gateway"
     if windows:
-        model = _quick_model(windows)
+        model = _paired_model(windows)
     else:
         # Some gateways omit the models endpoint. Only reuse OpenCode routes observed on this platform.
         source = "history"
@@ -80,14 +81,16 @@ def catalog(client: EvalPlatform) -> dict:
                 if engine == "opencode" or (not engine and name.startswith("myai/")):
                     windows.setdefault(name, None)
         model = next(iter(windows), "")
-    selection = {"key": "quick", "suite": PILOT_SUITE, "model": model, "focus": "board",
+    selection = {"key": "smoke", "suite": PILOT_SUITE, "model": model, "focus": "board",
                  "inferhub": True, "analysis_model": "", "confirmed_capacity": False}
     result = {**options(), "suites": suites, "windows": windows, "model_source": source, "defaults": selection}
     if not any(row["slug"] == PILOT_SUITE for row in suites):
         result["issue"] = "平台上没有默认评测集 perf-acceptance。请另选评测集，或点「刷新题目和模型」。"
     elif not model:
-        result["issue"] = ("平台上暂时没有支持 200K 窗口的可用模型。请点「刷新题目和模型」。" if windows else
+        result["issue"] = ("单题联调需要支持 1M 窗口的模型。请点「刷新题目和模型」。" if windows else
                            "暂时没有找到可用模型。请检查平台连接，再点「刷新题目和模型」。")
+    elif windows[model] is not None and windows[model] < LARGE:
+        result["issue"] = "单题联调需要支持 1M 窗口的模型。请选择其他模型，或切换到仅运行 ASES 200K 的最小联调。"
     else:
         try:
             result["default_plan"] = preview(client, selection, windows=windows)

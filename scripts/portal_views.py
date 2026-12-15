@@ -666,7 +666,7 @@ def launch(glossary: dict) -> str:
     <fieldset class="task-modes no-terms">
       <legend>新建任务</legend>
       <label><input type="radio" name="suite-source" value="experiment" checked aria-controls="experiment-builder">
-        <strong>平台预设实验</strong><span>在公司平台试跑一道题</span></label>
+        <strong>平台预设实验</strong><span>在公司平台同题比较两组</span></label>
       <label><input type="radio" name="suite-source" value="eval-platform" aria-controls="launch-platform-eval">
         <strong>平台自选评测</strong><span>在公司平台选题和程序</span></label>
       <label><input type="radio" name="suite-source" value="local" aria-controls="batch-form">
@@ -677,10 +677,10 @@ def launch(glossary: dict) -> str:
     <section id="experiment-builder" class="card no-terms" aria-label="平台预设实验" hidden>
       <p class="experiment-intro"><strong>实验是什么？</strong> 让编程助手做一批题，看看用哪种方法答对得更多。每种方法算一组，各组都做一遍算一轮。一次实验在「任务历史」里记为一条任务。</p>
       <header>
-        <div><h3 id="experiment-title">用 1 道题检查评测流程</h3><p id="experiment-total"></p></div>
+        <div><h3 id="experiment-title">用 1 道题比较两组</h3><p id="experiment-total"></p></div>
         <button type="button" id="experiment-start" class="primary" disabled>启动任务</button>
       </header>
-      <p id="experiment-purpose">第一次使用，建议先让 ASES 做一道题，检查平台能否返回判题结果和反馈。</p>
+      <p id="experiment-purpose">用同一模型比较 ASES 200K 和原生 OpenCode 1M 的判题结果、Token 消耗和耗时。</p>
       <p class="note" id="experiment-dispatch" hidden>点击「启动任务」才会打包并上传或复用程序，提交后可在「任务历史」查看结果。</p>
       <p id="experiment-status" role="status"></p>
       <div id="experiment-preview" hidden></div>

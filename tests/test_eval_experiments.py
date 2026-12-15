@@ -104,7 +104,7 @@ def _sync(tasks):
     pytest.fail("Unexpected repeated work without clock advance")
 
 
-def test_quick_catalog_prepares_exact_plan_without_dispatch(platform):
+def test_default_pair_previews_one_task_without_dispatch(platform):
     platform.suites = Mock(return_value=[{"slug": "other"}, {"slug": PILOT["suite"]}])
     windows = {"embed-v1": LARGE, "tts-demo": LARGE, "short-coder": SMALL, "demo": LARGE,
                "myai/deepseek-v4.1-flash-codeagent": None, "demo-coder": LARGE}
@@ -112,20 +112,21 @@ def test_quick_catalog_prepares_exact_plan_without_dispatch(platform):
     result = catalog(platform)
     platform.model_windows.assert_called_once_with()
     assert result["model_source"] == "gateway"
-    assert result["defaults"] == {**QUICK, "model": "demo-coder", "focus": "board", "confirmed_capacity": False,
+    assert result["defaults"] == {**PILOT, "key": "smoke", "model": "demo-coder", "focus": "board", "confirmed_capacity": False,
                                   "inferhub": True, "analysis_model": ""}
     plan = result["default_plan"]
     assert plan == preview(platform, result["defaults"])
     assert plan["model"] == "myai/demo-coder" and plan["baseline_verified"]
-    assert plan["attempts"] == 1 and plan["inferhub"] and not plan["blocked"]
-    assert len(plan["arms"]) == 1 and plan["tasks"] == ["expr-try-catch-errors"]
-    assert plan["arms"][0]["time_limit_s"] == 300 and not plan["comparisons"]
+    assert plan["attempts"] == 2 and plan["inferhub"] and not plan["blocked"]
+    assert plan["tasks"] == ["expr-try-catch-errors"] and plan["repeats"] == [1]
+    assert [(a["window"], a["opencode"]) for a in plan["arms"]] == [(SMALL, "scout"), (LARGE, "native")]
+    assert all("time_limit_s" not in a for a in plan["arms"]) and len(plan["comparisons"]) == 1
     assert not platform.builds and not platform.payloads
     windows["myai/deepseek-v4.1-flash-codeagent"] = LARGE
     assert catalog(platform)["default_plan"]["model"] == "myai/deepseek-v4.1-flash-codeagent"
 
 
-def test_quick_without_gateway_reuses_only_completed_opencode_routes(platform):
+def test_pair_without_gateway_reuses_only_completed_opencode_routes(platform):
     platform.suites = Mock(return_value=[{"slug": PILOT["suite"]}])
     platform.model_windows = Mock(return_value={})
     platform.recent_runs = Mock(return_value=[
@@ -147,21 +148,52 @@ def test_quick_without_gateway_reuses_only_completed_opencode_routes(platform):
     assert "default_plan" not in result and result["issue"]
 
 
-def test_quick_does_not_silently_substitute_another_suite_or_short_window(platform):
+def test_pair_does_not_silently_substitute_another_suite_or_short_window(platform):
     platform.tasks = Mock()
     result = catalog(platform)
     assert "default_plan" not in result and "perf-acceptance" in result["issue"]
     platform.suites = Mock(return_value=[{"slug": PILOT["suite"]}])
     platform.model_windows = Mock(return_value={"short": SMALL - 1, "embedding": LARGE, "reranker": LARGE})
     result = catalog(platform)
-    assert "default_plan" not in result and "200K" in result["issue"]
+    assert "default_plan" not in result and "1M" in result["issue"]
     platform.tasks.assert_not_called()
+
+
+def test_pair_prefers_unconfirmed_capacity_over_known_ineligible_route(platform):
+    platform.suites = Mock(return_value=[{"slug": PILOT["suite"]}])
+    platform.model_windows = Mock(return_value={"short": SMALL, "unconfirmed": None})
+    result = catalog(platform)
+    assert result["defaults"]["model"] == "unconfirmed"
+    assert not result["default_plan"]["baseline_verified"]
+
+
+def test_default_dispatch_pairs_the_same_model_task_and_round(tmp_path, platform):
+    platform.suites = Mock(return_value=[{"slug": PILOT["suite"]}])
+    tasks = EvalTasks(tmp_path / "db", platform)
+    job = _submit(tasks, catalog(platform)["defaults"])
+    # After the platform accepts the first job, do not wait for it to finish.
+    run = platform.run
+    platform.run = lambda eid: {"status": "running"}
+    _sync(tasks)
+    assert len(platform.payloads) == 2
+    platform.run = run
+    platform.now += 15
+    _sync(tasks)
+    assert len(platform.builds) == len(platform.payloads) == 2
+    assert [row["variant"] for row in platform.payloads] == ["new", "baseline"]
+    assert [platform.builds[row["version"]]["window"] for row in platform.payloads] == [SMALL, LARGE]
+    for row in platform.payloads:
+        assert row["model"] == "myai/demo" and row["tasks"] == ["expr-try-catch-errors"]
+        assert row["repeats"] == [1] and row["start_judge"]
+    assert tasks.get(job)["experiment_metrics"]["comparisons"][0]["pairs"] == 1
 
 
 def test_quick_one_submission_verifies_execution_and_accepts_a_200k_model(tmp_path, platform):
     platform.capacity = SMALL
     platform.suites = Mock(return_value=[{"slug": QUICK["suite"]}])
-    defaults = catalog(platform)["defaults"]
+    result = catalog(platform)
+    assert "default_plan" not in result and "1M" in result["issue"] and result["defaults"]["key"] == "smoke"
+    defaults = {**result["defaults"], "key": "quick"}
     tasks = EvalTasks(tmp_path / "db", platform)
     job = _submit(tasks, defaults)
     assert not tasks.get(job)["experiment_metrics"]["check"]["submitted"]

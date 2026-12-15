@@ -66,6 +66,40 @@ def _north(*args):
     return experiment_metrics(*args)["comparisons"][0]
 
 
+def test_single_task_uses_only_paired_attempt_intervals_and_comparable_usage():
+    plan, arms, traces = _experiment(1)
+    plan.update(key="smoke", formal=False)
+    a, b = [arm["rounds"][0] for arm in arms]
+    a["attempts"][0].update(started_at=100, finished_at=190, tokens_total=0, resolved=True)
+    a["run"].update(tokens_total=200, tool_calls=12)
+    trace = traces["full"][1, "1"]
+    trace.update(total_input_tokens=150, output_tokens=50)
+    trace["ases"]["calls"].update(expert=4, private_role=1)
+    b["attempts"][0].update(started_at=110, finished_at=140, tool_calls=4)
+    result = _north(plan, arms, traces)
+    pair = result["single_task"]
+    assert pair["arms"][0]["usage"] == {"input": 150, "output": 50, "peak": 6000,
+                                        "calls": {"main": 1, "opencode": 1, "expert": 4}}
+    assert pair["overlap_seconds"] == 30 and pair["span_seconds"] == 90
+    assert [(r["passed"], r["tokens"], r["seconds"], r["tool_calls"]) for r in pair["arms"]] == [
+        (True, 200, 90, 12), (False, 100, 30, 4)]
+    assert result["token_ratio"] == 2 and result["time_ratio"] == 3
+    b["attempts"][0].update(started_at=200, finished_at=240)
+    a["run"]["tokens_total"] = 0
+    for trace in traces.values():
+        trace[1, "1"].update(input_tokens=25, cached_tokens=40, output_tokens=5)
+    result = _north(plan, arms, traces)
+    assert result["single_task"]["overlap_seconds"] == 0
+    assert result["token_ratio"] == 1
+    assert all(r["tokens"] == 70 and r["tokens_source"] == "trace" for r in result["single_task"]["arms"])
+    b["attempts"][0].pop("started_at")
+    assert _north(plan, arms, traces)["single_task"]["overlap_seconds"] is None
+    a["runner_fault"] = "runner_fallback"
+    result = _north(plan, arms, traces)
+    assert not result["pairs"] and result["token_ratio"] is None
+    assert result["single_task"]["arms"][0] is None and result["single_task"]["span_seconds"] is None
+
+
 def test_missing_main_is_not_proof_of_zero_calls_and_simulated_logs_never_verify():
     plan, arms, traces = _experiment()
     native = traces["native"][1, "1"]["ases"]

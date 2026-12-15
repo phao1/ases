@@ -162,7 +162,53 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
             "ability_calls": trace.get("abilities"),
             **_resources(attempt, trace),
         }
+        if plan.get("key") == "smoke":
+            # A run total belongs to this attempt only when it was the sole task.
+            run = row.get("run", {}) if len(row["attempts"]) == 1 else {}
+            cell = observations[key]
+            if run.get("task_count", 1) != 1:
+                run = {}
+            if not cell["tokens"]:
+                cell["tokens"] = _first(run, "tokens_total", "total_tokens")
+            tools = _first(attempt, "tool_calls", "tool_calls_total", "total_tool_calls")
+            cell["tool_calls"] = tools if tools is not None else _first(run, "tool_calls", "tool_calls_total")
+            telemetry = execution_evidence(trace).get("ases", {})
+            cell["usage"] = {"input": _number(trace.get("total_input_tokens")),
+                             "output": _number(trace.get("output_tokens")),
+                             "peak": _number(telemetry.get("max_delivered_tokens")),
+                             "calls": telemetry.get("calls", {})}
+            cell["start"] = _date(attempt.get("started_at"))
+            cell["end"] = _date(attempt.get("finished_at"))
     return observations
+
+
+def _single_task(plan: dict, observations: list[dict], paired: bool) -> dict:
+    """Compare measured attempt intervals, independent of upload, queue and polling time."""
+    key = plan["tasks"][0], plan["repeats"][0]
+    cells = [arm.get(key) for arm in observations]
+    rows = []
+    for cell in cells:
+        if not cell:
+            rows.append(None)
+            continue
+        row = {"passed": cell["evidence"]["passed"], "window_ok": cell["window_ok"], "usage": cell["usage"],
+               "tool_calls": cell["tool_calls"], "usd": cell["usd"]}
+        for metric in ("tokens", "seconds"):
+            # Prefer the same source for both values, as in _ratio.
+            source = metric
+            if paired and not all(c[metric] for c in cells) and all(c["trace_" + metric] for c in cells):
+                source = "trace_" + metric
+            elif not cell[metric]:
+                source = "trace_" + metric
+            row[metric] = cell[source] or None
+            row[metric + "_source"] = ("platform" if source == metric else "trace") if row[metric] else None
+        rows.append(row)
+    overlap = span = None
+    if paired and all(_NO_DATE < c["start"] < c["end"] for c in cells):
+        a, b = cells
+        overlap = max(0, (min(a["end"], b["end"]) - max(a["start"], b["start"])).total_seconds())
+        span = (max(a["end"], b["end"]) - min(a["start"], b["start"])).total_seconds()
+    return {"arms": rows, "overlap_seconds": overlap, "span_seconds": span}
 
 
 def _ratio(cells: list[tuple[dict, dict]], *sources: str) -> float | None:
@@ -402,6 +448,8 @@ def experiment_metrics(plan: dict, arms: list[dict], traces: dict[str, dict[tupl
         return {"check": check, "comparisons": [], "metrics": [], "method": {"unit": "pipeline_check"}}
     observations = [_observations(plan, i, arm, traces.get(arm["id"], {})) for i, arm in enumerate(arms)]
     comparisons = [_comparison(plan, spec, observations, arms) for spec in plan["comparisons"]]
+    if plan.get("key") == "smoke":
+        comparisons[0]["single_task"] = _single_task(plan, observations, bool(comparisons[0]["pairs"]))
     return {"comparisons": comparisons, "metrics": _scorecard(plan, comparisons),
             "method": {"unit": "task", "resamples": _RESAMPLES, "seed": _SEED,
                        "min_tasks": _MIN_FORMAL_TASKS, "confidence": 0.95}}
