@@ -29,6 +29,8 @@ class VersionService(MockEvalPlatform):
         return status, result
 
     def _submit(self, data: dict) -> tuple[int, dict]:
+        if Path(sys.argv[1]).read_text(encoding="ascii") == "broken":
+            return 422, {"detail": "该版本在执行侧无 cli_package artifact"}
         if Path(sys.argv[1]).read_text(encoding="ascii") == "auto":
             self.registered.add(data["version"])
             if data["version"] not in self.synced:

@@ -4337,7 +4337,7 @@ function mountEvalJob(request, choose, reload) {
     status.textContent = evalStatus(job.status);
     if (job.experiment_metrics?.check?.preflight_blocked || blockedPair(job)) {
       status.className = 'pill pill-bad';
-      status.textContent = job.arms?.some(arm => arm.rounds.some(r => r.delivery?.sync_retry)) ?
+      status.textContent = job.arms?.some(arm => arm.rounds.some(r => r.delivery?.sync_retry || r.delivery?.guard_rejected)) ?
         '平台未接收' : '未提交到平台';
     } else if (job.runner_fault) {
       status.className = 'pill pill-bad';
@@ -4378,7 +4378,7 @@ function mountEvalJob(request, choose, reload) {
     const keys = ['source', 'slot', 'receipt_slot', 'receipt_hash', 'size', 'expected_size', 'size_conflict',
       'hash_matches', 'cli_hash_matches', 'version_conflict', 'documented', 'listing', 'inventory',
       'implicit_kind', 'json_base64', 'v1', 'download_matches', 'download_unavailable',
-      'theseus_sync', 'sync_status', 'sync_retry', 'registration_pending', 'guard_rejected', 'guarded_submit',
+      'theseus_sync', 'sync_status', 'sync_retry', 'registration_pending', 'guard_rejected', 'guarded_submit', 'submit_only',
       'query', 'form', 'path_kind', 'file_field', 'method', 'raw', 'run_version_matches', 'error', 'blocked'];
     const facts = Object.fromEntries(keys.filter(key => state[key] != null).map(key => [key, state[key]]));
     if (state.run_version_id != null && state.version_id != null) {
@@ -4418,7 +4418,8 @@ function mountEvalJob(request, choose, reload) {
     if (state.download_matches === false) return '下载的 cli_package 与本地程序的字节数或 SHA-256 不一致。';
     if (state.hash_matches === false || state.receipt_hash === false || state.size_conflict)
       return '文件校验不一致，请核对实际上传的程序。';
-    if (state.guard_rejected) return '平台补传后仍返回执行侧缺少 cli_package，已停止重试。';
+    if (state.guard_rejected) return state.submit_only ? '提交服务仍未找到执行侧程序，请核对后端实例和版本标签。' :
+      '两次提交均被拒绝。网页端已收到文件，执行侧仍找不到 cli_package。';
     if (state.guarded_submit && state.sync_status === 'not_reported')
       return '平台未返回同步状态。是否接收以运行编号为准，实际使用的程序请查看执行日志。';
     if (state.theseus_sync === false && state.blocked)
@@ -4544,14 +4545,14 @@ function mountEvalJob(request, choose, reload) {
       const {runner_fault: fault, delivery = {}, evaluation_id: eid, progress_at: changed, synced_at: synced} = round;
       if (!delivery.blocked && (!eid || (!fault && !quick && (job.arms || job.spec.program !== 'ases')))) continue;
       const version = arm.version ?? job.spec.version;
-      const line = [eid ? '平台编号 ' + eid : delivery.sync_retry ? '平台拒绝缺包请求（HTTP 422）' : '未提交评测',
+      const line = [eid ? '平台编号 ' + eid : delivery.sync_retry || delivery.guard_rejected ? '平台拒绝缺包请求（HTTP 422）' : '未提交评测',
         '第 ' + round.rep + ' 轮', version];
       if (eid) line.push('平台状态 · ' + evalStatus(round.status));
       if (delivery.version_id) line.push('版本编号 ' + delivery.version_id);
       if (delivery.size) line.push(number.format(delivery.size) + ' 字节');
       if (delivery.download_matches != null) line.push(delivery.download_matches ? '下载文件校验通过' : '下载文件校验失败');
       else if (delivery.hash_matches != null) line.push(delivery.hash_matches ? '文件哈希一致' : '文件哈希不一致');
-      const title = delivery.blocked && delivery.sync_retry ? '缺包补传未能完成下发' :
+      const title = delivery.guard_rejected ? '执行侧缺少程序包' : delivery.blocked && delivery.sync_retry ? '缺包补传未能完成下发' :
         delivery.blocked ? '程序未通过提交前检查' : fault === 'missing_cli_package' ? '平台找不到程序包（cli_package）' :
         fault ? '执行器回退到了本地 OpenCode' : '程序与平台进度';
       const panel = evalSection(title, line.join(' · '));
@@ -4569,7 +4570,7 @@ function mountEvalJob(request, choose, reload) {
         const reason = deliveryFinding(delivery);
         panel.append(element('p', reason, 'eval-notice eval-notice-bad'));
         const error = round.error || arm.errors?.[0];
-        if (error && error !== reason) panel.append(element('p', error, 'note'));
+        if (error && error !== reason && !delivery.guard_rejected) panel.append(element('p', error, 'note'));
         panel.append(finding);
         executionPanel(panel, job, arm, round, inspect);
         panels.push(panel);
@@ -4766,7 +4767,8 @@ function mountEvalJob(request, choose, reload) {
       const size = recorded.expected_size ?? recorded.size;
       evalRow(table.body, [nameOf(arm), element('small', version)], [
         size ? number.format(size) + ' 字节' : '—',
-        recorded.sync_retry ? ['平台拒绝（422）', element('small', recorded.guard_rejected ? '补传后仍缺包' : '补传未通过')] :
+        recorded.submit_only && recorded.guard_rejected ? ['平台拒绝（422）', element('small', '仍缺包，未再上传')] :
+          recorded.sync_retry ? ['平台拒绝（422）', element('small', recorded.guard_rejected ? '补传后仍缺包' : '补传未通过')] :
           binaryOnly(recorded) ? ['仅 binary', element('small', 'SHA-256 一致')] : '未通过', latest,
       ]);
     }
@@ -4777,12 +4779,21 @@ function mountEvalJob(request, choose, reload) {
       panel.append(element('p', failed ? deliveryFinding(failed.recorded) : job.can_retry_delivery ?
         '两份文件的哈希都匹配。缺少执行侧同步回执 theseus_sync，门户在提交前停止。可以用原版本提交，由平台检查 cli_package。' :
         pair[0].round.error || deliveryFinding(pair[0].recorded), 'eval-notice'));
-      if (job.can_retry_delivery) {
-        const retry = button('用原版本提交两组', async () => {
+      const repair = job.needs_backend_repair;
+      if (repair) {
+        const link = element('a', '下载控制机核验与补包脚本', 'link-button');
+        link.href = '/api/eval/experiments/' + job.id + '/repair-script';
+        link.download = 'eval_cli_repair.py';
+        link.id = 'eval-repair-script';
+        panel.append(link, element('p', '交给 Eval 管理员在控制机运行。脚本含版本编号、大小和完整 SHA-256，不含程序或凭据。' +
+          '默认只读，管理员加 --apply 才会补齐缺失项。请等两组都显示下载核验通过后再提交。', 'note'));
+      }
+      if (job.can_retry_delivery || repair) {
+        const retry = button(repair ? '已核验两组，按原版本提交' : '用原版本提交两组', async () => {
           retry.disabled = check.disabled = true;
-          result.textContent = '正在核对原题、模型和两份本地程序…';
+          result.textContent = '正在核对原题、模型和两份程序…';
           try {
-            const next = await request('/api/eval/experiments/' + job.id + '/retry-delivery', {});
+            const next = await request('/api/eval/experiments/' + job.id + '/retry-delivery', repair ? {after_repair: true} : {});
             if (shown?.id === job.id) choose('ablation', next.id, true);
           } catch (error) {
             result.textContent = launchErrorText(error);
@@ -4790,7 +4801,8 @@ function mountEvalJob(request, choose, reload) {
           }
         }, 'primary');
         retry.id = 'eval-retry-pair';
-        panel.append(element('p', '将按原题 ' + job.experiment.tasks[0] + ' 和原模型提交两组。只有平台明确拒绝缺包请求才补传一次。重复点击打开同一条任务。', 'note'), retry);
+        panel.append(element('p', '将按原题 ' + job.experiment.tasks[0] + ' 和原模型提交两组。' +
+          (repair ? '不重新打包或上传。' : '只有平台明确拒绝缺包请求才补传一次。') + '重复点击打开同一条任务。', 'note'), retry);
       }
     }
     const result = element('p', '复查只读取原版本清单，不上传文件，也不启动任务。', 'note');
@@ -4820,7 +4832,7 @@ function mountEvalJob(request, choose, reload) {
         '两份清单均有唯一且哈希匹配的 cli_package。可新建单题联调，启动时仍会检查程序。原任务未重发。' :
         '网页端的 binary 清单无法确认执行侧同步状态。复查不会下发任务。');
       save.onclick = () => downloadEvalJson('ases-paired-delivery.json', {
-        submitted: pair.some(({recorded}) => recorded.sync_retry), accepted: false, arms: rows,
+        submitted: pair.some(({recorded}) => recorded.sync_retry || recorded.guard_rejected), accepted: false, arms: rows,
       });
       save.hidden = false;
       check.disabled = false;

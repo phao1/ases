@@ -232,6 +232,28 @@ def test_pair_without_sync_field(tmp_path, platform, monkeypatch, case):
             assert len(posts) == {"again": 4, "other_422": 2, "changed": 0, "failed": 2, "no_version_view": 0}[case]
             if case == "again":
                 assert not result["can_retry_delivery"] and all(row["delivery"]["guard_rejected"] for row in rounds)
+                assert result["needs_backend_repair"]
+                with pytest.raises(EvalPlatformError):
+                    tasks.retry_pair(group)
+                # A server-side repair must never be overwritten, even when the
+                # original local files are gone or the server still rejects.
+                for path in (tmp_path / "agent-packages").iterdir():
+                    path.unlink()
+                manifest = tasks.repair_manifest(group)
+                assert manifest == tuple((v["id"], v["file_size"], v["file_sha256"]) for v in versions.values())
+                writes.clear()
+                rejected = tasks.retry_pair(group, after_repair=True)
+                _sync(tasks)
+                assert writes == ["run", "run"] and tasks.get(rejected)["needs_backend_repair"]
+                platform.submit = accept
+                repaired = tasks.retry_pair(rejected, after_repair=True)
+                _sync(tasks)
+                assert tasks.retry_pair(rejected, after_repair=True) == repaired
+                assert len(platform.payloads) == 2 and writes == ["run", "run"]
+                assert [a["version"] for a in result["arms"]] == [p["version"] for p in platform.payloads]
+                assert not tasks.get(repaired)["needs_backend_repair"] and tasks.get(group)["arms"] == result["arms"]
+                with pytest.raises(EvalPlatformError):
+                    tasks.repair_manifest(repaired)
 
 
 def test_default_pair_previews_one_task_without_dispatch(platform):

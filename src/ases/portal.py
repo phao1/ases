@@ -521,6 +521,12 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._local_eval_settings()
                 self._json(200, eval_experiments.catalog(self._eval_client()))
                 return
+            if not fields and (match := re.fullmatch(rf"/api/eval/experiments/({_JOB_ID})/repair-script", path)):
+                manifest = self._local_eval_settings().tasks.repair_manifest(match[1])
+                template = _file(config.REPO_ROOT / "scripts/eval_cli_repair.py").read_text(encoding="utf-8")
+                script = template.replace("PACKAGES = ()", f"PACKAGES = {manifest!r}", 1)
+                self._send(200, script.encode(), "application/octet-stream", filename="eval_cli_repair.py")
+                return
             if match := _EVAL_JOB_ROUTE.fullmatch(path):
                 self._get_eval_job(match[1], int(match[2]), match[3], fields)
                 return
@@ -653,9 +659,10 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._json(202, {"queued": count})
             elif match := re.fullmatch(rf"/api/eval/experiments/({_JOB_ID})/retry-delivery", path):
                 connection = self._local_eval_settings()
-                if self._body(optional=True):
+                body = self._body(optional=True)
+                if body and (body.keys() != {"after_repair"} or body["after_repair"] is not True):
                     raise _RequestError(400, "重新提交仅使用原任务的程序和实验设置。")
-                self._json(202, {"id": connection.retry_pair(match[1])})
+                self._json(202, {"id": connection.retry_pair(match[1], after_repair=bool(body))})
             elif match := re.fullmatch(rf"/api/eval/experiments/({_JOB_ID})/diagnose", path):
                 connection = self._local_eval_settings()
                 if self._body(optional=True):

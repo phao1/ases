@@ -47,6 +47,15 @@ def _unsubmitted_upload(state: dict) -> bool:
                      and state.get("receipt_hash") is True and state.get("receipt_slot") == "unknown"))
 
 
+def _needs_backend(state: dict) -> bool:
+    return bool(state.get("guard_rejected") and state.get("blocked")
+                and (state.get("sync_retry") or state.get("submit_only"))
+                and state.get("hash_matches") and not state.get("version_conflict") and not state.get("size_conflict")
+                and type(state.get("version_id")) is int and state["version_id"] > 0
+                and type(state.get("size")) is int and state["size"] == state.get("expected_size") and state["size"] > 0
+                and state.get("inventory", {}).get("version_view") and matching_binary(state))
+
+
 def _encode(data: object) -> str:
     return json.dumps(data, sort_keys=True, ensure_ascii=False)
 
@@ -279,7 +288,7 @@ class EvalTasks:
             self._wake.wait(2)
             self._wake.clear()
 
-    def retry_pair(self, source: str) -> str:
+    def retry_pair(self, source: str, *, after_repair: bool = False) -> str:
         """Make at most one new experiment from an undelivered pair, never mutate the original."""
         with self._db() as db:
             group = db.execute("SELECT endpoint,request FROM ablation_groups WHERE id=?", (source,)).fetchone()
@@ -292,40 +301,56 @@ class EvalTasks:
         # either arm. Preserve its own idempotency key, not the parent's.
         data.pop("retry_of", None)
         request_id = uuid5(NAMESPACE_URL, "ases:retry-pair:" + source).hex
-        return self.submit(data, request_id=request_id, retry_of=source)
+        return self.submit(data, request_id=request_id, retry_of=source, after_repair=after_repair)
 
-    def _saved_pair(self, db: sqlite3.Connection, source: str, endpoint: str
-                    ) -> tuple[list[agent_package.AgentPackage], list[int]]:
+    def repair_manifest(self, source: str) -> tuple[tuple[int, int, str], ...]:
+        """Only emit immutable Web file metadata for two definitive missing-package rejections."""
+        with self._db() as db:
+            group = db.execute("SELECT endpoint,request FROM ablation_groups WHERE id=?", (source,)).fetchone()
+            if not group or json.loads(group["request"]).get("experiment", {}).get("key") != "smoke":
+                raise EvalPlatformError("仅支持两组缺包的单题联调。", status=409)
+            packages, states = self._saved_pair(db, source, group["endpoint"], after_repair=True)
+        return tuple((s["version_id"], s["size"], p.sha256) for p, s in zip(packages, states, strict=True))
+
+    def _saved_pair(self, db: sqlite3.Connection, source: str, endpoint: str, *, after_repair: bool
+                    ) -> tuple[list[agent_package.AgentPackage], list[dict]]:
         rows = db.execute("""SELECT j.spec,j.package_file,j.package_sha256,r.phase,r.delivery,r.registration,r.evaluation
                              FROM jobs j JOIN rounds r ON j.id=r.job WHERE j.group_id=? AND j.endpoint=?
                              ORDER BY j.arm_index""", (source, endpoint)).fetchall()
         if len(rows) != 2:
             raise EvalPlatformError("原任务的组数或平台已变化，请重新新建单题联调。", status=409)
-        packages, refs = [], []
+        packages, states = [], []
         for row in rows:
             state = json.loads(row["delivery"] or "{}")
             if (row["phase"] != "rejected" or row["registration"] or row["evaluation"]
-                    or not _unsubmitted_upload(state)):
-                raise EvalPlatformError("只支持两份程序都已核对、均未进入提交流程的单题联调。", status=409)
+                    or not (_needs_backend(state) if after_repair else _unsubmitted_upload(state))):
+                raise EvalPlatformError("只支持两组均未接收且符合本次恢复条件的单题联调。", status=409)
             digest = row["package_sha256"] or ""
             if not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise EvalPlatformError("找不到原程序的校验记录，请新建单题联调。", status=409)
             path = self._package_dir / f"ases-agent-{digest[:12]}"
             package = agent_package.AgentPackage(path, digest)
             try:
-                if (path.name != row["package_file"] or package.label != json.loads(row["spec"])["version"]
-                        or path.is_symlink() or not path.is_file()):
+                if path.name != row["package_file"] or package.label != json.loads(row["spec"])["version"]:
                     raise ValueError
-                with path.open("rb") as stream:
-                    if file_digest(stream, "sha256").hexdigest() != digest:
+                # After external repair only the server copy is used. Local files
+                # can have been cleaned and must never be re-uploaded here.
+                if not after_repair:
+                    if path.is_symlink() or not path.is_file():
                         raise ValueError
+                    with path.open("rb") as stream:
+                        if file_digest(stream, "sha256").hexdigest() != digest:
+                            raise ValueError
             except (OSError, ValueError):
                 raise EvalPlatformError("本机原程序已清理或校验失败。请返回「新建任务」启动单题联调。", status=409) from None
             packages.append(package)
-            refs.append(state["version_id"])
-        return packages, refs
+            states.append(state)
+        if after_repair and len({s["version_id"] for s in states}) != 2:
+            raise EvalPlatformError("两组版本编号重复，已停止。", status=409)
+        return packages, states
 
-    def submit(self, data: dict, *, request_id: str | None = None, retry_of: str | None = None) -> str:
+    def submit(self, data: dict, *, request_id: str | None = None, retry_of: str | None = None,
+               after_repair: bool = False) -> str:
         """Commit before dispatch. Repeating the same request ID returns the original job."""
         client = self.client
         if client is None:
@@ -360,7 +385,7 @@ class EvalTasks:
                     raise EvalPlatformError("该请求编号已用于其他任务设置。", status=409)
                 return job
             if retry_of:
-                packages, refs = self._saved_pair(db, retry_of, client.base_url)
+                packages, states = self._saved_pair(db, retry_of, client.base_url, after_repair=after_repair)
             else:
                 try:
                     packages = [self._build(selected, arm=plan["arms"][i]) if plan else
@@ -391,8 +416,11 @@ class EvalTasks:
                                [(member_id, rep, f"{prefix}-{member_id}-r{rep}", phase, status, now)
                                 for rep in spec["repeats"]])
                 if retry_of:
+                    saved = {"original_version": True, "version_id": states[index]["version_id"]}
+                    if after_repair:
+                        saved.update(submit_only=True, expected_size=states[index]["size"])
                     db.execute("UPDATE rounds SET delivery=? WHERE job=?",
-                               (_encode({"original_version": True, "version_id": refs[index]}), member_id))
+                               (_encode(saved), member_id))
             if any(packages):
                 self._clean_packages(db)
         self._wake.set()
@@ -501,7 +529,12 @@ class EvalTasks:
                 if (row["package_sha256"] and previous.get("version_id") and guard
                         and missing_cli_rejection(exc)):
                     self._invalidate_sync(client, row["package_sha256"])
-                    if not repairing:
+                    if previous.get("submit_only"):
+                        updates.update(phase="rejected", status="failed", finished=time(), due=None,
+                                       error="执行侧仍拒绝此版本。请核对提交服务使用的后端实例及版本标签。未重新上传。",
+                                       delivery=_encode({**previous, "blocked": True, "guard_rejected": True,
+                                                         "registration_pending": False}))
+                    elif not repairing:
                         updates.update(phase="upload", status="uploading", due=time(), error="",
                                        delivery=_encode({**previous, "sync_retry": True, "registration_pending": False}))
                     else:
@@ -588,6 +621,11 @@ class EvalTasks:
 
     def _upload(self, client: EvalPlatform, package: agent_package.AgentPackage, audit: dict, previous: dict,
                 *, paired: bool) -> None:
+        if previous.get("submit_only"):
+            audit.update(submit_only=True)
+            ensure_version(client, package, paired=paired, original_ref=str(previous["version_id"]),
+                           server_size=previous["expected_size"], audit=audit)
+            return
         with self._db() as db:
             known = db.execute("SELECT version_ref,synced FROM confirmed_uploads WHERE endpoint=? AND sha256=?",
                                (client.base_url, package.sha256)).fetchone()
@@ -905,10 +943,14 @@ class EvalTasks:
         result.update(arms=arms, tasks=eval_ablation.task_cells(spec.get("tasks", []), tasks))
         if plan := spec.get("experiment"):
             result["delivery_retry"] = "retry_of" in json.loads(group["request"])
-            result["can_retry_delivery"] = (
+            rejected_pair = (
                 plan["key"] == "smoke" and len(arms) == 2 and all(len(arm["rounds"]) == 1 for arm in arms)
                 and all(row["phase"] == "rejected" and not row["registration_id"] and not row["evaluation_id"]
-                        and _unsubmitted_upload(row["delivery"]) for arm in arms for row in arm["rounds"]))
+                        for arm in arms for row in arm["rounds"]))
+            result["can_retry_delivery"] = rejected_pair and all(
+                _unsubmitted_upload(a["rounds"][0]["delivery"]) for a in arms)
+            result["needs_backend_repair"] = rejected_pair and all(
+                _needs_backend(a["rounds"][0]["delivery"]) for a in arms)
             result["experiment"] = plan
             review = db.execute("SELECT state,report FROM experiment_reviews WHERE group_id=?", (group["id"],)).fetchone()
             if review:

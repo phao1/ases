@@ -167,16 +167,21 @@ def _missing_package(package: AgentPackage) -> EvalPlatformError:
 def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref: str | None = None,
                    progress: Callable[[str], None] | None = None, audit: dict | None = None,
                    resync_ref: str | None = None, synced_ref: str | None = None,
-                   paired: bool = False, original_ref: str | None = None) -> str:
+                   paired: bool = False, original_ref: str | None = None, server_size: int | None = None) -> str:
     """Return the platform version reference once the exact package is available."""
     if audit is None:
         audit = {}
-    if not package.path.is_file():
-        raise _missing_package(package)
-    try:
-        size = package.path.stat().st_size
-    except OSError:
-        raise _missing_package(package) from None
+    if server_size is not None:
+        if not paired or not original_ref or resync_ref is not None:
+            raise EvalPlatformError("仅允许按已核对的原版本提交。", status=409)
+        size = server_size
+    else:
+        if not package.path.is_file():
+            raise _missing_package(package)
+        try:
+            size = package.path.stat().st_size
+        except OSError:
+            raise _missing_package(package) from None
     label = package.label
     if progress:
         progress(f"正在查找平台版本 {label}…")

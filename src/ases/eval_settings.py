@@ -275,6 +275,6 @@ class EvalConnection:
         with self._lock:
             return self.tasks.submit(data, request_id=request_id)
 
-    def retry_pair(self, source: str) -> str:
+    def retry_pair(self, source: str, *, after_repair: bool = False) -> str:
         with self._lock:
-            return self.tasks.retry_pair(source)
+            return self.tasks.retry_pair(source, after_repair=after_repair)

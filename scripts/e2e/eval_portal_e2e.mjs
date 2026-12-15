@@ -1012,6 +1012,27 @@ async function main() {
         document.querySelector('#eval-job').textContent.includes('补传后同步成功'), 'distinguish receipt from acceptance');
       await until(() => page.evaluate(ids => ids.every(id => document.querySelector('.eval-plans').textContent
         .includes('平台编号 ' + id)), retry.arms.map(a => a.rounds[0].evaluation_id)), 'the two accepted run IDs');
+      await page.close();
+      await writeFile(stage, 'broken');
+      page = await browser.page(portal.address + '/#launch');
+      await page.wait(() => document.querySelector('#experiment-total').textContent.includes('共 2 次作答') &&
+        !document.querySelector('#experiment-start').disabled, 'the second paired experiment');
+      await page.click('#experiment-start');
+      await until(() => page.evaluate(() => Boolean(document.querySelector('#eval-repair-script'))),
+        'two rejections after re-upload', 60000);
+      const stuck = await api(address, '/_mock/status');
+      assert.equal(stuck.run_posts, 8);
+      await page.click('#eval-repair-script');
+      const script = await until(() => readFile(join(work, 'downloads', 'eval_cli_repair.py'), 'utf8')
+        .catch(error => { if (error.code !== 'ENOENT') throw error; }), 'controller script');
+      assert(versions.every(v => script.includes(v.file_sha256)));
+      assert(!script.includes(token) && !script.includes(address) && !script.includes('expr-try-catch-errors'));
+      assert.deepEqual(await api(address, '/_mock/status'), stuck);
+      await page.shot('18-controller-repair.png');
+      await writeFile(stage, 'fixed');
+      await page.click('#eval-retry-pair');
+      await until(async () => (await api(address, '/api/runs')).length === 4, 'the restored pair');
+      assert.deepEqual(await api(address, '/_mock/status'), {...stuck, run_posts: 10});
     });
   } finally {
     if (browser) {
