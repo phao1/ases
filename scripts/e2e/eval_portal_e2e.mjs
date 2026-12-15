@@ -786,7 +786,8 @@ async function main() {
       assert(evidence.recorded.local_binary && evidence.current.run_version_matches);
       assert.equal(evidence.current.run_version_id, evidence.current.version_id);
       assert(evidence.current.hash_matches && evidence.current.size === evidence.recorded.expected_size);
-      assert.equal(evidence.current.slot, 'unknown');
+      assert.equal(evidence.current.slot, 'present');
+      assert(evidence.recorded.implicit_kind, 'the mock accepted the CLI selector before the runner fell back');
       for (const value of [id, job.spec.model, job.spec.eval_set, 'OPENCODE_BIN', 'http:', ...job.experiment.tasks]) {
         assert(!json.includes(value), 'Only version and delivery metadata belong in delivery diagnostics');
       }

@@ -34,6 +34,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     upload = commands.add_parser("upload-binary", help="upload a binary to a registered version")
     upload.add_argument("version")
     upload.add_argument("file", type=Path)
+    upload.add_argument("--cli-package", action="store_true", help="request the OpenCode runner's cli_package artifact")
     upload.add_argument("--confirm-upload", action="store_true", required=True, help="confirm replacing the version's binary")
     package = commands.add_parser("package", help="save the current ASES program as a Linux binary")
     package.add_argument("--out", type=Path, required=True)
@@ -106,7 +107,15 @@ def _run(args: argparse.Namespace) -> None:
         case "register-version":
             result = client.register_version(args.label, args.engine, commit_sha=args.commit_sha, notes=args.notes)
         case "upload-binary":
-            result = client.upload_binary(args.version, args.file)
+            if args.cli_package:
+                contract = client.artifact_contract()
+                if not (contract.selects_cli or contract.implicit_kind):
+                    raise EvalPlatformError("平台未提供兼容的 cli_package 上传方式。")
+                result = client.upload_binary(args.version, args.file, contract=contract)
+                if result.get("kind") not in (None, "cli_package"):
+                    raise EvalPlatformError("上传回执未登记为 cli_package，请核对版本产物清单。")
+            else:
+                result = client.upload_binary(args.version, args.file)
         case "submit" | "run-ases":
             data = {"eval_set": args.suite, "agent_engine": args.engine, "model": args.model,
                     "start_judge": not args.no_judge}

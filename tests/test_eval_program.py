@@ -41,7 +41,7 @@ class PlatformStub:
         path = url.path.removeprefix("/eval")
         self.calls.append((request.get_method(), path, timeout))
         status, body = self.respond(path, parse_qs(url.query), request)
-        raw = (body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)).encode()
+        raw = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)).encode()
         response = BytesIO(raw)
         if status >= 400:
             raise HTTPError(request.full_url, status, "Fixture response", {}, response)
@@ -1032,3 +1032,137 @@ def test_comparison_assigns_platform_variant_per_program(platform, variant):
     data = _submission(variant=variant, arms=[{"abilities": []}, {"version": "stock", "agent_engine": "opencode"}])
     members, _ = eval_tasks._submission(data, platform.client)
     assert [spec["variant"] for spec, _ in members] == ["new", "baseline"]
+
+
+@pytest.mark.parametrize("kind", ["binary", "cli_package", "duplicate", "unavailable"])
+def test_file_only_spec_requests_cli_and_reads_undocumented_inventory(
+        tmp_path, platform, packages, monkeypatch, kind):
+    """A file receipt and matching version digest alone must never authorize a run."""
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    package, = packages[1]
+    respond = platform.respond
+    spec = {"properties": {"file": {"type": "string", "format": "binary"}}, "required": ["file"]}
+    upload = {"requestBody": {"content": {"multipart/form-data": {"schema": spec}}}}
+
+    def service(path, query, request):
+        if path == "/openapi.json":
+            return 200, {"paths": {"/api/versions/{ref}/artifacts": {"post": upload}}}
+        if path == "/api/versions/1/artifacts":
+            if request.get_method() == "POST":
+                body = b"".join(request.data)
+                assert b'name="kind"\r\n\r\ncli_package\r\n' in body and b'name="file"' in body
+                assert len(body) == int(request.get_header("Content-length"))
+                assert body.count(package.path.read_bytes()) == 1
+                platform.mock.versions[0].update(file_sha256=package.sha256, file_size=package.path.stat().st_size)
+                return 201, {"sha256": package.sha256}
+            if kind == "unavailable":
+                return 404, {}
+            item = {"kind": "binary" if kind == "binary" else "cli_package", "sha256": package.sha256}
+            return 200, {"items": [item, item] if kind == "duplicate" else [item]}
+        return respond(path, query, request)
+
+    monkeypatch.setattr(platform, "respond", service)
+    _settle(tasks)
+    row, = tasks.get(job)["rounds"]
+    assert row["delivery"]["implicit_kind"]
+    assert len(platform.run_payloads) == int(kind == "cli_package")
+    if kind != "cli_package":
+        assert row["phase"] == "rejected" and row["delivery"]["blocked"]
+        assert "cli_package" in row["error"]
+
+
+def _json_upload():
+    props = {k: {"type": "string"} for k in ("kind", "content", "filename", "encoding", "mime")}
+    return {"requestBody": {"content": {"application/json": {"schema": {"properties": props}}}}}
+
+
+def test_explicit_binary_only_contract_never_posts_an_ases_file(tmp_path, platform, packages, monkeypatch):
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    post = _json_upload()
+    props = post["requestBody"]["content"]["application/json"]["schema"]["properties"]
+    props["kind"]["enum"] = ["binary"]
+    api = eval_delivery.artifact_api({"paths": {"/api/versions/{id}/artifacts": {"post": post}}})
+    monkeypatch.setattr(platform.client, "artifact_contract", lambda: api)
+    _settle(tasks)
+    row, = tasks.get(job)["rounds"]
+    assert row["phase"] == "rejected" and row["delivery"]["blocked"] and "cli_package" in row["error"]
+    assert not platform.mock.upload_posts and not platform.run_payloads
+
+
+@pytest.mark.parametrize("outcome", ["ok", "wrong_kind", "corrupt", "short", "oversize", "unavailable"])
+def test_typed_json_repair_and_download_before_dispatch(tmp_path, platform, packages, monkeypatch, outcome):
+    from base64 import b64decode
+
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    package, = packages[1]
+    payload = package.path.read_bytes()
+    platform.mock.versions.append({"id": 428, "label": package.label, "engine": "opencode",
+                                   "file_size": len(payload), "file_sha256": package.sha256})
+    items = [{"kind": "binary", "sha256": package.sha256, "id": 1}]
+    respond = platform.respond
+    writes = []
+
+    def service(path, query, request):
+        if path == "/openapi.json":
+            return 200, {"paths": {"/api/v1/versions/{id}/artifacts": {"get": {}, "post": _json_upload()}}}
+        if path == "/api/v1/versions/428/artifacts":
+            if request.get_method() == "GET":
+                return 200, {"version_id": 428, "items": items}
+            raw = b"".join(request.data)
+            assert request.get_header("Content-type") == "application/json"
+            assert len(raw) == int(request.get_header("Content-length"))
+            data = json.loads(raw)
+            assert b64decode(data.pop("content"), validate=True) == payload
+            assert data == {"kind": "cli_package", "filename": package.path.name,
+                            "encoding": "base64", "mime": "application/octet-stream"}
+            writes.append(path)
+            items.append({"kind": "cli_package", "artifact_id": 52, "sha256": package.sha256,
+                          "download": "https://other.invalid/private"})
+            return 201, {"kind": "binary"} if outcome == "wrong_kind" else items[-1]
+        if path == "/api/v1/artifacts/52/download":
+            assert request.get_method() == "GET" and urlsplit(request.full_url).hostname == "first.example.invalid"
+            if outcome == "unavailable":
+                return 404, {}
+            return 200, {"corrupt": b"!" + payload[1:], "short": payload[:-1],
+                         "oversize": payload + b"!"}.get(outcome, payload)
+        return respond(path, query, request)
+
+    monkeypatch.setattr(platform, "respond", service)
+    _settle(tasks)
+    row, = tasks.get(job)["rounds"]
+    assert len(writes) == 1 and len(platform.run_payloads) == int(outcome == "ok")
+    assert "private" not in json.dumps(row["delivery"])
+    if outcome == "ok":
+        assert row["delivery"]["download_matches"]
+        assert eval_program.ensure_version(platform.client, package, confirmed_ref="") == "428"
+        assert len(writes) == 1 and platform.calls[-1][1] == "/api/v1/artifacts/52/download"
+    else:
+        assert row["phase"] == "rejected" and row["delivery"]["blocked"]
+        assert "cli_package" in row["error"]
+
+
+def test_attempt_route_never_authorizes_upload_and_streamed_base64_is_exact(tmp_path, platform, monkeypatch):
+    from base64 import b64decode
+
+    schema = {"paths": {"/api/v1/attempts/{id}/artifacts": {"post": _json_upload()}}}
+    assert not eval_delivery.artifact_api(schema).json_base64
+    schema["paths"]["/api/versions/{ref}/artifacts"] = {"post": _json_upload()}
+    contract = eval_delivery.artifact_api(schema)
+    file = tmp_path / "测试"
+    payload = bytes(range(256)) * 4096 + b"x"
+    file.write_bytes(payload)
+
+    def service(path, query, request):
+        assert path == "/api/versions/7/artifacts"
+        blocks = list(request.data)
+        assert len(blocks) >= 4
+        body = b"".join(blocks)
+        assert len(body) == int(request.get_header("Content-length"))
+        assert b64decode(json.loads(body)["content"], validate=True) == payload
+        return 201, {}
+
+    monkeypatch.setattr(platform, "respond", service)
+    platform.client.upload_binary("7", file, contract=contract)

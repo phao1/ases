@@ -7,8 +7,10 @@ import os
 import re
 import socket
 import ssl
+from base64 import b64encode
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from hashlib import sha256
 from http.client import HTTPException
 from math import isfinite
 from pathlib import Path
@@ -339,8 +341,9 @@ class EvalPlatform:
 
     def version_artifacts(self, version: str) -> list | dict | None:
         ref = _path_segment(version, "版本")
+        prefix = "/api/v1" if self.artifact_contract().v1 else "/api"
         try:
-            rows = self._read_observation(f"/api/versions/{ref}/artifacts", max_bytes=PREVIEW_BYTES)
+            rows = self._read_observation(f"{prefix}/versions/{ref}/artifacts", max_bytes=PREVIEW_BYTES)
         except EvalPlatformError as exc:
             if exc.http_status == 404:
                 return None
@@ -348,6 +351,34 @@ class EvalPlatform:
         if not isinstance(rows, (list, dict)):
             raise EvalPlatformError("无法读取平台返回的版本产物清单。", status=502)
         return rows
+
+    def verify_cli_download(self, version: str, item: dict, digest: str, size: int) -> bool | None:
+        """Hash raw bytes in place. Never follow a listing URL or treat the executable as a log."""
+        ref = _path_segment(version, "版本")
+        typed = f"/api/versions/{ref}/artifacts/cli_package"
+        ident = item.get("artifact_id", item.get("id"))
+        if item.get("download") in (typed, "/eval" + typed, self.base_url + typed):
+            path = typed
+        elif ident is not None:
+            path = f"/api/v1/artifacts/{observation_segment(ident, '产物编号')}/download"
+        else:
+            return None
+        request = Request(self.base_url + path, headers={**self._headers, "Accept": "application/octet-stream",
+                                                        "Accept-Encoding": "identity"})
+        result = sha256()
+        remaining = size
+        try:
+            with self._opener.open(request, timeout=120) as response:
+                if response.status != 200:
+                    return False
+                while block := response.read(min(1024 * 1024, remaining + 1)):
+                    remaining -= len(block)
+                    if remaining < 0:
+                        return False
+                    result.update(block)
+        except (HTTPException, OSError):
+            raise EvalPlatformError("无法回读 cli_package，请核对下载接口和访问权限，未下发。", status=422) from None
+        return remaining == 0 and result.hexdigest() == digest
 
     def models(self) -> list[str]:
         """Read the optional model list from the gateway on the platform's origin."""
@@ -399,7 +430,26 @@ class EvalPlatform:
                 target = f"/api/versions/{ref}/artifacts/cli_package"
             else:
                 query = "?" + urlencode({contract.query: "cli_package"}) if contract.query in SLOT_FIELDS else ""
-                target = f"/api/versions/{ref}/artifacts{query}"
+                api = "/api/v1" if contract.v1 else "/api"
+                target = f"{api}/versions/{ref}/artifacts{query}"
+            if contract.json_base64:
+                # Keep 95 MB executables out of JSON buffers. Except for the
+                # final chunk, every input block must be a multiple of three.
+                metadata = {"kind": "cli_package", "filename": path.name, "encoding": "base64",
+                            "mime": "application/octet-stream"}
+                prefix = json.dumps(metadata).encode("ascii")[:-1] + b',"content":"'
+                suffix = b'"}'
+                size = os.fstat(file.fileno()).st_size
+                length = len(prefix) + 4 * ((size + 2) // 3) + len(suffix)
+
+                def encoded() -> Iterator[bytes]:
+                    yield prefix
+                    while block := file.read(3 * 256 * 1024):
+                        yield b64encode(block)
+                    yield suffix
+
+                return self._object(target, file=encoded(), method=contract.method, allow_empty=contract.listing,
+                                    headers={"Content-Type": "application/json", "Content-Length": str(length)})
             if contract.raw:
                 headers = {"Content-Type": "application/octet-stream", "Content-Length": str(os.fstat(file.fileno()).st_size)}
                 return self._object(target, file=iter(lambda: file.read(1024 * 1024), b""), headers=headers,
@@ -409,8 +459,9 @@ class EvalPlatform:
             field = "cli_package" if contract.file_field == "cli_package" else "file"
             begin = (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{name}"\r\n'
                      'Content-Type: application/octet-stream\r\n\r\n').encode("ascii")
-            if contract.form in SLOT_FIELDS:
-                begin = (f'--{boundary}\r\nContent-Disposition: form-data; name="{contract.form}"\r\n\r\n'
+            form = "kind" if contract.implicit_kind else contract.form
+            if form in SLOT_FIELDS:
+                begin = (f'--{boundary}\r\nContent-Disposition: form-data; name="{form}"\r\n\r\n'
                          'cli_package\r\n').encode("ascii") + begin
             end = f"\r\n--{boundary}--\r\n".encode("ascii")
             length = len(begin) + os.fstat(file.fileno()).st_size + len(end)

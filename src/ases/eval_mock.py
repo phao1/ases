@@ -285,7 +285,7 @@ class MockEvalPlatform:
         version = self._version(unquote(ref))
         if version is None:
             return 404, {"detail": "智能体版本不存在"}
-        size, trailer = _artifact(stream, length, content_type)
+        size, trailer, cli = _artifact(stream, length, content_type)
         digest, checksum = sha256(), md5(usedforsecurity=False)
         with SpooledTemporaryFile(max_size=_SMALL_FIXTURE) as binary:
             while remaining := size - binary.tell():
@@ -305,6 +305,10 @@ class MockEvalPlatform:
                 self.uploads[version["id"]] = binary.read()
         self.upload_posts += 1
         version.update(file_size=size, file_sha256=digest.hexdigest())
+        if cli and not {"file-only", "changed-inventory"} & self.faults:
+            version["has_cli_package"] = True
+        else:
+            version.pop("has_cli_package", None)
         return 201, {"sha256": version["file_sha256"], "md5": checksum.hexdigest(), "bytes": size}
 
     def _post(self, path: str, raw: bytes, content_type: str) -> tuple[int, dict]:
@@ -538,16 +542,17 @@ def _number(query: dict[str, list[str]], key: str, default: int, *, maximum: int
     return value
 
 
-def _artifact(stream: BinaryIO, length: int, content_type: str) -> tuple[int, bytes]:
-    """Read just the headers for the API's single file part. Never MIME-decode the binary."""
+def _artifact(stream: BinaryIO, length: int, content_type: str, *, cli: bool = False) -> tuple[int, bytes, bool]:
+    """Read the optional CLI selector and file headers. Never MIME-decode the binary."""
     if content_type == "application/octet-stream":
-        return length, b""
+        return length, b"", False
     parser = BytesHeaderParser(policy=policy.default)
     message = parser.parsebytes(f"Content-Type: {content_type}\r\n\r\n".encode())
     if message.get_content_type() != "multipart/form-data" or not (boundary := message.get_boundary()):
         raise ValueError
     marker = b"--" + boundary.encode("ascii")
     trailer = b"\r\n" + marker + b"--\r\n"
+    selector = marker + b'\r\nContent-Disposition: form-data; name="kind"\r\n\r\ncli_package\r\n'
     headers = bytearray()
     limit = min(length - len(trailer), 64 * 1024)
     while len(headers) < limit:
@@ -560,9 +565,13 @@ def _artifact(stream: BinaryIO, length: int, content_type: str) -> tuple[int, by
     if not headers.startswith(marker + b"\r\n") or not headers.endswith(b"\r\n\r\n"):
         raise ValueError
     part = parser.parsebytes(bytes(headers[len(marker) + 2:]))
+    if not cli and part.get_param("name", header="Content-Disposition") == "kind":
+        if bytes(headers) + stream.read(len(b"cli_package\r\n")) != selector:
+            raise ValueError
+        return _artifact(stream, length - len(selector), content_type, cli=True)
     if part.get_param("name", header="Content-Disposition") != "file":
         raise ValueError
-    return length - len(headers) - len(trailer), trailer
+    return length - len(headers) - len(trailer), trailer, cli
 
 
 class _IPv6MockServer(ThreadingHTTPServer):

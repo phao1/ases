@@ -24,14 +24,17 @@ class ArtifactAPI:
     file_field: str = "file"
     method: str = "POST"
     raw: bool = False
+    json_base64: bool = False
+    v1: bool = False
+    implicit_kind: bool = False
 
     @property
     def selects_cli(self) -> bool:
-        return bool(self.path_kind or self.query or self.form or self.file_field == "cli_package")
+        return bool(self.path_kind or self.query or self.form or self.file_field == "cli_package" or self.json_base64)
 
 
 def artifact_api(schema: dict) -> ArtifactAPI:
-    """Only use fields advertised on the known upload route. Never follow schema URLs."""
+    """Choose a version upload contract. Never follow schema URLs."""
     def obj(value: object) -> dict:
         return value if isinstance(value, dict) else {}
 
@@ -59,6 +62,11 @@ def artifact_api(schema: dict) -> ArtifactAPI:
     def body_schema(upload: dict, media: str) -> dict:
         content = obj(local(upload.get("requestBody")).get("content"))
         return local(obj(content.get(media)).get("schema"))
+
+    def accepts(field: object, value: str) -> bool:
+        spec = local(field)
+        options = spec.get("enum", [value])
+        return spec.get("const", value) == value and isinstance(options, list) and value in options
 
     def parameters(route: dict, upload: dict) -> Iterator[dict]:
         for operation in (route, upload):
@@ -107,6 +115,34 @@ def artifact_api(schema: dict) -> ArtifactAPI:
                 if multipart or raw.get("format") == "binary" and raw.get("type") == "string":
                     return ArtifactAPI(listing=listing, documented=True, path_kind=True,
                                        method=method.upper(), raw=not multipart, file_field="file" if multipart else "")
+        # The tuning service also uses JSON for attempt artifacts. Only a
+        # version-specific declaration authorizes using that format here.
+        for path, value in routes.items():
+            if not re.fullmatch(r"(?:/eval)?/api/(?:v1/)?versions/\{\w+\}/artifacts", path):
+                continue
+            endpoint = obj(value)
+            post = obj(endpoint.get("post"))
+            spec = body_schema(post, "application/json")
+            props = obj(spec.get("properties"))
+            names = {"kind", "filename", "content", "encoding", "mime"}
+            required = spec.get("required", [])
+            if not names <= props.keys() or not isinstance(required, list):
+                continue
+            if not all(isinstance(k, str) and k in names for k in required):
+                continue
+            if not slot("kind", props["kind"]) or any(local(props[k]).get("type", "string") != "string" for k in names):
+                continue
+            if any(p.get("required") and p.get("in") != "path" for p in parameters(endpoint, post)):
+                continue
+            if not accepts(props["encoding"], "base64") or not accepts(props["mime"], "application/octet-stream"):
+                continue
+            return ArtifactAPI(listing="get" in endpoint, documented=True, json_base64=True,
+                               v1="/api/v1/" in path, file_field="content")
+        # Older multipart specs list just 'file'. Request the CLI explicitly,
+        # but never treat an undeclared field as proof of CLI support.
+        if (not params and not fields.keys() & set(SLOT_FIELDS) and body.get("additionalProperties") is not False
+                and (not upload or "multipart/form-data" in obj(local(upload.get("requestBody")).get("content")))):
+            return ArtifactAPI(listing=listing, documented=bool(upload), implicit_kind=True)
     return ArtifactAPI(query, form, listing, bool(upload))
 
 

@@ -4376,6 +4376,7 @@ function mountEvalJob(request, choose, reload) {
   function publicDelivery(state) {
     const keys = ['source', 'slot', 'receipt_slot', 'receipt_hash', 'size', 'expected_size', 'size_conflict',
       'hash_matches', 'cli_hash_matches', 'version_conflict', 'documented', 'listing', 'inventory',
+      'implicit_kind', 'json_base64', 'v1', 'download_matches', 'download_unavailable',
       'query', 'form', 'path_kind', 'file_field', 'method', 'raw', 'run_version_matches', 'error', 'blocked'];
     const facts = Object.fromEntries(keys.filter(key => state[key] != null).map(key => [key, state[key]]));
     if (state.run_version_id != null && state.version_id != null) {
@@ -4388,6 +4389,9 @@ function mountEvalJob(request, choose, reload) {
     if (state.error) return '本次未能回读版本，请核对平台连接和版本记录。';
     if (state.version_conflict || state.run_version_matches === false || state.run_id_matches_version === false)
       return '所查版本与运行或产物不一致，请核对版本编号和标签。';
+    if (state.inventory?.current_cli > 1) return '版本有多个当前 cli_package，无法确定执行器会下载哪一个。';
+    if (state.download_unavailable) return '无法下载 cli_package，请核对下载接口和权限。';
+    if (state.download_matches === false) return '下载的 cli_package 与本地程序的字节数或 SHA-256 不一致。';
     if (state.hash_matches === false || state.receipt_hash === false || state.size_conflict)
       return '文件校验不一致，请核对实际上传的程序。';
     if (state.inventory?.http_status === 404) return '版本产物清单返回 HTTP 404，无法核实 cli_package。';
@@ -4511,7 +4515,8 @@ function mountEvalJob(request, choose, reload) {
       if (eid) line.push('平台状态 · ' + evalStatus(round.status));
       if (delivery.version_id) line.push('版本编号 ' + delivery.version_id);
       if (delivery.size) line.push(number.format(delivery.size) + ' 字节');
-      if (delivery.hash_matches != null) line.push(delivery.hash_matches ? '文件哈希一致' : '文件哈希不一致');
+      if (delivery.download_matches != null) line.push(delivery.download_matches ? '下载文件校验通过' : '下载文件校验失败');
+      else if (delivery.hash_matches != null) line.push(delivery.hash_matches ? '文件哈希一致' : '文件哈希不一致');
       const title = delivery.blocked ? '程序未通过提交前检查' : fault === 'missing_cli_package' ? '平台找不到程序包（cli_package）' :
         fault ? '执行器回退到了本地 OpenCode' : '程序与平台进度';
       const panel = evalSection(title, line.join(' · '));

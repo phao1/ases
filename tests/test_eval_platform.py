@@ -409,7 +409,8 @@ def test_client_does_not_follow_platform_redirects_or_expose_credentials(eval_en
 
 
 @pytest.mark.parametrize("direct", [False, True])
-def test_cli_register_upload_and_submit_on_demo_platform(eval_endpoint, tmp_path, monkeypatch, capsys, direct):
+@pytest.mark.parametrize("cli_package", [False, True])
+def test_cli_register_upload_and_submit_on_demo_platform(eval_endpoint, tmp_path, monkeypatch, capsys, direct, cli_package):
     binary = tmp_path / "opencode-fixture"
     content = bytes(range(256)) * 4097
     binary.write_bytes(content)
@@ -432,7 +433,9 @@ def test_cli_register_upload_and_submit_on_demo_platform(eval_endpoint, tmp_path
         assert version["notes"] == "test"
         with pytest.raises(EvalPlatformError, match="上传"):
             EvalPlatform(url).submit(_spec(version="test-opencode"))
-        assert cli.main(["eval", "upload-binary", str(version["id"]), str(binary), "--confirm-upload"]) == 0
+        options = ["--cli-package"] if cli_package else []
+        assert cli.main(["eval", "upload-binary", str(version["id"]), str(binary), "--confirm-upload", *options]) == 0
+        assert bool(EvalPlatform(url).versions()[0].get("has_cli_package")) == cli_package
         receipt = json.loads(capsys.readouterr().out)
         assert receipt["bytes"] == len(content) and receipt["sha256"] == sha256(content).hexdigest()
         assert cli.main(["eval", "submit", "--suite", _SUITE, "--version", "test-opencode",

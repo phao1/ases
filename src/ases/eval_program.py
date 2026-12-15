@@ -16,14 +16,16 @@ def _find_version(client: EvalPlatform, label: str) -> dict | None:
     return rows[0] if rows else None
 
 
-def inspection(client: EvalPlatform, version: dict, sha256: str) -> dict:
+def inspection(client: EvalPlatform, version: dict, sha256: str, *, expected_size: int | None = None,
+               cli_receipt: dict | None = None) -> dict:
     """Return only diagnostic metadata. Do not persist remote paths, headers or the schema."""
     api = client.artifact_contract()
     ident = version.get("id")
     conflict = False
     listing = {}
     slot, artifacts = package_evidence(version, listing=None if api.listing else listing, sha256=sha256)
-    if api.listing:
+    # Some gateways expose the inventory without documenting GET in OpenAPI.
+    if api.listing or slot == "unknown" and (version.get("file_sha256") or version.get("file_size") or cli_receipt):
         rows = client.version_artifacts(str(ident or version["label"]))
         listing["http_status"] = 404 if rows is None else 200
         if isinstance(rows, dict):
@@ -38,27 +40,52 @@ def inspection(client: EvalPlatform, version: dict, sha256: str) -> dict:
         if listed == "unknown" or slot != "missing":
             slot = listed
         artifacts.extend(entries)
+    else:
+        entries = artifacts
     hashes = [item.get("sha256") or item.get("file_sha256") for item in artifacts]
     digests = [version.get("file_sha256"), *hashes]
-    sizes = [item.get("bytes", item.get("file_size", item.get("size"))) for item in artifacts]
+    sizes = [item.get("bytes", item.get("file_size", item.get("size", item.get("size_bytes")))) for item in artifacts]
     size = version.get("file_size")
     if size is None:
         size = next((n for n in sizes if type(n) is int), None)
-    return {"version_id": ident if type(ident) is int else None, "slot": slot,
-            "size": size if type(size) is int else None,
-            "inventory": listing,
-            "version_conflict": conflict or any(item.get("version_id") is not None and ident is not None
-                                                and str(item["version_id"]) != str(ident) for item in artifacts),
-            "size_conflict": any(type(n) is int and n != size for n in sizes),
-            "hash_matches": all(d == sha256 for d in digests if d) if any(digests) else None,
-            "cli_hash_matches": all(d == sha256 for d in hashes if d) if any(hashes) else None,
-            **asdict(api)}
+    state = {
+        "version_id": ident if type(ident) is int else None, "slot": slot,
+        "size": size if type(size) is int else None,
+        "inventory": listing,
+        "version_conflict": conflict or any(item.get("version_id") is not None and ident is not None
+                                            and str(item["version_id"]) != str(ident) for item in artifacts),
+        "size_conflict": any(type(n) is int and n != size for n in sizes),
+        "hash_matches": all(d == sha256 for d in digests if d) if any(digests) else None,
+        "cli_hash_matches": all(d == sha256 for d in hashes if d) if any(hashes) else None,
+        **asdict(api),
+    }
+    if (expected_size is not None and slot == "present" and not state["version_conflict"]
+            and not state["size_conflict"] and state["hash_matches"] is not False
+            and listing.get("current_cli", 0) <= 1 and len(entries) <= 1):
+        item = entries[0] if entries else {}
+        if cli_receipt and not any(key in item for key in ("download", "artifact_id", "id")):
+            item = cli_receipt
+        try:
+            checked = client.verify_cli_download(str(ident or version["label"]), item, sha256, expected_size)
+        except EvalPlatformError:
+            state["download_unavailable"] = True
+            return state
+        if checked is not None:
+            state["download_matches"] = checked
+            state["cli_hash_matches"] = state["hash_matches"] = checked
+    return state
 
 
 def _check_artifact(state: dict, label: str) -> None:
     if state["version_conflict"]:
         raise EvalPlatformError(f"版本 {label} 与产物所属版本的编号或标签不一致，未下发。", status=422)
-    if state["listing"] and state["slot"] == "unknown":
+    if state["inventory"].get("current_cli", 0) > 1:
+        raise EvalPlatformError(f"版本 {label} 有多个当前 cli_package，无法确定执行器会下载哪一个，未下发。", status=422)
+    if state.get("download_unavailable"):
+        raise EvalPlatformError(f"无法回读版本 {label} 的 cli_package，请核对下载接口和访问权限，未下发。", status=422)
+    if state.get("download_matches") is False:
+        raise EvalPlatformError(f"版本 {label} 的 cli_package 下载字节数或 SHA-256 与本地不一致，未下发。", status=422)
+    if (state["listing"] or "http_status" in state["inventory"]) and state["slot"] == "unknown":
         reason = "版本产物清单返回 HTTP 404" if state["inventory"]["http_status"] == 404 else "版本产物清单缺少可核实的类型"
         raise EvalPlatformError(f"{reason}，无法确认 {label} 的 cli_package，未下发。", status=422)
     if state["hash_matches"] is False or state["size_conflict"]:
@@ -122,7 +149,7 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
     ref = str(version.get("id") or label)
     _validate(version, package)
     if not created:
-        state = inspection(client, version, package.sha256)
+        state = inspection(client, version, package.sha256, expected_size=size)
         audit.update(state, source="preflight", expected_size=size)
         _check_artifact(state, label)
         if state["slot"] == "missing" and matching_binary(state) and not client.artifact_contract().selects_cli:
@@ -132,7 +159,7 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
         # CLI with the right digest can prove the platform has repaired the slot.
         restored = state["cli_hash_matches"] and state["inventory"].get("current_cli") == 1
         reusable = state["hash_matches"] or confirmed_ref == ref and state["size"] == size
-        if ((confirmed_ref != "" or restored) and reusable and state["slot"] != "missing"
+        if ((confirmed_ref != "" or restored) and reusable and state["slot"] == "present"
                 and state["size"] in (None, size)):
             audit["source"] = "reuse"
             if progress:
@@ -147,6 +174,9 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
         if digest != package.sha256:
             raise EvalPlatformError(f"ASES 打包文件 {package.path.name} 已变更。请重新下发评测。", status=422)
         contract = client.artifact_contract()
+        if contract.documented and not (contract.selects_cli or contract.implicit_kind):
+            audit.update(asdict(contract), source="preflight", expected_size=size)
+            raise EvalPlatformError(f"版本 {label} 的上传接口未提供兼容的 cli_package 上传方式，未上传或下发。", status=422)
         receipt = client.upload_binary(ref, package.path, contract=contract)
     except FileNotFoundError:
         raise _missing_package(package) from None
@@ -169,6 +199,8 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
         audit["receipt_slot"] = "missing"
         raise EvalPlatformError(f"版本 {label} 的上传回执未登记为 cli_package，未下发。", status=422)
     audit["receipt_slot"] = "binary" if binary_receipt else "present" if kinds else receipt_slot
+    if binary_receipt and contract.selects_cli:
+        raise EvalPlatformError(f"版本 {label} 指定了 cli_package，上传回执却是 binary，未下发。", status=422)
     received = receipt.get("sha256")
     if received is not None and received != package.sha256:
         raise EvalPlatformError(f"平台返回的 {label} 上传校验值与本次打包不同。请联系平台管理员核对。", status=422)
@@ -180,12 +212,13 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
     if not readback or (version.get("id") and str(readback.get("id")) != ref):
         raise EvalPlatformError(f"上传后无法按标签和编号回读同一版本 {label}，未下发。", status=422)
     _validate(readback, package)
-    state = inspection(client, readback, package.sha256)
+    state = inspection(client, readback, package.sha256, expected_size=size,
+                       cli_receipt=receipt if kinds and not binary_receipt else None)
     audit.update(state)
     _check_artifact(state, label)
     if binary_receipt and not (state["slot"] == "present" and state["cli_hash_matches"]):
         raise EvalPlatformError(f"版本 {label} 上传回执为 binary，尚未核实同一文件的 cli_package，未下发。", status=422)
-    if state["slot"] == "missing":
+    if state["slot"] != "present":
         reason = "文件哈希匹配，但" if state["hash_matches"] else ""
         raise EvalPlatformError(f"版本 {label}（编号 {ref}）{reason}上传后仍缺少 cli_package，未下发。"
                                 "请平台核对上传接口是否登记了执行器所需的 CLI 产物。", status=422)
