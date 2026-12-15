@@ -4867,7 +4867,9 @@ function mountEvalJob(request, choose, reload) {
     if (job.experiment) nodes.push(...renderExperimentReport(job, choose, detail, request, reload));
     else nodes.push(manualComparison(job));
 
-    const own = job.arms.filter(arm => arm.abilities && job.experiment?.arms[arm.index]?.opencode !== 'native');
+    const paired = job.experiment?.key === 'smoke' ? job.experiment_metrics?.comparisons[0]?.single_task?.arms : null;
+    const own = job.arms.filter(arm => arm.abilities && !paired?.[arm.index]?.startup_code &&
+      job.experiment?.arms[arm.index]?.opencode !== 'native');
     if (own.some(arm => arm.uses.traced)) {
       const used = evalTable(['方案', ...abilityIds.map(abilityName)], 'eval-uses');
       for (const arm of own) {
@@ -4893,7 +4895,8 @@ function mountEvalJob(request, choose, reload) {
       const grid = evalTable(['题目', ...job.arms.map(nameOf)], 'eval-grid');
       for (const [index, {task, cells}] of job.tasks.entries()) {
         const title = job.experiment ? `T${index + 1} · ${task}` : task;
-        evalRow(grid.body, title, cells.map(cell => {
+        evalRow(grid.body, title, cells.map((cell, i) => {
+          if (paired?.[i]?.execution_failed) return evalPill('bad', paired[i].startup_code ? '启动失败' : '执行异常');
           if (!cell.graded) return element('span', cell.runs ? '…' : '—', 'note');
           const tone = cell.passed === cell.graded ? 'good' : cell.passed ? 'warn' : 'bad';
           const text = cell.graded === 1 ? (cell.passed ? '✓' : '✗') : `${cell.passed} / ${cell.graded}`;
@@ -5557,22 +5560,35 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   }
   if (plan.key === 'smoke' && primary?.single_task) {
     const {arms, overlap_seconds: overlap, span_seconds: span} = primary.single_task;
+    const failed = arms.some(cell => cell?.execution_failed);
     const ratio = value => value == null ? '—' : decimals(value, 2) + '×';
     const seconds = value => value == null ? '—' : decimals(value, 1) + ' 秒';
     const count = value => value == null ? '—' : number.format(value);
     const verdict = (cell, arm) => {
       if (arm.rounds.some(r => r.runner_fault)) return '已排除';
       if (arm.rounds.some(r => r.delivery?.blocked)) return '未提交';
+      if (cell?.startup_code) return '启动失败';
+      if (cell?.execution_failed) return '执行异常';
       return cell ? (cell.passed ? '通过' : '未通过') : job.finished_at ? '未核实' : evalStatus(arm.status);
     };
-    const basis = primary.simulated ? '模拟数据' : primary.pairs ? 'ASES ÷ OpenCode' : '等待有效配对';
+    const basis = primary.simulated ? '模拟数据' : primary.pairs ? 'ASES ÷ OpenCode' : failed ? '本轮不可比' : '等待有效配对';
     evalTiles([
       ...job.arms.map(arm => [name(arm.index), verdict(arms[arm.index], arm),
-        primary.simulated ? '模拟数据' : arms[arm.index]?.window_ok ? '执行窗口已核实' : '执行窗口待核实']),
+        primary.simulated ? '模拟数据' : arms[arm.index]?.startup_code ? '未进入模型请求' :
+          arms[arm.index]?.window_ok ? '执行窗口已核实' : '执行窗口待核实']),
       ['Token 用量比', ratio(primary.token_ratio), basis],
       ['耗时比', ratio(primary.time_ratio), basis],
     ]);
-    const table = evalTable(['方案', '判题', '总 Token', '作答耗时', '工具调用', '费用（美元）'], 'eval-plans');
+    const table = evalTable(['方案', '结果', '总 Token', '耗时', '工具调用', '费用（美元）'], 'eval-plans');
+    const timing = cell => {
+      if (!cell) return '—';
+      const values = [];
+      if (cell.seconds_source === 'platform') values.push('平台 ' + seconds(cell.seconds));
+      if (cell.duration_ms != null) values.push('程序 ' + count(cell.duration_ms) + ' 毫秒');
+      else if (cell.seconds_source === 'trace') values.push('程序 ' + seconds(cell.seconds));
+      if (cell.duration_api_ms != null) values.push('API ' + count(cell.duration_api_ms) + ' 毫秒');
+      return values.length ? [values[0], ...values.slice(1).map(v => element('small', v))] : '—';
+    };
     const measured = (value, source) => source === 'trace' ? [value, element('small', '据执行日志')] : value;
     for (const arm of job.arms) {
       const cell = arms[arm.index];
@@ -5589,11 +5605,11 @@ function renderExperimentReport(job, choose, detail, request, reload) {
           round.phase === 'queued' ? '等待平台核对程序' : '未返回同步状态') : '';
       evalRow(table.body, [link, element('small', [evalStatus(arm.status), receipt, sync].filter(Boolean).join(' · '))], [
         verdict(cell, arm), measured(count(cell?.tokens), cell?.tokens_source),
-        measured(seconds(cell?.seconds), cell?.seconds_source), count(cell?.tool_calls),
+        timing(cell), count(cell?.tool_calls),
         cell?.usd == null ? '—' : decimals(cell.usd, 4),
       ]);
     }
-    const note = overlap == null ? '缺少两组完整的作答起止时间，暂时无法判断是否并行。'
+    const note = failed ? '平台计时范围比程序更广。程序和模型 API 耗时取自做题日志。' : overlap == null ? '缺少两组完整的作答起止时间，暂时无法判断是否并行。'
       : `从最早开始到最后结束共 ${seconds(span)}，两组作答时间重叠 ${seconds(overlap)}。`;
     const section = evalSection('单题对比 · ' + plan.tasks[0], note, table.wrap);
     section.append(element('p', primary.reason + ' 点击方案名查看日志。缺失的用量显示为「—」。', 'note'));
@@ -5611,6 +5627,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     if (!plan.baseline_verified || primary.pairs && primary.window_checked < 2) {
       section.append(element('p', '尚未核实模型的 1M 容量或两组实际执行窗口。', 'experiment-warning'));
     }
+    if (failed) return [section, diagnoses()];
     const details = element('details');
     details.dataset.key = 'paired-statistics';
     details.append(element('summary', '查看配对统计和实验目标'), comparisons(), goals());
@@ -5813,7 +5830,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     const actions = element('div', undefined, 'experiment-source');
     const source = diagnosis.source === 'inferhub' ? `InferHub · ${diagnosis.model}` : '本地规则';
     actions.append(element('span', diagnosis.status === 'failed' ? '分析未完成' : source));
-    if (job.finished_at && !plan.formal && plan.inferhub) {
+    if (job.finished_at && !plan.formal && (plan.inferhub || plan.key === 'smoke')) {
       const retry = button('重新分析', async () => {
         retry.disabled = true;
         retry.textContent = '正在提交分析…';
@@ -5841,11 +5858,19 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     if (diagnosis.summary) section.append(element('p', diagnosis.summary));
     if (diagnosis.note) section.append(element('p', diagnosis.note, 'note'));
     const cases = new Map((diagnosis.evidence ?? []).map(row => [row.id, row]));
+    if (plan.key === 'smoke' && job.finished_at) {
+      section.append(element('p', job.can_sync
+        ? '重新分析会重新读取两组现有的做题日志，不会提交任务或重新判题。'
+        : '当前未连接原评测平台，重新分析只能使用本机已存的摘要。', 'note'));
+    }
     const findings = diagnosis.findings ?? [];
     for (const finding of findings) {
       const block = element('article', undefined, 'experiment-finding');
-      block.append(element('strong', finding.title));
-      for (const [label, text] of [['可能的原因', finding.hypothesis], ['验证建议', finding.suggestion]]) {
+      const affected = new Set(finding.evidence_ids.map(id => cases.get(id)).filter(Boolean).map(row => name(row.arm)));
+      const who = plan.key === 'smoke' && affected.size ? [...affected].join('、') + ' · ' : '';
+      block.append(element('strong', who + finding.title));
+      const labels = finding.confirmed ? ['已确认', '修复与验证'] : ['可能的原因', '验证建议'];
+      for (const [label, text] of [[labels[0], finding.hypothesis], [labels[1], finding.suggestion]]) {
         const paragraph = element('p');
         paragraph.append(element('span', label), text);
         block.append(paragraph);
@@ -5861,6 +5886,18 @@ function renderExperimentReport(job, choose, detail, request, reload) {
         block.append(link);
       }
       section.append(block);
+    }
+    if (cases.size) {
+      const input = element('details', undefined, 'experiment-evidence');
+      input.dataset.key = 'analysis-input';
+      input.append(element('summary', '查看分析输入和数据范围'));
+      const method = diagnosis.source === 'inferhub' ? 'InferHub 已返回分析。' + (diagnosis.route ?? '')
+        : plan.inferhub ? '本次使用本地规则，未取得有效的模型分析。' : '本次只使用本地规则。';
+      input.append(element('p', method));
+      input.append(element('p', '启用模型分析时，仅将下列证据编号和事实作为任务数据提供给模型。不发送题面、题号、平台编号、请求原文、完整日志、代码或补丁内容。'));
+      const observations = Object.fromEntries([...cases.values()].map(row => [row.id, row.facts]));
+      input.append(element('pre', JSON.stringify(observations, null, 2)));
+      section.append(input);
     }
     for (const row of cases.values()) {
       const box = element('details', undefined, 'experiment-evidence');

@@ -9,6 +9,7 @@ import pytest
 
 from ases import abilities, agent_package, eval_bundle, eval_observability, eval_program, eval_tasks
 from ases.eval_delivery import ArtifactAPI
+from ases.eval_diagnosis import diagnose as _real_diagnose
 from ases.eval_experiments import ACCEPTANCE, LARGE, SMALL, catalog, preview
 from ases.eval_observability import trace as _real_trace
 from ases.eval_platform import EvalContent, EvalPlatform, EvalPlatformError
@@ -700,8 +701,14 @@ def test_smoke_reanalysis_refreshes_both_legacy_logs_without_resubmission(tmp_pa
     job = _submit(tasks, {**PILOT, "key": "smoke", "inferhub": False})
     _sync(tasks)
     assert tasks.review_once() and len(platform.payloads) == 2
-    refresh = Mock(return_value={"summary": {"turns": 0, "failed": True, "ases": {}, "startup_code": "missing_base_url"},
-                                 "events_total": 0})
+    data = json.dumps({"type": "result", "is_error": True, "num_turns": 0, "duration_ms": 1,
+                       "duration_api_ms": 0, "subtype": "error_during_execution",
+                       "result": "Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL",
+                       "ases": {"calls": {"main": 0, "expert": 0, "consult": 0}}}).encode()
+    platform.artifacts = Mock(return_value=[{"id": 1, "kind": "agent_log"}])
+    platform.artifact = Mock(return_value=EvalContent(data, len(data), False))
+    refresh = Mock(wraps=_real_trace)
+    monkeypatch.setattr(eval_tasks.eval_diagnosis, "diagnose", _real_diagnose)
     monkeypatch.setattr(eval_tasks.eval_observability, "trace", refresh)
     tasks.retry_review(job)
     assert not tasks.review_once()
@@ -709,6 +716,9 @@ def test_smoke_reanalysis_refreshes_both_legacy_logs_without_resubmission(tmp_pa
     assert tasks.review_once() and not tasks.review_once()
     assert {call.args[1] for call in refresh.call_args_list} == {1, 2}
     assert refresh.call_count == 2 and all(call.kwargs["verify_patch"] for call in refresh.call_args_list)
-    pair = tasks.get(job)["experiment_metrics"]["comparisons"][0]
+    result = tasks.get(job)
+    assert platform.artifact.call_count == 2 and result["diagnosis"]["status"] == "ready"
+    assert "同一启动错误" in result["diagnosis"]["summary"]
+    pair = result["experiment_metrics"]["comparisons"][0]
     assert pair["pairs"] == 0 and all(row["startup_code"] == "missing_base_url" for row in pair["single_task"]["arms"])
     assert len(platform.payloads) == len(platform.builds) == 2
