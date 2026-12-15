@@ -678,7 +678,9 @@ function mountEvalJob(request, choose, reload) {
     if (job.experiment) nodes.push(...renderExperimentReport(job, choose, detail, request, reload));
     else nodes.push(manualComparison(job));
 
-    const own = job.arms.filter(arm => arm.abilities && job.experiment?.arms[arm.index]?.opencode !== 'native');
+    const paired = job.experiment?.key === 'smoke' ? job.experiment_metrics?.comparisons[0]?.single_task?.arms : null;
+    const own = job.arms.filter(arm => arm.abilities && !paired?.[arm.index]?.startup_code &&
+      job.experiment?.arms[arm.index]?.opencode !== 'native');
     if (own.some(arm => arm.uses.traced)) {
       const used = evalTable(['方案', ...abilityIds.map(abilityName)], 'eval-uses');
       for (const arm of own) {
@@ -704,7 +706,8 @@ function mountEvalJob(request, choose, reload) {
       const grid = evalTable(['题目', ...job.arms.map(nameOf)], 'eval-grid');
       for (const [index, {task, cells}] of job.tasks.entries()) {
         const title = job.experiment ? `T${index + 1} · ${task}` : task;
-        evalRow(grid.body, title, cells.map(cell => {
+        evalRow(grid.body, title, cells.map((cell, i) => {
+          if (paired?.[i]?.execution_failed) return evalPill('bad', paired[i].startup_code ? '启动失败' : '执行异常');
           if (!cell.graded) return element('span', cell.runs ? '…' : '—', 'note');
           const tone = cell.passed === cell.graded ? 'good' : cell.passed ? 'warn' : 'bad';
           const text = cell.graded === 1 ? (cell.passed ? '✓' : '✗') : `${cell.passed} / ${cell.graded}`;
