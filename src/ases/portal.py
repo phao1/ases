@@ -651,6 +651,11 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     raise _RequestError(400, "补取执行记录只使用本轮已保存的任务信息。")
                 count = connection.tasks.refresh_traces(match[1], int(match[2]))
                 self._json(202, {"queued": count})
+            elif match := re.fullmatch(rf"/api/eval/experiments/({_JOB_ID})/retry-delivery", path):
+                connection = self._local_eval_settings()
+                if self._body(optional=True):
+                    raise _RequestError(400, "重新提交仅使用原任务的程序和实验设置。")
+                self._json(202, {"id": connection.retry_pair(match[1])})
             elif match := re.fullmatch(rf"/api/eval/experiments/({_JOB_ID})/diagnose", path):
                 connection = self._local_eval_settings()
                 if self._body(optional=True):

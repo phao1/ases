@@ -1166,3 +1166,126 @@ def test_attempt_route_never_authorizes_upload_and_streamed_base64_is_exact(tmp_
 
     monkeypatch.setattr(platform, "respond", service)
     platform.client.upload_binary("7", file, contract=contract)
+
+
+class SplitVersionService:
+    """The public inventory is always binary, independent of execution-side availability."""
+
+    def __init__(self, platform, monkeypatch):
+        self.respond = platform.respond
+        self.mock = platform.mock
+        self.synced = False
+        self.first = "failed: 404 version not found at private-service"
+        self.second = True
+        self.rejection = "该版本在执行侧无 cli_package artifact，无法提交"
+        self.posts = []
+        self.lose_receipt = False
+        self.reject_again = False
+        self.mismatch = False
+        monkeypatch.setattr(platform, "respond", self.request)
+
+    def request(self, path, query, request):
+        if path == "/openapi.json":
+            fields = {"file": {"type": "string", "format": "binary"}}
+            post = {"requestBody": {"content": {"multipart/form-data": {"schema": {"properties": fields}}}}}
+            get = {"responses": {"200": {"content": {"application/json": {}}}}}
+            return 200, {"paths": {"/api/versions/{ref}/artifacts": {"post": post, "get": get}}}
+        if path == "/api/versions/1/artifacts":
+            version = self.mock.versions[0]
+            if request.get_method() == "GET":
+                item = {"kind": "binary", "sha256": version["file_sha256"], "size": version["file_size"]}
+                if self.mismatch:
+                    item["sha256"] = "0" * 64
+                return 200, {"version_id": 1, "label": version["label"], "items": [item]}
+            status, receipt = self.respond(path, query, request)
+            version.pop("has_cli_package", None)
+            sync = self.first if self.mock.upload_posts == 1 else self.second
+            self.synced = sync is True
+            if sync is not None:
+                receipt["theseus_sync"] = sync
+            return status, receipt
+        if path == "/api/runs" and request.get_method() == "POST":
+            self.posts.append(json.loads(request.data))
+            if self.rejection and (self.reject_again or not self.synced):
+                return 422, {"detail": self.rejection}
+            response = self.respond(path, query, request)
+            if self.lose_receipt:
+                raise TimeoutError
+            return response
+        return self.respond(path, query, request)
+
+
+def test_runner_sync_uses_original_request_once_after_explicit_rejection(tmp_path, platform, packages, monkeypatch):
+    service = SplitVersionService(platform, monkeypatch)
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission(label="paired", variant="new", repeats=[1], start_judge=True))
+    assert tasks.sync_once() and tasks.sync_once()
+    row, = tasks.get(job)["rounds"]
+    assert row["phase"] == "upload" and row["delivery"]["sync_retry"]
+    assert "private-service" not in json.dumps(row)
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    _settle(tasks)
+    row, = tasks.get(job)["rounds"]
+    assert service.posts[0] == service.posts[1] == platform.run_payloads[0]
+    assert service.posts[0]["tasks"] == [_TASK] and service.posts[0]["repeats"] == [1]
+    assert row["delivery"]["theseus_sync"] is True and row["delivery"]["sync_retry"]
+    assert row["delivery"]["inventory"]["current_cli"] == 0 and not row["delivery"]["cli_hash_matches"]
+    assert len(platform.run_payloads) == 1 and platform.mock.upload_posts == 2
+    other = tasks.submit(_submission())
+    _settle(tasks)
+    assert tasks.get(other)["rounds"][0]["delivery"]["source"] == "reuse"
+    assert platform.mock.upload_posts == 2 and len(platform.run_payloads) == 2
+
+
+@pytest.mark.parametrize("failure", [False, "true", 1, "failed: 507 storage full", "failed: 403", "failed: timeout", None])
+def test_unknown_or_failed_sync_is_not_runner_evidence(tmp_path, platform, packages, monkeypatch, failure):
+    service = SplitVersionService(platform, monkeypatch)
+    service.first = failure
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    _settle(tasks)
+    assert tasks.get(job)["rounds"][0]["delivery"]["blocked"]
+    assert not service.posts and platform.mock.upload_posts == 1
+
+
+@pytest.mark.parametrize("fault", ["wrong_hash", "another_422", "failed_again", "guard_again", "lost", "accepted",
+                                   "version_changed", "no_confirmation"])
+def test_only_one_safe_registration_and_repair(tmp_path, platform, packages, monkeypatch, fault):
+    service = SplitVersionService(platform, monkeypatch)
+    if fault == "wrong_hash":
+        service.first = True
+        service.mismatch = True
+    if fault == "another_422":
+        service.rejection = "任务选项有误，cli_package 格式不兼容"
+    if fault == "failed_again":
+        service.second = service.first
+    if fault == "no_confirmation":
+        service.second = None
+    if fault == "guard_again":
+        service.reject_again = True
+    if fault in ("accepted", "lost"):
+        service.rejection = ""
+        service.lose_receipt = fault == "lost"
+    tasks = EvalTasks(tmp_path / "db", platform.client)
+    job = tasks.submit(_submission())
+    if fault == "version_changed":
+        assert tasks.sync_once() and tasks.sync_once()
+        platform.mock.versions[0]["id"] = 99
+    _settle(tasks)
+    platform.now += 35
+    _settle(tasks)
+    row, = tasks.get(job)["rounds"]
+    assert len(service.posts) == (0 if fault == "wrong_hash" else 2 if fault == "guard_again" else 1)
+    assert platform.mock.upload_posts == (2 if fault in ("failed_again", "guard_again", "no_confirmation") else 1)
+    if fault in ("lost", "accepted"):
+        assert len(platform.run_payloads) == 1
+    else:
+        assert not platform.run_payloads and row["phase"] == "rejected"
+
+
+def test_run_ases_cli_repairs_execution_version(tmp_path, platform, packages, monkeypatch, capsys):
+    service = SplitVersionService(platform, monkeypatch)
+    monkeypatch.setattr(EvalPlatform, "from_env", lambda _address: platform.client)
+    assert cli.main(["eval", "run-ases", "--suite", _SUITE, "--model", "myai/demo", "--task", _TASK]) == 0
+    assert len(platform.run_payloads) == 1 and service.posts == platform.run_payloads * 2
+    assert platform.mock.upload_posts == 2 and "private-service" not in capsys.readouterr().err

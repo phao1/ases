@@ -104,6 +104,38 @@ def _sync(tasks):
     pytest.fail("Unexpected repeated work without clock advance")
 
 
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_retry_pair_reuses_both_original_programs_or_neither(tmp_path, platform, monkeypatch, corrupt):
+    def reject(client, package, *, confirmed_ref, audit):
+        audit.update(implicit_kind=True, slot="missing", hash_matches=True,
+                     version_id=1 + list(client.builds).index(package.label),
+                     inventory={"other_entries": [{"kind": "binary", "hash_matches": True,
+                                                   "size_matches": True, "version_matches": None}]})
+        raise EvalPlatformError("missing cli_package", status=422)
+
+    monkeypatch.setattr(eval_tasks, "ensure_version", reject)
+    tasks = EvalTasks(tmp_path / "db", platform)
+    original = _submit(tasks, {**PILOT, "key": "smoke"})
+    _sync(tasks)
+    before = tasks.get(original)
+    assert len(platform.builds) == 2 and not platform.payloads
+    monkeypatch.setattr(agent_package, "build", Mock(side_effect=AssertionError("unexpected rebuild")))
+    if corrupt:
+        sorted((tmp_path / "agent-packages").iterdir())[-1].write_bytes(b"changed")
+        with pytest.raises(EvalPlatformError, match="校验失败"):
+            tasks.retry_pair(original)
+        _sync(tasks)
+        assert not platform.payloads
+    else:
+        new = tasks.retry_pair(original)
+        assert new != original and tasks.get(new)["delivery_retry"]
+        assert EvalTasks(tmp_path / "db", platform).retry_pair(original) == new
+        assert [arm["version"] for arm in tasks.get(new)["arms"]] == list(platform.builds)
+        with pytest.raises(EvalPlatformError, match="只支持"):
+            tasks.retry_pair(new)
+    assert tasks.get(original)["arms"] == before["arms"]
+
+
 def test_default_pair_previews_one_task_without_dispatch(platform):
     platform.suites = Mock(return_value=[{"slug": "other"}, {"slug": PILOT["suite"]}])
     windows = {"embed-v1": LARGE, "tts-demo": LARGE, "short-coder": SMALL, "demo": LARGE,

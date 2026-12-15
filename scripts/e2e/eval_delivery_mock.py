@@ -4,11 +4,35 @@ import re
 import sys
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from typing import BinaryIO
 
 from ases.eval_mock import MockEvalPlatform
 
 
 class VersionService(MockEvalPlatform):
+    def __init__(self) -> None:
+        super().__init__(faults="no-versions,file-only", speed=2)
+        self.registered: set[str] = set()
+        self.synced: set[str] = set()
+
+    def _upload(self, ref: str, stream: BinaryIO, length: int, content_type: str) -> tuple[int, dict]:
+        status, result = super()._upload(ref, stream, length, content_type)
+        if Path(sys.argv[1]).read_text(encoding="ascii") == "auto":
+            label = self._version(ref)["label"]
+            if label in self.registered:
+                self.synced.add(label)
+                result["theseus_sync"] = True
+            else:
+                result["theseus_sync"] = "failed: 404 version not found"
+        return status, result
+
+    def _submit(self, data: dict) -> tuple[int, dict]:
+        if Path(sys.argv[1]).read_text(encoding="ascii") == "auto":
+            self.registered.add(data["version"])
+            if data["version"] not in self.synced:
+                return 422, {"detail": "该版本在执行侧无 cli_package artifact"}
+        return super()._submit(data)
+
     def _get(self, path: str, query: dict[str, list[str]], *, empty: bool) -> tuple[int, object]:
         if match := re.fullmatch(r"/api/versions/(\d+)/artifacts", path):
             version = self._version(match[1])
@@ -29,7 +53,7 @@ class VersionService(MockEvalPlatform):
 
 
 if __name__ == "__main__":
-    platform = VersionService(faults="no-versions,file-only")
+    platform = VersionService()
     with ThreadingHTTPServer(("127.0.0.1", 0), platform.handler()) as server:
         print(f"http://127.0.0.1:{server.server_port}/eval", flush=True)
         server.serve_forever()

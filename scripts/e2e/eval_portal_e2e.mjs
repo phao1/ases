@@ -34,7 +34,7 @@ const checks = [
   ['O', 'A completed fallback can inspect a late log without another run or an ASES score'],
   ['P', 'A matching version hash and empty CLI listing block dispatch with exportable evidence'],
   ['Q', 'Default one-task pair reports grades, tokens, tool calls, durations and overlap'],
-  ['R', 'Read-only checks of blocked uploads and explicit relaunch reusing both repaired versions'],
+  ['R', 'Read-only checks and explicit repair of two blocked snapshots via the execution-side 422 guard'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -846,8 +846,9 @@ async function main() {
       assert.deepEqual(report.delivery.current.inventory.other_entries, [
         {kind: 'binary', field: 'kind', hash_matches: true, size_matches: true, version_matches: true},
       ]);
-      await page.wait(() => document.querySelector('.eval-delivery')?.textContent.includes('binary 与 ASES 程序的 SHA-256 相同'),
-        'the program was found under another type');
+      await page.wait(() => document.querySelector('.eval-delivery')?.textContent.includes('binary 与本次程序的 SHA-256 一致') &&
+        document.querySelector('.eval-delivery').textContent.includes('无法确认执行侧'),
+        'the public binary alone cannot attest to the runner package');
       assert(!report.check.loop_verified && !report.check.graded && !report.check.verified);
       assert.equal(result.arms[0].stats.graded, 0);
       assert.equal((await api(lateMock, '/_mock/status')).run_posts, 1);
@@ -974,7 +975,7 @@ async function main() {
         await writeFile(stage, step);
         await page.click('#eval-recheck-pair');
         await until(() => page.evaluate(n => document.querySelector('#eval-job').textContent
-          .includes('复查通过 ' + n + ' / 2'), count), 'matching CLI count ' + count);
+          .includes('清单可核实的 CLI ' + n + ' / 2'), count), 'matching CLI count ' + count);
         if (step === 'none') {
           await page.shot('17-paired-delivery.png');
           await page.click('.eval-delivery-save');
@@ -990,13 +991,21 @@ async function main() {
       }
       assert.deepEqual(await api(address, '/_mock/status'), {ready: true, upload_posts: 2, run_posts: 0});
       assert.equal(await page.evaluate(() => document.querySelector('#eval-job-status').textContent), '未提交到平台');
-      await page.click('#launch-back');
-      await page.wait(() => document.querySelector('#experiment-recipe').value === 'smoke' &&
-        !document.querySelector('#experiment-start').disabled, 'the original plan');
-      await page.click('#experiment-start');
-      await until(async () => (await api(address, '/_mock/status')).run_posts === 2, 'the explicit relaunch', 60000);
-      assert.deepEqual(await api(address, '/_mock/status'), {ready: true, upload_posts: 2, run_posts: 2});
+      await writeFile(stage, 'auto');
+      await page.click('#eval-retry-pair');
+      await until(async () => (await api(address, '/_mock/status')).run_posts === 4, 'the explicit relaunch', 60000);
+      assert.deepEqual(await api(address, '/_mock/status'), {ready: true, upload_posts: 6, run_posts: 4});
       assert.deepEqual(await api(address, '/api/versions'), versions);
+      const runs = await api(address, '/api/runs');
+      assert.equal(runs.length, 2);
+      assert.deepEqual(runs.map(r => r.version_label).sort(), versions.map(v => v.label).sort());
+      assert(runs.every(r => r.tasks_subset.length === 1 && r.tasks_subset[0] === 'expr-try-catch-errors'));
+      const retry = await until(async () => {
+        const rows = await api(portal.address, '/api/jobs');
+        const job = await api(portal.address, '/api/jobs/' + rows.jobs[0].id);
+        return job.delivery_retry && job.arms.every(a => a.rounds[0].evaluation_id) && job;
+      }, 'both accepted versions');
+      assert(retry.arms.every(a => a.rounds[0].delivery.theseus_sync && a.rounds[0].delivery.sync_retry));
     });
   } finally {
     if (browser) {

@@ -274,3 +274,7 @@ class EvalConnection:
         # Serialize job creation with replacing the active connection on disk.
         with self._lock:
             return self.tasks.submit(data, request_id=request_id)
+
+    def retry_pair(self, source: str) -> str:
+        with self._lock:
+            return self.tasks.retry_pair(source)

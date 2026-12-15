@@ -96,7 +96,11 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     for (const arm of job.arms) {
       const cell = arms[arm.index];
       const link = button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
-      evalRow(table.body, [link, element('small', evalStatus(arm.status))], [
+      const delivery = arm.rounds[0]?.delivery;
+      const sync = delivery?.blocked ? '未提交' : delivery?.theseus_sync === true ?
+        (delivery.sync_retry ? '补传后同步成功' : '已同步到执行侧') :
+        delivery?.sync_retry && arm.status === 'uploading' ? '正在补传' : '';
+      evalRow(table.body, [link, element('small', [evalStatus(arm.status), sync].filter(Boolean).join(' · '))], [
         verdict(cell, arm), measured(count(cell?.tokens), cell?.tokens_source),
         measured(seconds(cell?.seconds), cell?.seconds_source), count(cell?.tool_calls),
         cell?.usd == null ? '—' : decimals(cell.usd, 4),

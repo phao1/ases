@@ -1,5 +1,6 @@
 """Make the launch-time ASES package available on the evaluation platform."""
 
+import re
 from collections.abc import Callable
 from dataclasses import asdict
 from hashlib import file_digest
@@ -7,6 +8,40 @@ from hashlib import file_digest
 from ases.agent_package import AgentPackage
 from ases.eval_delivery import matching_binary, package_evidence
 from ases.eval_platform import EvalPlatform, EvalPlatformError
+
+
+class RegistrationRequired(EvalPlatformError):
+    """Only a planned run may ask the platform to create its missing execution-side version."""
+
+
+def missing_cli_rejection(exc: EvalPlatformError) -> bool:
+    """A definitive rejection of this request, never an ambiguous POST or arbitrary 422."""
+    return exc.http_status == 422 and bool(re.search(
+        r"(?:执行侧|执行端|运行侧|记录中心|theseus|backend).{0,64}?(?:无|没有|缺少|缺失|不存在|未找到|找不到)\s*"
+        r"cli_package(?![a-z0-9_])|\bhas no cli_package artifact\b", str(exc), re.I))
+
+
+def _sync_result(value: object) -> str:
+    # Do not record the service error: it can contain an internal address, path or credentials.
+    if value is True:
+        return "confirmed"
+    if isinstance(value, str) and re.fullmatch(r"failed(?::.*)?", value.strip(), re.I | re.S):
+        if re.search(r"\b(?:401|403|413|429|507)\b|unauthorized|forbidden|no space|磁盘空间", value, re.I):
+            return "failed"
+        if re.search(r"(?<!\d)404(?!\d)|not found|版本.{0,20}不存在", value, re.I):
+            return "missing_version"
+        if value.strip().lower() == "failed":
+            return "failed_unspecified"
+    return "failed"
+
+
+def _binary_view(state: dict, size: int) -> bool:
+    """The public version endpoint projects one binary. It does not list runner artifacts."""
+    listing = state["inventory"]
+    return (state["implicit_kind"] and state["slot"] == "missing" and state["version_id"] is not None
+            and state["hash_matches"] is True and state["size"] == size
+            and listing.get("http_status") == 200 and listing.get("total") == 1
+            and listing.get("current_cli") == 0 and matching_binary(state))
 
 
 def _find_version(client: EvalPlatform, label: str) -> dict | None:
@@ -34,6 +69,9 @@ def inspection(client: EvalPlatform, version: dict, sha256: str, *, expected_siz
             wrong_id = ident is not None and rows.get("version_id") is not None and str(rows["version_id"]) != str(ident)
             wrong_label = "label" in version and rows.get("label") not in (None, version["label"])
             conflict = wrong_id or wrong_label
+            if (not conflict and ident is not None and str(rows.get("version_id")) == str(ident)
+                    and rows.get("label") == version.get("label") and isinstance(rows.get("items"), list)):
+                listing["version_view"] = True
             rows = rows.get("artifacts", rows)
         listed, entries = package_evidence({"id": ident, "file_size": version.get("file_size"), "artifacts": rows},
                                            listing=listing, sha256=sha256)
@@ -119,7 +157,8 @@ def _missing_package(package: AgentPackage) -> EvalPlatformError:
 
 
 def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref: str | None = None,
-                   progress: Callable[[str], None] | None = None, audit: dict | None = None) -> str:
+                   progress: Callable[[str], None] | None = None, audit: dict | None = None,
+                   resync_ref: str | None = None, synced_ref: str | None = None) -> str:
     """Return the platform version reference once the exact package is available."""
     if audit is None:
         audit = {}
@@ -133,6 +172,8 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
     if progress:
         progress(f"正在查找平台版本 {label}…")
     version = _find_version(client, label)
+    if resync_ref is not None and (not version or str(version.get("id")) != resync_ref):
+        raise EvalPlatformError(f"原版本 {label} 的编号已变化或版本不存在，未重新上传。", status=422)
     created = False
     if version is None:
         if progress:
@@ -152,7 +193,16 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
         state = inspection(client, version, package.sha256, expected_size=size)
         audit.update(state, source="preflight", expected_size=size)
         _check_artifact(state, label)
-        if state["slot"] == "missing" and matching_binary(state) and not client.artifact_contract().selects_cli:
+        projection = _binary_view(state, size)
+        if resync_ref is not None and not projection:
+            raise EvalPlatformError(f"原版本 {label} 的文件记录已变化，未重新上传。", status=422)
+        if projection and resync_ref is None and synced_ref == ref and confirmed_ref == ref:
+            audit.update(source="reuse", theseus_sync=True, sync_status="confirmed")
+            return ref
+        # A previous upload may predate receipt recording. On the platform's version
+        # view only, re-upload identical bytes to get a fresh synchronization receipt.
+        refresh = projection and (resync_ref is not None or state["inventory"].get("version_view"))
+        if not refresh and state["slot"] == "missing" and matching_binary(state) and not client.artifact_contract().selects_cli:
             raise EvalPlatformError(f"版本 {label} 已有同一份 binary，缺少 cli_package。平台未声明可用的 CLI 上传方式，"
                                     "未重复上传或下发。请平台核对单文件 CLI 的登记方式。", status=422)
         # A runner rejection invalidates cached file metadata. A fresh, unique
@@ -186,6 +236,8 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
     audit.update(asdict(contract), source="upload", expected_size=size,
                  version_id=version.get("id") if type(version.get("id")) is int else None,
                  receipt_hash=receipt.get("sha256") == package.sha256 if receipt.get("sha256") else None)
+    if "theseus_sync" in receipt:
+        audit.update(theseus_sync=receipt["theseus_sync"] is True, sync_status=_sync_result(receipt["theseus_sync"]))
     if version.get("id") and receipt.get("version_id") is not None and str(receipt["version_id"]) != ref:
         audit["version_conflict"] = True
         raise EvalPlatformError(f"上传回执中的版本编号与 {label} 不一致，未下发。", status=422)
@@ -216,6 +268,17 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
                        cli_receipt=receipt if kinds and not binary_receipt else None)
     audit.update(state)
     _check_artifact(state, label)
+    if "theseus_sync" in audit or resync_ref is not None:
+        if (not _binary_view(state, size) or audit.get("receipt_hash") is not True
+                or str(state["version_id"]) != ref):
+            raise EvalPlatformError(f"版本 {label} 同步回执与平台文件无法交叉核实，未下发。", status=422)
+        if audit.get("theseus_sync") is True:
+            if progress:
+                progress(f"平台已确认 {label} 同步到执行侧。")
+            return ref
+        if audit.get("sync_status") in ("missing_version", "failed_unspecified"):
+            raise RegistrationRequired(f"版本 {label} 尚未同步到执行侧，需由平台建立版本记录。", status=422)
+        raise EvalPlatformError(f"版本 {label} 同步到执行侧失败，未获得 theseus_sync=true，已停止。", status=422)
     if binary_receipt and not (state["slot"] == "present" and state["cli_hash_matches"]):
         raise EvalPlatformError(f"版本 {label} 上传回执为 binary，尚未核实同一文件的 cli_package，未下发。", status=422)
     if state["slot"] != "present":

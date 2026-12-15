@@ -188,6 +188,7 @@ function mountEvalJob(request, choose, reload) {
     const keys = ['source', 'slot', 'receipt_slot', 'receipt_hash', 'size', 'expected_size', 'size_conflict',
       'hash_matches', 'cli_hash_matches', 'version_conflict', 'documented', 'listing', 'inventory',
       'implicit_kind', 'json_base64', 'v1', 'download_matches', 'download_unavailable',
+      'theseus_sync', 'sync_status', 'sync_retry', 'registration_pending', 'guard_rejected',
       'query', 'form', 'path_kind', 'file_field', 'method', 'raw', 'run_version_matches', 'error', 'blocked'];
     const facts = Object.fromEntries(keys.filter(key => state[key] != null).map(key => [key, state[key]]));
     if (state.run_version_id != null && state.version_id != null) {
@@ -227,6 +228,12 @@ function mountEvalJob(request, choose, reload) {
     if (state.download_matches === false) return '下载的 cli_package 与本地程序的字节数或 SHA-256 不一致。';
     if (state.hash_matches === false || state.receipt_hash === false || state.size_conflict)
       return '文件校验不一致，请核对实际上传的程序。';
+    if (state.guard_rejected) return '平台补传后仍返回执行侧缺少 cli_package，已停止重试。';
+    if (state.theseus_sync === false && state.blocked)
+      return (state.sync_retry ? '补传后仍未确认执行侧同步。' : '平台未确认执行侧同步。') +
+        '请检查上传回执 theseus_sync 以及执行侧的版本记录。';
+    if (state.theseus_sync === true && !state.blocked)
+      return '平台已确认同步到执行侧。是否运行了指定程序以执行日志为准。';
     if (state.inventory?.http_status === 404) return '版本产物清单返回 HTTP 404，无法核实 cli_package。';
     if (state.receipt_slot === 'missing') return '上传回执未登记为 cli_package，请核对平台上传方式。';
     if (state.slot === 'missing') {
@@ -236,10 +243,9 @@ function mountEvalJob(request, choose, reload) {
         const kind = matched.kind === 'custom' ? '其他类型' : matched.kind;
         if (kind === 'binary' && !state.path_kind && !state.form && !state.query && state.file_field === 'file') {
           if (state.source === 'upload' && state.implicit_kind && binaryOnly(state))
-            return '上传表单已发送 kind=cli_package。平台只登记了 binary，文件哈希一致。请核对版本上传服务如何处理 kind。';
+            return '上传表单已发送 kind=cli_package。网页端显示的 binary 哈希一致，执行侧同步状态需看上传回执 theseus_sync。';
           const tip = state.blocked && state.source === 'preflight' ? '已跳过重复上传。' : '';
-          return '清单中有一份 binary 与 ASES 程序的 SHA-256 相同，但缺少当前 cli_package。' + tip +
-            '请平台确认单文件 CLI 的上传方式，确保上传后能查到 cli_package。';
+          return '网页端 binary 与本次程序的 SHA-256 一致。' + tip + '这份清单无法确认执行侧是否拥有 cli_package。';
         }
         return '清单中有一份 ' + kind + ' 与 ASES 程序的 SHA-256 相同，但缺少当前 cli_package。请平台核对产物类型映射。';
       }
@@ -385,8 +391,8 @@ function mountEvalJob(request, choose, reload) {
         panel.append(element('p', reason + '结果已排除。' + action +
           (quick ? '本次不做 ASES 模型分析。' : ''), 'eval-notice eval-notice-bad'));
       }
-      const slot = delivery.slot === 'present' ? '已查到 cli_package。' : delivery.slot === 'missing' ?
-        '版本记录缺少 cli_package。' : '平台未提供可核实的 cli_package 记录。';
+      const slot = delivery.theseus_sync === true ? (delivery.sync_retry ? '补传后平台已确认执行侧同步。' : '平台已确认执行侧同步。') :
+        delivery.slot === 'present' ? '已查到 cli_package。' : '网页端清单无法确认执行侧的 cli_package。';
       const hint = fault ? '请平台同事核对版本编号、上传产物类型和执行器的下载来源。' : '是否运行 ASES 以执行日志为准。';
       finding.textContent = (delivery.source ? slot : '当时未记录上传检查。') + hint;
       panel.append(finding);
@@ -555,8 +561,7 @@ function mountEvalJob(request, choose, reload) {
     return evalSection('哪种方案更好', '点方案名，可以看它每道题的过程。结果不同的题少于 6 道时不下结论。', summary.wrap);
   }
 
-  // This is a read-only recheck of the original versions. A repaired listing
-  // cannot change the outcome of the original job or start a new one.
+  // Rechecking is read-only. Only the separate launch button can create a new job.
   function pairedDelivery(job, nameOf) {
     const pair = job.arms.map(arm => ({arm, round: arm.rounds[0], recorded: arm.rounds[0].delivery,
       latest: element('span', '尚未复查')}));
@@ -569,12 +574,27 @@ function mountEvalJob(request, choose, reload) {
         binaryOnly(recorded) ? ['仅 binary', element('small', 'SHA-256 一致')] : '未通过', latest,
       ]);
     }
-    const panel = evalSection('两组均未提交评测', '两组都在上传检查阶段停止，尚未排队、作答或判题。', table.wrap);
+    const panel = evalSection('两组均未进入评测队列', '没有已接收的运行记录，本次没有作答或判题结果。', table.wrap);
     panel.classList.add('eval-delivery');
     if (pair.every(({recorded}) => binaryOnly(recorded))) {
-      const sent = pair.every(({recorded}) => recorded.source === 'upload' && recorded.implicit_kind);
-      panel.append(element('p', (sent ? '两个上传表单都带了 kind=cli_package，平台只登记了 binary。' :
-        '两份程序都只登记为 binary。') + '请平台同事核对版本上传接口和执行器的取包规则，确认单文件 CLI 如何登记为 cli_package。', 'eval-notice'));
+      const failed = pair.find(({recorded}) => recorded.guard_rejected || recorded.theseus_sync === false);
+      panel.append(element('p', failed ? deliveryFinding(failed.recorded) :
+        '网页端显示 binary，文件哈希一致。执行侧另存 kind=cli_package，旧任务未记录同步回执，单看网页端清单无法核实。', 'eval-notice'));
+      if (!job.delivery_retry && pair.every(({recorded}) => recorded.implicit_kind && recorded.version_id)) {
+        const retry = button('用原程序重新提交两组', async () => {
+          retry.disabled = check.disabled = true;
+          result.textContent = '正在核对原题、模型和两份本地程序…';
+          try {
+            const next = await request('/api/eval/experiments/' + job.id + '/retry-delivery', {});
+            if (shown?.id === job.id) choose('ablation', next.id, true);
+          } catch (error) {
+            result.textContent = launchErrorText(error);
+            retry.disabled = check.disabled = false;
+          }
+        }, 'primary');
+        retry.id = 'eval-retry-pair';
+        panel.append(element('p', '将用原题 ' + job.experiment.tasks[0] + ' 和原模型新建一次对比，上传相同文件并提交评测。再次点击会打开同一条新任务。', 'note'), retry);
+      }
     }
     const result = element('p', '复查只读取原版本清单，不上传文件，也不启动任务。', 'note');
     result.setAttribute('role', 'status');
@@ -591,7 +611,7 @@ function mountEvalJob(request, choose, reload) {
         const verified = sameVersion && sameSize && !state.error && !state.version_conflict &&
           state.slot === 'present' && state.inventory?.current_cli === 1 &&
           state.cli_hash_matches === true && state.hash_matches === true;
-        latest.textContent = verified ? 'cli_package 哈希一致' : binaryOnly(state) ? '仍只有 binary' :
+        latest.textContent = verified ? 'cli_package 哈希一致' : binaryOnly(state) ? '网页端 binary 匹配' :
           state.error ? '未能读取清单' : !sameVersion || state.version_conflict ? '版本未核实' :
           !sameSize ? '文件大小未核实' : state.inventory?.current_cli > 1 ? '多份 cli_package' :
           state.slot !== 'present' ? '未查到有效 CLI' : 'CLI 哈希未核实';
@@ -599,9 +619,9 @@ function mountEvalJob(request, choose, reload) {
           current: publicDelivery(state), verified};
       }));
       const count = rows.filter(row => row.verified).length;
-      result.textContent = '复查通过 ' + count + ' / 2。' + (count === 2 ?
+      result.textContent = '清单可核实的 CLI ' + count + ' / 2。' + (count === 2 ?
         '两份清单均有唯一且哈希匹配的 cli_package。可新建单题联调，启动时仍会检查程序。原任务未重发。' :
-        '请先核实两组的 cli_package 登记，暂时无需重跑。');
+        '网页端的 binary 清单无法确认执行侧同步状态。复查不会下发任务。');
       save.onclick = () => downloadEvalJson('ases-paired-delivery.json', {submitted: false, arms: rows});
       save.hidden = false;
       check.disabled = false;

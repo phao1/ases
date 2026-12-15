@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from ases import abilities, agent_package
 from ases.eval_platform import ENGINES, EvalPlatform, EvalPlatformError
-from ases.eval_program import ensure_version
+from ases.eval_program import RegistrationRequired, ensure_version, missing_cli_rejection
 from ases.platform import atomic_replace
 
 
@@ -112,7 +112,9 @@ def _run(args: argparse.Namespace) -> None:
                 if not (contract.selects_cli or contract.implicit_kind):
                     raise EvalPlatformError("平台未提供兼容的 cli_package 上传方式。")
                 result = client.upload_binary(args.version, args.file, contract=contract)
-                if result.get("kind") not in (None, "cli_package"):
+                if "theseus_sync" in result and result["theseus_sync"] is not True:
+                    raise EvalPlatformError("文件已上传，平台未确认执行侧同步。请使用 run-ases 或门户启动评测。")
+                if result.get("kind") not in (None, "cli_package") and result.get("theseus_sync") is not True:
                     raise EvalPlatformError("上传回执未登记为 cli_package，请核对版本产物清单。")
             else:
                 result = client.upload_binary(args.version, args.file)
@@ -133,10 +135,23 @@ def _run(args: argparse.Namespace) -> None:
                 progress("正在打包 ASES…")
                 with TemporaryDirectory(prefix="ases-package-") as directory:
                     package = _build(Path(directory), args)
-                    ensure_version(client, package, progress=progress)
-                data["version"] = package.label
-                progress(f"正在下发评测任务（{package.label}）…")
-            result = client.submit(data)
+                    data["version"] = package.label
+                    audit = {}
+                    try:
+                        ensure_version(client, package, progress=progress, audit=audit)
+                    except RegistrationRequired:
+                        progress("平台尚未确认同步，将通过本次任务核对执行侧版本。")
+                    progress(f"正在下发评测任务（{package.label}）…")
+                    try:
+                        result = client.submit(data)
+                    except EvalPlatformError as exc:
+                        if "theseus_sync" not in audit or not missing_cli_rejection(exc):
+                            raise
+                        progress("平台明确拒绝缺包请求，正在补传同一程序。")
+                        ensure_version(client, package, progress=progress, resync_ref=str(audit["version_id"]))
+                        result = client.submit(data)
+            else:
+                result = client.submit(data)
         case "runs":
             result = client.runs(suite=args.suite, page=args.page)
         case "run":
