@@ -114,6 +114,7 @@ def test_default_provider_locations_and_model_selection(tmp_path, monkeypatch, l
     elif location == "custom":
         folder = tmp_path / "mounted"
         monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(folder))
+        monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", " ")
     else:
         folder = home / (".opencode" if location == "dot" else ".config/opencode")
     path = _default_provider(folder)

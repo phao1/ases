@@ -74,7 +74,7 @@ def _model(route: str | None, *, opencode_alias: bool = False, window: int | Non
     route = route or os.environ.get("ANTHROPIC_MODEL")
     openai_base, anthropic_base = os.environ.get("OPENAI_BASE_URL"), os.environ.get("ANTHROPIC_BASE_URL")
     injected = openai_base or anthropic_base
-    raw = os.environ.get("OPENCODE_CONFIG_CONTENT")
+    raw = os.environ.get("OPENCODE_CONFIG_CONTENT", "").strip() or None
     try:
         if raw is None and path is not None:
             raw = path.read_text(encoding="utf-8")

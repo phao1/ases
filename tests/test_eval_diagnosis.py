@@ -224,7 +224,9 @@ def test_provider_diagnostics_expose_only_known_states(source, expected):
     if expected:
         assert expected in "".join(facts)
     else:
-        assert source not in str(summary) and not facts
+        assert "opencode_config" not in summary["ases"]
+        assert source not in str(summary) and source not in "".join(facts)
+        assert "默认配置" not in "".join(facts)
 
 
 def test_smoke_terminal_error_beats_exit_code_and_platform_timing_and_does_not_blame_peer():
