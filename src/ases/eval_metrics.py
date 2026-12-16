@@ -113,7 +113,7 @@ def matching_attempts(plan: dict, arm: dict) -> dict[tuple[str, int], tuple[dict
     for row in arm["rounds"]:
         if row.get("runner_fault"):
             continue
-        rep, run = row["rep"], row.get("run", {})
+        rep, run = row.get("repeat_index", row["rep"]), row.get("run", {})
         if plan.get("repeats") and rep not in plan["repeats"]:
             continue
         model = run.get("model")
@@ -126,12 +126,15 @@ def matching_attempts(plan: dict, arm: dict) -> dict[tuple[str, int], tuple[dict
             suite = suite.get("slug")
         if suite and plan.get("eval_set") and suite != platform_suite(plan["eval_set"]):
             continue
-        if run.get("version_label") and arm.get("version") and run["version_label"] != arm["version"]:
+        version = row.get("version", arm.get("version"))
+        if run.get("version_label") and version and run["version_label"] != version:
             continue
         if run.get("repeat_index") is not None and run["repeat_index"] != rep:
             continue
         for attempt in row["attempts"]:
             task = _task(attempt)
+            if "task" in row and task != row["task"]:
+                continue
             if task is None or (tasks and task not in tasks) or _flag(attempt.get("historical")):
                 continue
             key = task, rep
@@ -153,6 +156,8 @@ def execution_failed(attempt: dict, trace: dict) -> bool:
 def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
     observations = {}
     for key, (row, attempt) in matching_attempts(plan, arm).items():
+        if plan.get("batch") and not row.get("check", {}).get("verified"):
+            continue
         passed = graded_result(attempt)
         if passed is None and not (plan.get("key") == "smoke" and attempt.get("status") == "error"):
             continue
@@ -439,22 +444,30 @@ def _scorecard(plan: dict, comparisons: list[dict]) -> list[dict]:
 def _quick_check(plan: dict, arm: dict, traces: dict) -> dict:
     """A wrong answer can still prove the pipeline works. A zero-patch failure cannot."""
     row = arm["rounds"][0]
-    simulated = bool(row.get("run", {}).get("simulated") or any(a.get("simulated") for a in row["attempts"]))
+    if plan.get("batch"):
+        return dict(row["check"])
     current = matching_attempts(plan, arm).get((plan["tasks"][0], 1))
     attempt = current[1] if current else {}
     trace = traces.get((1, attempt_id(attempt)), {})
+    return execution_check({**row, "status": arm["status"]}, attempt, trace, plan["arms"][0], plan["opencode_version"])
+
+
+def execution_check(row: dict, attempt: dict, trace: dict, config: dict, version: str) -> dict:
+    """Verify one execution independently of whether its answer was correct."""
+    simulated = bool(row.get("run", {}).get("simulated") or any(a.get("simulated") for a in row["attempts"]))
     ases = trace.get("ases") or {}
     simulated = simulated or bool(ases.get("simulated"))
     read = next((e for e in row.get("reads", []) if e["attempt"] == attempt_id(attempt)), {})
     score = graded_result(attempt) if attempt.get("status") != "failed" else None
-    config = plan["arms"][0]
-    issues = _window_issues(trace, config, plan["opencode_version"])
+    issues = _window_issues(trace, config, version)
     window_ok = not issues
     submitted = bool(row.get("evaluation_id"))
     timed_out = ases.get("timed_out") is True
     agent_ok = (window_ok and not timed_out and trace.get("failed") is False and
-                attempt.get("agent_exit") in (0, None) and ases.get("time_limit_s") == config["time_limit_s"])
-    complete = (submitted and arm["status"] == "done" and not simulated and agent_ok
+                attempt.get("agent_exit") in (0, None) and
+                ("time_limit_s" not in config or ases.get("time_limit_s") == config["time_limit_s"]))
+    complete = (submitted and row["status"] == "done"
+                and not row.get("runner_fault") and not simulated and agent_ok
                 and score is not None and trace.get("patch") == "nonempty")
     return {"submitted": submitted, "simulated": simulated, "trace": bool(trace), "window_ok": window_ok,
             "preflight_blocked": bool(row.get("delivery", {}).get("blocked")),

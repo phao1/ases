@@ -19,7 +19,7 @@ def missing_cli_rejection(exc: EvalPlatformError) -> bool:
     """A definitive rejection of this request, never an ambiguous POST or arbitrary 422."""
     return exc.http_status == 422 and bool(re.search(
         r"(?:执行侧|执行端|运行侧|记录中心|theseus|backend).{0,64}?(?:无|没有|缺少|缺失|不存在|未找到|找不到)\s*"
-        r"cli_package(?![a-z0-9_])|\bhas no cli_package artifact\b", str(exc), re.I))
+        r"cli_package(?![a-z0-9_])|\bhas no cli_package artifact\b|\bmissing_cli_package\b", str(exc), re.I))
 
 
 def _sync_result(value: object) -> str:

@@ -4,7 +4,7 @@ function experimentFeedback(job) {
   const aliases = new Map(job.tasks.map(({task}, i) => [task, 'T' + (i + 1)]));
   const alias = task => aliases.get(task) ?? 'unknown';
   return {
-    experiment: plan.key, model: 'myai/M', usage: job.suite_note,
+    experiment: plan.key, model: 'myai/M', usage: job.suite_note, progress: job.progress,
     simulated: results.check?.simulated ?? results.comparisons.some(item => item.simulated),
     check: results.check,
     formal: plan.formal, repeats: plan.repeats, method: results.method, revision: plan.revision,
@@ -162,7 +162,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       check.graded ? check.passed ? '通过' : '未通过' : unknown,
       check.runner_fault ? '不计入 ASES 成绩' : reviewed ? '反馈已生成' : pending ? '等待分析' : '分析未完成'],
   ] : [
-    ['已结束的运行', `${finished} / ${job.arms.length * plan.repeats.length}`, primary.simulated ? '模拟数据' : plan.formal ? '正式验收' : '探索实验'],
+    ['已结束的运行', `${finished} / ${job.progress?.total ?? job.arms.length * plan.repeats.length}`, primary.simulated ? '模拟数据' : plan.formal ? '正式验收' : '探索实验'],
     ...(single ? [
       ['同题同轮配对', `${primary.pairs} / ${primary.expected_pairs}`, `覆盖 ${primary.tasks} / ${primary.expected_tasks} 题`],
       [name(primary.left), rate(primary.left_rate), '共同作答题目的通过率'],
@@ -201,7 +201,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     const arm = job.arms[index];
     if (!attempt) return button(title, () => choose('eval', arm.id, true), 'link-button');
     const link = button(title, () => {
-      detail.open({...arm, spec: {eval_set: name(index)}}, {rep}, {id: attempt, short_id: task, ...outcome});
+      const round = arm.rounds.find(r => r.task === task && r.repeat_index === rep) ?? {rep};
+      detail.open({...arm, spec: {eval_set: name(index)}}, round, {id: attempt, short_id: task, ...outcome});
     }, 'link-button');
     link.setAttribute('aria-label', `查看${name(index)}的做题过程，${task}，第 ${rep} 轮`);
     return link;
@@ -443,7 +444,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       const {stats} = arm;
       const label = plan.formal ? element('strong', name(arm.index))
         : button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
-      const heading = [label, element('small', arm.version)];
+      const heading = job.progress ? [label] : [label, element('small', arm.version)];
       const count = [element('strong', `${stats.passed} / ${stats.graded}`), element('small', rate(stats.pass_rate))];
       const status = [arm.rounds.some(row => row.runner_fault) ? evalPill('bad', '平台未能获取程序包') :
         evalPill(evalTone(arm.status), evalStatus(arm.status))];

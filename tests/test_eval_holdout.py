@@ -189,7 +189,7 @@ def test_exclusion_and_cli_override(stub, slug, capsys):
 def test_default_recipes_and_knockout_packages(tmp_path, stub, monkeypatch):
     client = stub.client
     expected = {"quick": 1, "smoke": 2, "pilot": 18, "ablation": 108, "ablation-knockout": 108,
-                "focus": 72, "repeat": 180, "formal": 3000}
+                "focus": 72, "repeat": 180, "formal": 3000, "paired5": 10, "paired": 40}
     for row in catalog(client)["recipes"]:
         key = row["key"]
         suite = policy.DEMO if key in ("quick", "smoke") else "swe-bench-verified" if key == "formal" else policy.PRIMARY

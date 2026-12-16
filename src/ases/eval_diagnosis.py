@@ -99,7 +99,7 @@ def _sample(plan: dict, arms: list[dict], metrics: dict, traces: dict) -> tuple[
                 continue
             aid = eval_observability.attempt_id(attempt)
             peers = winners[index, task, rep, aid]
-            trace = traces.get(arm["id"], {}).get((rep, aid))
+            trace = traces.get(arm["id"], {}).get((row["rep"], aid))
             priority = (not any(key == "north" for key, _ in peers), not peers, not full, trace is None)
             cases.append({"arm": index, "smoke": smoke, "task": task, "rep": rep, "evaluation_id": row.get("evaluation_id"),
                           "attempt_id": aid, "attempt": attempt, "trace": trace, "peers": peers, "priority": priority})

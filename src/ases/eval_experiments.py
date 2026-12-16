@@ -11,6 +11,8 @@ from ases.eval_platform import EvalPlatform, EvalPlatformError
 SMALL = 200_000
 LARGE = 1_000_000
 PILOT_SUITE = eval_holdout.PRIMARY
+PAIR_SUITE = eval_holdout.PRIMARY
+PAIR_RECIPES = ("paired5", "paired")
 ACCEPTANCE = tuple(slug for slug, tier in eval_holdout.TIERS.items() if tier == "holdout")
 _ORDER = {
     "map": ("代码地图", "定位符号和调用方，减少找错文件。"),
@@ -25,6 +27,8 @@ _ORDER = {
 RECIPES = {
     "smoke": ("单题联调", 1, 1),
     "quick": ("最小联调", 1, 1),
+    "paired5": ("双组试跑", 5, 1),
+    "paired": ("双组批量评测", None, 1),
     "pilot": ("首轮试跑", 6, 1),
     "ablation": ("累加式消融", 12, 1),
     "ablation-knockout": ("单关式消融", 12, 1),
@@ -52,7 +56,7 @@ def options(suites: list[dict] | None = None) -> dict:
                         "tier": eval_holdout.classify(suite), "attempts": n * len(arms) * rounds if n else None})
     return {"recipes": recipes,
             "focus": [{"id": key, "title": title} for key, (title, _) in _ORDER.items()],
-            "acceptance": ACCEPTANCE, "opencode_version": eval_bundle.VERSION}
+            "acceptance": ACCEPTANCE, "pair_suite": PAIR_SUITE, "opencode_version": eval_bundle.VERSION}
 
 
 def _chat_model(model: object) -> bool:
@@ -100,7 +104,7 @@ def catalog(client: EvalPlatform) -> dict:
                  "inferhub": True, "analysis_model": "", "confirmed_capacity": False}
     result = {**options(suites), "suites": suites, "windows": windows, "model_source": source, "defaults": selection}
     if not any(row["slug"] == selection["suite"] for row in suites):
-        result["issue"] = "平台上没有默认评测集 perf-acceptance。请另选评测集，或点「刷新题目和模型」。"
+        result["issue"] = f"平台上没有默认评测集 {selection['suite']}。请另选评测集，或点「刷新题目和模型」。"
     elif not model:
         result["issue"] = ("单题联调需要支持 1M 窗口的模型。请点「刷新题目和模型」。" if windows else
                            "暂时没有找到可用模型。请检查平台连接，再点「刷新题目和模型」。")
@@ -152,7 +156,7 @@ def _design(key: str, focus: str) -> tuple[list[dict], list[dict]]:
             _arm("large", "OpenCode · 1M", [], native=True, window=LARGE)]
     comparisons = [{"key": "north", "name": "等效能力差", "left": 0, "right": 1,
                     "goal": "95% 区间下限 ≥ −3 个百分点，费用 ≤ 3 倍。下限 > 0 才支持提升。"}]
-    if key not in {"formal", "smoke"}:
+    if key not in ("formal", "smoke", *PAIR_RECIPES):
         arms.append(_arm("small", "OpenCode · 200K", [], native=True))
         comparisons.extend([
             {"key": "system", "name": "同窗口系统增益", "left": 0, "right": 2,
@@ -176,7 +180,8 @@ def _scope(client: EvalPlatform, suite: str, limit: int | None) -> list[str]:
 
 
 def preview(client: EvalPlatform, selection: dict, *, windows: dict[str, int | None] | None = None) -> dict:
-    allowed = {"key", "suite", "model", "focus", "inferhub", "analysis_model", "confirmed_capacity"}
+    allowed = {"key", "suite", "model", "focus", "inferhub", "analysis_model", "confirmed_capacity",
+               "batch", "max_retries"}
     if not isinstance(selection, dict) or selection.keys() - allowed:
         raise EvalPlatformError("实验选项包含未知字段。")
     key, suite, model = (selection.get(field) for field in ("key", "suite", "model"))
@@ -185,6 +190,10 @@ def preview(client: EvalPlatform, selection: dict, *, windows: dict[str, int | N
     formal = key == "formal"
     if "suite" not in selection:
         suite = default_suite(key)
+    batch = selection.get("batch", False)
+    retries = selection.get("max_retries", 2)
+    if type(batch) is not bool or type(retries) is not int or not 0 <= retries < 2**63:
+        raise EvalPlatformError("补包重试次数须为非负整数。")
     if not isinstance(suite, str) or not suite.strip() or suite != suite.strip():
         raise EvalPlatformError("请选择评测集。")
     tier = eval_holdout.classify(suite)
@@ -231,6 +240,8 @@ def preview(client: EvalPlatform, selection: dict, *, windows: dict[str, int | N
             "tasks": tasks, "repeats": list(range(1, rounds + 1)), "attempts": len(arms) * len(tasks) * rounds,
             "baseline_verified": verified, "capacity": capacity, "requested_window": requested,
             "inferhub": inferhub, "analysis_model": analysis_model.strip() if inferhub else "", "blocked": blocked}
+    if batch or key in PAIR_RECIPES:
+        plan.update(batch=True, max_retries=retries)
     encoded = json.dumps([client.base_url, plan], ensure_ascii=False, sort_keys=True)
     plan["digest"] = hashlib.sha256(encoded.encode()).hexdigest()
     plan["tier"] = tier  # Derived display metadata. Preserve existing smoke retry digests.

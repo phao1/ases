@@ -693,6 +693,10 @@ def launch(glossary: dict) -> str:
           <label>答题模型<select id="experiment-model"></select></label>
           <label hidden>网关模型 ID<input type="text" id="experiment-custom" placeholder="myai/…" autocomplete="off"></label>
         </div>
+        <label class="experiment-check"><input type="checkbox" id="experiment-batch">
+          逐题提交，自动补取执行记录，重启后继续</label>
+        <label id="experiment-retries" hidden>缺包时最多重试
+          <input id="experiment-max-retries" type="number" min="0" step="1" value="2"> 次</label>
         <label class="experiment-check" hidden><input type="checkbox" id="experiment-capacity">
           <span id="experiment-capacity-label"></span></label>
         <div id="experiment-analysis">

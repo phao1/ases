@@ -16,7 +16,7 @@ from time import time
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from ases import abilities, agent_package, eval_ablation, eval_controller, eval_diagnosis, eval_experiments
-from ases import eval_dispatch, eval_holdout, eval_metrics, eval_observability
+from ases import eval_batch, eval_dispatch, eval_holdout, eval_metrics, eval_observability
 from ases.eval_platform import RUNS_PAGE_SIZE, EvalPlatform, EvalPlatformError
 from ases.eval_delivery import matching_binary, progress_signature, runner_fault, used_local_binary
 from ases.eval_program import RegistrationRequired, ensure_version, inspect_label, missing_cli_rejection
@@ -36,6 +36,10 @@ _QUICK_TRACE_RETRY = (15, 25, 35, 45)
 
 def _quick(row: sqlite3.Row) -> bool:
     return bool(row["group_spec"] and json.loads(row["group_spec"]).get("experiment", {}).get("key") == "quick")
+
+
+def _batch(row: sqlite3.Row) -> bool:
+    return row["build_sha256"] is not None
 
 
 def _unsubmitted_upload(state: dict) -> bool:
@@ -201,7 +205,7 @@ class EvalTasks:
             round_columns = {column[1] for column in db.execute("PRAGMA table_info(rounds)")}
             for column, kind in (("waiting", "REAL"), ("abort_attempted", "INTEGER"), ("abort_error", "TEXT"),
                                  ("delivery", "TEXT DEFAULT '{}'"), ("runner_fault", "TEXT DEFAULT ''"),
-                                 ("progress_at", "REAL")):
+                                 ("progress_at", "REAL"), ("build_sha256", "TEXT"), ("retries", "INTEGER DEFAULT 0")):
                 if column not in round_columns:
                     db.execute(f"ALTER TABLE rounds ADD COLUMN {column} {kind}")
             job_columns = {column[1] for column in db.execute("PRAGMA table_info(jobs)")}
@@ -213,7 +217,7 @@ class EvalTasks:
             db.execute("CREATE INDEX IF NOT EXISTS eval_members ON jobs(group_id,arm_index)")
             if "runner_fault" not in round_columns:
                 # Older installations may already have the decisive event, even after server log rotation.
-                for old in db.execute("""SELECT job,rep,events,endpoint,package_sha256 FROM rounds
+                for old in db.execute("""SELECT job,rep,events,endpoint,package_sha256,build_sha256 FROM rounds
                                          JOIN jobs ON jobs.id=rounds.job
                                          WHERE package_sha256 IS NOT NULL AND events!='[]'""").fetchall():
                     if reason := runner_fault(json.loads(old["events"])):
@@ -297,7 +301,7 @@ class EvalTasks:
         if not group or not self.client or self.client.base_url != group["endpoint"]:
             raise EvalPlatformError("请先连接原任务使用的评测平台。", status=409)
         data = json.loads(group["request"])
-        if data.get("experiment", {}).get("key") != "smoke":
+        if data.get("experiment", {}).get("key") != "smoke" or data["experiment"].get("batch"):
             raise EvalPlatformError("只支持重新提交两组均未下发的原单题联调。", status=409)
         # A previous client could create a retry group but never try to submit
         # either arm. Preserve its own idempotency key, not the parent's.
@@ -377,7 +381,8 @@ class EvalTasks:
                 return job
         members, shared = _submission(data, client)
         plan = (shared or {}).get("experiment")
-        controller_pair = bool(plan and plan["key"] == "smoke" and eval_controller.enabled(client.base_url))
+        batch = bool(plan and plan.get("batch"))
+        controller_pair = bool(not batch and plan and plan["key"] == "smoke" and eval_controller.enabled(client.base_url))
         with self._db() as db:
             # Serialize building and cleanup with job creation, including retries through another process.
             db.execute("BEGIN IMMEDIATE")
@@ -423,9 +428,13 @@ class EvalTasks:
                             _encode(selected) if selected is not None else None, spec["eval_set"]))
                 phase, status = ("upload", "uploading") if package else ("queued", "queued")
                 prefix = spec.get("label", "ases")
-                db.executemany("INSERT INTO rounds(job,rep,label,phase,status,due) VALUES(?,?,?,?,?,?)",
-                               [(member_id, rep, f"{prefix}-{member_id}-r{rep}", phase, status, now)
-                                for rep in spec["repeats"]])
+                rounds = range(1, len(spec["tasks"]) * len(spec["repeats"]) + 1) if batch else spec["repeats"]
+                # The first round stages one frozen program per arm. The normal
+                # submission barrier keeps later cells queued until it has a receipt.
+                db.executemany("INSERT INTO rounds(job,rep,label,phase,status,due,build_sha256) VALUES(?,?,?,?,?,?,?)",
+                               [(member_id, rep, f"{prefix}-{member_id}-r{rep}",
+                                 "queued" if batch and rep > 1 else phase, "queued" if batch and rep > 1 else status,
+                                 now, package.sha256 if batch else None) for rep in rounds])
                 saved = {"controller_pair": True} if controller_pair else {}
                 if retry_of:
                     saved.update(original_version=True, version_id=states[index]["version_id"])
@@ -439,6 +448,25 @@ class EvalTasks:
             unlock.record()
         self._wake.set()
         return job
+
+    def resume_batch(self, selection: dict) -> str:
+        """Locate the latest matching frozen plan on this platform without refreshing the catalog."""
+        client = self.client
+        if client is None:
+            raise EvalPlatformError("请先连接原评测平台。")
+        with self._db() as db:
+            for row in db.execute("""SELECT id,spec,request FROM ablation_groups
+                                   WHERE endpoint=? ORDER BY created DESC,rowid DESC""", (client.base_url,)):
+                plan = json.loads(row["spec"]).get("experiment", {})
+                if not plan.get("batch") or plan["key"] != selection["key"]:
+                    continue
+                original = json.loads(row["request"])["experiment"]
+                if selection.get("model") and selection["model"].removeprefix("myai/") != plan["model"].removeprefix("myai/"):
+                    continue
+                if any(original.get(k) != v for k, v in selection.items() if k not in ("model", "batch", "max_retries")):
+                    continue
+                return row["id"]
+        raise EvalPlatformError("未找到与方案和平台匹配的批量任务，请核对任务目录和设置。")
 
     def _build(self, selected: tuple[str, ...], *, arm: dict | None = None) -> agent_package.AgentPackage:
         try:
@@ -454,18 +482,20 @@ class EvalTasks:
             raise EvalPlatformError("无法保存 ASES 打包文件。请检查任务目录的写入权限和磁盘空间。", status=500) from None
 
     def _clean_packages(self, db: sqlite3.Connection) -> None:
-        rows = db.execute("""SELECT package_file, MAX(due IS NOT NULL) AS pending
+        rows = db.execute("""SELECT package_file, MAX(due IS NOT NULL OR build_sha256 IS NOT NULL) AS pending
                              FROM jobs JOIN rounds ON job=jobs.id WHERE package_file IS NOT NULL GROUP BY package_file""")
         files = {row["package_file"]: row["pending"] for row in rows}
+        for row in db.execute("SELECT DISTINCT build_sha256 FROM rounds WHERE build_sha256 IS NOT NULL"):
+            files["ases-agent-" + row[0][:12]] = True
         for path in self._package_dir.glob("*"):
             if files.get(path.name) or (path.name not in files and not re.fullmatch(r"ases-agent-[0-9a-f]{12}", path.name)):
                 continue
             try:
                 path.unlink(missing_ok=True)
             except OSError:
-                _LOG.warning("Could not remove unused ASES package %s", path.name)
+                _LOG.warning("Could not remove unused ASES package")
 
-    def sync_once(self) -> bool:
+    def sync_once(self, group_id: str | None = None) -> bool:
         """Advance one due round, or fetch a trace when no round needs work."""
         with self._client_lock:
             clients = self._clients
@@ -483,6 +513,7 @@ class EvalTasks:
                                  FROM rounds JOIN jobs ON rounds.job=jobs.id
                                  LEFT JOIN ablation_groups groups_ ON groups_.id=jobs.group_id
                                  WHERE rounds.due<=? AND jobs.endpoint IN ({placeholders})
+                                   AND (? IS NULL OR jobs.group_id=?)
                                    AND (rounds.phase!='upload' OR NOT EXISTS (
                                        SELECT 1 FROM rounds AS claimed JOIN jobs AS owner ON claimed.job=owner.id
                                        WHERE claimed.phase='upload' AND claimed.ticket IS NOT NULL AND claimed.due>?
@@ -493,14 +524,18 @@ class EvalTasks:
                                        WHERE arm.group_id=jobs.group_id AND prior.registration IS NULL
                                          AND prior.evaluation IS NULL AND prior.phase IN ('queued','upload','confirm')
                                          AND (prior.rep < rounds.rep OR prior.rep=rounds.rep AND arm.arm_index < jobs.arm_index)
-                                   )) ORDER BY rounds.due, rounds.rowid LIMIT 1""", (now, *clients, now)).fetchone()
+                                   )) ORDER BY rounds.due, rounds.rowid LIMIT 1""",
+                             (now, *clients, group_id, group_id, now)).fetchone()
             if row is None:
-                trace = db.execute(f"""SELECT traces.*, jobs.endpoint, rounds.evaluation, groups_.spec AS group_spec FROM traces
+                trace = db.execute(f"""SELECT traces.*, jobs.endpoint, rounds.evaluation, rounds.build_sha256,
+                                              groups_.spec AS group_spec FROM traces
                                        JOIN jobs ON traces.job=jobs.id JOIN rounds
                                          ON rounds.job=traces.job AND rounds.rep=traces.rep
                                        LEFT JOIN ablation_groups groups_ ON groups_.id=jobs.group_id
                                        WHERE traces.due<=? AND jobs.endpoint IN ({placeholders})
-                                       ORDER BY traces.due, traces.rowid LIMIT 1""", (now, *clients)).fetchone()
+                                         AND (? IS NULL OR jobs.group_id=?)
+                                       ORDER BY traces.due, traces.rowid LIMIT 1""",
+                                   (now, *clients, group_id, group_id)).fetchone()
                 if trace is None:
                     return False
                 db.execute("UPDATE traces SET ticket=?, due=? WHERE job=? AND rep=? AND attempt=?",
@@ -534,31 +569,54 @@ class EvalTasks:
         updates = {"due": time() + _POLL, "error": ""}
         audit = {}
         previous = json.loads(row["delivery"] or "{}")
-        repairing = previous.get("sync_retry") is True
+        batch = _batch(row)
+        plan = json.loads(row["group_spec"] or "{}").get("experiment", {})
+        repairing = not batch and previous.get("sync_retry") is True
         guard = "theseus_sync" in previous or previous.get("guarded_submit") or previous.get("controller_status")
         try:
             client = clients[row["endpoint"]]
             if row["phase"] == "upload":
                 package = agent_package.AgentPackage(self._package_dir / row["package_file"], row["package_sha256"])
+                if batch and row["retries"]:
+                    # A crash here must resume the same build, not consume another retry.
+                    build = uuid5(NAMESPACE_URL, f'{row["label"]}/{row["retries"]}')
+                    try:
+                        with self._db() as db:
+                            db.execute("BEGIN IMMEDIATE")
+                            package = agent_package.reissue(package, build)
+                            if not db.execute("UPDATE rounds SET build_sha256=? WHERE ticket=?",
+                                              (package.sha256, ticket)).rowcount:
+                                return True
+                    except (OSError, ValueError):
+                        raise EvalPlatformError("原程序校验或补包失败，已停止提交。", status=422) from None
                 try:
-                    plan = json.loads(row["group_spec"] or "{}").get("experiment", {})
-                    self._upload(client, package, audit, previous, paired=plan.get("key") == "smoke")
+                    self._upload(client, package, audit, {} if batch else previous,
+                                 paired=batch or plan.get("key") == "smoke")
                 except RegistrationRequired:
                     # Queue only the actual requested run. Its normal persisted POST
                     # claim covers both a successful receipt and a lost response.
                     if repairing:
                         raise EvalPlatformError("补传后平台仍未确认执行侧同步，已停止，未再次提交。", status=422) from None
                     audit["registration_pending"] = True
-                if repairing:
+                if repairing or batch and row["retries"]:
                     audit["sync_retry"] = True
                 updates.update(phase="queued", status="queued", due=time(), delivery=_encode(audit))
             else:
                 updates.update(self._advance(row, client))
         except EvalPlatformError as exc:
-            updates.update(error=str(exc), due=time() + 30)
+            updates.update(error=str(exc) if not batch else "平台请求未完成，正在核对进度。", due=time() + 30)
             rejected = exc.status is not None and 400 <= exc.status < 500
             if row["phase"] == "queued":
-                if (row["package_sha256"] and previous.get("version_id") and guard
+                if batch and missing_cli_rejection(exc):
+                    self._invalidate_sync(client, row["build_sha256"])
+                    if row["retries"] < plan["max_retries"]:
+                        updates.update(phase="upload", status="uploading", due=time(), error="",
+                                       retries=row["retries"] + 1, delivery=_encode({"sync_retry": True}))
+                    else:
+                        updates.update(phase="rejected", status="failed", finished=time(), due=None,
+                                       error=f'执行侧缺少程序包，已重试 {row["retries"]} 次，停止提交。',
+                                       delivery=_encode({**previous, "guard_rejected": True, "blocked": True}))
+                elif (row["package_sha256"] and previous.get("version_id") and guard
                         and missing_cli_rejection(exc)):
                     self._invalidate_sync(client, row["package_sha256"])
                     if previous.get("submit_only") or previous.get("controller_status"):
@@ -573,7 +631,7 @@ class EvalTasks:
                         updates.update(phase="rejected", status="failed", finished=time(), due=None,
                                        error="平台补传后仍返回执行侧缺少 cli_package，未继续重试。",
                                        delivery=_encode({**previous, "blocked": True, "guard_rejected": True}))
-                elif exc.status == 408 and guard:
+                elif exc.status == 408 and (guard or batch) and not exc.unsent:
                     # Keep the persisted 'confirm' claim. A proxy timeout can hide acceptance.
                     updates["phase"] = "confirm"
                 elif exc.unsent or exc.status in {408, 429}:
@@ -581,11 +639,15 @@ class EvalTasks:
                     updates["phase"] = "queued"
                 elif rejected:
                     updates.update(phase="rejected", status="failed", finished=time(), due=None)
+                    if batch:
+                        updates["error"] = "平台拒绝提交，请检查评测设置。"
             elif row["phase"] == "upload" and (repairing or rejected and exc.status not in {408, 409, 429}):
                 updates.update(phase="rejected", status="failed", finished=time(), due=None)
                 if repairing:
                     audit = {**(audit or previous), "sync_retry": True, "registration_pending": False}
-                if audit:
+                if batch:
+                    updates["error"] = "程序未通过上传或核验，已停止提交。"
+                if audit or batch:
                     updates["delivery"] = _encode({**audit, "blocked": True})
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -599,10 +661,18 @@ class EvalTasks:
             fields = ", ".join(f"{name}=?" for name in updates)
             saved = db.execute(f"UPDATE rounds SET {fields}, ticket=NULL WHERE job=? AND rep=? AND ticket=?",
                                (*updates.values(), row["job"], row["rep"], ticket))
+            if saved.rowcount and batch and row["phase"] == "upload":
+                if phase == "queued":
+                    db.execute("""UPDATE rounds SET build_sha256=?,delivery=? WHERE job=? AND phase='queued' AND rep>?""",
+                               (package.sha256, _encode(audit), row["job"], row["rep"]))
+                elif phase == "rejected":
+                    db.execute("""UPDATE rounds SET phase='rejected',status='failed',finished=?,due=NULL,
+                                  delivery=?,error=? WHERE job=? AND phase='queued' AND rep>?""",
+                               (time(), updates["delivery"], updates["error"], row["job"], row["rep"]))
             fault = updates.get("runner_fault") or row["runner_fault"]
             if saved.rowcount and fault and not row["runner_fault"]:
                 self._reject_cached_upload(db, row)
-            if saved.rowcount and not fault and updates.get("phase") == "complete" and "attempts" in updates:
+            if saved.rowcount and (batch or not fault) and updates.get("phase") == "complete" and "attempts" in updates:
                 db.executemany("INSERT OR IGNORE INTO traces(job,rep,attempt,due) VALUES(?,?,?,?)",
                                [(row["job"], row["rep"], aid, time()) for attempt in json.loads(updates["attempts"])
                                 if not eval_observability._flag(attempt.get("historical"))
@@ -652,7 +722,8 @@ class EvalTasks:
 
     def _fetch_trace(self, row: sqlite3.Row, client: EvalPlatform, ticket: str) -> None:
         summary = None
-        quick = _quick(row)
+        batch = _batch(row)
+        quick = batch or _quick(row)
         manual = json.loads(row["readback"]).get("manual") is True
         delays = _QUICK_TRACE_RETRY if quick else _TRACE_RETRY
         incomplete = False
@@ -661,10 +732,10 @@ class EvalTasks:
             stats = trace["summary"]
             readback = trace.get("readback", {"code": "parsed" if stats.get("ases") else "no_ases"})
             stats.update(eval_diagnosis.trace_markers(trace))
-            if trace["events_total"] or any(stats[key] is not None for key in ("turns", "failed", "ases", "input_tokens")):
+            if trace["events_total"] or any(stats.get(key) is not None for key in ("turns", "failed", "ases", "input_tokens")):
                 summary = _encode(stats)
-                incomplete = quick and (stats.get("failed") is None or
-                                        not stats["failed"] and stats.get("patch") in ("missing", "listed"))
+                incomplete = quick and (stats.get("failed") is None or batch and not stats.get("ases") or
+                                        not stats["failed"] and stats.get("patch") in (None, "missing", "listed"))
         except eval_observability.TraceReadError as exc:
             readback = exc.details
         except EvalPlatformError as exc:
@@ -686,7 +757,7 @@ class EvalTasks:
     def _reject_cached_upload(db: sqlite3.Connection, row: sqlite3.Row) -> None:
         db.execute("""INSERT INTO confirmed_uploads(endpoint,sha256,version_ref) VALUES(?,?,'')
                       ON CONFLICT(endpoint,sha256) DO UPDATE SET version_ref='',synced=0""",
-                   (row["endpoint"], row["package_sha256"]))
+                   (row["endpoint"], row["build_sha256"] or row["package_sha256"]))
 
     def _invalidate_sync(self, client: EvalPlatform, digest: str) -> None:
         with self._db() as db:
@@ -717,12 +788,17 @@ class EvalTasks:
 
     def _advance(self, row: sqlite3.Row, client: EvalPlatform) -> dict:
         spec = json.loads(row["spec"])
+        batch = _batch(row)
+        rep = row["rep"]
+        if batch:
+            index, rep = eval_batch.position(spec, rep)
+            spec.update(tasks=[spec["tasks"][index]], version=agent_package.package_label(row["build_sha256"]))
         if row["phase"] == "queued":
             # A pre-gate job may still be queued on upgrade. Never re-gate reads or polling.
             if (row["authorized_suite"] != spec["eval_set"]
                     and spec["eval_set"] not in (eval_holdout.PRIMARY, eval_holdout.DEMO)):
                 raise EvalPlatformError("旧任务缺少题单下发确认，请重新选择评测集并提交。", status=403)
-            receipt = client.post_authorized({**spec, "repeats": [row["rep"]], "label": row["label"]})
+            receipt = client.post_authorized({**spec, "repeats": [rep], "label": row["label"]})
             eid = receipt.get("evaluation_id")
             updates = {"registration": receipt.get("id"), "evaluation": eid, "phase": "active" if eid else "confirm",
                        "status": receipt.get("status") or "queued", "due": time()}
@@ -750,6 +826,8 @@ class EvalTasks:
                 matches = (run.get("id") == row["registration"] if row["registration"] is not None
                            else run.get("label") == row["label"])
                 eid = run.get("evaluation_id", run.get("id"))
+                if batch and run.get("label") != row["label"]:
+                    continue
                 if matches and type(eid) is int and 0 < eid < 2**63:
                     return {"registration": run.get("id"), "evaluation": eid, "phase": "active", "due": time(),
                             "page": 1, "waiting": None}
@@ -758,7 +836,8 @@ class EvalTasks:
                 return {"page": page + 1, "due": time() + 1, "error": message}
             waiting = row["waiting"] or time()
             if time() - waiting >= _CONFIRM_TIMEOUT:
-                record = f"登记号 {row['registration']}" if row["registration"] is not None else f"标签 {row['label']}"
+                record = "本次提交" if batch else (f"登记号 {row['registration']}" if row["registration"] is not None
+                                                   else f"标签 {row['label']}")
                 return {"phase": "unconfirmed", "status": "failed", "finished": time(), "due": None, "page": 1,
                         "waiting": None, "error": f"平台运行记录中找不到{record} 的运行。为避免重复评测，ASES 不会自动重发。"
                                                   "请在平台核对；确认没有这条运行后重新下发。"}
@@ -776,6 +855,12 @@ class EvalTasks:
         detail = client.run(eid)
         status = detail.get("status")
         if not isinstance(status, str) or not status:
+            if batch:
+                waiting = row["waiting"] or time()
+                if time() - waiting >= _LATE_RESULTS_TIMEOUT:
+                    return {"phase": "complete", "status": "failed", "finished": time(), "due": None,
+                            "error": "平台未返回运行状态，无法核实。"}
+                return {"waiting": waiting, "error": "运行详情缺少状态，稍后重新读取。"}
             raise EvalPlatformError("运行详情缺少状态，稍后重新读取。")
         encoded = json.dumps(detail, ensure_ascii=False)
         terminal = status in _FINAL or status == "agent_done" and not spec.get("start_judge", True)
@@ -790,7 +875,7 @@ class EvalTasks:
             events = client.events(eid)
             updates.update(events=json.dumps(events, ensure_ascii=False), events_error="")
         except EvalPlatformError as exc:
-            updates["events_error"] = str(exc)
+            updates["events_error"] = "暂时无法读取平台事件。" if batch else str(exc)
         if row["package_sha256"]:
             fault = runner_fault(events)
             if not fault or row["runner_fault"] == "missing_cli_package":
@@ -814,12 +899,22 @@ class EvalTasks:
         try:
             attempts = client.attempts(eid)
         except EvalPlatformError as exc:
-            return {**updates, "error": str(exc), "due": updates.get("due", time() + 30)}
+            return {**updates, "error": "等待平台答题记录。" if batch else str(exc),
+                    "due": updates.get("due", time() + 30)}
         previous = progress_signature(json.loads(row["detail"]), previous_events, json.loads(row["attempts"]))
         if row["progress_at"] is None or previous != progress_signature(detail, events, attempts):
             updates["progress_at"] = time()
         updates.update(attempts=json.dumps(attempts, ensure_ascii=False), synced=time())
         if terminal:
+            if batch and status == "done" and not updates.get("runner_fault"):
+                current = [a for a in attempts if not eval_observability._flag(a.get("historical"))]
+                if (updates.get("events_error") or not current or len(current) == 1 and
+                        (not eval_observability.attempt_id(current[0]) or not eval_ablation._task(current[0])
+                         or eval_metrics.graded_result(current[0]) is None and current[0].get("status") != "error")):
+                    waiting = row["waiting"] or time()
+                    if time() - waiting < 90:
+                        return {**updates, "waiting": waiting, "due": time() + _POLL,
+                                "error": "平台已结束，正在等待完整的判题和执行记录。"}
             expected, chosen = detail.get("task_count"), len(spec.get("tasks", []))
             if chosen:  # task_count may describe the whole set rather than the chosen subset
                 expected = min(expected, chosen) if type(expected) is int else chosen
@@ -827,7 +922,7 @@ class EvalTasks:
                 expected = 1
             if status == "done" and len(attempts) < expected and not updates.get("runner_fault"):
                 waiting = row["waiting"] or time()
-                if time() - waiting < (90 if quick else _LATE_RESULTS_TIMEOUT):
+                if time() - waiting < (90 if quick or batch else _LATE_RESULTS_TIMEOUT):
                     return {**updates, "waiting": waiting, "due": time() + 15,
                             "error": f"平台已结束，正在等待逐题结果写入（已收到 {len(attempts)}/{expected} 题）。"}
                 updates["error"] = f"平台已结束，但只返回了 {len(attempts)}/{expected} 题的逐题结果。缺少的题请在平台核对。"
@@ -871,11 +966,16 @@ class EvalTasks:
         with self._db() as db:
             db.execute("BEGIN")
             grouped = defaultdict(list)
-            for row in db.execute("""SELECT job, phase, status, finished, group_id, runner_fault
+            for row in db.execute("""SELECT job, phase, status, finished, group_id, runner_fault, build_sha256
                                      FROM rounds JOIN jobs ON rounds.job=jobs.id"""):
                 grouped[row["group_id"] or row["job"]].append(row)
             jobs = [self._summary(job, grouped[job["id"]]) for job in db.execute("SELECT * FROM jobs WHERE group_id IS NULL")]
             groups = [self._summary(group, grouped[group["id"]], group=True) for group in db.execute("SELECT * FROM ablation_groups")]
+            collecting = {row[0] for row in db.execute("""SELECT DISTINCT group_id FROM jobs
+                JOIN traces ON traces.job=jobs.id WHERE traces.due IS NOT NULL""")}
+            for group in groups:
+                if group["id"] in collecting and group["finished_at"] and _batch(grouped[group["id"]][0]):
+                    group.update(status="collecting", finished_at=None)
             return sorted([*jobs, *groups], key=lambda entry: entry["created_at"], reverse=True)
 
     def stop(self, job_id: str) -> str:
@@ -914,7 +1014,7 @@ class EvalTasks:
     def inspect_delivery(self, job_id: str, rep: int) -> dict:
         """Check the original version even when the preflight prevented a run being created."""
         with self._db() as db:
-            row = db.execute("""SELECT j.endpoint, j.spec, j.package_sha256, r.evaluation, r.delivery, r.detail
+            row = db.execute("""SELECT j.endpoint, j.spec, j.package_sha256, r.evaluation, r.delivery, r.detail, r.build_sha256
                                 FROM jobs j JOIN rounds r ON r.job=j.id WHERE j.id=? AND r.rep=?""",
                              (job_id, rep)).fetchone()
         if row is None or (row["evaluation"] is None and not json.loads(row["delivery"] or "{}").get("blocked")):
@@ -924,8 +1024,8 @@ class EvalTasks:
         client = self.client_for(row["endpoint"])
         if client is None:
             raise EvalPlatformError("无法连接这轮评测所在的平台，请检查连接设置。", status=503)
-        label = json.loads(row["spec"])["version"]
-        evidence = inspect_label(client, label, row["package_sha256"])
+        label = agent_package.package_label(row["build_sha256"]) if _batch(row) else json.loads(row["spec"])["version"]
+        evidence = inspect_label(client, label, row["build_sha256"] or row["package_sha256"])
         run = json.loads(row["detail"] or "{}")
         if type(run.get("version_id")) is int:
             evidence["run_version_id"] = run["version_id"]
@@ -977,6 +1077,8 @@ class EvalTasks:
     @staticmethod
     def _rounds_view(rounds: list[sqlite3.Row]) -> list[dict]:
         return [{"rep": r["rep"], "label": r["label"], "status": r["status"], "phase": r["phase"],
+                 **({"version": agent_package.package_label(r["build_sha256"]), "retries": r["retries"]}
+                    if _batch(r) else {}),
                  "runner_fault": r["runner_fault"], "delivery": json.loads(r["delivery"]),
                  "progress_at": r["progress_at"], "abort_attempted": bool(r["abort_attempted"]),
                  "abort_failed": bool(r["abort_error"]),
@@ -1001,6 +1103,8 @@ class EvalTasks:
                 traces[row["job"]][key] = json.loads(row["summary"])
         result = self._summary(group, [row for rows in rounds.values() for row in rows], group=True)
         spec = json.loads(group["spec"])
+        plan = spec.get("experiment", {})
+        batch = plan.get("batch")
         result["spec"] = {key: spec[key] for key in ("eval_set", "model", "tasks", "repeats") if key in spec}
         result["spec"].update(start_judge=spec.get("start_judge", True), program="ases")
         result["can_sync"] = self.client_for(group["endpoint"]) is not None
@@ -1008,21 +1112,27 @@ class EvalTasks:
         for member in members:
             ident, index = member["id"], member["arm_index"]
             rows = self._rounds_view(rounds[ident])
-            if not spec.get("experiment", {}).get("formal"):
+            if batch or not plan.get("formal"):
                 _attach_readbacks(rows, reads[ident])
-            valid = [row for row in rows if not row["runner_fault"]]
+            arm = {"index": index, "id": ident, "abilities": json.loads(member["abilities"]) if member["abilities"] else None,
+                   "version": json.loads(member["spec"])["version"], "status": self._round_status(rounds[ident])["status"],
+                   "errors": list(dict.fromkeys(row["error"] for row in rows if row["error"])), "rounds": rows}
+            valid = eval_batch.assess(plan, arm, traces[ident]) if batch else [row for row in rows if not row["runner_fault"]]
             stats, uses, by_task = eval_ablation.arm_totals(valid, traces[ident])
-            arms.append({"index": index, "id": ident, "abilities": json.loads(member["abilities"]) if member["abilities"] else None,
-                         "version": json.loads(member["spec"])["version"], "status": self._round_status(rounds[ident])["status"],
-                         "errors": list(dict.fromkeys(row["error"] for row in rows if row["error"])),
-                         "rounds": rows,
-                         "stats": stats, "uses": uses, "versus": eval_ablation.versus(tasks[0], by_task) if tasks else None})
+            arms.append({**arm, "stats": stats, "uses": uses,
+                         "versus": eval_ablation.versus(tasks[0], by_task) if tasks else None})
             tasks.append(by_task)
         result.update(arms=arms, tasks=eval_ablation.task_cells(spec.get("tasks", []), tasks))
-        if plan := spec.get("experiment"):
+        if batch:
+            progress = result["progress"] = eval_batch.progress(plan, arms)
+            if progress["done"] < progress["total"] and result["finished_at"] is not None:
+                result.update(status="collecting", finished_at=None)
+            elif result["status"] == "done" and progress["excluded"]:
+                result["status"] = "partial"
+        if plan:
             result["delivery_retry"] = "retry_of" in json.loads(group["request"])
             rejected_pair = (
-                plan["key"] == "smoke" and len(arms) == 2 and all(len(arm["rounds"]) == 1 for arm in arms)
+                not batch and plan["key"] == "smoke" and len(arms) == 2 and all(len(arm["rounds"]) == 1 for arm in arms)
                 and all(row["phase"] == "rejected" and not row["registration_id"] and not row["evaluation_id"]
                         for arm in arms for row in arm["rounds"]))
             result["can_retry_delivery"] = rejected_pair and all(
@@ -1050,19 +1160,19 @@ class EvalTasks:
                 _LOG.exception("Could not update experiment reviews")
             self._stop.wait(2)
 
-    def review_once(self) -> bool:
+    def review_once(self, group_id: str | None = None) -> bool:
         """Run analysis off the polling thread. Wait for late traces or their final retry."""
         ticket = uuid4().hex
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             group = db.execute("""SELECT g.* FROM ablation_groups g JOIN experiment_reviews r ON g.id=r.group_id
-                                  WHERE r.state='waiting' AND NOT EXISTS (
+                                  WHERE r.state='waiting' AND (? IS NULL OR g.id=?) AND NOT EXISTS (
                                       SELECT 1 FROM jobs j JOIN rounds a ON a.job=j.id
                                       WHERE j.group_id=g.id AND a.due IS NOT NULL)
                                   AND NOT EXISTS (
                                       SELECT 1 FROM jobs j JOIN traces t ON t.job=j.id
                                       WHERE j.group_id=g.id AND t.due IS NOT NULL)
-                                  ORDER BY g.created LIMIT 1""").fetchone()
+                                  ORDER BY g.created LIMIT 1""", (group_id, group_id)).fetchone()
             if group is None:
                 return False
             db.execute("UPDATE experiment_reviews SET state='running',ticket=? WHERE group_id=?", (ticket, group["id"]))
@@ -1126,6 +1236,11 @@ class EvalTasks:
                       "abort_attempted", "abort_failed", "events_error")
             if plan and plan["key"] == "smoke":
                 fields += ("phase", "registration_id", "error")
+            if plan and plan.get("batch"):
+                fields += ("phase", "state", "code", "check", "retries", "task", "repeat_index", "version")
+                if plan["formal"]:
+                    for row in arm["rounds"]:
+                        row.pop("reads", None)
             arm["rounds"] = [{**{key: row[key] for key in fields}, "reads": row.get("reads", []),
                               "tokens_total": row["run"].get("tokens_total"),
                               "tool_calls": row["run"].get("tool_calls")}
@@ -1150,14 +1265,21 @@ class EvalTasks:
         result["spec"] = json.loads(job["spec"])
         if job["package_sha256"] is not None:
             result["spec"].update(program="ases", sha256=job["package_sha256"])
+        plan = json.loads(parent["spec"]).get("experiment", {}) if parent else {}
         if job["group_id"] is not None:
             result["group"] = job["group_id"]
-            if parent and (plan := json.loads(parent["spec"]).get("experiment")):
+            if plan:
                 result["experiment_arm"] = plan["arms"][job["arm_index"]]
         if job["group_id"] is not None or job["package_sha256"] is not None:
             result["spec"]["abilities"] = json.loads(job["abilities"]) if job["abilities"] is not None else None
         result["can_sync"] = self.client_for(job["endpoint"]) is not None
         result["rounds"] = self._rounds_view(rounds)
-        if job["package_sha256"] is not None and not (parent and json.loads(parent["spec"]).get("experiment", {}).get("formal")):
+        if job["package_sha256"] is not None and not plan.get("formal"):
             _attach_readbacks(result["rounds"], reads)
+            if plan.get("batch"):
+                traces = {key: json.loads(r["summary"]) for key, r in reads.items() if r["summary"]
+                          and not json.loads(r["readback"] or "{}").get("previous_only")}
+                eval_batch.assess(plan, {"index": job["arm_index"], "rounds": result["rounds"]}, traces)
+                if result["finished_at"] and any(r["state"] == "collecting" for r in result["rounds"]):
+                    result.update(status="collecting", finished_at=None)
         return result

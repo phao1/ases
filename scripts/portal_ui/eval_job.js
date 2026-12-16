@@ -361,9 +361,9 @@ function mountEvalJob(request, choose, reload) {
     for (const arm of job.arms ?? [job]) for (const round of arm.rounds) {
       const {runner_fault: fault, delivery = {}, evaluation_id: eid, progress_at: changed, synced_at: synced} = round;
       if (!delivery.blocked && (!eid || (!fault && !quick && (job.arms || job.spec.program !== 'ases')))) continue;
-      const version = arm.version ?? job.spec.version;
+      const version = round.version ?? arm.version ?? job.spec.version;
       const line = [eid ? '平台编号 ' + eid : delivery.sync_retry || delivery.guard_rejected ? '平台拒绝缺包请求（HTTP 422）' : '未提交评测',
-        '第 ' + round.rep + ' 轮', version];
+        round.task, '第 ' + (round.repeat_index ?? round.rep) + ' 轮', version];
       if (eid) line.push('平台状态 · ' + evalStatus(round.status));
       if (delivery.version_id) line.push('版本编号 ' + delivery.version_id);
       if (delivery.size) line.push(number.format(delivery.size) + ' 字节');
@@ -440,6 +440,24 @@ function mountEvalJob(request, choose, reload) {
   }
 
   function drawRun(job) {
+    if (job.rounds[0]?.state) {
+      const table = evalTable(['题目', '轮次', '平台判题', '执行核验', '记录'], 'eval-results');
+      const verified = job.rounds.filter(r => r.check.verified);
+      const passed = verified.filter(r => r.check.passed).length;
+      evalTiles([['通过 / 已核实', passed + ' / ' + verified.length, '仅统计执行已核实的作答'],
+        ['总作答数', job.rounds.length, '含待核实和已排除的作答']]);
+      for (const round of job.rounds) {
+        const read = round.reads?.[0];
+        const outcome = read?.platform_passed == null ? '—' : read.platform_passed ? '通过' : '未通过';
+        const state = round.check.verified ? '已核实' : round.code ? '已排除（' + round.code + '）' :
+          round.state === 'collecting' ? '待取执行记录' : evalStatus(round.status);
+        const open = read ? button('看过程', () => detail.open(job, round, {id: read.attempt,
+          short_id: round.task, resolved: read.platform_passed}), 'link-button') : '—';
+        evalRow(table.body, round.task, [round.repeat_index, outcome, state, open]);
+      }
+      replaceBody([evalSection('逐题结果', '平台判题和执行核验分别列出。', table.wrap), ...deliveryPanels(job)]);
+      return;
+    }
     const valid = job.rounds.filter(round => !round.runner_fault);
     const attempts = valid.flatMap(round => round.attempts);
     const passed = attempts.filter(row => evalOutcome(row).tone === 'good').length;
@@ -667,10 +685,46 @@ function mountEvalJob(request, choose, reload) {
     return panel;
   }
 
+  function batchProgress(p) {
+    const eta = p.done === p.total ? '已结束' : p.eta_s == null ? '完成至少 3 次有耗时的作答后估算剩余时间' :
+      '估算还需 ' + evalDuration(p.eta_s) + '，按已完成作答的耗时中位数计算，未考虑并行和排队';
+    const section = evalSection('第 ' + p.current + ' / ' + p.tasks + ' 题 · 已完成 ' + p.done + ' / ' + p.total + ' 次作答', eta);
+    for (const group of p.groups) {
+      const meter = element('progress');
+      meter.max = group.total;
+      meter.value = group.done;
+      meter.setAttribute('aria-label', group.name);
+      const line = element('p', group.name + '　');
+      line.append(meter, '　' + group.done + ' / ' + group.total + '，平台判通过 ' + group.passed + '，执行已核实 ' + group.verified);
+      section.append(line);
+    }
+    const s = p.states;
+    section.append(element('p', '待提交 ' + (s.pending ?? 0) + ' · 待判题 ' + (s.submitted ?? 0) +
+      ' · 待取执行记录 ' + (s.collecting ?? 0) + ' · 工程失败 ' + (s.engineering_failed ?? 0)));
+    section.append(element('p', '平台判通过 ' + p.platform_passed + ' 次，执行已核实 ' + p.verified +
+      ' 次。只有执行、补丁和判题都已核实的作答才计入成绩。'));
+    const list = element('details');
+    list.dataset.key = 'batch-excluded';
+    list.append(element('summary', '被排除（含工程失败）' + p.excluded.length + ' 次'));
+    const reasons = {missing_cli_package: '执行侧缺少程序包', runner_fallback: '执行器改用了本地程序',
+      unmetered: '用量计量未通过核验', window_mismatch: '执行窗口或程序配置不符', empty_patch: '补丁为空',
+      missing_patch: '无法核实补丁', simulated: '模拟作答', execution_failed: '程序执行异常',
+      ungraded: '判题结果缺失', attempt_mismatch: '作答与计划不符', missing_attempt: '缺少答题记录',
+      events_unavailable: '缺少执行器事件', run_incomplete: '运行未正常完成', upload_failed: '上传或核验失败',
+      unconfirmed: '未找到提交回执', rejected: '平台拒绝提交'};
+    for (const item of p.excluded) {
+      list.append(element('p', '第 ' + item.task + ' 题 · ' + p.groups[item.arm].name + ' · 第 ' + item.rep +
+        ' 轮 · ' + (reasons[item.code] ?? '无法核实执行记录') + '（' + item.code + '）' +
+        (item.retries ? ' · 已重试 ' + item.retries + ' 次' : '')));
+    }
+    section.append(list);
+    return section;
+  }
+
   function drawComparison(job) {
     const nameOf = arm => job.experiment?.arms[arm.index]?.name ?? planName(arm).name;
-    const nodes = deliveryPanels(job);
-    if (blockedPair(job)) {
+    const nodes = job.progress ? [batchProgress(job.progress)] : deliveryPanels(job);
+    if (!job.progress && blockedPair(job)) {
       evalTiles([]);
       const original = element('details', undefined, 'card eval-events');
       original.dataset.key = 'original-delivery';
