@@ -16,7 +16,7 @@ from time import time
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from ases import abilities, agent_package, eval_ablation, eval_controller, eval_diagnosis, eval_experiments
-from ases import eval_metrics, eval_observability
+from ases import eval_dispatch, eval_holdout, eval_metrics, eval_observability
 from ases.eval_platform import RUNS_PAGE_SIZE, EvalPlatform, EvalPlatformError
 from ases.eval_delivery import matching_binary, progress_signature, runner_fault, used_local_binary
 from ases.eval_program import RegistrationRequired, ensure_version, inspect_label, missing_cli_rejection
@@ -111,7 +111,7 @@ def _submission(data: dict, client: EvalPlatform) -> tuple[list[tuple[dict, tupl
         shared = client.submission({"eval_set": plan["eval_set"], "model": plan["model"], "agent_engine": "opencode",
                                     "tasks": plan["tasks"], "repeats": plan["repeats"], "start_judge": True,
                                     "kind": "tuning", "label": "ases-" + plan["key"]}, version_required=False)
-        members = [({**shared, "variant": arm["variant"]}, _enabled(arm["abilities"])) for arm in plan["arms"]]
+        members = [({**shared, "variant": arm["variant"]}, tuple(arm["abilities"])) for arm in plan["arms"]]
         return members, {**shared, "experiment": plan, "label": f"{plan['title']} · {plan['eval_set']} · {plan['model']}"}
     if data.get("program") != "ases":
         if data.keys() & {"program", "arms", "abilities"}:
@@ -207,7 +207,7 @@ class EvalTasks:
             job_columns = {column[1] for column in db.execute("PRAGMA table_info(jobs)")}
             for column, kind in (("request", "TEXT"), ("package_file", "TEXT"), ("package_sha256", "TEXT"),
                                  ("group_id", "TEXT"), ("arm_index", "INTEGER"), ("abilities", "TEXT"),
-                                 ("stop_requested", "REAL")):
+                                 ("stop_requested", "REAL"), ("authorized_suite", "TEXT")):
                 if column not in job_columns:
                     db.execute(f"ALTER TABLE jobs ADD COLUMN {column} {kind}")
             db.execute("CREATE INDEX IF NOT EXISTS eval_members ON jobs(group_id,arm_index)")
@@ -360,8 +360,11 @@ class EvalTasks:
         job = uuid4().hex if request_id is None else request_id
         if not isinstance(job, str) or not re.fullmatch(r"[0-9a-f]{32}", job):
             raise EvalPlatformError("请求编号须由 32 位数字或小写字母 a 至 f 组成。")
+        data = data.copy()
+        unlock = eval_dispatch.Unlock.from_portal(data.pop("holdout", None))
         experiment = data.keys() == {"experiment", "digest"}
-        request = _encode(data) if experiment or data.get("program") == "ases" else None
+        split = data.get("eval_set") in (eval_holdout.DIAG, eval_holdout.HOLDOUT)
+        request = _encode(data) if experiment or split or data.get("program") == "ases" else None
         if retry_of:
             request = _encode({**data, "retry_of": retry_of})
         if experiment:
@@ -387,6 +390,11 @@ class EvalTasks:
                 if existing["group_id"] is not None or existing["endpoint"] != client.base_url or original != received:
                     raise EvalPlatformError("该请求编号已用于其他任务设置。", status=409)
                 return job
+            scope = shared if shared is not None else members[0][0]
+            eval_dispatch.authorize(client, scope, unlock)
+            if scope.get("tasks"):
+                for spec, _ in members:
+                    spec["tasks"] = scope["tasks"]
             if retry_of:
                 packages, states = self._saved_pair(db, retry_of, client.base_url, after_repair=after_repair)
             else:
@@ -408,11 +416,11 @@ class EvalTasks:
                 if package is not None:
                     spec["version"] = package.label
                 db.execute("""INSERT INTO jobs(id,endpoint,spec,created,request,package_file,package_sha256,
-                                               group_id,arm_index,abilities) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                                               group_id,arm_index,abilities,authorized_suite) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                            (member_id, client.base_url, _encode(spec), now, request if shared is None else None,
                             package.path.name if package else None, package.sha256 if package else None,
                             job if shared is not None else None, index if shared is not None else None,
-                            _encode(selected) if selected is not None else None))
+                            _encode(selected) if selected is not None else None, spec["eval_set"]))
                 phase, status = ("upload", "uploading") if package else ("queued", "queued")
                 prefix = spec.get("label", "ases")
                 db.executemany("INSERT INTO rounds(job,rep,label,phase,status,due) VALUES(?,?,?,?,?,?)",
@@ -428,13 +436,14 @@ class EvalTasks:
                                (_encode(saved), member_id))
             if any(packages):
                 self._clean_packages(db)
+            unlock.record()
         self._wake.set()
         return job
 
     def _build(self, selected: tuple[str, ...], *, arm: dict | None = None) -> agent_package.AgentPackage:
         try:
             if arm:
-                settings = {k: arm[k] for k in ("window", "opencode", "time_limit_s") if k in arm}
+                settings = {k: arm[k] for k in ("window", "opencode", "time_limit_s", "knockout") if k in arm}
                 return agent_package.build(self._package_dir, abilities=selected, **settings)
             if selected == abilities.ALL:
                 return agent_package.build(self._package_dir)
@@ -470,7 +479,7 @@ class EvalTasks:
             now = time()
             # A live upload claim also covers other rounds using the same package on this endpoint.
             row = db.execute(f"""SELECT rounds.*, jobs.spec, jobs.endpoint, jobs.package_file, jobs.package_sha256, jobs.group_id,
-                                       jobs.stop_requested, groups_.spec AS group_spec
+                                       jobs.stop_requested, jobs.authorized_suite, groups_.spec AS group_spec
                                  FROM rounds JOIN jobs ON rounds.job=jobs.id
                                  LEFT JOIN ablation_groups groups_ ON groups_.id=jobs.group_id
                                  WHERE rounds.due<=? AND jobs.endpoint IN ({placeholders})
@@ -709,7 +718,11 @@ class EvalTasks:
     def _advance(self, row: sqlite3.Row, client: EvalPlatform) -> dict:
         spec = json.loads(row["spec"])
         if row["phase"] == "queued":
-            receipt = client.submit({**spec, "repeats": [row["rep"]], "label": row["label"]})
+            # A pre-gate job may still be queued on upgrade. Never re-gate reads or polling.
+            if (row["authorized_suite"] != spec["eval_set"]
+                    and spec["eval_set"] not in (eval_holdout.PRIMARY, eval_holdout.DEMO)):
+                raise EvalPlatformError("旧任务缺少题单下发确认，请重新选择评测集并提交。", status=403)
+            receipt = client.post_authorized({**spec, "repeats": [row["rep"]], "label": row["label"]})
             eid = receipt.get("evaluation_id")
             updates = {"registration": receipt.get("id"), "evaluation": eid, "phase": "active" if eid else "confirm",
                        "status": receipt.get("status") or "queued", "due": time()}
@@ -732,7 +745,7 @@ class EvalTasks:
                     eid = detail.get("evaluation_id", registration)
                     if detail.get("label") == row["label"] and type(eid) is int and 0 < eid < 2**63:
                         return {"evaluation": eid, "phase": "active", "due": time(), "waiting": None}
-            rows = client.runs(suite=spec["eval_set"], page=page)
+            rows = client.runs(suite=eval_holdout.platform_suite(spec["eval_set"]), page=page)
             for run in rows:
                 matches = (run.get("id") == row["registration"] if row["registration"] is not None
                            else run.get("label") == row["label"])
@@ -849,6 +862,7 @@ class EvalTasks:
             version = f"ASES（{spec['version']}）" if job["package_sha256"] else spec["version"]
             title = " · ".join((spec["eval_set"], version, spec["model"]))
         return {"id": job["id"], "kind": "ablation" if group else "eval", "title": spec.get("label") or title,
+                **({"suite_note": eval_holdout.DEMO_NOTE} if spec["eval_set"] == eval_holdout.DEMO else {}),
                 "runner_fault": next((r["runner_fault"] for r in rounds if r["runner_fault"]), ""),
                 **({"experiment_key": spec["experiment"]["key"]} if group and spec.get("experiment") else {}),
                 "created_at": job["created"], **cls._round_status(rounds)}

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ases import abilities, agent_package, eval_controller
+from ases import abilities, agent_package, eval_controller, eval_dispatch, eval_holdout
 from ases.eval_platform import ENGINES, EvalPlatform, EvalPlatformError
 from ases.eval_program import RegistrationRequired, ensure_version, missing_cli_rejection
 from ases.platform import atomic_replace
@@ -23,6 +23,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     mock.add_argument("--speed", type=float, default=1)
     mock.add_argument("--auth-token", default="")
     commands.add_parser("suites", help="list platform evaluation sets")
+    split = commands.add_parser("split", help="登记 Pro V2 Python 的诊断半份和保留半份")
+    split.add_argument("--suite", choices=[eval_holdout.PRO_V2], required=True)
     commands.add_parser("check-controller", help="只读检查 SSH 和控制机补包配置，不上传或提交任务")
     tasks = commands.add_parser("tasks", help="list tasks and short IDs in an evaluation set")
     tasks.add_argument("suite")
@@ -49,6 +51,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
                                   help="以逗号分隔的能力列表，留空字符串关闭全部能力。默认全部开启，native 模式禁用。")
     for run in (submit, run_ases):
         run.add_argument("--suite", required=True)
+        run.add_argument("--unlock-holdout", metavar="SLUG", default="", help="填写本次解锁的保留集名称")
+        run.add_argument("--reason", "--holdout-reason", default="", help="说明解锁理由，不要填写敏感信息")
+        run.add_argument("--confirm-previous", metavar="ID", help="确认已看过上一次下发记录，填写提示中的编号")
+        run.add_argument("--allow-excluded", action="store_true", help="允许下发默认排除的题单")
         run.add_argument("--model", required=True)
         run.add_argument("--variant", choices=("new", "baseline"))
         run.add_argument("--repeat", type=int, action="append", help="repeat index, can be passed more than once")
@@ -106,8 +112,14 @@ def _run(args: argparse.Namespace) -> None:
     match args.eval_command:
         case "suites":
             result = client.suites()
+        case "split":
+            halves = eval_dispatch.split(client, register=True)
+            result = {args.suite + "#" + key: len(ids) for key, ids in halves.items()}
         case "tasks":
-            result = client.tasks(args.suite)
+            if args.suite in (eval_holdout.DIAG, eval_holdout.HOLDOUT):
+                result = [{"short_id": task} for task in eval_dispatch.task_ids(client, args.suite)]
+            else:
+                result = client.tasks(args.suite)
         case "versions":
             result = client.versions()
         case "register-version":
@@ -132,8 +144,10 @@ def _run(args: argparse.Namespace) -> None:
                                 ("remark", args.remark)):
                 if value is not None:
                     data[name] = value
+            data = client.submission(data, version_required=args.eval_command == "submit")
+            unlock = eval_dispatch.Unlock(args.unlock_holdout, args.reason, args.confirm_previous)
+            eval_dispatch.authorize(client, data, unlock, allow_excluded=args.allow_excluded)
             if args.eval_command == "run-ases":
-                data = client.submission(data, version_required=False)
 
                 def progress(message: str) -> None:
                     print(message, file=sys.stderr, flush=True)
@@ -147,19 +161,21 @@ def _run(args: argparse.Namespace) -> None:
                         ensure_version(client, package, progress=progress, audit=audit)
                     except RegistrationRequired:
                         progress("平台尚未确认同步，将通过本次任务核对执行侧版本。")
-                    progress(f"正在下发评测任务（{package.label}）…")
+                    progress("正在下发评测任务…")
+                    unlock.record()
                     try:
-                        result = client.submit(data)
+                        result = client.post_authorized(data)
                     except EvalPlatformError as exc:
                         if audit.get("controller_status") or "theseus_sync" not in audit or not missing_cli_rejection(exc):
                             raise
                         progress("平台明确拒绝缺包请求，正在补传同一程序。")
                         ensure_version(client, package, progress=progress, resync_ref=str(audit["version_id"]))
-                        result = client.submit(data)
+                        result = client.post_authorized(data)
             else:
-                result = client.submit(data)
+                unlock.record()
+                result = client.post_authorized(data)
         case "runs":
-            result = client.runs(suite=args.suite, page=args.page)
+            result = client.runs(suite=eval_holdout.platform_suite(args.suite) if args.suite else None, page=args.page)
         case "run":
             result = client.run(args.evaluation_id)
         case "attempts":

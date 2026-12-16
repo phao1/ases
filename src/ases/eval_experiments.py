@@ -4,14 +4,14 @@ import hashlib
 import json
 import re
 
-from ases import abilities, eval_bundle
+from ases import abilities, eval_bundle, eval_dispatch, eval_holdout
 from ases.eval_catalog import engine_name
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 
 SMALL = 200_000
 LARGE = 1_000_000
-PILOT_SUITE = "perf-acceptance"
-ACCEPTANCE = ("swe-bench-verified", "multi-swe-bench-java")
+PILOT_SUITE = eval_holdout.PRIMARY
+ACCEPTANCE = tuple(slug for slug, tier in eval_holdout.TIERS.items() if tier == "holdout")
 _ORDER = {
     "map": ("代码地图", "定位符号和调用方，减少找错文件。"),
     "knowledge": ("混合索引与寻址", "检查配置、文档和代码之间的取证是否更完整。"),
@@ -26,16 +26,31 @@ RECIPES = {
     "smoke": ("单题联调", 1, 1),
     "quick": ("最小联调", 1, 1),
     "pilot": ("首轮试跑", 6, 1),
-    "ablation": ("逐项消融", 12, 1),
+    "ablation": ("累加式消融", 12, 1),
+    "ablation-knockout": ("单关式消融", 12, 1),
     "focus": ("单项复测", 12, 3),
     "repeat": ("开发集复测", None, 3),
     "formal": ("独立验收", None, 3),
 }
 
 
-def options() -> dict:
-    return {"recipes": [{"key": key, "title": title, "limit": limit, "rounds": rounds}
-                        for key, (title, limit, rounds) in RECIPES.items()],
+def default_suite(key: str) -> str:
+    if key in ("smoke", "quick"):
+        return eval_holdout.DEMO
+    return ACCEPTANCE[0] if key == "formal" else PILOT_SUITE
+
+
+def options(suites: list[dict] | None = None) -> dict:
+    counts = {row["slug"]: row.get("task_count") for row in suites or []}
+    recipes = []
+    for key, (title, limit, rounds) in RECIPES.items():
+        suite = default_suite(key)
+        count = counts.get(suite)
+        n = min(count, limit) if limit and count is not None else count
+        arms, _ = _design(key, "board")
+        recipes.append({"key": key, "title": title, "limit": limit, "rounds": rounds, "suite": suite,
+                        "tier": eval_holdout.classify(suite), "attempts": n * len(arms) * rounds if n else None})
+    return {"recipes": recipes,
             "focus": [{"id": key, "title": title} for key, (title, _) in _ORDER.items()],
             "acceptance": ACCEPTANCE, "opencode_version": eval_bundle.VERSION}
 
@@ -62,7 +77,7 @@ def _paired_model(windows: dict[str, int | None]) -> str:
 
 def catalog(client: EvalPlatform) -> dict:
     """Preview a one-task pair. Upload and dispatch require a separate, explicit POST."""
-    suites = [{key: row[key] for key in ("slug", "name", "task_count") if key in row} for row in client.suites()]
+    suites = eval_dispatch.suite_choices(client.suites())
     windows = dict(client.model_windows())
     source = "gateway"
     if windows:
@@ -81,10 +96,10 @@ def catalog(client: EvalPlatform) -> dict:
                 if engine == "opencode" or (not engine and name.startswith("myai/")):
                     windows.setdefault(name, None)
         model = next(iter(windows), "")
-    selection = {"key": "smoke", "suite": PILOT_SUITE, "model": model, "focus": "board",
+    selection = {"key": "smoke", "suite": default_suite("smoke"), "model": model, "focus": "board",
                  "inferhub": True, "analysis_model": "", "confirmed_capacity": False}
-    result = {**options(), "suites": suites, "windows": windows, "model_source": source, "defaults": selection}
-    if not any(row["slug"] == PILOT_SUITE for row in suites):
+    result = {**options(suites), "suites": suites, "windows": windows, "model_source": source, "defaults": selection}
+    if not any(row["slug"] == selection["suite"] for row in suites):
         result["issue"] = "平台上没有默认评测集 perf-acceptance。请另选评测集，或点「刷新题目和模型」。"
     elif not model:
         result["issue"] = ("单题联调需要支持 1M 窗口的模型。请点「刷新题目和模型」。" if windows else
@@ -99,8 +114,10 @@ def catalog(client: EvalPlatform) -> dict:
     return result
 
 
-def _arm(key: str, name: str, selected: list[str], *, native: bool = False, window: int = SMALL) -> dict:
-    return {"key": key, "name": name, "abilities": list(abilities.validate(selected)),
+def _arm(key: str, name: str, selected: list[str], *, native: bool = False, window: int = SMALL,
+         knockout: str | None = None) -> dict:
+    return {"key": key, "name": name, "abilities": list(abilities.validate(selected, knockout=knockout)),
+            **({"knockout": knockout} if knockout else {}),
             "opencode": "native" if native else "scout", "window": window,
             "variant": "baseline" if native else "new"}
 
@@ -109,6 +126,15 @@ def _design(key: str, focus: str) -> tuple[list[dict], list[dict]]:
     if key == "quick":
         arm = _arm("full", "ASES · 200K", list(abilities.ALL))
         return [{**arm, "time_limit_s": 300}], []
+    if key == "ablation-knockout":
+        arms = [_arm("full", "八项全开", list(abilities.ALL))]
+        comparisons = []
+        for ability, (label, purpose) in _ORDER.items():
+            selected = [name for name in abilities.ALL if name != ability]
+            arms.append(_arm("without-" + ability, "关闭" + label, selected, knockout=ability))
+            comparisons.append({"key": ability, "name": label, "left": 0, "right": len(arms) - 1,
+                                "goal": purpose, "ability": ability})
+        return arms, comparisons
     if key in {"ablation", "focus"}:
         # Prefix pairs differ by precisely one switch, even for abilities with dependants.
         arms = [_arm("empty", "基础工具", [])]
@@ -138,13 +164,7 @@ def _design(key: str, focus: str) -> tuple[list[dict], list[dict]]:
 
 
 def _scope(client: EvalPlatform, suite: str, limit: int | None) -> list[str]:
-    rows = client.tasks(suite)
-    tasks = [row.get("short_id") for row in rows]
-    if not tasks or any(not isinstance(task, str) or not task.isprintable() or not task.strip()
-                        or task.strip() != task for task in tasks):
-        raise EvalPlatformError("平台题单为空或缺少有效 short_id，请检查评测集。")
-    if len(set(tasks)) != len(tasks):
-        raise EvalPlatformError("平台题目编号重复，无法建立唯一配对。")
+    tasks = eval_dispatch.task_ids(client, suite)
     if limit is None:
         return sorted(tasks)
     # Independent of platform ordering, prior grades, and which abilities are being compared.
@@ -163,8 +183,17 @@ def preview(client: EvalPlatform, selection: dict, *, windows: dict[str, int | N
     if not isinstance(key, str) or key not in RECIPES:
         raise EvalPlatformError("请选择实验方案。")
     formal = key == "formal"
-    if not isinstance(suite, str) or not suite.strip() or suite != suite.strip() or formal != (suite in ACCEPTANCE):
-        raise EvalPlatformError("SWE-bench Verified 和 Multi-SWE-bench Java 专用于独立验收，请为开发实验另选题集。")
+    if "suite" not in selection:
+        suite = default_suite(key)
+    if not isinstance(suite, str) or not suite.strip() or suite != suite.strip():
+        raise EvalPlatformError("请选择评测集。")
+    tier = eval_holdout.classify(suite)
+    if tier == "excluded":
+        raise EvalPlatformError(eval_holdout.exclusion_reason(suite))
+    if tier == "split":
+        raise EvalPlatformError(eval_dispatch.SPLIT_HINT)
+    if formal != (tier == "holdout"):
+        raise EvalPlatformError("独立验收只用保留集，开发实验请选择诊断集。")
     if (not isinstance(model, str) or not model or not model.isprintable() or any(char.isspace() for char in model)
             or model == "myai/" or model.startswith("myai/myai/")):
         raise EvalPlatformError("请选择同一款可用的网关模型。")
@@ -190,7 +219,7 @@ def preview(client: EvalPlatform, selection: dict, *, windows: dict[str, int | N
     tasks = _scope(client, suite, limit)
     blocked = ""
     if formal:
-        info = next((s for s in client.suites() if s.get("slug") == suite), None)
+        info = next((s for s in eval_dispatch.suite_choices(client.suites()) if s["slug"] == suite), None)
         if not info or len(tasks) < 30 or info.get("task_count") not in (None, len(tasks)):
             blocked = "验收需完整题单且至少 30 题，请确认平台返回全部题目。"
         elif not verified:
@@ -204,4 +233,5 @@ def preview(client: EvalPlatform, selection: dict, *, windows: dict[str, int | N
             "inferhub": inferhub, "analysis_model": analysis_model.strip() if inferhub else "", "blocked": blocked}
     encoded = json.dumps([client.base_url, plan], ensure_ascii=False, sort_keys=True)
     plan["digest"] = hashlib.sha256(encoded.encode()).hexdigest()
+    plan["tier"] = tier  # Derived display metadata. Preserve existing smoke retry digests.
     return plan

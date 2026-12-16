@@ -1,3 +1,55 @@
+function suiteTier(row) {
+  if (row.slug === 'swe-bench-pro-21') return '主诊断集';
+  return {diagnostic: '诊断集', holdout: '保留集', split: '待切分', excluded: '默认排除'}[row.tier];
+}
+
+function suiteLabel(row) {
+  return [row.name || row.slug, suiteTier(row), row.task_count == null ? '' : row.task_count + ' 题']
+    .filter(Boolean).join(' · ');
+}
+
+function suiteDisplay(text) {
+  return text.replace('swe-bench-pro-v2-python#diag', 'Pro V2 Python · 诊断半份')
+    .replace('swe-bench-pro-v2-python#holdout', 'Pro V2 Python · 保留半份');
+}
+
+// Use a fresh set of fields for each preview. Never remember consent across submissions.
+function suiteGate(row, container, update) {
+  container.replaceChildren();
+  if (row.note) container.append(element('p', row.note, 'note'));
+  if (row.tier !== 'holdout') return {ready: () => row.tier === 'diagnostic', value: () => undefined};
+  const box = element('fieldset', undefined, 'experiment-scope');
+  box.append(element('legend', '解锁保留集'), element('p', '只跑最终版本。看过平台判分后，这套题就不能再当作未见过的新题。'));
+  function field(text, type) {
+    const label = element('label', undefined, type === 'checkbox' ? 'experiment-check' : '');
+    const input = element('input');
+    input.type = type;
+    input.autocomplete = 'off';
+    if (type === 'checkbox') label.append(input, text);
+    else label.append(element('span', text), input);
+    box.append(label);
+    return input;
+  }
+  const checked = field('我确认本次用于最终验收', 'checkbox');
+  const slug = field('请键入题单名 ' + row.slug, 'text');
+  const reason = field('解锁理由（不要填写地址、版本标签或凭据）', 'text');
+  reason.maxLength = 500;
+  let again;
+  const previous = row.previous;
+  if (previous) {
+    box.append(element('p', '上次下发于 ' + new Date(previous.time).toLocaleString('zh-CN') +
+      '，理由为「' + previous.reason + '」。ASES 提交号为 ' + previous.commit + '。', 'experiment-warning'));
+    again = field('我已核对上次记录，确认再次下发', 'checkbox');
+  }
+  box.addEventListener('input', update);
+  container.append(box);
+  return {
+    ready: () => checked.checked && slug.value === row.slug && !!reason.value.trim() && (!again || again.checked),
+    value: () => ({checked: checked.checked, slug: slug.value, reason: reason.value.trim(),
+      confirm_previous: again?.checked ? previous.id : undefined}),
+  };
+}
+
 function mountEvalPlatform(request, choose) {
   const panel = byId('launch-platform-eval');
   const form = byId('eval-platform-form');
@@ -14,7 +66,9 @@ function mountEvalPlatform(request, choose) {
   const saveConnection = byId('eval-save-connection');
   const firstSuite = 'perf-acceptance', firstTask = 'expr-try-catch-errors';  // the platform guide's example
   const manualTask = '*';
-  let catalog, settings, retrySubmission, settingAction;
+  let catalog, settings, retrySubmission, settingAction, gate;
+  const gatePanel = element('div');
+  start.parentNode.before(gatePanel);
   let loading = false, loadingSettings = false, submitting = false;
   const split = value => value.trim().split(/[,，\s]+/).filter(Boolean);
   const selection = () => fields.eval_set.value;
@@ -28,7 +82,7 @@ function mountEvalPlatform(request, choose) {
   function updateButtons() {
     const saving = settingAction === 'save';
     start.disabled = saving || loading || submitting || !catalog || !selection() || (!isAses() && !fields.version.value)
-      || !selectedModel() || taskCount() === 0 || (comparing() && !arms.ready());
+      || !gate?.ready() || !selectedModel() || taskCount() === 0 || (comparing() && !arms.ready());
     refreshCatalog.disabled = saving || loading;
     testConnection.disabled = Boolean(settingAction);
     saveConnection.disabled = Boolean(settingAction) || loading || submitting;
@@ -79,7 +133,7 @@ function mountEvalPlatform(request, choose) {
   async function loadTasks() {
     const suite = selection();
     const row = catalog?.suites.find(item => item.slug === suite);
-    if (!row) return;
+    if (!row || ['split', 'excluded'].includes(row.tier)) return;
     const whole = ['', row.task_count == null ? '整套题' : `整套题（${row.task_count} 题）`];
     const manual = [manualTask, '自己填题目编号…'];
     selectOptions(fields.task_choice, [whole, manual], manualTask);
@@ -224,8 +278,8 @@ function mountEvalPlatform(request, choose) {
       }
       const current = suites.some(row => row.slug === selection()) ? selection() : undefined;
       const selected = [current, recall().suite, firstSuite].find(slug => suites.some(row => row.slug === slug));
-      selectOptions(fields.eval_set, suites.map(row => [row.slug,
-        [row.name || row.slug, row.task_count == null ? null : `${row.task_count} 题`].filter(Boolean).join(' · ')]), selected);
+      selectOptions(fields.eval_set, suites.map(row => [row.slug, suiteLabel(row)]), selected);
+      gate = suiteGate(suites.find(row => row.slug === selection()), gatePanel, updateButtons);
       if (!current) {
         clearTasks();
         loadTasks();
@@ -324,8 +378,9 @@ function mountEvalPlatform(request, choose) {
   fields.model.addEventListener('input', updateButtons);
   fields.eval_set.addEventListener('change', () => {
     clearTasks();
+    gate = suiteGate(catalog.suites.find(row => row.slug === selection()), gatePanel, updateButtons);
     loadTasks();
-    updateButtons();
+    updateHint();
   });
   fields.task_choice.addEventListener('change', () => {
     updateManualTasks();
@@ -353,6 +408,7 @@ function mountEvalPlatform(request, choose) {
       const program = isAses() ? {program: 'ases', agent_engine: 'opencode'}
         : {version: fields.version.value, agent_engine: fields.agent_engine.value};
       const data = {...program, source: 'eval-platform', suite: selection(),
+                    holdout: gate.value(),
                     model: selectedModel(), repeats: Array.from({length: rounds}, (_, index) => index + 1),
                     tasks: chosen, start_judge: fields.start_judge.checked};
       if (comparing()) data.arms = arms.value();
@@ -375,7 +431,9 @@ function mountEvalPlatform(request, choose) {
       retrySubmission = undefined;
       remember({suite: data.suite, task: chosen.length === 1 ? chosen[0] : undefined, model: data.model});
       choose(data.arms ? 'ablation' : 'eval', id, true);
+      if (data.holdout) await loadCatalog();
     } catch (error) {
+      if (error.status === 409) await loadCatalog();
       showSubmitError(form, 'eval-submit-error', error);
     } finally {
       submitting = false;

@@ -509,7 +509,22 @@ class EvalPlatform:
         return payload
 
     def submit(self, data: dict) -> dict:
-        payload = self.submission(data)
+        """Direct submissions use the same gate as the durable task queue."""
+        from ases.eval_dispatch import Unlock, authorize
+
+        data = data.copy()
+        unlock = Unlock.from_portal(data.pop("holdout", None))
+        spec = self.submission(data)
+        authorize(self, spec, unlock)
+        unlock.record()
+        return self.post_authorized(spec)
+
+    def post_authorized(self, spec: dict) -> dict:
+        """Send one already authorized round, including retries of that round."""
+        from ases.eval_holdout import platform_suite
+
+        payload = self.submission(spec)
+        payload["eval_set"] = platform_suite(payload["eval_set"])
         receipt = self._object("/api/runs", payload=payload)
         ids = {key: receipt[key] for key in ("id", "evaluation_id")
                if type(receipt.get(key)) is int and 0 < receipt[key] < 2**63}

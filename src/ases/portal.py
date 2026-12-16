@@ -20,7 +20,7 @@ from time import time
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
-from ases import abilities, config, eval_controller, eval_experiments, eval_observability
+from ases import abilities, config, eval_controller, eval_dispatch, eval_experiments, eval_holdout, eval_observability
 from ases import eval_platform as platform_api
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
 from ases.agents.kernels import KernelUnavailable
@@ -536,8 +536,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 return
             client = self._eval_client(catalog=path in {"/api/eval/catalog", "/api/eval/tasks"})
             if path == "/api/eval/catalog" and not fields:
-                suites = [{key: row[key] for key in ("slug", "name", "task_count") if key in row}
-                          for row in client.suites()]
+                suites = eval_dispatch.suite_choices(client.suites(), local=local and _loopback(self.client_address[0]))
                 versions = client.versions() if suites else []
                 local_models = {profile.model for name, source in options.model_configs.items() if name != "example"
                                 for profile in source.profiles.values() if not profile.builtin}
@@ -552,10 +551,10 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._json(200, {"suites": suites, **catalog, **issue,
                                  "abilities": [{"id": name, "needs": list(needs)} for name, needs in abilities.NEEDS.items()]})
             elif path == "/api/eval/tasks" and fields.keys() == {"suite"}:
-                tasks = client.tasks(fields["suite"][0])
-                self._json(200, {"short_ids": [row["short_id"] for row in tasks if isinstance(row.get("short_id"), str)]})
+                self._json(200, {"short_ids": eval_dispatch.task_ids(client, fields["suite"][0])})
             elif path == "/api/eval/runs" and fields.keys() <= {"suite", "page"}:
-                self._json(200, {"runs": client.runs(suite=fields.get("suite", [None])[0],
+                suite = fields.get("suite", [None])[0]
+                self._json(200, {"runs": client.runs(suite=eval_holdout.platform_suite(suite) if suite else suite,
                                                      page=int(fields.get("page", ["1"])[0]))})
             elif not fields and (match := _EVAL_RUN_ROUTE.fullmatch(path)):
                 evaluation_id = int(match[1])
@@ -650,9 +649,10 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
             elif path == "/api/eval/experiments":
                 connection = self._local_eval_settings()
                 body = self._body()
+                holdout = body.pop("holdout", None)
                 if body.keys() != {"selection", "digest", "request_id"} or not isinstance(body["request_id"], str):
                     raise _RequestError(400, "请先预览实验范围，再提交任务。")
-                job_id = connection.submit({"experiment": body["selection"], "digest": body["digest"]},
+                job_id = connection.submit({"experiment": body["selection"], "digest": body["digest"], "holdout": holdout},
                                            request_id=body["request_id"])
                 self._json(202, {"id": job_id})
             elif match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/([1-9][0-9]{{0,18}})/refresh-traces", path):

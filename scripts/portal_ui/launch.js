@@ -454,7 +454,8 @@ function mountLaunch() {
       const tone = job.runner_fault ? 'bad' : onPlatform(job.kind) ? evalTone(job.status) : runTone[job.status] ?? 'run';
       const line = element('small', undefined, 'launch-history-status');
       line.append(element('span', status, 'dot dot-' + tone), document.createTextNode(kind));
-      item.append(element('strong', (job.title ?? job.source).replace(/（ases-[0-9a-f]{12}）/, '')), line, element('small', date));
+      const title = (job.title ?? job.source).replace(/（ases-[0-9a-f]{12}）/, '');
+      item.append(element('strong', onPlatform(job.kind) ? suiteDisplay(title) : title), line, element('small', date));
       return item;
     }));
   }

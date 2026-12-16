@@ -476,14 +476,14 @@ async function main() {
     });
 
     await check(3, async () => {
-      await page.fill(formSelector('eval_set'), 'swe-bench-pro-v2-python');
-      await page.wait(() => document.querySelector('#eval-platform-form [name="task_choice"]').value === 'pro-v2-py-01',
+      await page.fill(formSelector('eval_set'), 'swe-bench-pro-21');
+      await page.wait(() => document.querySelector('#eval-platform-form [name="task_choice"]').value === 'pro-21-01',
         'the task list');
       await page.fill(formSelector('task_choice'), '');
-      await cancelWholeSet(page, 237);
+      await cancelWholeSet(page, 20);
       assert.equal((await api(mock, '/_mock/status', mockHeaders)).run_posts, 0);
       await page.fill(formSelector('task_choice'), '*');
-      await page.fill(formSelector('tasks'), 'pro-v2-py-01');
+      await page.fill(formSelector('tasks'), 'pro-21-01');
       await page.fill(formSelector('repeats'), '2');
       await page.click('#eval-start');
       await page.wait(() => document.querySelectorAll('#launch-jobs .launch-history-item').length === 1,
@@ -496,7 +496,7 @@ async function main() {
       assert.equal((await api(mock, '/_mock/status', headers)).run_posts, 2);
       const posted = (await api(mock, '/api/runs', headers)).filter(row => row.label.includes(jobId));
       assert.deepEqual(posted.map(row => row.repeat_index).sort(), [1, 2]);
-      assert(posted.every(row => row.tasks_subset.join() === 'pro-v2-py-01' && row.model === 'claude-opus-4-5'));
+      assert(posted.every(row => row.tasks_subset.join() === 'pro-21-01' && row.model === 'claude-opus-4-5'));
     });
 
     await check(4, async () => {
@@ -549,13 +549,13 @@ async function main() {
       await page.wait(() => document.querySelector('#eval-platform-status').textContent.includes('共 9 套') &&
         !document.querySelector('#eval-start').disabled, 'the ASES start button with no platform versions');
       assert(await page.evaluate(selector => document.querySelector(selector).checked, asesChoice));
-      await page.fill(formSelector('eval_set'), 'swe-bench-pro-v2-python');
-      await page.wait(() => document.querySelector('#eval-platform-form [name="task_choice"]').value === 'pro-v2-py-01',
+      await page.fill(formSelector('eval_set'), 'swe-bench-pro-21');
+      await page.wait(() => document.querySelector('#eval-platform-form [name="task_choice"]').value === 'pro-21-01',
         'the task list');
       await page.fill(formSelector('task_choice'), '');
-      await cancelWholeSet(page, 237);
+      await cancelWholeSet(page, 20);
       assert.equal((await api(asesMock, '/_mock/status', mockHeaders)).run_posts, 0);
-      await page.fill(formSelector('task_choice'), 'pro-v2-py-01');
+      await page.fill(formSelector('task_choice'), 'pro-21-01');
       await page.click('#eval-start');
       const launch = await until(async () => (await api(portal.address, '/api/jobs')).jobs.find(row => row.id !== jobId),
         'the ASES job to appear in history');
@@ -576,7 +576,7 @@ async function main() {
       await page.wait(version => document.querySelector('#eval-job-meta').textContent.includes(`ASES（${version}）`) &&
         document.querySelector('#eval-job-status').textContent === '已完成' &&
         document.querySelector('#eval-job-progress [aria-current="step"]')?.textContent === '完成' &&
-        document.querySelector('#eval-job-rounds tbody tr')?.firstElementChild.textContent === 'pro-v2-py-01',
+        document.querySelector('#eval-job-rounds tbody tr')?.firstElementChild.textContent === 'pro-21-01',
         'the ASES program, finished step and task short ID', asesJob.spec.version);
     });
 

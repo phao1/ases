@@ -143,7 +143,7 @@ function mountEvalJob(request, choose, reload) {
 
   function drawHead(job) {
     byId('eval-job-title').textContent = job.experiment?.title || job.experiment_arm?.name || job.spec.label
-      || (job.kind === 'ablation' ? `能力对比 · ${job.spec.eval_set}` : job.spec.eval_set);
+      || (job.kind === 'ablation' ? '能力对比 · ' : '') + suiteDisplay(job.spec.eval_set);
     status.className = `pill pill-${evalTone(job.status)}`;
     status.textContent = evalStatus(job.status);
     if (job.experiment_metrics?.check?.preflight_blocked || blockedPair(job)) {
@@ -166,8 +166,9 @@ function mountEvalJob(request, choose, reload) {
     const program = job.spec.program === 'ases' ? `ASES（${job.spec.version}）` : `${evalEngine(job.spec.agent_engine)} · ${job.spec.version}`;
     byId('eval-job-meta').textContent = [
       job.kind === 'ablation' ? null : job.experiment_arm ? job.spec.version : program,
-      job.experiment && job.spec.eval_set, job.spec.model, tasks ? `${tasks} 题` : '整套题',
+      job.experiment && suiteDisplay(job.spec.eval_set), job.spec.model, tasks ? `${tasks} 题` : '整套题',
       job.experiment && `${job.spec.repeats.length} 轮 · ${job.arms.length} 组`,
+      job.suite_note,
       new Date(job.created_at * 1000).toLocaleString('zh-CN', {dateStyle: 'medium', timeStyle: 'short'}) + ' 开始',
     ].filter(Boolean).join(' · ');
     if (job.group && job.spec.abilities && !job.experiment_arm) {

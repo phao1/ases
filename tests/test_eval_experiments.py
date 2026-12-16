@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from ases import abilities, agent_package, eval_bundle, eval_observability, eval_program, eval_tasks
+from ases import abilities, agent_package, config, eval_bundle, eval_observability, eval_program, eval_tasks
 from ases.agent_package import build as _real_build
 from ases.eval_delivery import ArtifactAPI
 from ases.eval_diagnosis import diagnose as _real_diagnose
@@ -57,7 +57,7 @@ class Platform:
         self.builds[package.label] = config
         return package
 
-    def submit(self, payload):
+    def post_authorized(self, payload):
         self.payloads.append(self.submission(payload))
         return {"evaluation_id": len(self.payloads)}
 
@@ -86,7 +86,8 @@ class Platform:
 
 
 @pytest.fixture
-def platform(monkeypatch):
+def platform(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "RUNS_DIR", tmp_path)
     stub = Platform()
     monkeypatch.setattr(eval_tasks, "time", lambda: stub.now)
     monkeypatch.setattr(agent_package, "build", stub.build)
@@ -178,7 +179,7 @@ def test_pair_without_sync_field(tmp_path, platform, monkeypatch, case):
     tasks = EvalTasks(tmp_path / "db", platform)
     versions, writes, posts = {}, [], []
     registered = set()
-    accept = platform.submit
+    accept = platform.post_authorized
     platform.artifact_contract = lambda: ArtifactAPI(documented=True, listing=True, implicit_kind=True)
     platform.versions = lambda: list(versions.values())
 
@@ -216,7 +217,7 @@ def test_pair_without_sync_field(tmp_path, platform, monkeypatch, case):
         return accept(payload)
 
     platform.register_version, platform.version_artifacts = register, listing
-    platform.upload_binary, platform.submit = upload, submit
+    platform.upload_binary, platform.post_authorized = upload, submit
     platform.runs = Mock(return_value=[])
 
     def old_upload(client, package, *, audit, confirmed_ref, paired, original_ref=None):
@@ -276,7 +277,7 @@ def test_pair_without_sync_field(tmp_path, platform, monkeypatch, case):
                 rejected = tasks.retry_pair(group, after_repair=True)
                 _sync(tasks)
                 assert writes == ["run", "run"] and tasks.get(rejected)["needs_backend_repair"]
-                platform.submit = accept
+                platform.post_authorized = accept
                 repaired = tasks.retry_pair(rejected, after_repair=True)
                 _sync(tasks)
                 assert tasks.retry_pair(rejected, after_repair=True) == repaired
@@ -631,7 +632,12 @@ def test_formal_keeps_full_holdout_and_never_schedules_analysis(tmp_path, platfo
         _submit(tasks, FORMAL)
     platform.ids.append(removed)
     platform.task_count += 1
-    job = _submit(tasks, {**FORMAL, "inferhub": True, "analysis_model": "ignored"})
+    selection = {**FORMAL, "inferhub": True, "analysis_model": "ignored"}
+    with pytest.raises(EvalPlatformError, match="保留集"):
+        _submit(tasks, selection)
+    assert not platform.builds
+    job = tasks.submit({"experiment": selection, "digest": preview(platform, selection)["digest"],
+                        "holdout": {"checked": True, "slug": selection["suite"], "reason": "独立验收"}})
     _sync(tasks)
     result = tasks.get(job)
     plan = result["experiment"]
@@ -764,7 +770,7 @@ def test_controller_pair_verifies_both_before_any_run(tmp_path, platform, monkey
     versions, uploads, requests, submitted = {}, [], [], []
     platform.versions = lambda: list(versions.values())
     tasks = EvalTasks(tmp_path / "db", platform)
-    accept = platform.submit
+    accept = platform.post_authorized
 
     def register(label, engine):
         ref = len(versions) + 443
@@ -812,7 +818,7 @@ def test_controller_pair_verifies_both_before_any_run(tmp_path, platform, monkey
         return ["verified", "repaired"]
 
     platform.register_version, platform.version_artifacts = register, listing
-    platform.upload_binary, platform.submit = upload, submit
+    platform.upload_binary, platform.post_authorized = upload, submit
     platform.runs = Mock(return_value=[])
     monkeypatch.setattr(eval_controller, "verify", controller)
     selection = {**PILOT, "key": "smoke"}

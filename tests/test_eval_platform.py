@@ -14,21 +14,22 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from ases import abilities, cli, cli_compare, eval_platform, eval_settings, eval_tasks, portal
+from ases import abilities, cli, cli_compare, config, eval_platform, eval_settings, eval_tasks, portal
 from ases.compare import CompareRuntime
 from ases.eval_mock import MockEvalPlatform
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 
 from test_portal_live import portal_config_root, serve_portal
 
-_SUITE = "swe-bench-pro-v2-python"
+_SUITE = "swe-bench-pro-21"
 _VERSION = "opencode-1.14.1"
-_TASK = "pro-v2-py-02"
+_TASK = "pro-21-02"
 _CREDENTIAL = "fixture-eval-credential"
 
 
 @pytest.fixture(autouse=True)
-def no_eval_environment(monkeypatch):
+def no_eval_environment(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "RUNS_DIR", tmp_path)
     for name in ("ASES_EVAL_BASE_URL", "ASES_EVAL_TOKEN", "ASES_EVAL_COOKIE", "ASES_EVAL_CA_FILE",
                  "ASES_EVAL_MOCK_FAULTS"):
         monkeypatch.delenv(name, raising=False)
@@ -98,7 +99,7 @@ def test_platform_portal_catalog_submit_and_attempts(eval_endpoint, serve_portal
         eval_platform=EvalPlatform(url + "/docs", token=_CREDENTIAL)
     ) as request:
         code, catalog = request("GET", "/api/eval/catalog")
-        assert code == 200 and catalog["suites"] == mock.suites
+        assert code == 200 and [{k: row[k] for k in ("slug", "name", "task_count")} for row in catalog["suites"]] == mock.suites
         assert len(catalog["versions"]) == 4 and _CREDENTIAL not in json.dumps(catalog)
         for engine, history_model, gateway_model in (
             ("opencode", "myai/deepseek-v3.2", "myai/gateway-demo-model"),
@@ -128,6 +129,33 @@ def test_platform_portal_catalog_submit_and_attempts(eval_endpoint, serve_portal
         assert request("GET", f"/api/eval/runs/{evaluation}/attempts")[1]["attempts"][0]["resolved"]
         status, body = request("POST", "/api/eval/runs", _spec(model="missing"), authorized=True)
         assert status == 422 and "body.model unknown model" in body["error"]
+
+
+def test_portal_routes_share_holdout_confirmation_and_leave_history_readable(eval_endpoint, serve_portal):
+    with eval_endpoint() as (url, mock), serve_portal(eval_platform=EvalPlatform(url)) as request:
+        suite = "multi-swe-bench-java"
+        selection = {"key": "formal", "suite": suite, "model": "gateway-demo-model"}
+        route = "/api/eval/experiments"
+        code, plan = request("POST", route + "/preview", selection, authorized=True)
+        assert code == 200 and plan["tier"] == "holdout" and not plan["blocked"]
+        experiment = {"selection": selection, "digest": plan["digest"], "request_id": "b" * 32}
+        raw = _spec(eval_set=suite, tasks=[])
+        custom = _portal_spec(eval_set=suite, tasks=[])
+        for path, body in ((route, experiment), ("/api/eval/runs", raw), ("/api/batches", custom)):
+            status, error = request("POST", path, body, authorized=True)
+            assert status == 400 and "保留集" in error["error"]
+        assert mock.run_posts == mock.upload_posts == 0
+        unlock = {"checked": True, "slug": suite, "reason": "跨语言验收"}
+        status, _ = request("POST", "/api/eval/runs", {**raw, "holdout": unlock}, authorized=True)
+        assert status == 202 and mock.run_posts == 1
+        assert request("GET", "/api/eval/runs?suite=" + suite)[1]["runs"]
+        rows = {row["slug"]: row for row in request("GET", route)[1]["suites"]}
+        assert "从空项目" in rows["zero2repo"]["note"]
+        previous = rows[suite]["previous"]
+        status, error = request("POST", route, {**experiment, "holdout": unlock}, authorized=True)
+        assert status == 409 and previous["commit"] in error["error"] and previous["reason"] in error["error"]
+        unlock["confirm_previous"] = previous["id"]
+        assert request("POST", "/api/batches", {**custom, "holdout": unlock}, authorized=True)[0] == 202
 
 
 def test_gateway_models_are_suggested_without_history(eval_endpoint, serve_portal, portal_config_root):
@@ -167,7 +195,7 @@ def test_gateway_unavailable_does_not_break_catalog(eval_endpoint, serve_portal,
         monkeypatch.setattr(client._opener, "open", open_request)
         with serve_portal(eval_platform=client) as request:
             status, catalog = request("GET", "/api/eval/catalog")
-        assert status == 200 and catalog["suites"] == mock.suites
+        assert status == 200 and [{k: row[k] for k in ("slug", "name", "task_count")} for row in catalog["suites"]] == mock.suites
         assert len(timeouts) == 1 and 0 < timeouts[0] <= 5
         assert catalog["models"]["opencode"][0]["id"] == "myai/deepseek-v3.2"
         assert catalog["models"]["claude-code"][0]["id"] == "claude-sonnet-4-5"
@@ -534,7 +562,7 @@ def test_uncertain_dispatch_is_reconciled_after_restart_and_late_results_are_col
         pages = []
         tries = 0
 
-        def submit(self, data):
+        def post_authorized(self, data):
             self.sent.append(data)
             raise EvalPlatformError("派发回执丢失", status=502)
 
@@ -558,7 +586,7 @@ def test_uncertain_dispatch_is_reconciled_after_restart_and_late_results_are_col
     path = tmp_path / "tasks.sqlite3"
     client = Platform()
     tasks = eval_tasks.EvalTasks(path, client)
-    job = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    job = tasks.submit({"eval_set": _SUITE, "agent_engine": "opencode", "version": "v", "model": "m"})
     assert tasks.sync_once()
     assert "回执" in tasks.get(job)["rounds"][0]["error"]
     tasks = eval_tasks.EvalTasks(path, client)
@@ -637,7 +665,7 @@ def test_running_job_keeps_last_results_on_outage_and_only_resumes_on_original_p
         status = "running"
         result_available = True
 
-        def submit(self, data):
+        def post_authorized(self, data):
             return {"id": 12, "evaluation_id": 37, "status": "queued"}
 
         def run(self, eid):
@@ -655,7 +683,7 @@ def test_running_job_keeps_last_results_on_outage_and_only_resumes_on_original_p
     path = tmp_path / "eval.sqlite3"
     client = Platform()
     tasks = eval_tasks.EvalTasks(path, client)
-    job = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    job = tasks.submit({"eval_set": _SUITE, "agent_engine": "opencode", "version": "v", "model": "m"})
     assert tasks.sync_once() and tasks.sync_once()
     first = tasks.get(job)["rounds"][0]
     clock[0] += 60
@@ -695,7 +723,7 @@ class _FakePlatform:
 @pytest.mark.parametrize("separate_ids", [False, True])
 def test_receipt_id_can_address_a_run_without_confusing_overlapping_ids(tmp_path, separate_ids):
     class Platform(_FakePlatform):
-        def submit(self, data):
+        def post_authorized(self, data):
             self.posts.append(data)
             return {"id": 17}
 
@@ -728,7 +756,7 @@ def test_unsent_dispatch_is_retried_and_a_lost_dispatch_ends_with_an_actionable_
     class Refused(_FakePlatform):
         down = True
 
-        def submit(self, data):
+        def post_authorized(self, data):
             self.posts.append(data)
             if self.down:
                 raise EvalPlatformError("无法连接评测平台。", status=502, unsent=True)
@@ -736,7 +764,7 @@ def test_unsent_dispatch_is_retried_and_a_lost_dispatch_ends_with_an_actionable_
 
     client = Refused()
     tasks = EvalTasks(tmp_path / "a.sqlite3", client)
-    job = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    job = tasks.submit({"eval_set": _SUITE, "agent_engine": "opencode", "version": "v", "model": "m"})
     assert tasks.sync_once()
     assert tasks.get(job)["status"] == "queued" and "无法连接" in tasks.get(job)["rounds"][0]["error"]
     client.down = False
@@ -745,7 +773,7 @@ def test_unsent_dispatch_is_retried_and_a_lost_dispatch_ends_with_an_actionable_
     assert len(client.posts) == 2 and tasks.get(job)["rounds"][0]["evaluation_id"] == 4
 
     class Lost(_FakePlatform):
-        def submit(self, data):
+        def post_authorized(self, data):
             self.posts.append(data)
             raise EvalPlatformError("连接中断", status=502)
 
@@ -754,7 +782,7 @@ def test_unsent_dispatch_is_retried_and_a_lost_dispatch_ends_with_an_actionable_
 
     client = Lost()
     tasks = EvalTasks(tmp_path / "b.sqlite3", client)
-    job = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    job = tasks.submit({"eval_set": _SUITE, "agent_engine": "opencode", "version": "v", "model": "m"})
     for _ in range(30):
         clock[0] += 60
         tasks.sync_once()
@@ -770,7 +798,7 @@ def test_rate_limited_dispatch_is_retried_not_failed(tmp_path, monkeypatch):
     clock = _fake_clock(monkeypatch)
 
     class Busy(_FakePlatform):
-        def submit(self, data):
+        def post_authorized(self, data):
             self.posts.append(data)
             if len(self.posts) == 1:
                 raise EvalPlatformError("评测平台返回 HTTP 429。", status=429)
@@ -778,7 +806,7 @@ def test_rate_limited_dispatch_is_retried_not_failed(tmp_path, monkeypatch):
 
     client = Busy()
     tasks = EvalTasks(tmp_path / "a.sqlite3", client)
-    job = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    job = tasks.submit({"eval_set": _SUITE, "agent_engine": "opencode", "version": "v", "model": "m"})
     assert tasks.sync_once() and not tasks.get(job)["finished_at"]
     clock[0] += 60
     assert tasks.sync_once() and tasks.get(job)["rounds"][0]["evaluation_id"] == 4
@@ -792,7 +820,7 @@ def test_subset_run_finishes_and_missing_results_do_not_block_forever(tmp_path, 
     class Finished(_FakePlatform):
         attempts_rows = [{"short_id": "a", "resolved": False}]
 
-        def submit(self, data):
+        def post_authorized(self, data):
             return {"id": 1, "evaluation_id": 2, "status": "queued"}
 
         def run(self, eid):
@@ -806,12 +834,12 @@ def test_subset_run_finishes_and_missing_results_do_not_block_forever(tmp_path, 
 
     client = Finished()
     tasks = EvalTasks(tmp_path / "a.sqlite3", client)
-    subset = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m",
+    subset = tasks.submit({"eval_set": _SUITE, "agent_engine": "opencode", "version": "v", "model": "m",
                            "tasks": ["a"]})
     assert tasks.sync_once() and tasks.sync_once()
     assert tasks.get(subset)["status"] == "done" and tasks.get(subset)["finished_at"]
 
-    whole = tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    whole = tasks.submit({"eval_set": _SUITE, "agent_engine": "opencode", "version": "v", "model": "m"})
     for _ in range(4):
         clock[0] += 60
         tasks.sync_once()
@@ -833,7 +861,7 @@ def test_active_round_reads_results_only_when_the_run_changes_or_a_minute_passes
         detail = {"status": "running", "task_count": 500}
         attempt_reads = 0
 
-        def submit(self, data):
+        def post_authorized(self, data):
             return {"id": 1, "evaluation_id": 2, "status": "queued"}
 
         def run(self, eid):
@@ -848,7 +876,7 @@ def test_active_round_reads_results_only_when_the_run_changes_or_a_minute_passes
 
     client = Long()
     tasks = EvalTasks(tmp_path / "a.sqlite3", client)
-    tasks.submit({"eval_set": "suite", "agent_engine": "opencode", "version": "v", "model": "m"})
+    tasks.submit({"eval_set": _SUITE, "agent_engine": "opencode", "version": "v", "model": "m"})
     end = clock[0] + 600
     while clock[0] < end:
         clock[0] += 1
@@ -895,7 +923,7 @@ def test_mock_platform_lifecycle_and_wrapped_reads(eval_endpoint):
         perf = {row["short_id"] for row in client.tasks("perf-acceptance")}
         assert len(perf) == 12 and {"perf-01", "perf-02", "perf-03", "perf-04", "expr-try-catch-errors"} <= perf
         assert len(client.versions()) == 4 and len(client.runs()) == 20
-        assert len(client.tasks(_SUITE)) == 4
+        assert len(client.tasks(_SUITE)) == 20
         assert _mock_response(url, "/api/eval-sets?fault=empty") == (200, {"items": []})
         assert _mock_response(url, "/api/versions?wrap=data")[1]["data"] == client.versions()
         assert _mock_response(url, "/api/runs?wrap=results")[1]["results"] == client.runs()
@@ -982,7 +1010,7 @@ def test_content_limits_path_segments_and_literal_and_pattern_redaction(monkeypa
 def test_portal_attempt_log_metadata_previews_download_and_partial_failure(eval_endpoint, serve_portal, monkeypatch):
     monkeypatch.setattr(eval_tasks, "_POLL", .02)
     with eval_endpoint(speed=200) as (url, mock), serve_portal(eval_platform=EvalPlatform(url)) as request:
-        code, received = request("POST", "/api/batches", _portal_spec(tasks=["pro-v2-py-01"]), authorized=True)
+        code, received = request("POST", "/api/batches", _portal_spec(tasks=["pro-21-01"]), authorized=True)
         assert code == 202
         ident = received["id"]
         job_path = f"/api/jobs/{ident}"

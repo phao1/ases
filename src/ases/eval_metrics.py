@@ -11,6 +11,7 @@ from ases.eval_ablation import _number, _task
 from ases.eval_bundle import VERSION
 from ases.eval_catalog import _NO_DATE, _date
 from ases.eval_experiments import LARGE, SMALL
+from ases.eval_holdout import DEMO, DEMO_NOTE, platform_suite
 from ases.eval_observability import _flag, attempt_id
 from ases.eval_trace import STARTUP_CODES
 
@@ -123,7 +124,7 @@ def matching_attempts(plan: dict, arm: dict) -> dict[tuple[str, int], tuple[dict
         suite = run.get("eval_set")
         if isinstance(suite, dict):
             suite = suite.get("slug")
-        if suite and plan.get("eval_set") and suite != plan["eval_set"]:
+        if suite and plan.get("eval_set") and suite != platform_suite(plan["eval_set"]):
             continue
         if run.get("version_label") and arm.get("version") and run["version_label"] != arm["version"]:
             continue
@@ -289,6 +290,8 @@ def _decision(plan: dict, row: dict, statuses: set[str]) -> tuple[str, str]:
                 return "exploratory", "配对记录中没有观察到该能力触发，当前差值无法说明使用它的收益。"
             return "exploratory", "没有记录到显式工具调用。该开关也可能通过索引或提示内容影响结果。"
         return "exploratory", "消融差值用于定位改进方向，多项对比未做多重检验校正。"
+    if plan.get("eval_set") == DEMO:
+        return "pilot", DEMO_NOTE
     if not plan.get("formal"):
         return "pilot", "本轮用于开发验证，正式结论需在独立评测集上复测。"
     if row["tasks"] < _MIN_FORMAL_TASKS:
@@ -394,7 +397,7 @@ def _comparison(plan: dict, comparison: dict, observations: list[dict], arms: li
 def _scorecard(plan: dict, comparisons: list[dict]) -> list[dict]:
     north = next((row for row in comparisons if row["key"] == "north"), None)
     difference = None
-    if north and north["delta"] is not None:
+    if north and north["delta"] is not None and plan.get("eval_set") != DEMO:
         difference = f'{north["delta"] * 100:+.2f} 个百分点'
     # For cumulative ablations the last left arm has the full set of selected abilities.
     active = north or comparisons[-1]

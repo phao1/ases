@@ -15,8 +15,8 @@ from ases.eval_mock import MockEvalPlatform
 from ases.eval_platform import EvalPlatform, EvalPlatformError, platform_url
 from ases.eval_tasks import EvalTasks
 
-_SUITE = "swe-bench-pro-v2-python"
-_TASK = "pro-v2-py-01"
+_SUITE = "swe-bench-pro-21"
+_TASK = "pro-21-01"
 
 
 def _submission(**overrides):
@@ -807,7 +807,7 @@ def test_cli_package_is_offline_and_run_ases_prints_progress(tmp_path, platform,
 
     monkeypatch.setattr(EvalPlatform, "from_env", lambda _address: platform.client)
     assert cli.main(["eval", "run-ases", "--suite", _SUITE, "--model", "myai/deepseek-v3.2", "--task", _TASK,
-                     "--task", "pro-v2-py-02", "--variant", "baseline", "--label", "对照", "--repeat", "3"]) == 0
+                     "--task", "pro-21-02", "--variant", "baseline", "--label", "对照", "--repeat", "3"]) == 0
     streams = capsys.readouterr()
     receipt = json.loads(streams.out)
     assert receipt["status"] == "queued" and receipt["label"] == "对照"
@@ -815,10 +815,10 @@ def test_cli_package_is_offline_and_run_ases_prints_progress(tmp_path, platform,
     assert version != packaged["label"]
     assert sha256(platform.mock.uploads[1]).hexdigest() == packages[1][-1].sha256
     assert [line.split()[0] for line in streams.err.splitlines()] == [
-        "正在打包", "正在查找平台版本", "正在登记版本", "正在上传", f"正在下发评测任务（{version}）…",
+        "正在打包", "正在查找平台版本", "正在登记版本", "正在上传", "正在下发评测任务…",
     ]
     assert platform.run_payloads == [{"version": version, "agent_engine": "opencode", "eval_set": _SUITE,
-                                      "model": "myai/deepseek-v3.2", "tasks": [_TASK, "pro-v2-py-02"], "repeats": [3],
+                                      "model": "myai/deepseek-v3.2", "tasks": [_TASK, "pro-21-02"], "repeats": [3],
                                       "label": "对照", "start_judge": True, "variant": "baseline"}]
 
 

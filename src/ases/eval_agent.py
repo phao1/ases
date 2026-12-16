@@ -188,10 +188,11 @@ def _package_settings() -> AgentSettings:
         data = json.loads(raw)
     except (ValueError, RecursionError):
         raise ValueError("打包的能力设置格式有误。请重新打包 ASES。") from None
-    if (not isinstance(data, dict) or data.keys() - {"abilities", "window", "opencode", "time_limit_s"}
+    if (not isinstance(data, dict) or data.keys() - {"abilities", "window", "opencode", "time_limit_s", "knockout"}
             or not isinstance(data.get("abilities"), list)):
         raise ValueError("打包的能力设置格式有误。请重新打包 ASES。")
-    return AgentSettings.validated(data["abilities"], data.get("window"), data.get("opencode"), data.get("time_limit_s"))
+    return AgentSettings.validated(data["abilities"], data.get("window"), data.get("opencode"),
+                                   data.get("time_limit_s"), data.get("knockout"))
 
 
 class _Output:
@@ -355,7 +356,8 @@ def _run(args: argparse.Namespace) -> int:
             ledger.set_run_caps(run_id, (MAX_CALLS, None))
             try:
                 result = solve_workspace(task, workdir, state_dir, window=window,
-                                         techniques=abilities.techniques(selected), multi_agent="experts" in selected,
+                                         techniques=abilities.techniques(selected),
+                                         multi_agent="experts" in selected or "consult" in selected,
                                          max_steps=MAX_STEPS, max_calls=MAX_CALLS, profile=profile, key=key, redact=redact,
                                          ledger=ledger, run_id=run_id, emit=activity,
                                          upstream=attempt_transport(profile, anthropic=selection.anthropic,

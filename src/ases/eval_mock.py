@@ -29,7 +29,7 @@ from ases.eval_tools import tools_for
 
 _SUITES = (
     ("swe-bench-pro-v2-python", "SWE-Bench Pro V2", 237, "pro-v2-py"),
-    ("swe-bench-pro-21", "SWE-Bench Pro 18", 20, "pro-18"),
+    ("swe-bench-pro-21", "SWE-Bench Pro 21", 20, "pro-21"),
     ("swe-bench-verified", "SWE-bench Verified", 500, "verified"),
     ("multi-swe-bench-java", "Multi-SWE-bench Java", 128, "multi-java"),
     ("swe-bench-pro-v2-go-js", "SWE-Bench Pro V2 · Go/JS", 405, "pro-v2-go-js"),
@@ -119,10 +119,9 @@ class MockEvalPlatform:
         self.faults = set(faults.split(","))
         self._lock = Lock()
         self.suites = [{"slug": slug, "name": name, "task_count": count} for slug, name, count, _ in _SUITES]
-        self.tasks = {slug: [{"short_id": f"{prefix}-{number:02}"} for number in range(1, 5)]
-                      for slug, _, _, prefix in _SUITES}
-        self.tasks["perf-acceptance"].append({"short_id": "expr-try-catch-errors"})
-        self.tasks["perf-acceptance"].extend({"short_id": f"perf-{number:02}"} for number in range(5, 12))
+        self.tasks = {slug: [{"short_id": f"{prefix}-{number:02}"} for number in range(1, count + 1)]
+                      for slug, _, count, prefix in _SUITES}
+        self.tasks["perf-acceptance"][-1] = {"short_id": "expr-try-catch-errors"}
         self.versions = [{"id": index, "label": label, "engine": engine,
                           "created_at": (_SEED_DATE - timedelta(days=5 - index)).isoformat(),
                           "file_size": 12_288_000}
@@ -450,7 +449,7 @@ def _uploaded_abilities(binary: BinaryIO) -> tuple[str, ...] | None:
                 return None
             config = json.loads(archive.read(info))
             if isinstance(config, dict) and isinstance(config.get("abilities"), list):
-                return abilities.validate(config["abilities"])
+                return abilities.validate(config["abilities"], knockout=config.get("knockout"))
     except (zipfile.BadZipFile, ValueError, OSError, RecursionError, RuntimeError, NotImplementedError):
         pass
     return None

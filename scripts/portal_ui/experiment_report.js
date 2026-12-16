@@ -4,7 +4,7 @@ function experimentFeedback(job) {
   const aliases = new Map(job.tasks.map(({task}, i) => [task, 'T' + (i + 1)]));
   const alias = task => aliases.get(task) ?? 'unknown';
   return {
-    experiment: plan.key, model: 'myai/M',
+    experiment: plan.key, model: 'myai/M', usage: job.suite_note,
     simulated: results.check?.simulated ?? results.comparisons.some(item => item.simulated),
     check: results.check,
     formal: plan.formal, repeats: plan.repeats, method: results.method, revision: plan.revision,
@@ -246,7 +246,9 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   }
 
   function comparisons() {
-    const section = evalSection(north ? 'ASES 和大窗口 OpenCode 的通过率差' : '逐项开启能力后的变化', '');
+    const knockout = plan.key === 'ablation-knockout';
+    const section = evalSection(north ? 'ASES 和大窗口 OpenCode 的通过率差' :
+      knockout ? '每次只关一项能力后的变化' : '逐项开启能力后的变化', '');
     const labels = {
       pending: ['run', '等待配对'], pilot: ['idle', '试跑'], incomplete: ['warn', '数据不全'],
       unverified: ['warn', '配置待核验'], unclear: ['idle', '证据不足'], inferior: ['bad', '低于合格线'],
@@ -254,7 +256,9 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       exploratory: ['idle', '探索性对比'],
       cost_unknown: ['warn', '待核实费用'], simulated: ['warn', '模拟数据'],
     };
-    if (single) {
+    if (single && job.suite_note) {
+      section.append(element('p', job.suite_note, 'experiment-warning'));
+    } else if (single) {
       const summary = element('div', undefined, 'experiment-effect');
       const delta = element('div');
       delta.append(element('strong', points(primary.delta)), element('span', ' 个百分点'));
@@ -264,6 +268,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       summary.append(delta, note);
       const direction = `${name(primary.left)} − ${name(primary.right)}`;
       section.append(summary, element('p', `${direction}。 ${primary.reason}`));
+    } else if (knockout) {
+      section.append(element('p', '用八项全开组减去只关一项的组。差值为正，表示少了这一项后答对的题变少了。'));
     } else {
       section.append(element('p', '从基础工具开始，按顺序每次增加一项能力。每个差值只反映该步骤在前置能力已开启时带来的变化。'));
     }

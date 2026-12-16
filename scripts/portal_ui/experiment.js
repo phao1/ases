@@ -10,12 +10,13 @@ function mountExperiments(request, choose) {
     quick: ['用 1 道题检查流程', '只让 ASES 作答一次。即使答错，也能检查代码改动、自动判题和反馈是否正常。'],
     pilot: ['用最多 6 道题比较三组', '同一批题交给 ASES 和两个窗口大小不同的 OpenCode。先找出哪些题的结果不同。'],
     smoke: ['用 1 道题比较两组', '用同一模型比较 ASES 200K 和原生 OpenCode 1M 的判题结果、Token 消耗和耗时。'],
-    ablation: ['逐项开启能力', '从基础工具开始，每组多开一项能力。比较相邻两组，观察多开这一项后答对了几道题。'],
+    ablation: ['逐项开启能力', '累加看“加上这项有没有用”，单关看“少了这项坏不坏”。本方案从基础工具开始，每组多开一项，比较相邻两组。'],
+    'ablation-knockout': ['每次只关一项能力', '累加看“加上这项有没有用”，单关看“少了这项坏不坏”。本方案先开齐八项，每次只关一项，都和全开组比较。'],
     focus: ['验证一项能力', '用同一批题做三轮。两组只相差选中的一项能力，查看差异能否重复出现。'],
     repeat: ['用整套开发题复测', '让三组各做三轮，检查之前发现的差异是否稳定。开发题用于改进方案。'],
     formal: ['用独立题集验收', '让 ASES 和大窗口 OpenCode 各做三轮。只汇总成绩，保留这套题用于独立验收。'],
   };
-  let data, generation = 0, pending, busy = false, timer;
+  let data, generation = 0, pending, busy = false, timer, gate;
   for (const metric of snapshot.content.design.metrics) {
     el('targets').append(element('dt', metric.title), element('dd', metric.pass));
   }
@@ -51,19 +52,19 @@ function mountExperiments(request, choose) {
     el('analysis').hidden = formal;
     el('model-settings').hidden = !el('inferhub').checked;
     custom.parentNode.hidden = !!model.value;
-    const suites = data.suites.filter(row => data.acceptance.includes(row.slug) === formal)
-      .map(row => [row.slug, (row.name || row.slug) + (row.task_count ? ' · ' + row.task_count + ' 题' : '')]);
-    if (!formal && !suites.some(([id]) => id === data.defaults.suite)) suites.unshift(['', '首轮题集暂不可用']);
-    selectOptions(suite, suites, formal ? 'multi-swe-bench-java' : data.defaults.suite, reset);
+    const preferred = data.recipes.find(row => row.key === recipe.value).suite;
+    const suites = data.suites.filter(row => row.tier === (formal ? 'holdout' : 'diagnostic'))
+      .map(row => [row.slug, suiteLabel(row)]);
+    if (!suites.some(([id]) => id === preferred)) suites.unshift(['', '默认题集暂不可用，请另选']);
+    selectOptions(suite, suites, preferred, reset);
   }
   function display(plan) {
     el('title').textContent = recipes[plan.key]?.[0] ?? plan.title;
     const quick = plan.key === 'quick';
     const card = element('div', undefined, 'experiment-scope');
     const title = element('div', undefined, 'experiment-heading');
-    const suiteName = data.suites.find(entry => entry.slug === plan.eval_set)?.name;
-    title.append(element('strong', suiteName || plan.eval_set),
-      element('span', plan.key === 'smoke' ? '单题联调' : quick ? '单题试跑' : plan.formal ? '独立验收' : '开发题集', 'pill pill-run'));
+    const selected = data.suites.find(entry => entry.slug === plan.eval_set);
+    title.append(element('strong', selected.name || plan.eval_set), element('span', suiteTier(selected), 'pill pill-run'));
     const arms = element('div', undefined, 'experiment-arms');
     for (const arm of plan.arms) {
       const item = element('div');
@@ -114,7 +115,11 @@ function mountExperiments(request, choose) {
       '已开启控制机自动补包。两组程序都通过执行侧下载校验后才会提交。' :
       '已开启控制机自动补包。每份程序通过执行侧下载校验后才会提交。', 'note'));
     card.append(more);
-    preview.replaceChildren(card);
+    const confirmation = element('div');
+    preview.replaceChildren(confirmation, card);
+    gate = suiteGate(selected, confirmation, () => {
+      start.disabled = busy || !pending || !!plan.blocked || !gate.ready();
+    });
     preview.hidden = false;
     capacity.parentNode.hidden = !!plan.capacity;
     el('capacity-label').textContent = '我已核实此模型支持 ' + number.format(plan.requested_window) + ' token';
@@ -123,7 +128,7 @@ function mountExperiments(request, choose) {
     el('dispatch').hidden = Boolean(plan.blocked);
     message(plan.blocked, true);
     if (plan.blocked) el('adjust').open = true;
-    start.disabled = !!plan.blocked;
+    start.disabled = !!plan.blocked || !gate.ready();
   }
   async function prepare(gen, initial = false) {
     const selection = {key: recipe.value, suite: suite.value, model: model.value || custom.value.trim(),
@@ -166,7 +171,11 @@ function mountExperiments(request, choose) {
         analyst.value = defaults.analysis_model;
         custom.value = '';
       }
-      selectOptions(recipe, data.recipes.map(row => [row.key, recipes[row.key] ? recipes[row.key][0] + '（' + row.title + '）' : row.title]), defaults.key, initial);
+      selectOptions(recipe, data.recipes.map(row => {
+        const title = recipes[row.key] ? recipes[row.key][0] + '（' + row.title + '）' : row.title;
+        const count = row.attempts == null ? '待核对题数' : number.format(row.attempts) + ' 次作答';
+        return [row.key, [title, row.suite, suiteTier({...row, slug: row.suite}), count].join(' · ')];
+      }), defaults.key, initial);
       selectOptions(focus, data.focus.map(row => [row.id, row.title]), defaults.focus, initial);
       const entries = Object.entries(data.windows).sort((a, b) => (b[1] || 0) - (a[1] || 0));
       const choices = entries.map(([id, n]) => [id, id + (n ? ' · 最多 ' + tokenSize(n) + ' token' : '')]);
@@ -184,7 +193,7 @@ function mountExperiments(request, choose) {
   controls.addEventListener('input', event => {
     if (busy || !data) return;
     if ([recipe, model, custom].includes(event.target)) capacity.checked = false;
-    if (event.target === recipe || event.target === model || event.target === el('inferhub')) updateChoices();
+    if (event.target === recipe || event.target === model || event.target === el('inferhub')) updateChoices(event.target === recipe);
     const gen = invalidate();
     timer = setTimeout(() => prepare(gen), event.target.type === 'text' ? 400 : 0);
   });
@@ -195,8 +204,8 @@ function mountExperiments(request, choose) {
     byId('eval-connection').scrollIntoView({block: 'center'});
   });
   start.addEventListener('click', async () => {
-    if (!pending || busy || start.disabled) return;
-    const submission = pending;
+    if (!pending || busy || start.disabled || !gate.ready()) return;
+    const submission = {...pending, holdout: gate.value()};
     busy = start.disabled = controls.disabled = el('reload').disabled = el('settings').disabled = true;
     message('正在校验题单并打包各组程序。提交后可在任务历史中继续跟踪。');
     try {
@@ -211,7 +220,7 @@ function mountExperiments(request, choose) {
     } catch (error) {
       message(error.message, true);
       if (error.status === 409) pending = null;
-      start.disabled = !pending;
+      start.disabled = !pending || !gate.ready();
     } finally {
       busy = controls.disabled = el('reload').disabled = el('settings').disabled = false;
     }

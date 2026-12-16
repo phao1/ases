@@ -708,6 +708,31 @@ def test_ablated_edit_tool_schemas_prompt_and_execution(disabled, mock_attempt, 
     assert events[-1]["ases"]["abilities"] == enabled and (tmp_path / "value.py").read_text() == "value = 2\n"
 
 
+@pytest.mark.parametrize("disabled", abilities.ALL)
+def test_knockout_keeps_other_tools_usable(disabled, mock_attempt, monkeypatch, tmp_path):
+    (tmp_path / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    selected = [name for name in abilities.ALL if name != disabled]
+    raw = json.dumps({"abilities": selected, "knockout": disabled}).encode()
+    monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: raw)
+    actions = []
+    if disabled != "overview":
+        actions.append(_function("expand", node="root"))
+    if disabled != "consult":
+        actions.extend([_function("consult", question="Check", rounds=[{"scope": "code", "ask": "Check"}]),
+                        _reply(text='{"kind":"finding","claims":[],"requests":[]}')])
+    requests, events, _ = mock_attempt([*actions, _edit(), _done()])
+    names = {schema["function"]["name"] for schema in requests[0]["tools"]}
+    for switch, tools in _SWITCH_TOOLS.items():
+        assert (tools <= names) == (switch != disabled)
+    assert ("# Repository map" in _user(requests[0])) == ("map" in selected)
+    if disabled == "knowledge":
+        assert "guide.md" not in _user(requests[0]) and "documents and configuration" not in requests[0]["messages"][0]["content"]
+    assert events[-1]["ases"]["abilities"] == selected
+    if disabled != "consult":
+        assert events[-1]["ases"]["calls"]["consult"] == 1
+    assert all("unknown action" not in _user(body).lower() for body in requests if "tools" in body)
+
+
 def test_plain_read_supports_board_review_without_map(mock_attempt, monkeypatch):
     monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: b'{"abilities":["board","verify"]}')
     _, events, _ = mock_attempt([_function("board", op="note", text="Initial value", addresses=["value.py:L1-1"]),

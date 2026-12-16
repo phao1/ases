@@ -148,7 +148,11 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
             recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact.text)
             selected = techniques.for_run(multi_agent=multi_agent, qa=task.type in QA_TYPES)
             omit = profile.private_paths()
-            if edit_options.show_map:
+            if edit_options.code_only_tree:
+                # Keep hierarchical navigation without adding documents and settings to this index.
+                index = orchestrator.build_index(workdir, llm=None, run_id=run_id, window=window, profile="knowledge",
+                                                 paths=list(codegraph.source_paths(workdir)), omit=omit)
+            elif edit_options.needs_index:
                 index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=window,
                                                   profile=selected.index, omit=omit)
             else:

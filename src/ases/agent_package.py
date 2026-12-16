@@ -52,10 +52,11 @@ class AgentSettings:
     window: int | None = None
     opencode: str | None = None
     time_limit_s: int | None = None
+    knockout: str | None = None
 
     @classmethod
     def validated(cls, selected: Sequence[str] | None, window: int | None, opencode: str | None,
-                  time_limit_s: int | None = None) -> "AgentSettings":
+                  time_limit_s: int | None = None, knockout: str | None = None) -> "AgentSettings":
         if time_limit_s is not None and (type(time_limit_s) is not int or not 1 <= time_limit_s <= 3600
                                          or opencode != "scout"):
             raise ValueError("联调时限仅适用于 ASES 探查模式，须为 1 到 3600 秒的整数。")
@@ -65,13 +66,13 @@ class AgentSettings:
             if selected:
                 raise ValueError("原生 OpenCode 对照组不能启用 ASES 能力。")
             selected = ()
-        enabled = validate(selected)
+        enabled = validate(selected, knockout=knockout)
         if window is not None:
             if type(window) is not int or window <= 0:
                 raise ValueError("上下文窗口必须是正整数。")
             if opencode != "native" and prompt_window(window, tools_for(enabled)) <= 0:
                 raise ValueError("上下文窗口不足以容纳 ASES 工具定义与输出预算。")
-        return cls(enabled, window, opencode, time_limit_s)
+        return cls(enabled, window, opencode, time_limit_s, knockout)
 
 
 def _archive(sources: Path, settings: AgentSettings, build_id: UUID) -> bytes:
@@ -93,6 +94,8 @@ def _archive(sources: Path, settings: AgentSettings, build_id: UUID) -> bytes:
             write(name, path.read_bytes().replace(b"\r\n", b"\n"))
         if settings != AgentSettings():
             options: dict[str, object] = {"abilities": settings.abilities}
+            if settings.knockout is not None:
+                options["knockout"] = settings.knockout
             if settings.window is not None:
                 options["window"] = settings.window
             if settings.time_limit_s is not None:
@@ -109,9 +112,9 @@ def _archive(sources: Path, settings: AgentSettings, build_id: UUID) -> bytes:
 def build(directory: Path, *, runtime: Path = RUNTIME, runtime_sha256: str = RUNTIME_SHA256,
           sources: Path = _SOURCES, abilities: Sequence[str] | None = None,
           window: int | None = None, opencode: str | None = None, time_limit_s: int | None = None,
-          build_id: UUID | None = None) -> AgentPackage:
+          build_id: UUID | None = None, knockout: str | None = None) -> AgentPackage:
     """Build a fresh package, or reproduce one by explicitly pinning its build ID."""
-    settings = AgentSettings.validated(abilities, window, opencode, time_limit_s)
+    settings = AgentSettings.validated(abilities, window, opencode, time_limit_s, knockout)
     try:
         program = runtime.read_bytes()
     except OSError:

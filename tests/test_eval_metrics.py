@@ -211,6 +211,15 @@ def test_small_unverified_or_degenerate_groups_cannot_claim_equivalence():
     assert _north(plan, arms, traces)["verdict"] == "pending"
 
 
+def test_demo_retains_matched_scores_without_a_primary_conclusion():
+    plan, arms, traces = _experiment()
+    plan["eval_set"] = "perf-acceptance"
+    result = experiment_metrics(plan, arms, traces)
+    assert result["comparisons"][0]["delta"] > 0
+    assert result["comparisons"][0]["verdict"] == "pilot"
+    assert result["metrics"][0]["value"] is None and "不作主结论" in result["metrics"][0]["reason"]
+
+
 def test_real_costs_and_genuine_runs_are_required_for_a_positive_conclusion():
     plan, arms, traces = _experiment()
     for i, arm in enumerate(arms):
