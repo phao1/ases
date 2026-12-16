@@ -300,13 +300,13 @@ function mountEvalDetail(request) {
     open(job, round, row) {
       base = `/api/eval/jobs/${job.id}/${round.rep}/attempts/${encodeURIComponent(row.id)}`;
       files = undefined;
-      show([job.spec.eval_set, job.rounds.length > 1 && `第 ${round.rep} 轮`].filter(Boolean).join(' · '), evalTaskName(row), evalOutcome(row), true);
+      show([job.spec.eval_set, job.rounds.length > 1 && `第 ${round.repeat_index ?? round.rep} 轮`].filter(Boolean).join(' · '), evalTaskName(row), evalOutcome(row), true);
       select('trace');
     },
     async openLog(job, round) {
       const turn = ++ticket;
       const path = `/api/eval/jobs/${job.id}/${round.rep}/log`;
-      show(`${job.spec.eval_set} · 第 ${round.rep} 轮`, '平台运行日志', null, false);
+      show(`${job.spec.eval_set} · 第 ${round.repeat_index ?? round.rep} 轮`, '平台运行日志', null, false);
       wait();
       try {
         const file = await content(path);

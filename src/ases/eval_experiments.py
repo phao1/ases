@@ -11,6 +11,8 @@ from ases.eval_platform import EvalPlatform, EvalPlatformError
 SMALL = 200_000
 LARGE = 1_000_000
 PILOT_SUITE = "perf-acceptance"
+PAIR_SUITE = "swe-bench-pro-21"
+PAIR_RECIPES = ("paired5", "paired")
 ACCEPTANCE = ("swe-bench-verified", "multi-swe-bench-java")
 _ORDER = {
     "map": ("代码地图", "定位符号和调用方，减少找错文件。"),
@@ -25,6 +27,8 @@ _ORDER = {
 RECIPES = {
     "smoke": ("单题联调", 1, 1),
     "quick": ("最小联调", 1, 1),
+    "paired5": ("双组试跑", 5, 1),
+    "paired": ("双组批量评测", None, 1),
     "pilot": ("首轮试跑", 6, 1),
     "ablation": ("逐项消融", 12, 1),
     "focus": ("单项复测", 12, 3),
@@ -37,7 +41,7 @@ def options() -> dict:
     return {"recipes": [{"key": key, "title": title, "limit": limit, "rounds": rounds}
                         for key, (title, limit, rounds) in RECIPES.items()],
             "focus": [{"id": key, "title": title} for key, (title, _) in _ORDER.items()],
-            "acceptance": ACCEPTANCE, "opencode_version": eval_bundle.VERSION}
+            "acceptance": ACCEPTANCE, "pair_suite": PAIR_SUITE, "opencode_version": eval_bundle.VERSION}
 
 
 def _chat_model(model: object) -> bool:
@@ -126,7 +130,7 @@ def _design(key: str, focus: str) -> tuple[list[dict], list[dict]]:
             _arm("large", "OpenCode · 1M", [], native=True, window=LARGE)]
     comparisons = [{"key": "north", "name": "等效能力差", "left": 0, "right": 1,
                     "goal": "95% 区间下限 ≥ −3 个百分点，费用 ≤ 3 倍。下限 > 0 才支持提升。"}]
-    if key not in {"formal", "smoke"}:
+    if key not in ("formal", "smoke", *PAIR_RECIPES):
         arms.append(_arm("small", "OpenCode · 200K", [], native=True))
         comparisons.extend([
             {"key": "system", "name": "同窗口系统增益", "left": 0, "right": 2,
@@ -156,13 +160,18 @@ def _scope(client: EvalPlatform, suite: str, limit: int | None) -> list[str]:
 
 
 def preview(client: EvalPlatform, selection: dict, *, windows: dict[str, int | None] | None = None) -> dict:
-    allowed = {"key", "suite", "model", "focus", "inferhub", "analysis_model", "confirmed_capacity"}
+    allowed = {"key", "suite", "model", "focus", "inferhub", "analysis_model", "confirmed_capacity",
+               "batch", "max_retries"}
     if not isinstance(selection, dict) or selection.keys() - allowed:
         raise EvalPlatformError("实验选项包含未知字段。")
     key, suite, model = (selection.get(field) for field in ("key", "suite", "model"))
     if not isinstance(key, str) or key not in RECIPES:
         raise EvalPlatformError("请选择实验方案。")
     formal = key == "formal"
+    batch = selection.get("batch", False)
+    retries = selection.get("max_retries", 2)
+    if type(batch) is not bool or type(retries) is not int or not 0 <= retries < 2**63:
+        raise EvalPlatformError("补包重试次数须为非负整数。")
     if not isinstance(suite, str) or not suite.strip() or suite != suite.strip() or formal != (suite in ACCEPTANCE):
         raise EvalPlatformError("SWE-bench Verified 和 Multi-SWE-bench Java 专用于独立验收，请为开发实验另选题集。")
     if (not isinstance(model, str) or not model or not model.isprintable() or any(char.isspace() for char in model)
@@ -202,6 +211,8 @@ def preview(client: EvalPlatform, selection: dict, *, windows: dict[str, int | N
             "tasks": tasks, "repeats": list(range(1, rounds + 1)), "attempts": len(arms) * len(tasks) * rounds,
             "baseline_verified": verified, "capacity": capacity, "requested_window": requested,
             "inferhub": inferhub, "analysis_model": analysis_model.strip() if inferhub else "", "blocked": blocked}
+    if batch or key in PAIR_RECIPES:
+        plan.update(batch=True, max_retries=retries)
     encoded = json.dumps([client.base_url, plan], ensure_ascii=False, sort_keys=True)
     plan["digest"] = hashlib.sha256(encoded.encode()).hexdigest()
     return plan

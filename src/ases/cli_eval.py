@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ases import abilities, agent_package, eval_controller
+from ases import abilities, agent_package, eval_controller, eval_experiments
 from ases.eval_platform import ENGINES, EvalPlatform, EvalPlatformError
 from ases.eval_program import RegistrationRequired, ensure_version, missing_cli_rejection
 from ases.platform import atomic_replace
@@ -24,6 +24,14 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     mock.add_argument("--auth-token", default="")
     commands.add_parser("suites", help="list platform evaluation sets")
     commands.add_parser("check-controller", help="只读检查 SSH 和控制机补包配置，不上传或提交任务")
+    batch = commands.add_parser("batch", help="逐题提交平台预设实验，自动补包并收集执行记录")
+    batch.add_argument("--recipe", required=True, choices=tuple(eval_experiments.RECIPES),
+                       help="paired5 试跑五题，paired 比较整套开发题，两组各一轮")
+    batch.add_argument("--resume", action="store_true", help="继续当前平台下最近一次匹配的批量任务")
+    batch.add_argument("--suite", help="指定评测集")
+    batch.add_argument("--model", help="指定答题模型")
+    batch.add_argument("--max-retries", type=int, default=2, help="每次作答缺包时最多重试几次，默认 2")
+    batch.add_argument("--jobs-dir", type=Path, help="门户任务目录，默认使用 runs/portal-jobs")
     tasks = commands.add_parser("tasks", help="list tasks and short IDs in an evaluation set")
     tasks.add_argument("suite")
     commands.add_parser("versions", help="list registered platform versions")
@@ -82,6 +90,10 @@ def _build(directory: Path, args: argparse.Namespace) -> agent_package.AgentPack
 
 
 def _run(args: argparse.Namespace) -> None:
+    if args.eval_command == "batch":
+        from ases.cli_eval_batch import run
+
+        return run(args)
     if args.eval_command == "mock-server":
         from ases.eval_mock import serve
 

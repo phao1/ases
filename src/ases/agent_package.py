@@ -35,6 +35,10 @@ def is_package_label(label: str) -> bool:
     return re.fullmatch(_LABEL_PREFIX + r"[0-9a-f]{12}", label) is not None
 
 
+def package_label(digest: str) -> str:
+    return f"{_LABEL_PREFIX}{digest[:12]}"
+
+
 @dataclass(frozen=True)
 class AgentPackage:
     path: Path
@@ -43,7 +47,7 @@ class AgentPackage:
     @property
     def label(self) -> str:
         """The platform version name. It identifies the exact program."""
-        return f"{_LABEL_PREFIX}{self.sha256[:12]}"
+        return package_label(self.sha256)
 
 
 @dataclass(frozen=True)
@@ -119,6 +123,20 @@ def build(directory: Path, *, runtime: Path = RUNTIME, runtime_sha256: str = RUN
     if hashlib.sha256(program).hexdigest() != runtime_sha256:
         raise ValueError(f"ASES 的 Linux 运行环境 {runtime} 内容不完整。请重新下载代码。")
     program += _archive(sources, settings, build_id if build_id is not None else uuid4())
+    return _save(directory, program)
+
+
+def reissue(original: AgentPackage, build_id: UUID) -> AgentPackage:
+    """Change only the fixed-width archive comment, even after a source checkout changes."""
+    program = original.path.read_bytes()
+    if hashlib.sha256(program).hexdigest() != original.sha256:
+        raise ValueError("原程序校验失败，已停止补包。")
+    if not re.fullmatch(rb"ases-build:[0-9a-f]{32}", program[-43:]):
+        raise ValueError("原程序缺少构建编号，已停止补包。")
+    return _save(original.path.parent, program[:-32] + build_id.hex.encode("ascii"))
+
+
+def _save(directory: Path, program: bytes) -> AgentPackage:
     digest = hashlib.sha256(program).hexdigest()
     directory.mkdir(parents=True, exist_ok=True)
     package = AgentPackage(directory / f"ases-agent-{digest[:12]}", digest)

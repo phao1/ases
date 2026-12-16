@@ -102,6 +102,9 @@ def _detail(raw: bytes) -> str:
     except (ValueError, UnicodeError, RecursionError):
         return ""
     detail = error.get("detail") if isinstance(error, dict) else None
+    for item in (error, detail):
+        if isinstance(item, dict) and item.get("code") == "missing_cli_package":
+            return "执行侧缺少 cli_package。"
     if isinstance(detail, list):
         lines = []
         for item in detail[:4]:
