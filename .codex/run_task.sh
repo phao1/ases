@@ -7,6 +7,7 @@ NN=$1; SPEC=$2; ROOT=/home/ubuntu/projects/ases; WT=/home/ubuntu/projects/ases-w
   echo "  /home/ubuntu/projects/ases/.venv/bin/python -m pytest"
   echo "from the worktree root. Follow AGENTS.md. Implement the task spec below completely, iterate until all tests pass, do not commit."
   echo; cat "$SPEC"; } > $ROOT/.codex/out/$NN.prompt.md
-codex exec -C "$WT" -m gpt-6.2-sol -c model_reasoning_effort="max" --sandbox workspace-write \
+MODEL=${CODEX_MODEL:-gpt-6.3-astra}; EFFORT=${CODEX_EFFORT:-high}
+codex exec -C "$WT" -m "$MODEL" -c model_reasoning_effort="$EFFORT" --sandbox workspace-write \
   -o $ROOT/.codex/out/$NN.last.md - < $ROOT/.codex/out/$NN.prompt.md > $ROOT/.codex/out/$NN.log 2>&1
 echo "codex $NN exit=$?"
