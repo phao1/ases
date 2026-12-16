@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from hashlib import file_digest
 
+from ases import eval_controller
 from ases.agent_package import AgentPackage
 from ases.eval_delivery import matching_binary, package_evidence
 from ases.eval_platform import EvalPlatform, EvalPlatformError
@@ -164,13 +165,36 @@ def _missing_package(package: AgentPackage) -> EvalPlatformError:
     return EvalPlatformError(f"找不到 ASES 打包文件 {package.path.name}。请重新下发评测。", status=422)
 
 
+def _controller_check(client: EvalPlatform, package: AgentPackage, audit: dict, ref: str, size: int,
+                      progress: Callable[[str], None] | None, stage_pair: bool) -> str:
+    # Keep Web sync evidence separate from an independent, full controller download.
+    if (not _paired_version_view(audit, size) or str(audit["version_id"]) != ref
+            or audit["version_id"] <= 0 or audit["size_conflict"] or audit["version_conflict"]
+            or audit.get("sync_status") == "failed"
+            or (audit["source"] == "upload" and audit.get("receipt_hash") is not True)):
+        raise EvalPlatformError("Web 版本、文件或同步回执未通过检查，未调用控制机。", status=422)
+    if stage_pair:
+        return ref
+    if progress:
+        progress(f"正在通过控制机核验 {package.label}…")
+    audit["controller_status"] = "failed"
+    audit["controller_status"], = eval_controller.verify(client.base_url, [(audit["version_id"], size, package.sha256)])
+    if progress:
+        progress("控制机已下载核验 cli_package。")
+    return ref
+
+
 def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref: str | None = None,
                    progress: Callable[[str], None] | None = None, audit: dict | None = None,
                    resync_ref: str | None = None, synced_ref: str | None = None,
-                   paired: bool = False, original_ref: str | None = None, server_size: int | None = None) -> str:
+                   paired: bool = False, original_ref: str | None = None, server_size: int | None = None,
+                   stage_pair: bool = False) -> str:
     """Return the platform version reference once the exact package is available."""
     if audit is None:
         audit = {}
+    controller = eval_controller.enabled(client.base_url)
+    if stage_pair and not (controller and paired):
+        raise EvalPlatformError("原任务要求控制机核验，请恢复自动补包配置。", status=422)
     if server_size is not None:
         if not paired or not original_ref or resync_ref is not None:
             raise EvalPlatformError("仅允许按已核对的原版本提交。", status=409)
@@ -209,6 +233,8 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
         audit.update(state, source="preflight", expected_size=size)
         _check_artifact(state, label)
         projection = _binary_view(state, size)
+        if controller and (original_ref is not None or state["size"] or state["hash_matches"]):
+            return _controller_check(client, package, audit, ref, size, progress, stage_pair)
         if original_ref is not None:
             # The snapshot has already been uploaded. The run endpoint creates
             # the execution-side version *before* it checks for a CLI. Starting
@@ -261,6 +287,8 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
                  receipt_hash=receipt.get("sha256") == package.sha256 if receipt.get("sha256") else None)
     if "theseus_sync" in receipt:
         audit.update(theseus_sync=receipt["theseus_sync"] is True, sync_status=_sync_result(receipt["theseus_sync"]))
+        if controller and receipt["theseus_sync"] == "already":
+            audit["sync_status"] = "already"
     if version.get("id") and receipt.get("version_id") is not None and str(receipt["version_id"]) != ref:
         audit["version_conflict"] = True
         raise EvalPlatformError(f"上传回执中的版本编号与 {label} 不一致，未下发。", status=422)
@@ -291,6 +319,8 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
                        cli_receipt=receipt if kinds and not binary_receipt else None)
     audit.update(state)
     _check_artifact(state, label)
+    if controller:
+        return _controller_check(client, package, audit, ref, size, progress, stage_pair)
     if (paired and "theseus_sync" not in audit and audit["receipt_hash"] is True
             and audit["receipt_slot"] == "unknown" and _paired_version_view(state, size)):
         # Some web responses omit the sync field, including on successful

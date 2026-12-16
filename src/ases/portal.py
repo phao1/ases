@@ -20,7 +20,7 @@ from time import time
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
-from ases import abilities, config, eval_experiments, eval_observability
+from ases import abilities, config, eval_controller, eval_experiments, eval_observability
 from ases import eval_platform as platform_api
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
 from ases.agents.kernels import KernelUnavailable
@@ -519,7 +519,11 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 return
             if path == "/api/eval/experiments" and not fields:
                 self._local_eval_settings()
-                self._json(200, eval_experiments.catalog(self._eval_client()))
+                client = self._eval_client()
+                presets = eval_experiments.catalog(client)
+                if eval_controller.configured(client.base_url):
+                    presets["auto_repair"] = True
+                self._json(200, presets)
                 return
             if not fields and (match := re.fullmatch(rf"/api/eval/experiments/({_JOB_ID})/repair-script", path)):
                 manifest = self._local_eval_settings().tasks.repair_manifest(match[1])

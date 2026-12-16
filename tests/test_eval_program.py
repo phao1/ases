@@ -1300,3 +1300,40 @@ def test_run_ases_cli_repairs_execution_version(tmp_path, platform, packages, mo
     assert cli.main(["eval", "run-ases", "--suite", _SUITE, "--model", "myai/demo", "--task", _TASK]) == 0
     assert len(platform.run_payloads) == 1 and service.posts == platform.run_payloads * 2
     assert platform.mock.upload_posts == 2 and "private-service" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["cli", "portal", "rejection", "unreachable"])
+def test_controller_handles_single_program_without_guard_post(tmp_path, platform, packages, monkeypatch, capsys, mode):
+    from ases import eval_controller
+
+    service = SplitVersionService(platform, monkeypatch)
+    monkeypatch.setenv("ASES_EVAL_REPAIR_URL", platform.client.base_url)
+    monkeypatch.setenv("ASES_EVAL_REPAIR_SSH", "controller")
+    checked = []
+
+    def verify(endpoint, manifest):
+        pkg, = packages[1]
+        assert not service.posts and endpoint == platform.client.base_url
+        assert manifest == [(1, pkg.path.stat().st_size, pkg.sha256)]
+        checked.append(manifest)
+        if mode == "unreachable":
+            raise EvalPlatformError("SSH 配置不可用", status=422)
+        service.synced = mode != "rejection"
+        return ["repaired"]
+
+    monkeypatch.setattr(eval_controller, "verify", verify)
+    if mode == "cli":
+        monkeypatch.setattr(EvalPlatform, "from_env", lambda _address: platform.client)
+        assert cli.main(["eval", "run-ases", "--suite", _SUITE, "--model", "myai/demo", "--task", _TASK]) == 0
+        assert "控制机已下载核验" in capsys.readouterr().err
+    else:
+        tasks = EvalTasks(tmp_path / "db", platform.client)
+        job = tasks.submit(_submission())
+        _settle(tasks)
+        row, = tasks.get(job)["rounds"]
+        assert row["delivery"]["controller_status"] == ("failed" if mode == "unreachable" else "repaired")
+        if mode in ("rejection", "unreachable"):
+            assert row["phase"] == "rejected" and row["delivery"]["blocked"]
+    assert platform.mock.upload_posts == len(checked) == 1
+    assert len(service.posts) == int(mode != "unreachable")
+    assert len(platform.run_payloads) == int(mode in ("cli", "portal"))

@@ -113,7 +113,10 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       const delivery = round?.delivery;
       const receipt = round?.evaluation_id ? '平台编号 ' + round.evaluation_id :
         round?.registration_id ? '登记编号 ' + round.registration_id : '';
-      const sync = delivery?.blocked ? (delivery.sync_retry ? '平台未接收' : '未提交') : delivery?.theseus_sync === true ?
+      const sync = delivery?.blocked ? (delivery.sync_retry || delivery.guard_rejected ? '平台未接收' : '未提交') :
+        delivery?.controller_pair ? '准备两组程序并核验执行侧' :
+        delivery?.controller_status === 'repaired' ? '已自动补包并核验下载' :
+        delivery?.controller_status === 'verified' ? '执行侧下载核验通过' : delivery?.theseus_sync === true ?
         (delivery.sync_retry ? '补传后同步成功' : '已同步到执行侧') :
         delivery?.sync_retry && arm.status === 'uploading' ? '正在补传' :
         delivery?.guarded_submit ? (receipt ? '平台已接收，未返回同步状态' :

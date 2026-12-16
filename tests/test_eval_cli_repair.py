@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 from unittest.mock import Mock
 
 import pytest
@@ -75,7 +76,24 @@ def test_controller_roundtrip_skips_present_packages_and_never_submits(tmp_path,
     monkeypatch.setattr(repair.http.client, "HTTPConnection", Connection)
     client = repair.Backend("")
     assert repair.repair(client, tmp_path, sources) == 2 and not writes
-    assert repair.repair(client, tmp_path, sources, apply=True) == 0
+    if os.name == "posix":
+        from ases import eval_controller
+
+        endpoint = "https://web.example.invalid/eval"
+        monkeypatch.setenv("ASES_EVAL_REPAIR_URL", endpoint)
+        monkeypatch.setenv("ASES_EVAL_REPAIR_SSH", "controller")
+        monkeypatch.setattr(repair, "_connection", lambda root: (client, tmp_path))
+        (tmp_path / "data-dir").touch()
+
+        def ssh(command, **options):
+            response = repair.controller(tmp_path, io.BytesIO(options["input"]))
+            return Mock(returncode=0, stdout=json.dumps(response).encode())
+
+        monkeypatch.setattr(eval_controller.subprocess, "run", ssh)
+        assert eval_controller.verify(endpoint, sources) == ["repaired", "repaired"]
+        assert eval_controller.verify(endpoint, sources) == ["verified", "verified"]
+    else:
+        assert repair.repair(client, tmp_path, sources, apply=True) == 0
     assert repair.repair(client, tmp_path, sources, apply=True) == 0
     assert writes == ["versions", "artifacts", "artifacts"]
     blobs["1"] = b"x" + blobs["1"][1:]

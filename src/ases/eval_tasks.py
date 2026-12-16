@@ -15,7 +15,8 @@ from threading import Event, Lock, Thread
 from time import time
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from ases import abilities, agent_package, eval_ablation, eval_diagnosis, eval_experiments, eval_metrics, eval_observability
+from ases import abilities, agent_package, eval_ablation, eval_controller, eval_diagnosis, eval_experiments
+from ases import eval_metrics, eval_observability
 from ases.eval_platform import RUNS_PAGE_SIZE, EvalPlatform, EvalPlatformError
 from ases.eval_delivery import matching_binary, progress_signature, runner_fault, used_local_binary
 from ases.eval_program import RegistrationRequired, ensure_version, inspect_label, missing_cli_rejection
@@ -39,7 +40,7 @@ def _quick(row: sqlite3.Row) -> bool:
 
 def _unsubmitted_upload(state: dict) -> bool:
     """A legacy retry could itself stop before its first POST to the run endpoint."""
-    return bool(state.get("blocked") and state.get("version_id") and state.get("implicit_kind")
+    return bool(not state.get("controller_status") and state.get("blocked") and state.get("version_id") and state.get("implicit_kind")
                 and state.get("slot") == "missing" and state.get("hash_matches") and matching_binary(state)
                 and not state.get("version_conflict") and not state.get("size_conflict")
                 and not state.get("sync_retry") and not state.get("guarded_submit") and "theseus_sync" not in state
@@ -48,8 +49,9 @@ def _unsubmitted_upload(state: dict) -> bool:
 
 
 def _needs_backend(state: dict) -> bool:
-    return bool(state.get("guard_rejected") and state.get("blocked")
-                and (state.get("sync_retry") or state.get("submit_only"))
+    rejected = state.get("guard_rejected") and (state.get("sync_retry") or state.get("submit_only")
+                                               or state.get("controller_status") in ("verified", "repaired"))
+    return bool((rejected or state.get("controller_status") == "failed") and state.get("blocked")
                 and state.get("hash_matches") and not state.get("version_conflict") and not state.get("size_conflict")
                 and type(state.get("version_id")) is int and state["version_id"] > 0
                 and type(state.get("size")) is int and state["size"] == state.get("expected_size") and state["size"] > 0
@@ -304,7 +306,7 @@ class EvalTasks:
         return self.submit(data, request_id=request_id, retry_of=source, after_repair=after_repair)
 
     def repair_manifest(self, source: str) -> tuple[tuple[int, int, str], ...]:
-        """Only emit immutable Web file metadata for two definitive missing-package rejections."""
+        """Only emit immutable Web metadata for an unsubmitted, recoverable pair."""
         with self._db() as db:
             group = db.execute("SELECT endpoint,request FROM ablation_groups WHERE id=?", (source,)).fetchone()
             if not group or json.loads(group["request"]).get("experiment", {}).get("key") != "smoke":
@@ -372,6 +374,7 @@ class EvalTasks:
                 return job
         members, shared = _submission(data, client)
         plan = (shared or {}).get("experiment")
+        controller_pair = bool(plan and plan["key"] == "smoke" and eval_controller.enabled(client.base_url))
         with self._db() as db:
             # Serialize building and cleanup with job creation, including retries through another process.
             db.execute("BEGIN IMMEDIATE")
@@ -415,10 +418,12 @@ class EvalTasks:
                 db.executemany("INSERT INTO rounds(job,rep,label,phase,status,due) VALUES(?,?,?,?,?,?)",
                                [(member_id, rep, f"{prefix}-{member_id}-r{rep}", phase, status, now)
                                 for rep in spec["repeats"]])
+                saved = {"controller_pair": True} if controller_pair else {}
                 if retry_of:
-                    saved = {"original_version": True, "version_id": states[index]["version_id"]}
+                    saved.update(original_version=True, version_id=states[index]["version_id"])
                     if after_repair:
                         saved.update(submit_only=True, expected_size=states[index]["size"])
+                if saved:
                     db.execute("UPDATE rounds SET delivery=? WHERE job=?",
                                (_encode(saved), member_id))
             if any(packages):
@@ -459,11 +464,12 @@ class EvalTasks:
             return False
         placeholders = ",".join("?" for _ in clients)
         ticket = uuid4().hex
+        pair = None
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             now = time()
             # A live upload claim also covers other rounds using the same package on this endpoint.
-            row = db.execute(f"""SELECT rounds.*, jobs.spec, jobs.endpoint, jobs.package_file, jobs.package_sha256,
+            row = db.execute(f"""SELECT rounds.*, jobs.spec, jobs.endpoint, jobs.package_file, jobs.package_sha256, jobs.group_id,
                                        jobs.stop_requested, groups_.spec AS group_spec
                                  FROM rounds JOIN jobs ON rounds.job=jobs.id
                                  LEFT JOIN ablation_groups groups_ ON groups_.id=jobs.group_id
@@ -490,12 +496,29 @@ class EvalTasks:
                     return False
                 db.execute("UPDATE traces SET ticket=?, due=? WHERE job=? AND rep=? AND attempt=?",
                            (ticket, now + _CLAIM_LEASE, trace["job"], trace["rep"], trace["attempt"]))
+            elif row["phase"] == "upload" and json.loads(row["delivery"] or "{}").get("controller_pair"):
+                # One lease covers both uploads and their joint controller receipt.
+                pair = db.execute("""SELECT r.*,j.spec,j.package_file,j.package_sha256 FROM rounds r
+                                      JOIN jobs j ON r.job=j.id WHERE j.group_id=? AND j.endpoint=?
+                                      AND r.phase='upload' AND r.due<=? AND r.registration IS NULL
+                                      AND r.evaluation IS NULL ORDER BY j.arm_index""",
+                                  (row["group_id"], row["endpoint"], now)).fetchall()
+                if len(pair) != 2 or not all(json.loads(r["delivery"]).get("controller_pair") for r in pair):
+                    db.execute("""UPDATE rounds SET phase='rejected',status='failed',finished=?,due=NULL,ticket=NULL,
+                               error='控制机核验需要两组待上传程序，已停止。' WHERE job=? AND rep=?""",
+                               (now, row["job"], row["rep"]))
+                    return True
+                db.executemany("UPDATE rounds SET ticket=?,due=? WHERE job=? AND rep=?",
+                               [(ticket, now + _UPLOAD_LEASE, r["job"], r["rep"]) for r in pair])
             else:
                 # Stop can close queued/uploading rounds, but a claimed POST must first be reconciled.
                 lease = _UPLOAD_LEASE if row["phase"] == "upload" else _CLAIM_LEASE
                 db.execute("""UPDATE rounds SET ticket=?, due=?, phase=CASE WHEN phase='queued'
                               THEN 'confirm' ELSE phase END WHERE job=? AND rep=?""",
                            (ticket, now + lease, row["job"], row["rep"]))
+        if pair:
+            self._prepare_pair(clients[row["endpoint"]], pair, ticket)
+            return True
         if row is None:
             self._fetch_trace(trace, clients[trace["endpoint"]], ticket)
             return True
@@ -503,7 +526,7 @@ class EvalTasks:
         audit = {}
         previous = json.loads(row["delivery"] or "{}")
         repairing = previous.get("sync_retry") is True
-        guard = "theseus_sync" in previous or previous.get("guarded_submit")
+        guard = "theseus_sync" in previous or previous.get("guarded_submit") or previous.get("controller_status")
         try:
             client = clients[row["endpoint"]]
             if row["phase"] == "upload":
@@ -529,7 +552,7 @@ class EvalTasks:
                 if (row["package_sha256"] and previous.get("version_id") and guard
                         and missing_cli_rejection(exc)):
                     self._invalidate_sync(client, row["package_sha256"])
-                    if previous.get("submit_only"):
+                    if previous.get("submit_only") or previous.get("controller_status"):
                         updates.update(phase="rejected", status="failed", finished=time(), due=None,
                                        error="执行侧仍拒绝此版本。请核对提交服务使用的后端实例及版本标签。未重新上传。",
                                        delivery=_encode({**previous, "blocked": True, "guard_rejected": True,
@@ -576,6 +599,47 @@ class EvalTasks:
                                 if not eval_observability._flag(attempt.get("historical"))
                                 if (aid := eval_observability.attempt_id(attempt)) is not None])
         return True
+
+    def _prepare_pair(self, client: EvalPlatform, rows: list[sqlite3.Row], ticket: str) -> None:
+        """Stage both Web binaries, then release both run requests only after full download verification."""
+        audits: list[dict] = [{}, {}]
+        manifest: list[eval_controller.Manifest] = []
+        error = ""
+        try:
+            for row, audit in zip(rows, audits, strict=True):
+                with self._db() as db:
+                    if db.execute("SELECT count(*) FROM rounds WHERE ticket=?", (ticket,)).fetchone()[0] != 2:
+                        raise EvalPlatformError("任务已停止，未提交。")
+                saved = json.loads(row["delivery"])
+                package = agent_package.AgentPackage(self._package_dir / row["package_file"], row["package_sha256"])
+                if json.loads(row["spec"])["version"] != package.label:
+                    raise EvalPlatformError("程序标签与本次任务的校验记录不符。")
+                if saved.get("submit_only"):
+                    audit["submit_only"] = True
+                ensure_version(client, package, audit=audit, paired=True, stage_pair=True,
+                               original_ref=str(saved["version_id"]) if saved.get("original_version") else None,
+                               server_size=saved.get("expected_size"))
+                manifest.append((audit["version_id"], audit["expected_size"], package.sha256))
+            with self._db() as db:
+                if db.execute("SELECT count(*) FROM rounds WHERE ticket=?", (ticket,)).fetchone()[0] != 2:
+                    raise EvalPlatformError("任务已停止，未提交。")
+            results = eval_controller.verify(client.base_url, manifest)
+            for audit, status in zip(audits, results, strict=True):
+                audit["controller_status"] = status
+        except EvalPlatformError as exc:
+            error = str(exc)
+            for audit in audits:
+                audit.update(blocked=True, controller_status="failed" if len(manifest) == 2 else "not_checked")
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT count(*) FROM rounds WHERE ticket=?", (ticket,)).fetchone()[0] != 2:
+                error = "任务已停止，未提交。"
+            now = time()
+            phase, status, due, finished = ("rejected", "failed", None, now) if error else ("queued", "queued", now, None)
+            db.executemany("""UPDATE rounds SET phase=?,status=?,due=?,finished=?,delivery=?,error=?,ticket=NULL
+                              WHERE job=? AND rep=? AND ticket=?""",
+                           [(phase, status, due, finished, _encode(audit), error, row["job"], row["rep"], ticket)
+                            for row, audit in zip(rows, audits, strict=True)])
 
     def _fetch_trace(self, row: sqlite3.Row, client: EvalPlatform, ticket: str) -> None:
         summary = None
@@ -951,6 +1015,8 @@ class EvalTasks:
                 _unsubmitted_upload(a["rounds"][0]["delivery"]) for a in arms)
             result["needs_backend_repair"] = rejected_pair and all(
                 _needs_backend(a["rounds"][0]["delivery"]) for a in arms)
+            if (result["needs_backend_repair"] or result["can_retry_delivery"]) and eval_controller.configured(group["endpoint"]):
+                result["auto_repair"] = True
             result["experiment"] = plan
             review = db.execute("SELECT state,report FROM experiment_reviews WHERE group_id=?", (group["id"],)).fetchone()
             if review:

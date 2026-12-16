@@ -752,3 +752,123 @@ def test_smoke_reanalysis_refreshes_both_legacy_logs_without_resubmission(tmp_pa
     pair = result["experiment_metrics"]["comparisons"][0]
     assert pair["pairs"] == 0 and all(row["startup_code"] == "missing_base_url" for row in pair["single_task"]["arms"])
     assert len(platform.payloads) == len(platform.builds) == 2
+
+
+@pytest.mark.parametrize("case", ["fresh", "already", "lost", "conflict", "forbidden", "stop", "stale",
+                                  "rejected", "original", "timeout", "interrupted"])
+def test_controller_pair_verifies_both_before_any_run(tmp_path, platform, monkeypatch, case):
+    from ases import eval_controller
+
+    monkeypatch.setattr(eval_tasks, "ensure_version", eval_program.ensure_version)
+    platform.artifact_contract = lambda: ArtifactAPI(documented=True, listing=True, implicit_kind=True)
+    versions, uploads, requests, submitted = {}, [], [], []
+    platform.versions = lambda: list(versions.values())
+    tasks = EvalTasks(tmp_path / "db", platform)
+    accept = platform.submit
+
+    def register(label, engine):
+        ref = len(versions) + 443
+        versions[str(ref)] = {"id": ref, "label": label, "engine": engine}
+        return versions[str(ref)]
+
+    def upload(ref, path, *, contract):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        versions[ref].update(file_sha256=digest, file_size=path.stat().st_size)
+        uploads.append(ref)
+        if case == "original":
+            return {"sha256": digest}
+        sync = "already" if case == "already" else "failed: 404 version not found"
+        if case == "forbidden" and ref == "444":
+            sync = "failed: 403 private"
+        return {"sha256": digest, "theseus_sync": sync}
+
+    def listing(ref):
+        row = versions[ref]
+        digest = "0" * 64 if case == "conflict" and ref == "444" else row["file_sha256"]
+        return {"version_id": int(ref), "label": row["label"],
+                "items": [{"kind": "binary", "size": row["file_size"], "sha256": digest}]}
+
+    def submit(payload):
+        submitted.append(payload["version"])
+        if case == "rejected" or case == "original" and not requests:
+            raise EvalPlatformError("该版本在执行侧无 cli_package artifact", status=422, http_status=422)
+        if case == "timeout":
+            raise EvalPlatformError("timeout", status=408, http_status=408)
+        assert requests
+        return accept(payload)
+
+    def controller(endpoint, packages):
+        assert endpoint == platform.base_url
+        assert packages == [(v["id"], v["file_size"], v["file_sha256"]) for v in versions.values()]
+        assert len(packages) == 2 and not submitted
+        assert not EvalTasks(tasks.database, platform).sync_once()
+        requests.append(packages)
+        if case == "lost" and len(requests) == 1:
+            raise EvalPlatformError("控制机核验超时", status=422)
+        if case == "stop":
+            tasks.stop(group)
+        if case == "interrupted" and len(requests) == 1:
+            raise KeyboardInterrupt
+        return ["verified", "repaired"]
+
+    platform.register_version, platform.version_artifacts = register, listing
+    platform.upload_binary, platform.submit = upload, submit
+    platform.runs = Mock(return_value=[])
+    monkeypatch.setattr(eval_controller, "verify", controller)
+    selection = {**PILOT, "key": "smoke"}
+    if case == "original":
+        original = _submit(tasks, selection)
+        _sync(tasks)
+        assert len(submitted) == len(uploads) == 4 and not platform.payloads
+        assert tasks.get(original)["needs_backend_repair"]
+        submitted.clear()
+        uploads.clear()
+        for path in (tmp_path / "agent-packages").iterdir():
+            path.unlink()
+
+    monkeypatch.setenv("ASES_EVAL_REPAIR_URL", platform.base_url)
+    monkeypatch.setenv("ASES_EVAL_REPAIR_SSH", "eval-controller")
+    if case == "original":
+        assert tasks.get(original)["auto_repair"] and not requests
+        group = tasks.retry_pair(original, after_repair=True)
+        assert tasks.retry_pair(original, after_repair=True) == group
+    else:
+        group = _submit(tasks, selection)
+    if case == "stale":
+        monkeypatch.delenv("ASES_EVAL_REPAIR_SSH")
+        monkeypatch.delenv("ASES_EVAL_REPAIR_URL")
+    tasks = EvalTasks(tasks.database, platform)
+    if case == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            tasks.sync_once()
+        platform.now += 901
+    _sync(tasks)
+    job = tasks.get(group)
+    if case in ("conflict", "forbidden", "stale"):
+        assert not requests and not submitted and "private" not in json.dumps(job)
+        assert all(a["rounds"][0]["delivery"]["controller_status"] == "not_checked" for a in job["arms"])
+        return
+    if case == "stop":
+        assert job["status"] == "aborted" and not submitted
+        return
+    if case == "lost":
+        assert not submitted and job["auto_repair"] and job["needs_backend_repair"]
+        assert tasks.repair_manifest(group) == tuple(requests[0])
+        retry = tasks.retry_pair(group, after_repair=True)
+        _sync(tasks)
+        job = tasks.get(retry)
+    assert len(uploads) == (0 if case == "original" else 2)
+    assert len(requests) == (2 if case in ("lost", "interrupted") else 1)
+    if case == "timeout":
+        platform.now += 31
+        _sync(tasks)
+        assert len(submitted) == 1 and not platform.payloads
+        return
+    assert submitted == [row["label"] for row in versions.values()]
+    if case == "rejected":
+        assert not platform.payloads and job["needs_backend_repair"]
+        assert all(a["rounds"][0]["delivery"]["guard_rejected"] for a in job["arms"])
+    else:
+        assert len(platform.payloads) == 2
+        assert [a["rounds"][0]["delivery"]["controller_status"] for a in job["arms"]] == ["verified", "repaired"]
+        assert all(p["tasks"] == ["expr-try-catch-errors"] for p in platform.payloads)

@@ -110,6 +110,9 @@ function mountExperiments(request, choose) {
     more.append(element('summary', '查看程序版本和运行规则'),
       element('p', 'OpenCode ' + plan.opencode_version + ' · ' + desc + ' · 自动判题 · ' + review));
     if (quick) more.append(element('p', '如果平台明确改用了本地程序，门户会请求停止这次试跑，结果不计入 ASES 成绩。'));
+    if (data.auto_repair) card.append(element('p', plan.key === 'smoke' ?
+      '已开启控制机自动补包。两组程序都通过执行侧下载校验后才会提交。' :
+      '已开启控制机自动补包。每份程序通过执行侧下载校验后才会提交。', 'note'));
     card.append(more);
     preview.replaceChildren(card);
     preview.hidden = false;

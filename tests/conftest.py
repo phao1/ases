@@ -21,6 +21,14 @@ from ases.gateway import proxy
 
 
 @pytest.fixture(autouse=True)
+def isolate_eval_controller(monkeypatch):
+    """A developer's real controller must never be contacted by the test suite."""
+    monkeypatch.delenv("ASES_EVAL_REPAIR_URL", raising=False)
+    monkeypatch.delenv("ASES_EVAL_REPAIR_SSH", raising=False)
+    monkeypatch.delenv("ASES_REPAIR_API_KEY", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def hide_installed_docker(monkeypatch):
     """Kernel discovery may see fixture executables but must leave the host Docker alone."""
     which = shutil.which

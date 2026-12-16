@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ases import abilities, agent_package
+from ases import abilities, agent_package, eval_controller
 from ases.eval_platform import ENGINES, EvalPlatform, EvalPlatformError
 from ases.eval_program import RegistrationRequired, ensure_version, missing_cli_rejection
 from ases.platform import atomic_replace
@@ -23,6 +23,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     mock.add_argument("--speed", type=float, default=1)
     mock.add_argument("--auth-token", default="")
     commands.add_parser("suites", help="list platform evaluation sets")
+    commands.add_parser("check-controller", help="只读检查 SSH 和控制机补包配置，不上传或提交任务")
     tasks = commands.add_parser("tasks", help="list tasks and short IDs in an evaluation set")
     tasks.add_argument("suite")
     commands.add_parser("versions", help="list registered platform versions")
@@ -94,6 +95,11 @@ def _run(args: argparse.Namespace) -> None:
             atomic_replace(package.path, args.out)
         print(json.dumps({"label": package.label, "sha256": package.sha256}, indent=2))
         return
+    if args.eval_command == "check-controller":
+        endpoint = args.base_url or os.environ.get("ASES_EVAL_REPAIR_URL", "").strip().rstrip("/")
+        eval_controller.verify(endpoint, [])
+        print("SSH 和控制机本地配置检查通过。执行侧 API 权限和程序下载将在任务中核验。")
+        return
     client = EvalPlatform.from_env(args.base_url)
     if client is None:
         raise EvalPlatformError("请设置 ASES_EVAL_BASE_URL 或通过 ases eval --base-url 提供平台地址。")
@@ -145,7 +151,7 @@ def _run(args: argparse.Namespace) -> None:
                     try:
                         result = client.submit(data)
                     except EvalPlatformError as exc:
-                        if "theseus_sync" not in audit or not missing_cli_rejection(exc):
+                        if audit.get("controller_status") or "theseus_sync" not in audit or not missing_cli_rejection(exc):
                             raise
                         progress("平台明确拒绝缺包请求，正在补传同一程序。")
                         ensure_version(client, package, progress=progress, resync_ref=str(audit["version_id"]))

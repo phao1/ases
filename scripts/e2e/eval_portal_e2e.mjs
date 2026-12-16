@@ -35,6 +35,7 @@ const checks = [
   ['P', 'A matching version hash and empty CLI listing block dispatch with exportable evidence'],
   ['Q', 'Default one-task pair reports grades, tokens, tool calls, durations and overlap'],
   ['R', 'Read-only checks and explicit repair of two blocked snapshots via the execution-side 422 guard'],
+  ['S', 'A configured controller verifies both Web files before dispatch and restores old versions without a new upload'],
 ].map(([step, description]) => ({step, description, result: 'FAIL', detail: 'Blocked by an earlier step'}));
 
 async function until(read, description, timeout = 12000) {
@@ -264,19 +265,28 @@ async function cancelWholeSet(page, count) {
   assert.equal(question, `确定要跑整套吗？共 ${count} 题`);
 }
 
-async function portalAt(work, port = 0, automatic = '') {
+async function portalAt(work, port = 0, automatic = '', controller = '') {
   // A developer may have a live InferHub or an intranet DNS suffix. Neither belongs in this test.
   const offline = [
     'from unittest.mock import patch',
     'from os import environ',
+    'from pathlib import Path',
     'from ases.cli import main',
+    'def controller(endpoint, packages):',
+    '    assert endpoint == environ["MOCK_PLATFORM"] and len(packages) == 2',
+    '    assert all(ref > 0 and size > 0 and len(digest) == 64 for ref, size, digest in packages)',
+    '    Path(environ["MOCK_CONTROLLER"]).write_text("fixed", encoding="ascii")',
+    '    return ["repaired", "verified"]',
+    'if environ["MOCK_CONTROLLER"]:',
+    '    environ.update(ASES_EVAL_REPAIR_URL=environ["MOCK_PLATFORM"], ASES_EVAL_REPAIR_SSH="fake")',
+    '    patch("ases.eval_controller.verify", side_effect=controller).start()',
     'with (patch("ases.eval_diagnosis._inferhub", side_effect=ConnectionRefusedError),',
     '      patch("ases.eval_settings.default_platform", return_value=environ["MOCK_PLATFORM"] or None)):',
     '    raise SystemExit(main())',
   ].join('\n');
   const service = launch(python, ['-c', offline, 'portal', 'serve', '--port', String(port),
     '--jobs-dir', join(work, automatic ? 'fresh' : 'comparisons'), '--models-file', join(work, 'models.json'),
-    '--env-file', join(work, 'unused-env-file')], {...localEnv, MOCK_PLATFORM: automatic});
+    '--env-file', join(work, 'unused-env-file')], {...localEnv, MOCK_PLATFORM: automatic, MOCK_CONTROLLER: controller});
   const address = await until(() => {
     checkAlive(service, 'ASES portal');
     return service.stdout.match(/ASES portal at (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
@@ -1028,7 +1038,10 @@ async function main() {
       await page.click('#eval-repair-script');
       const script = await until(() => readFile(join(work, 'downloads', 'eval_cli_repair.py'), 'utf8')
         .catch(error => { if (error.code !== 'ENOENT') throw error; }), 'controller script');
-      assert(versions.every(v => script.includes(v.file_sha256)));
+      const blockedVersions = (await api(address, '/api/versions')).filter(v => !versions.some(old => old.id === v.id));
+      assert.equal(blockedVersions.length, 2);
+      assert(blockedVersions.every(v => script.includes(v.file_sha256)));
+      assert(versions.every(v => !script.includes(v.file_sha256)));
       assert(!script.includes(token) && !script.includes(address) && !script.includes('expr-try-catch-errors'));
       assert.deepEqual(await api(address, '/_mock/status'), stuck);
       await page.shot('18-controller-repair.png');
@@ -1036,6 +1049,46 @@ async function main() {
       await page.click('#eval-retry-pair');
       await until(async () => (await api(address, '/api/runs')).length === 4, 'the restored pair');
       assert.deepEqual(await api(address, '/_mock/status'), {...stuck, run_posts: 10});
+    });
+    await check(18, async () => {
+      await page.close();
+      await stop(portal.service);
+      const stage = join(work, 'controller-state');
+      await writeFile(stage, 'broken');
+      const fixture = launch(python, ['scripts/e2e/eval_delivery_mock.py', stage], localEnv);
+      const address = await until(() => fixture.stdout.trim() || false, 'the controller fixture');
+      portal = await portalAt(work, 0, address, stage);
+      page = await browser.page(portal.address + '/#launch');
+      await page.wait(() => document.querySelector('#experiment-preview').textContent.includes('已开启控制机自动补包'),
+        'automatic verification in preview');
+      await page.click('#experiment-start');
+      await until(async () => (await api(address, '/_mock/status')).run_posts === 2, 'the first verified pair', 60000);
+      assert.equal((await api(address, '/_mock/status')).upload_posts, 2);
+      await page.wait(() => document.querySelector('#eval-job').textContent.includes('已自动补包并核验下载'),
+        'the repair receipt');
+      await page.close();
+      await stop(portal.service);
+      await writeFile(stage, 'broken');
+      portal = await portalAt(work, 0, address);
+      page = await browser.page(portal.address + '/#launch');
+      await page.wait(() => !document.querySelector('#experiment-start').disabled, 'a manual launch');
+      await page.click('#experiment-start');
+      await until(() => page.evaluate(() => Boolean(document.querySelector('#eval-repair-script'))),
+        'a saved, rejected pair', 60000);
+      const before = await api(address, '/_mock/status');
+      await page.close();
+      await stop(portal.service);
+      portal = await portalAt(work, 0, address, stage);
+      page = await browser.page(portal.address + '/#launch');
+      await page.visible('#launch-jobs .launch-history-item');
+      await page.click('#launch-jobs .launch-history-item');
+      await page.wait(() => document.querySelector('#eval-retry-pair')?.textContent === '自动补包并按原版本提交',
+        'the repair-and-submit action');
+      assert.deepEqual(await api(address, '/_mock/status'), before);
+      await page.click('#eval-retry-pair');
+      await until(async () => (await api(address, '/_mock/status')).run_posts === before.run_posts + 2,
+        'two accepted runs from existing versions', 60000);
+      assert.equal((await api(address, '/_mock/status')).upload_posts, before.upload_posts);
     });
   } finally {
     if (browser) {
