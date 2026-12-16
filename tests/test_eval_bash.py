@@ -74,7 +74,8 @@ def test_bash_timeout_kills_process_group(tmp_path):
             try:
                 if stat_path.read_text().rsplit(") ", 1)[1].split()[0] == "Z":
                     break
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
+                # Linux reports ENOENT before open, or ESRCH if reaped between open and read.
                 break
             time.sleep(0.02)
         else:
