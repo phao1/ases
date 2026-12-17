@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import comb, fsum
 from pathlib import Path
 from random import Random
 from statistics import fmean
 
 from ases import config
+from ases.core.source_metrics import aggregate_metrics
 from ases.gateway.chat import REPLY_TRUNCATED_HINT
 from ases.ledger import Ledger
 from ases.platform import atomic_write_text
@@ -114,6 +115,7 @@ class PairedComparison:
     delta: float
     interval: tuple[float, float]
     sign_p: float
+    source_metrics: dict[str, dict] = field(default_factory=dict)
 
     def verdict(self, eps: float) -> str:
         return comparison_verdict(self.pairs, MIN_PAIRS, *self.interval, eps, self.rate_first, self.rate_second)
@@ -124,9 +126,12 @@ def paired_comparisons(tasks: list[Task], results: list[RunResult], *, seed: int
                        comparisons: Sequence[tuple[str, str]] = COMPARISONS) -> Iterable[PairedComparison]:
     """Compare matched tasks using their mean success over repetitions."""
     scores: dict[str, dict[str, list[bool]]] = defaultdict(lambda: defaultdict(list))
+    sources: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for row in results:
         if row.success is not None:
             scores[row.group][row.task_id].append(row.success)
+            if isinstance(metrics := row.meta.get("source_metrics"), dict):
+                sources[row.group, row.task_id].append(metrics)
     if scopes is None:
         scopes = [*sorted({t.type for t in tasks}), "Overall"]
     for scope in scopes:
@@ -148,6 +153,8 @@ def paired_comparisons(tasks: list[Task], results: list[RunResult], *, seed: int
                 scope, first, second, len(common), fmean(a), fmean(b),
                 sum(x >= 0.5 and y >= 0.5 for x, y in zip(a, b)), sum(x < 0.5 and y < 0.5 for x, y in zip(a, b)),
                 only_a, only_b, fmean(deltas), bootstrap_interval([deltas], seed, n_boot), _sign_test(only_a, only_b),
+                {group: aggregate_metrics(m for key in common for m in sources.get((group, key), ()))
+                 for group in (first, second) if any((group, key) in sources for key in common)},
             )
 
 

@@ -134,7 +134,9 @@ def test_edit_runs_pi_and_flushes_events_to_file(repo, tmp_path, monkeypatch, fa
     assert "rules.py" in activities[1]["detail"] and "exit=0" in activities[3]["detail"]
     assert events[-3] == {"type": "usage", "input_tokens": 300, "cached_input_tokens": 75, "output_tokens": 60}
     assert events[-2] == {"type": "message", "text": "Changed the value to 8."}
+    assert events[-1]["source_metrics"]["retrievals"] == events[-1]["source_metrics"]["expansions"] == 0
     assert events[-1] == {"type": "turn_completed", "final_message": events[-2]["text"], "answer": None,
+                          "source_metrics": events[-1]["source_metrics"], "source_steps": [],
                           "calls": 3, "cost_usd": events[-1]["cost_usd"], "max_delivered_tokens": 120,
                           "window": _WINDOW}
     assert len(calls) == 3

@@ -279,3 +279,22 @@ def test_process_indicators_are_matched_counts_and_not_answer_level_rates():
     assert row["right_diagnostics"]["handoff"]["rate"] is None
     assert result["metrics"][3]["value"] is None and "3/4" in result["metrics"][3]["reason"]
     assert result["metrics"][4]["value"] is None and "1/7" in result["metrics"][4]["reason"]
+
+
+def test_source_metrics_pool_only_matched_observations_and_preserve_missing():
+    plan, arms, traces = _experiment(3)
+    plan["formal"] = False
+    for i in range(1, 4):
+        traces["full"][1, str(i)]["ases"].update(
+            expansions=i, max_depth=i, unused_expansions=1, location_cost=i,
+            retrievals=i, retrieval_hits=1, repeat_retrievals=i-1, wasted_tokens=3, retrieval_tokens=10 * i,
+            source_steps=[{"address": "private"}])
+    arms[1]["rounds"][0]["attempts"][2]["status"] = "error"
+    row = _north(plan, arms, traces)
+    assert "private" not in json.dumps(row)
+    stats = row["left_diagnostics"]["source_metrics"]
+    assert stats["retrieval_hit_rate"] == stats["unused_expansion_rate"] == 2 / 3
+    assert stats["location_cost"] == 1.5 and stats["max_depth"] == 2
+    assert stats["wasted_token_share"] == .2 and stats["repeat_retrievals"] == 1
+    assert row["right_diagnostics"]["source_metrics"]["retrievals"] is None
+    assert row["paired"][0]["left"]["diagnostics"]["retrieval_hits"] == 1

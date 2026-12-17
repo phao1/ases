@@ -155,6 +155,11 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
     if isinstance(config, str) and config in config_facts:
         facts.append(config_facts[config])
     execution = execution_evidence(trace)
+    measured = execution.get("ases", {})
+    if "expansions" in measured and "unused_expansions" in measured:
+        facts.append(f"总指挥展开了 {measured['expansions']} 次，其中 {measured['unused_expansions']} 次没用上。")
+    if "retrievals" in measured and "retrieval_hits" in measured:
+        facts.append(f"取回原文 {measured['retrievals']} 次，命中 {measured['retrieval_hits']} 次。")
     if trace.get("subtype") in ("error_during_execution", "error_max_turns"):
         facts.append(f"结束事件为 {trace['subtype']}。")
     for key, label in (("duration_ms", "程序耗时"), ("duration_api_ms", "模型 API 耗时")):

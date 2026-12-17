@@ -11,6 +11,7 @@ from math import isfinite
 from pathlib import Path
 
 from ases import config
+from ases.core.source_metrics import numeric_metrics
 from ases.call_chart import MAX_CALLS, call_series, sample_calls
 from ases.compare.engine import TERMINAL_STATES
 from ases.compare.privacy import Redactor
@@ -131,6 +132,7 @@ def _job_view(report: dict, job: dict, path: Path, finished_at: float, glossary:
             "series": sample, "replay": sampled_replay(sample, series, replay), "trace": trace,
             "success": success if type(success) is bool else None,
             "trace_count": _number(run.get("trace_count"), len(steps)),
+            "source_metrics": numeric_metrics(run.get("source_metrics", {})) or None,
             "map_tokens": _number(run.get("map_tokens"), None), "test": test_view(run.get("test")),
             "answer": text(run.get("answer"), limits.answer), "error": text(run.get("error"), limits.answer),
             "files_changed_count": len(run.get("files_changed", ())),

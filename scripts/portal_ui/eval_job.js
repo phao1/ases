@@ -100,6 +100,7 @@ function executionStats(ases) {
     ases.window && '生效窗口 ' + number.format(ases.window),
     ases.max_delivered_tokens != null && '单次最多 ' + number.format(ases.max_delivered_tokens) + ' token',
     ases.unmetered != null && '未计量 ' + ases.unmetered + ' 次',
+    ...sourceNotes(ases),
   ];
   return entries.filter(Boolean).join(' · ');
 }

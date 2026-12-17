@@ -37,7 +37,7 @@ def _mentions(text: str, value: str) -> bool:
     return bool(value and re.search(rf"(?<![\w/%.-]){re.escape(value)}(?![\w/%-]|\.[\w])", text))
 
 
-def _address_refs(text: str, explicit: object) -> list[str]:
+def address_refs(text: str, explicit: object) -> list[str]:
     values = [explicit] if isinstance(explicit, str) else explicit if isinstance(explicit, list) else []
     names = []
     for value in [*values, *re.split(r"[\s`'\"\[\]{},;]+", text)]:
@@ -113,7 +113,7 @@ class AnswerReview:
         text = f"{value}\n{derivation}"
         folded = unicodedata.normalize("NFKC", f"{text}\n{evidence}").casefold()
         keys = set(map(self._key, items or []))
-        cited = [Dependency.from_address(address, self.source.reader) for address in _address_refs(text, evidence)]
+        cited = [Dependency.from_address(address, self.source.reader) for address in address_refs(text, evidence)]
         relevant = set()
         for entry_id in dict.fromkeys(entry_id for pair in self.board.conflicts for entry_id in pair):
             entry = self.board.entries[entry_id]

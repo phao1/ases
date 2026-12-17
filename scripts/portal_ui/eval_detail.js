@@ -107,6 +107,17 @@ function mountEvalDetail(request) {
       chip('输出 token', evalCount(summary.output_tokens)), chip('用时', evalDuration(summary.seconds)));
     const nodes = [head];
     if (summary.ases) nodes.push(element('p', executionStats(summary.ases), 'note'));
+    if (trace.source_steps?.length) {
+      const path = element('details');
+      path.append(element('summary', '查看导航路径和取回明细'));
+      for (const {step, expansion, retrieval} of trace.source_steps) {
+        const details = [`第 ${step + 1} 步`];
+        if (expansion) details.push(`第 ${expansion.depth} 层 ${expansion.node}`, expansion.used ? '有证据' : '没用上');
+        if (retrieval) details.push(retrieval.address, `${retrieval.tokens} token`, retrieval.hit ? '命中' : '未命中');
+        path.append(element('p', details.join(' · '), 'note'));
+      }
+      nodes.push(path);
+    }
     if (trace.readback?.clipped) nodes.push(element('p', '这里只预览日志开头，末行执行数据请查看完整文件或补取执行记录。', 'eval-notice'));
     const enabled = summary.ases?.abilities;
     if (enabled || Object.keys(summary.abilities ?? {}).length) {

@@ -11,6 +11,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from ases import tokens
 from ases.bench.schema import RunResult
 from ases.core.handoff import Address
 
@@ -94,6 +95,7 @@ def _tool_addresses(tool: str, args: dict, output: str, cwd: str) -> tuple[Addre
 class PiSourceStep:
     tool: str
     addresses: tuple[Address, ...]
+    tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -138,8 +140,9 @@ class _Log:
     def tool(self, call_id: str, name: str, payload: dict, fallback: dict, error: bool) -> None:
         tool, args = self.calls.get(call_id, (name, fallback))
         if tool in {"read", "grep"} and isinstance(args, dict) and isinstance(payload, dict):
-            addresses = () if error else _tool_addresses(tool, args, _text(payload.get("content")), self.cwd)
-            self.results[call_id] = PiSourceStep(tool, addresses)
+            output = _text(payload.get("content"))
+            addresses = () if error else _tool_addresses(tool, args, output, self.cwd)
+            self.results[call_id] = PiSourceStep(tool, addresses, tokens.estimate(output) if tool == "read" else 0)
 
     def message(self, message: object, *, record_results: bool = True) -> None:
         if not isinstance(message, dict):

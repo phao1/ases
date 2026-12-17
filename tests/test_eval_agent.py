@@ -264,8 +264,13 @@ def test_runner_argv_stream_and_tool_exchange(tmp_path, monkeypatch, capsys, fai
     assert last["usage"] == {"input_tokens": 10 * turns, "output_tokens": 4 * turns,
                              "cache_read_input_tokens": 3 * turns, "cache_creation_input_tokens": 0}
     assert last["duration_api_ms"] == 250 * turns and "fixture-only" not in stdout + stderr
+    measured = {} if failure else {
+        "expansions": 0, "max_depth": 0, "unused_expansions": 0, "location_cost": None,
+        "unused_expansion_rate": None, "retrievals": 0, "retrieval_hits": 0, "retrieval_tokens": 0,
+        "wasted_tokens": 0, "repeat_retrievals": 0, "retrieval_hit_rate": None, "wasted_token_share": None,
+    }
     assert last["ases"] == {"abilities": list(abilities.ALL), "regions": 1,
-                            "calls": {"main": turns, "expert": 0, "consult": 0}, "splits": 0}
+                            "calls": {"main": turns, "expert": 0, "consult": 0}, "splits": 0, **measured}
     assert "/internal/attempt" not in stdout + stderr
 
 
@@ -737,6 +742,11 @@ def test_full_agent_only_verifies_complete_lines_delivered_by_plain_read(mock_at
     telemetry = events[-1]["ases"]
     assert telemetry["board_claims"] == 2 and telemetry["reviewed_claims"] == 1
     assert telemetry["expert_claims"] == telemetry["retained_claims"] == 1
+    assert telemetry["retrievals"] == 2 and telemetry["retrieval_hits"] == 0
+    parsed = eval_trace.parse_records(events)
+    assert parsed["summary"]["ases"]["retrieval_hit_rate"] == 0
+    assert "source_steps" not in parsed["summary"]["ases"]
+    assert parsed["source_steps"][0]["retrieval"]["address"] == "rules.py:L1-1"
 
 
 @pytest.mark.parametrize("recursive", [True, False])

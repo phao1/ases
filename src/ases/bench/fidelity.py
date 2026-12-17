@@ -16,12 +16,14 @@ from ases import config
 from ases.core.grep import TOOLS_VERSION
 from ases.core.handoff import HandoffEvent, read_events
 from ases.core.handoff_context import FINAL_CONTEXT
+from ases.core.source_metrics import aggregate_metrics
 from ases.index import codegraph
 from ases.ledger import Ledger
 from ases.platform import rmtree
 
 from .fidelity_code import TASK_TYPES, CodeItems, answer_prose, trace_addresses
 from .fidelity_pi import PiTranscript, archive_transcripts, directory_transcripts, match_transcript
+from .fidelity_sources import core_metrics, pi_metrics, source_cells, source_report
 from .report import REVIEW_STATS, review_cells, review_totals, write_markdown
 from .schema import SYNTHDOCS_TYPES, RunResult, Task, read_tasks
 from .synth.tasks import prepare_workdir
@@ -169,7 +171,7 @@ def _ids(values: set[str] | None) -> list[str] | None:
     return None if values is None else sorted(values)
 
 
-def _run_report(row: RunResult, code: CodeItems, stages: _Stages, mode: str) -> dict:
+def _run_report(row: RunResult, code: CodeItems, stages: _Stages, mode: str, metrics: dict | None = None) -> dict:
     if code.kind in {"T2", "T8"} and row.success is True:
         # Count successful numeric answers as delivering the result of the whole chain.
         stages = replace(stages, final=stages.final | {item.item for item in code.truth})
@@ -183,7 +185,7 @@ def _run_report(row: RunResult, code: CodeItems, stages: _Stages, mode: str) -> 
         "unverified_items": list(board_audit) if isinstance(board_audit, list) else _ids(stages.unverified),
         **{key: row.meta[key] for key in REVIEW_STATS if key in row.meta},
     }
-    return {**report, **aggregate([report])}
+    return {**report, **aggregate([report]), "source_metrics": source_report(metrics or {})}
 
 
 def aggregate(runs: Iterable[dict]) -> dict:
@@ -205,7 +207,8 @@ def aggregate(runs: Iterable[dict]) -> dict:
         measured = [row[key] for row in rows if row[key] is not None]
         report[count] = sum(map(len, measured)) if measured else None
         report[count + "_known_runs"] = len(measured)
-    return {**report, **review_totals(rows)}
+    return {**report, **review_totals(rows),
+            "source_metrics": aggregate_metrics(row.get("source_metrics", {}) for row in rows)}
 
 
 def _read_rows(path: Path) -> list[RunResult]:
@@ -279,20 +282,23 @@ def _pi_logs(origins: set[Path]) -> dict[tuple[Path, str], list[PiTranscript]]:
     return grouped
 
 
-def _run(attempt: _Attempt, code: CodeItems, graph: codegraph.CodeGraph, manifest: dict,
+def _run(attempt: _Attempt, task: Task, code: CodeItems, graph: codegraph.CodeGraph, manifest: dict,
          logs: dict[tuple[Path, str], list[PiTranscript]]) -> dict:
     row = attempt.row
     if row.group in _CORE_GROUPS:
-        if events := attempt.handoffs():
-            return _run_report(row, code, logged_stages(code, events, protocol=row.meta.get("protocol", "v1")),
-                               "handoff")
+        events = attempt.handoffs()
         window = int(row.meta.get("window", manifest.get("small_window", config.SMALL_WINDOW)))
-        return _run_report(row, code, _post_hoc(code, row, graph, window), "trace")
+        metrics = core_metrics(row, task, graph, window, events)
+        if events:
+            return _run_report(row, code, logged_stages(code, events, protocol=row.meta.get("protocol", "v1")),
+                               "handoff", metrics)
+        return _run_report(row, code, _post_hoc(code, row, graph, window), "trace", metrics)
     if row.group == "B0":
         return _run_report(row, code, _whole_prompt(code, row), "whole_prompt")
     if row.group in {"A", "B"}:
         transcript = attempt.transcript(logs.get((attempt.origin, attempt.run_id), []))
-        return _run_report(row, code, _pi_stages(code, row, transcript), "pi" if transcript else "answer_only")
+        return _run_report(row, code, _pi_stages(code, row, transcript), "pi" if transcript else "answer_only",
+                           pi_metrics(row, task, graph, transcript))
     final, extras = code.final(row.answer_text)
     return _run_report(row, code, _Stages(None, None, None, final, extras), "answer_only")
 
@@ -370,7 +376,7 @@ def analyze(exp: Path) -> dict:
                         pristine = graph
                 code = CodeItems(task, graph)
                 for attempt in attempts:
-                    reports[report_key(*_identity(attempt.row))] = _run(attempt, code, graph, manifest, logs)
+                    reports[report_key(*_identity(attempt.row))] = _run(attempt, task, code, graph, manifest, logs)
                 if existing is None and patched:
                     rmtree(checkout)
     by_protocol = defaultdict(list)
@@ -400,10 +406,19 @@ def render_markdown(report: dict, group_names: dict[str, str]) -> str:
         "| 组别 | 题型 | " + " | ".join(_LOSSES.values()) + " |",
         "| --- | --- | " + " | ".join(["---:"] * len(_LOSSES)) + " |",
     ]
+    sources = [
+        "", "## 导航与原文取回", "",
+        "定位代价是进入答案证据所在区域的平均展开次数，仅统计已定位的运行。"
+        "一层地图按打开目录页、区域或原文计次。命中按同一文件的行区间重叠判定。"
+        "比例按已观测的次数或估算 token 总数计算。历史工具按轨迹回放，缺失或不适用显示为「—」。", "",
+        "| 组别 | 题型 | 展开 | 最大深度 | 定位代价 | 无效展开 | 无效展开比例 | 取回 | 命中 | 命中率 | 浪费 token 占比 | 重复取回 |",
+        "| --- | --- | " + " | ".join(["---:"] * 10) + " |",
+    ]
     for group, summary in sorted(report["groups"].items()):
         name = group_names.get(group, group)
         label = f"{name}（{group}）" if name != group else group
         for kind, data in [("全部", summary), *summary["by_task_type"].items()]:
+            sources.append("| " + " | ".join([label, kind, *source_cells(data["source_metrics"])]) + " |")
             stages = ["—" if data["funnel"][stage] is None
                       else f"{data['funnel'][stage]}/{data['stage_known'][stage]}" for stage in _STAGES]
             metrics = [str(data[key]) if data[key] is not None else "—"
@@ -414,6 +429,7 @@ def render_markdown(report: dict, group_names: dict[str, str]) -> str:
                       if data["loss_shares"][key] is not None else "—" for key in _LOSSES]
             loss_lines.append("| " + " | ".join([label, kind, *losses]) + " |")
     lines.extend(loss_lines)
+    lines.extend(sources)
     protocols = report.get("by_protocol", {})
     if protocols.keys() - {"v1"}:
         lines.extend(["", "## 按协议的损失分布", "",

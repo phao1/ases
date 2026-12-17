@@ -380,6 +380,12 @@ function mountBatchView(act) {
       node.append(element('h5', 'ASES 与其他做法的同题比较'),
         element('p', '成功率差用 ASES 减去对照组，正数表示 ASES 通过率更高。耗时和用量用 ASES 除以对照组，小于 1 表示用得更少。', 'note'),
         wrap(batchTable(['对照组', '同题数', '成功率差（百分点）', '95% 区间', 'p 值', '耗时', 'token 用量', '判断'], rows), '同题比较'));
+      for (const pair of report.pairs) {
+        for (const [group, stats] of Object.entries(pair.source_metrics ?? {})) {
+          const notes = sourceNotes(stats);
+          if (notes.length) node.append(element('p', `与${groupName(pair.second)}配对的题目中，${groupName(group)}的${notes.join('')}`, 'note'));
+        }
+      }
     }
     node.append(element('h5', '按题型查看'),
       wrap(batchTable(['题型', ...groups.map(groupName)], Object.entries(report.by_type).map(([kind, scores]) =>
