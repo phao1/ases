@@ -27,6 +27,7 @@ from ases.core.handoff import read_events
 from ases.core.handoff_context import FINAL_CONTEXT
 from ases.core.orchestrator import EditOptions, PromptOverflow
 from ases.core.protocol import Action
+from ases.core.source_metrics import source_steps
 from ases.eval_provider import parse_config, with_defaults
 from ases.eval_stream import EvalStream
 from ases.eval_tools import MAX_OUTPUT, EvalToolClient, ToolExchange, prompt_window, tools_for
@@ -217,7 +218,7 @@ class _Output:
         self.part("step-start")
 
     def finish(self, text: str, totals: dict, *, ases: dict, error: bool = False, subtype: str | None = None) -> None:
-        telemetry = {"ases": ases} if "window" in ases or "opencode" in ases else {}
+        telemetry = {"ases": ases} if "window" in ases or "opencode" in ases or "retrievals" in ases else {}
         if error:
             if self.json_lines:
                 self.event("error", error={"name": "UnknownError", "data": {"message": text}}, **telemetry)
@@ -367,6 +368,10 @@ def _run(args: argparse.Namespace) -> int:
                                          on_action=on_action, edit_options=edit, opencode=opencode,
                                          on_region_count=regions if "map" in selected else None,
                                          reply_redactor=SecretRedactor(None, secrets=secrets))
+                if "source_metrics" in result.meta:
+                    telemetry.update(result.meta["source_metrics"])
+                    if steps := source_steps(result.meta):
+                        telemetry["source_steps"] = steps
             finally:
                 if opencode is not None:
                     telemetry.update(opencode_status=opencode.status, opencode_steps=opencode.steps)

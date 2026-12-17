@@ -9,6 +9,8 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from math import isfinite
 
+from ases.core.source_metrics import numeric_metrics
+
 _ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
 _LINES = re.compile(r"[^\r\n]+")
 _STDOUT = re.compile(r"(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)\s+)?"
@@ -116,7 +118,26 @@ def _telemetry(value: dict) -> dict:
     if isinstance(calls := value.get("calls"), dict):
         result["calls"] = {_clean(role)[:_INPUT_LIMIT]: count for role, count in calls.items()
                            if type(count) is int and _number(count) is not None}
-    return result
+    return result | numeric_metrics(value)
+
+
+def _source_steps(value: object) -> list[dict]:
+    """Keep path details in the local trace only, outside the portable summary."""
+    steps = []
+    if isinstance(value, list):
+        for row in value[:400]:
+            if not isinstance(row, dict) or type(row.get("step")) is not int or _number(row["step"]) is None:
+                continue
+            step = {"step": row["step"]}
+            for key, name, count, flag in (("expansion", "node", "depth", "used"),
+                                           ("retrieval", "address", "tokens", "hit")):
+                item = row.get(key)
+                if (isinstance(item, dict) and isinstance(item.get(name), str) and type(item.get(flag)) is bool
+                        and type(item.get(count)) is int and _number(item[count]) is not None):
+                    step[key] = {name: _clean(item[name])[:_INPUT_LIMIT], count: item[count], flag: item[flag]}
+            if len(step) > 1:
+                steps.append(step)
+    return steps
 
 
 def _input_value(value: object) -> tuple[object, bool]:
@@ -294,6 +315,7 @@ class _Trace:
 
     def snapshot(self) -> dict:
         ases = _telemetry(value) if isinstance(value := self.result.get("ases"), dict) else None
+        source_steps = _source_steps(value.get("source_steps")) if isinstance(value, dict) else []
         if ases and ases.get("splits", 0):
             self.abilities["recursive"] = ases["splits"]
         turns = _number(n) if type(n := self.result.get("num_turns")) is int else None
@@ -320,6 +342,7 @@ class _Trace:
         input_total = (usage["input_tokens"] + usage.get("cached_tokens", 0) + usage.get("cache_write_tokens", 0)
                        if "input_tokens" in usage else None)
         return {"events": [*self.first, *self.last], "events_total": self.total,
+                **({"source_steps": source_steps} if source_steps else {}),
                 "clipped": self.clipped or self.total > 400,
                 "summary": {"turns": turns if turns is not None else self.steps or self.turns or None,
                             "tools": dict(self.tools), "errors": self.errors, "total_input_tokens": input_total,

@@ -63,6 +63,8 @@ def group_view(group: str, state: str, window: int, entries: list[dict], *,
         if "outside_access" in meta:
             view["outside_access"] = meta["outside_access"]
         view.update({key: meta[key] for key in REVIEW_STATS if key in meta})
+        if "source_metrics" in meta:
+            view["source_metrics"] = meta["source_metrics"]
     return view
 
 

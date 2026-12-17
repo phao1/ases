@@ -28,7 +28,7 @@ from ases.agents.kernels import Kernel
 from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task
 from ases.config import Budget
-from ases.core import git_patch, repository_tools, tools
+from ases.core import git_patch, repository_tools, source_trace, tools
 from ases.core.answer_review import AUDIT_TYPES, AnswerReview, Disputes
 from ases.core.bash import BashResult
 from ases.core.call_budget import CallBudget, account
@@ -536,7 +536,8 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
 
 
 def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budgets",
-             handoff: OrchestratorHandoff | None = None, context: ProtocolRun | None = None) -> None:
+             handoff: OrchestratorHandoff | None = None, context: ProtocolRun | None = None,
+             sources: source_trace.SourceTrace | None = None) -> None:
     heading = _observation_head(action)
     if isinstance(result, ToolResult):
         if context is not None:
@@ -555,6 +556,46 @@ def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budget
     args = (action.args.copy() if action.action == "grep" else
             {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()})
     st.trace.append({"step": st.steps, "action": action.action, "args": args})
+    if sources is not None:
+        sources.observe(st.trace[-1], action, st.observations[-1].removeprefix(heading))
+
+
+def source_tool(action: Action, idx: Index, workdir: Path, budget: int, *, context: ProtocolRun | None,
+                recorder: HandoffRecorder | None = None, file_tools: bool = False, user_task: bool = False,
+                track_file_reads: bool = False) -> str | ToolResult | None:
+    """Deterministic source reads shared with offline replay."""
+    a, g, view = action.args, idx.graph, idx.knowledge
+    if context is not None and action.action in {"read", "read_symbol"}:
+        return context.read(action.action, a, g, budget)
+    if action.action == "read" and (view is not None or file_tools):
+        options = {"page": a.get("page", 1), "max_tokens": budget, "graph": g, "omit": view.omit if view else (),
+                   "extended": view is not None}
+        address = a.get("address", "")
+        if recorder is None:
+            return resolve(workdir, address, **options)
+        page, source = resolve_page(workdir, address, **options)
+        return ToolResult.source(source, page) if source is not None else page.text
+    if (user_task or file_tools) and action.action in {"list_files", "read_file"}:
+        omit = context.omit if context is not None else view.omit if view else idx.omit
+        try:
+            if action.action == "list_files":
+                return repository_tools.list_paths(workdir, str(a.get("prefix", "")), int(a.get("page", 1)), omit=omit)
+            name, start = str(a.get("file", "")), int(a.get("start_line", 1))
+            end = int(a.get("end_line", start + 79))
+            if view is not None and is_log(name):
+                start = max(1, start)
+                address = SourceAddress("log", Path(name).as_posix(), start=start, end=min(max(start, end), start + 239))
+                if context is not None:
+                    return context.read("read", {"address": str(address)}, g, budget)
+                page, source = resolve_page(workdir, address, max_tokens=budget, graph=g, omit=view.omit)
+                return ToolResult.source(source, page) if source is not None else page.text
+            return repository_tools.read_file(workdir, name, start, end, idx.budgets.obs_max, omit=omit,
+                                              track=context is not None and track_file_reads)
+        except (TypeError, ValueError, OverflowError):
+            return "Provide integer line numbers or a page number."
+    if action.action == "read_symbol":
+        return tools.read_symbol(g, str(a.get("symbol", "")), max_tokens=idx.budgets.obs_max - 100)
+    return None
 
 
 def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_id: str,
@@ -569,9 +610,10 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
     remaining = llm.remaining(1) if isinstance(llm, CallBudget) and llm.split else None
     if (remaining == 0 and action.action == "ask_region" and multi_agent):
         return "Expert call cap reached. No additional source was read."
+    if action.action in {"read", "read_symbol", "read_file", "list_files"}:
+        return source_tool(action, idx, workdir, budget, context=context, recorder=recorder,
+                           file_tools=file_tools, user_task=user_task, track_file_reads=track_file_reads)
     if context is not None:
-        if action.action in {"read", "read_symbol"}:
-            return context.read(action.action, a, g, budget)
         if action.action == "board":
             return context.tool(a, g, step=step, budget=budget)
         if action.action == "consult" and techniques.consult == "on":
@@ -607,34 +649,6 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                                                       if (entry.item or entry.claim).strip() in rendered))
     if action.action == "expand" and view is not None and techniques.global_view == "on":
         return view.tree.expand(str(a.get("node", "")), page=a.get("page", 1), max_tokens=budget)
-    if action.action == "read" and (view is not None or file_tools):
-        options = {"page": a.get("page", 1), "max_tokens": budget, "graph": g, "omit": view.omit if view else (),
-                   "extended": view is not None}
-        address = a.get("address", "")
-        if recorder is None:
-            return resolve(workdir, address, **options)
-        page, source = resolve_page(workdir, address, **options)
-        return ToolResult.source(source, page) if source is not None else page.text
-    if (user_task or file_tools) and action.action in {"list_files", "read_file"}:
-        omit = context.omit if context is not None else view.omit if view else idx.omit
-        try:
-            if action.action == "list_files":
-                return repository_tools.list_paths(workdir, str(a.get("prefix", "")), int(a.get("page", 1)), omit=omit)
-            name, start = str(a.get("file", "")), int(a.get("start_line", 1))
-            end = int(a.get("end_line", start + 79))
-            if view is not None and is_log(name):
-                start = max(1, start)
-                address = SourceAddress("log", Path(name).as_posix(), start=start, end=min(max(start, end), start + 239))
-                if context is not None:
-                    return context.read("read", {"address": str(address)}, g, budget)
-                page, source = resolve_page(workdir, address, max_tokens=budget, graph=g, omit=view.omit)
-                return ToolResult.source(source, page) if source is not None else page.text
-            return repository_tools.read_file(workdir, name, start, end, idx.budgets.obs_max, omit=omit,
-                                              track=context is not None and track_file_reads)
-        except (TypeError, ValueError, OverflowError):
-            return "Provide integer line numbers or a page number."
-    if action.action == "read_symbol":
-        return tools.read_symbol(g, str(a.get("symbol", "")), max_tokens=idx.budgets.obs_max - 100)
     if action.action == "grep":
         page = grep_observation(action, workdir, idx.budgets, all_sources=view is not None or user_task or file_tools,
                                 omit=context.omit if context is not None else view.omit if view else idx.omit,
@@ -739,6 +753,7 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                and (resolving or selected.resolve == "off" and techniques.verify == "on"))
     if recursive or resolving or enforce:
         llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
+    sources = source_trace.SourceTrace(idx, hierarchy=selected.global_view == "on") if source_trace.enabled() else None
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window, max_steps=max_steps,
@@ -746,7 +761,10 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                             recorder=recorder, context=context, techniques=selected,
                             file_tools=techniques.index == "code" and task.type in SYNTHDOCS_TYPES,
                             recursive=recursive, resolving=resolving, enforce=enforce,
-                            report_verification=selected.resolve != "auto")
+                            report_verification=selected.resolve != "auto", sources=sources)
+        if sources is not None:
+            sources.finish(outcome.meta, task.type, outcome.answer, outcome.answer_text,
+                           context.board.entries.values() if context else ())
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
     outcome.meta["tools_version"] = TOOLS_VERSION
@@ -763,7 +781,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
               max_steps: int | None, multi_agent: bool, on_event: Callable[[dict], None] | None,
               stop_on_overflow: bool, recorder: HandoffRecorder | None, context: ProtocolRun | None,
               techniques: Techniques, file_tools: bool, recursive: bool, resolving: bool,
-              enforce: bool, report_verification: bool) -> SolveOutcome:
+              enforce: bool, report_verification: bool, sources: source_trace.SourceTrace | None) -> SolveOutcome:
     sweeping = techniques.sweep == "on"
     consulting = techniques.consult == "on"
     verifying = techniques.verify == "on"
@@ -834,6 +852,10 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                                                           enforce=enforce, report_conflicts=techniques.resolve == "on",
                                                           report_verification=report_verification)
             st.trace.append({"step": st.steps, "action": "answer", "value": value})
+            if sources is not None:
+                sources.explicit = action.args.get("evidence")
+                if user_task:
+                    sources.derivation = deriv
             rendered, text = _format_answer(task, value, deriv)
             if user_task and deriv and review_meta.get("conflicts", {}).get("found"):
                 text = f"{text}\n\n{deriv}"
@@ -872,7 +894,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
                    "Reply with one JSON object using the listed tools.")
-        _observe(st, action, out, idx.budgets, handoff, context)
+        _observe(st, action, out, idx.budgets, handoff, context, sources)
         st.steps += 1
     return SolveOutcome("ANSWER=none", {"steps": st.steps, "trace": st.trace, "error": "step limit", **sweep_meta},
                         scratchpad=st.scratchpad)
@@ -986,13 +1008,18 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
         llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
         if edit_options.tool_mode and max_calls is not None:
             llm.split = True
+    sources = (source_trace.SourceTrace(idx, hierarchy=selected.global_view == "on", show_map=edit_options.show_map)
+               if source_trace.enabled() else None)
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on") as context:
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
                               run_check=run_check, recorder=recorder, context=context, techniques=selected,
                               test_isolation=test_isolation, recursive=recursive, cancelled=cancelled, on_action=on_action,
-                              options=edit_options)
+                              options=edit_options, sources=sources)
+        if sources is not None:
+            sources.finish(outcome.meta, task.type, None, outcome.answer_text,
+                           context.board.entries.values() if context else ())
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
     outcome.meta["tools_version"] = TOOLS_VERSION
@@ -1018,7 +1045,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 on_event: Callable[[dict], None] | None, run_check: Callable[[Path], tools.TestRun] | None,
                 recorder: HandoffRecorder | None, context: ProtocolRun | None,
                 techniques: Techniques, test_isolation: Isolation | None, recursive: bool,
-                cancelled: Event | None, on_action: ActionObserver | None, options: EditOptions) -> SolveOutcome:
+                cancelled: Event | None, on_action: ActionObserver | None, options: EditOptions,
+                sources: source_trace.SourceTrace | None) -> SolveOutcome:
     user_task = task.type == "U1"
     manual_tests = options.bash is not None and run_check is None and (
         user_task or standalone and task.type != "R4" and not (workdir / "tests").is_dir())
@@ -1164,6 +1192,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 if user_task:
                     st.trace.append({"step": st.steps, "action": "done"})
                 summary = str(a.get("summary", "done"))
+                if sources is not None:
+                    sources.explicit = a.get("evidence")
                 if handoff is not None and view is not None:
                     handoff.finish(view, st.steps, text_claims(summary))
                 if options.tool_mode and on_action is not None:
@@ -1281,7 +1311,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                        + guidance)
         if on_action is not None and not options.tool_mode:
             on_action(action, out.text if isinstance(out, ToolResult) else out)
-        _observe(st, action, out, idx.budgets, handoff, context)
+        _observe(st, action, out, idx.budgets, handoff, context, sources)
         if on_action is not None and options.tool_mode:
             on_action(action, st.observations[-1].removeprefix(_observation_head(action)))
         st.steps += 1

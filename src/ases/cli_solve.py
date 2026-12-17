@@ -23,6 +23,7 @@ from ases.bench.schema import QA_TYPES, Task
 from ases.core import index_cache, orchestrator
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import PROTOCOLS
+from ases.core.source_metrics import source_steps
 from ases.core.techniques import SPLIT_MODES, Techniques
 from ases.eval_opencode import OpenCodeRun, streaming_adapter
 from ases.gateway.client import BudgetExhausted, ContextOverflow, ProxyClient
@@ -263,6 +264,8 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
             completed.update(run_id=run_id, meta=meta)
         if "split" in outcome.meta:
             completed.setdefault("meta", {})["split"] = outcome.meta["split"]
+        if "source_metrics" in outcome.meta:
+            completed.update(source_metrics=outcome.meta["source_metrics"], source_steps=source_steps(outcome.meta))
         emit(completed)
     return status
 

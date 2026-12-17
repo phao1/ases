@@ -233,14 +233,14 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     const counts = element('details', undefined, 'experiment-counts');
     counts.dataset.key = `counts-${item.key}`;
     for (const [index, side] of [[item.left, item.left_diagnostics], [item.right, item.right_diagnostics]]) {
-      const shares = [];
+      const shares = sourceNotes(side?.source_metrics);
       for (const [label, entry] of [['作答前保留的助手结论', side?.handoff], ['已核实或驳回的黑板条目', side?.evidence]]) {
         if (entry?.rate != null) shares.push(`${label} ${entry.numerator}/${entry.denominator}`);
       }
       if (shares.length) counts.append(element('small', [name(index), ...shares].join(' · ')));
     }
     if (counts.children.length) {
-      counts.prepend(element('summary', '交接与核验记录'));
+      counts.prepend(element('summary', '导航、取回与交接核验记录'));
       return counts;
     }
     return null;

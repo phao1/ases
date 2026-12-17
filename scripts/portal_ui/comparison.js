@@ -6,6 +6,7 @@ const runStatus = {
   budget_exhausted: ['!', '费用达到上限'], interrupted: ['!', '已中断'],
 };
 const actions = {
+  expand: '展开目录', read: '按地址读原文',
   map: '看仓库地图', ask_region: '请区域专家阅读', read_symbol: '按名字读函数', grep: '全文搜索',
   callers: '查谁调用它', impact: '查改动影响面', calc: '精确计算', sweep: '全仓分头审计',
   list_regions: '翻区域目录', delegate: '交给编程助手', replace: '直接改代码', run_tests: '运行测试',
@@ -89,8 +90,20 @@ function runCard(run, round, {collapseAnswer = false, liveChart = false, free = 
   return row;
 }
 
+function sourceNotes(stats) {
+  const notes = [];
+  if (stats?.expansions != null && stats.unused_expansions != null) {
+    notes.push(`总指挥展开了 ${stats.expansions} 次，其中 ${stats.unused_expansions} 次没用上。`);
+  }
+  if (stats?.retrievals != null && stats.retrieval_hits != null) {
+    notes.push(`取回原文 ${stats.retrievals} 次，命中 ${stats.retrieval_hits} 次。`);
+  }
+  return notes;
+}
+
 function traceView(run) {
   const fragment = document.createDocumentFragment();
+  for (const note of sourceNotes(run?.source_metrics)) fragment.append(quiet(note));
   if (!run || (run.map_tokens == null && !run.trace.length)) {
     fragment.append(quiet(run?.trace_count ? '页面省略了这次运行的操作记录。' : '这次运行没有操作记录。'));
     return fragment;

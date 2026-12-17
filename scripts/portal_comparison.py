@@ -11,6 +11,7 @@ from html import escape
 from pathlib import Path
 
 from ases.bench import grade
+from ases.core.source_metrics import numeric_metrics
 from ases.call_chart import MAX_CALLS, Call, call_series, chart_svg, sample_calls
 from ases.bench.schema import QA_TYPES, RunResult, Task
 
@@ -18,6 +19,7 @@ from portal_replay import ASES_GROUPS, FamilyCalls, ReplayCall, replay_calls, sa
 
 GROUPS = ("C", "B", "B0", "A", "C1", "Cv1", "C1v1")
 _ACTION_FIELDS = {
+    "read": ("address", "page"), "expand": ("node", "page"),
     "map": ("tokens",), "read_symbol": ("symbol",), "ask_region": ("region", "question"),
     "grep": ("pattern",), "callers": ("symbol",), "impact": ("symbol",),
     "calc": ("expr", "expression"), "list_regions": ("page",), "sweep": ("question",),
@@ -53,6 +55,7 @@ class Attempt:
     map_tokens: int | None
     trace: list[TraceStep]
     trace_count: int
+    source_metrics: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -222,6 +225,7 @@ def ratio_views(specs: Sequence[dict], results: dict[Path, list[RunResult] | Non
                          sum(state == "unmetered" for _, _, state in series)),
             len(series), sample, replay,
             row.meta.get("map_tokens") if row.group in ASES_GROUPS else None, trace, trace_count,
+            numeric_metrics(row.meta.get("source_metrics", {})) or None,
         )
 
     sets = []

@@ -7,6 +7,7 @@ from functools import lru_cache
 from statistics import fmean, median
 
 from ases.bench.report import DEFAULT_EPSILON, MIN_PAIRS, bootstrap_interval
+from ases.core.source_metrics import aggregate_metrics, numeric_metrics
 from ases.eval_ablation import _number, _task
 from ases.eval_bundle import VERSION
 from ases.eval_catalog import _NO_DATE, _date
@@ -68,6 +69,7 @@ def execution_evidence(trace: dict) -> dict:
             "opencode", "opencode_version", "opencode_status", "opencode_steps", "requested_window", "window",
             "max_delivered_tokens", "unmetered", "rejected", "timed_out", "time_limit_s", "simulated") if key in ases}
         calls = ases.get("calls", {})
+        result["ases"].update(numeric_metrics(ases))
         result["ases"]["calls"] = {role: calls[role] for role in ("opencode", "main", "expert", "consult")
                                    if isinstance(calls, dict) and type(calls.get(role)) is int}
     return result
@@ -172,6 +174,7 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
             counters = ("window", "max_delivered_tokens", "rejected", "regions", "splits", "expert_claims",
                         "retained_claims", "board_claims", "reviewed_claims", "opencode_steps")
             evidence["diagnostics"] = {"window_ok": verified, "tool_errors": trace.get("errors"),
+                                       **numeric_metrics(record),
                                        **{k: record[k] for k in counters if k in record}}
         observations[key] = {
             "evidence": evidence,
@@ -267,6 +270,8 @@ def _diagnostics(observations: dict, pairs: list[dict]) -> dict:
                 attempts += 1
         results[name] = {"numerator": numerator, "denominator": denominator, "attempts": attempts,
                          "rate": numerator / denominator if denominator else None}
+    results["source_metrics"] = aggregate_metrics(
+        observations[pair["task"], pair["rep"]]["telemetry"] or {} for pair in pairs)
     return results
 
 
