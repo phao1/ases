@@ -370,6 +370,8 @@ def _run(args: argparse.Namespace) -> int:
             finally:
                 if opencode is not None:
                     telemetry.update(opencode_status=opencode.status, opencode_steps=opencode.steps)
+                    if opencode.handoff:
+                        telemetry["scout_handoff"] = opencode.handoff
                 try:
                     entries = ledger.entries(run_id, family=True)
                     usage = summarize(entries)

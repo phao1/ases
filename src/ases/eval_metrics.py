@@ -55,6 +55,13 @@ def _resources(attempt: dict, trace: dict) -> dict:
             "trace_tokens": trace_tokens, "seconds": seconds, "trace_seconds": _number(trace.get("seconds"))}
 
 
+def trace_tool_calls(trace: dict) -> int | None:
+    counts = trace.get("tools")
+    if not isinstance(counts, dict) or any(type(n) is not int or _number(n) is None for n in counts.values()):
+        return None
+    return sum(counts.values())
+
+
 def execution_evidence(trace: dict) -> dict:
     """Only fixed fields and counters can enter the portable execution report."""
     result = {"patch": trace.get("patch"), "failed": trace.get("failed")}
@@ -67,6 +74,8 @@ def execution_evidence(trace: dict) -> dict:
         result["ases"] = {key: ases[key] for key in (
             "opencode", "opencode_version", "opencode_status", "opencode_steps", "requested_window", "window",
             "max_delivered_tokens", "unmetered", "rejected", "timed_out", "time_limit_s", "simulated") if key in ases}
+        if type(limit := ases.get("scout_timeout_s")) is int and 0 < limit < 100_000:
+            result["ases"]["scout_timeout_s"] = limit
         calls = ases.get("calls", {})
         result["ases"]["calls"] = {role: calls[role] for role in ("opencode", "main", "expert", "consult")
                                    if isinstance(calls, dict) and type(calls.get(role)) is int}
@@ -189,13 +198,19 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
             if not cell["tokens"]:
                 cell["tokens"] = _first(run, "tokens_total", "total_tokens")
             tools = _first(attempt, "tool_calls", "tool_calls_total", "total_tool_calls")
-            cell["tool_calls"] = tools if tools is not None else _first(run, "tool_calls", "tool_calls_total")
+            platform_tools = tools if tools is not None else _first(run, "tool_calls", "tool_calls_total")
+            logged = trace_tool_calls(trace)
+            cell["tool_calls"] = platform_tools
+            cell["tool_calls_source"] = "platform" if platform_tools is not None else None
+            if not platform_tools and logged:
+                cell.update(tool_calls=logged, tool_calls_source="trace")
             info = execution_evidence(trace)
             cell["execution_failed"] = execution_failed(attempt, trace)
             cell["startup_code"] = info.get("startup_code")
             cell["duration_ms"] = info.get("duration_ms")
             cell["duration_api_ms"] = info.get("duration_api_ms")
             telemetry = info.get("ases", {})
+            cell["scout_timeout_s"] = telemetry.get("scout_timeout_s")
             cell["usage"] = {"input": _number(trace.get("total_input_tokens")),
                              "output": _number(trace.get("output_tokens")),
                              "peak": _number(telemetry.get("max_delivered_tokens")),
@@ -215,7 +230,8 @@ def _single_task(plan: dict, observations: list[dict], paired: bool) -> dict:
             rows.append(None)
             continue
         row = {"passed": cell["evidence"]["passed"], "window_ok": cell["window_ok"], "usage": cell["usage"],
-               "tool_calls": cell["tool_calls"], "usd": cell["usd"],
+               "tool_calls": cell["tool_calls"], "tool_calls_source": cell["tool_calls_source"],
+               "scout_timeout_s": cell["scout_timeout_s"], "usd": cell["usd"],
                **{k: cell[k] for k in ("execution_failed", "startup_code", "duration_ms", "duration_api_ms")}}
         for metric in ("tokens", "seconds"):
             # Prefer the same source for both values, as in _ratio.

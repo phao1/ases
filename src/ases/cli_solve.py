@@ -132,7 +132,7 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
                     on_region_count: Callable[[int], None] | None = None,
                     opencode: OpenCodeRun | None = None) -> orchestrator.SolveOutcome:
     if opencode and upstream:
-        upstream = streaming_adapter(upstream)
+        upstream = streaming_adapter(upstream, opencode=opencode)
     redactors = {"redactor": redact, "reply_redactor": reply_redactor} if reply_redactor is not None else {}
     with make_server(0, key, ledger, math.inf, profile=profile, upstream=upstream, **redactors) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)

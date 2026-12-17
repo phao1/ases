@@ -84,6 +84,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       if (arm.rounds.some(r => r.runner_fault)) return '已排除';
       if (arm.rounds.some(r => r.delivery?.blocked)) return '未提交';
       if (cell?.startup_code) return '启动失败';
+      if (cell?.scout_timeout_s) return '探查超时';
       if (cell?.execution_failed) return '执行异常';
       return cell ? (cell.passed ? '通过' : '未通过') : job.finished_at ? '未核实' : evalStatus(arm.status);
     };
@@ -91,6 +92,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     evalTiles([
       ...job.arms.map(arm => [name(arm.index), verdict(arms[arm.index], arm),
         primary.simulated ? '模拟数据' : arms[arm.index]?.startup_code ? '未进入模型请求' :
+          arms[arm.index]?.scout_timeout_s ? '探查限时 ' + arms[arm.index].scout_timeout_s + ' 秒' :
           arms[arm.index]?.window_ok ? '执行窗口已核实' : '执行窗口待核实']),
       ['Token 用量比', ratio(primary.token_ratio), basis],
       ['耗时比', ratio(primary.time_ratio), basis],
@@ -124,7 +126,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
           round.phase === 'queued' ? '等待平台核对程序' : '未返回同步状态') : '';
       evalRow(table.body, [link, element('small', [evalStatus(arm.status), receipt, sync].filter(Boolean).join(' · '))], [
         verdict(cell, arm), measured(count(cell?.tokens), cell?.tokens_source),
-        timing(cell), count(cell?.tool_calls),
+        timing(cell), measured(count(cell?.tool_calls), cell?.tool_calls_source),
         cell?.usd == null ? '—' : decimals(cell.usd, 4),
       ]);
     }

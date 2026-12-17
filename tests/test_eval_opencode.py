@@ -108,3 +108,36 @@ def test_json_completion_is_streamed_only_when_asked_and_retains_metering():
     assert choice["message"] == message and choice["finish_reason"] == "tool_calls"
     transport.return_value = status, fields, content
     assert forward("POST", "/", b'{"stream":true}', {}) == transport.return_value
+
+
+@pytest.mark.parametrize("mode,phase,rounds,elapsed,reason", [
+    ("scout", "running", 4, 149, None), ("scout", "running", 5, 80, "rounds"),
+    ("scout", "running", 1, 150, "time"), ("scout", "succeeded", 8, 360, None),
+    ("native", "running", 20, 900, None),
+])
+def test_only_active_scout_stops_searching(monkeypatch, mode, phase, rounds, elapsed, reason):
+    kernel = eval_opencode.OpenCodeRun(Path("opencode"), mode, None)
+    kernel.status, kernel.started = phase, 10
+    monkeypatch.setattr(eval_opencode.time, "monotonic", lambda: 10 + elapsed)
+    upstream = Mock(return_value=(200, [], b""))
+    forward = eval_opencode.streaming_adapter(upstream, opencode=kernel)
+    messages = [{"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "b"}]} for _ in range(rounds)]
+    data = {"messages": messages, "tools": [{"type": "function"}], "tool_choice": "auto",
+            "parallel_tool_calls": True, "model": "fixture", "stream": True}
+    body = json.dumps(data).encode()
+    forward("POST", "/", b'{"messages":[]}', {})
+    assert kernel.handoff is None  # Title generation doesn't count.
+    forward("POST", "/", body, {"content-length": str(len(body))})
+    _, _, sent, headers = upstream.call_args.args
+    assert kernel.handoff == reason
+    if reason:
+        request = json.loads(sent)
+        assert request.keys() == {"messages", "stream", "model"}
+        assert request["messages"][:-1] == messages
+        assert request["messages"][-1]["role"] == "user"
+        assert headers == {"Content-Length": str(len(sent))}
+        kernel.status = "succeeded"
+        forward("POST", "/", body, {})
+        assert upstream.call_args.args[2] == body  # The main agent still has all its tools.
+    else:
+        assert sent == body

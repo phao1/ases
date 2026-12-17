@@ -100,6 +100,36 @@ def check(binary: Path, mode: str, window: int, protocol: str, create: bool) -> 
     print(f"PASS {mode} {window // 1000}K {protocol} {'create' if create else 'edit'}", flush=True)
 
 
+def check_scout_handoff(binary: Path) -> None:
+    """A model which keeps searching while tools are offered must still hand off to ASES."""
+    reads = 0
+
+    def respond(number: int, body: dict, root: Path) -> dict:
+        nonlocal reads
+        tools = {item["function"]["name"] for item in body.get("tools", [])}
+        if "done" in tools:
+            require(PLAN in str(body["messages"]), "Missing final scout plan")
+            if (root / "value.py").read_text() == "value = 1\n":
+                return completion(call("Edit", EDIT))
+            return completion(call("done", {"summary": "Updated"}))
+        if not tools:
+            if "search budget is over" in str(body["messages"]):
+                require(reads == 5, "Wrong number of exploration rounds")
+                return completion(text=PLAN)
+            return completion(text="Fixture title")
+        reads += 1
+        require(reads <= 5, "Still offered tools on the handoff request")
+        return completion(call("grep", {"pattern": f"value|test{reads}"}, f"search-{number}"))
+
+    with Contract(binary).run(respond, prepare=checkout) as run:
+        stats = parse(run.stdout)["summary"]["ases"]
+        require(stats["opencode_status"] == "succeeded" and stats["scout_handoff"] == "rounds", "No handoff")
+        require(stats["opencode_steps"] == 6 and stats["calls"]["main"] == 2, "Main agent failed to take over")
+        require(stats["calls"]["opencode"] + 2 == len(run.requests), "Unmetered handoff")
+        require("+value = 2" in git(run.root, "diff"), "Missing main agent edit")
+    print("PASS scout bounded search, metered handoff and main edit", flush=True)
+
+
 def check_quick() -> None:
     class Suite:
         base_url = "https://example.invalid/eval"
@@ -144,6 +174,8 @@ def main() -> None:
         with TemporaryDirectory(prefix="ases-opencode-") as directory:
             binary = build(Path(directory), opencode=mode, window=window).path
             check(binary, mode, window, "openai", create=window == 1_000_000)
+            if mode == "scout":
+                check_scout_handoff(binary)
             if mode == "scout" or window == 1_000_000:
                 check(binary, mode, window, "anthropic", create=mode == "scout")
 

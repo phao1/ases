@@ -1,5 +1,8 @@
 """Run the bundled OpenCode through the same metered model route as ASES."""
 
+from __future__ import annotations
+
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,16 +17,29 @@ from ases.gateway.proxy import Upstream
 from ases.models import ModelProfile
 from ases.privacy import SecretRedactor
 
+_SCOUT_ROUNDS = 5
+_SCOUT_WRAP_S = 150
+_SCOUT_HANDOFF = (
+    "The read-only search budget is over. Give the implementing agent a short plain-text plan now. "
+    "Cite only observed paths and lines. Mark missing evidence and suggest a targeted test. No more tools."
+)
 _SCOUT_PROMPT = (
-    "You are the read-only repository scout for a coding agent. Use read, glob and grep to locate the "
-    "implementation and its tests. Return a short evidence-based plan with paths and line numbers, "
-    "uncertainties and a targeted test command. Do not edit anything. The original task follows."
+    "You are the read-only repository scout. A separate agent will implement and test the change. "
+    f"Locate implementation and tests using at most {_SCOUT_ROUNDS} short rounds of grep, glob or read. "
+    "Read targeted ranges only. Stop as soon as you can point the agent to relevant files. "
+    "Return a brief plan with paths, line numbers, uncertainties and a targeted test command, "
+    "even if the search is incomplete. Do not edit anything. The original task follows."
 )
 
 
-def streaming_adapter(upstream: Upstream) -> Upstream:
+def streaming_adapter(upstream: Upstream, *, opencode: OpenCodeRun | None = None) -> Upstream:
     """OpenCode requests SSE. The Messages bridge can return a single JSON completion instead."""
     def forward(method: str, path: str, body: bytes | None, headers: dict) -> tuple[int, list, bytes]:
+        if opencode and opencode.mode == "scout" and opencode.status == "running" and body:
+            if updated := opencode.wrap_up(json_object(body)):
+                body = encode_request(updated)
+                headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
+                headers["Content-Length"] = str(len(body))
         response = upstream(method, path, body, headers)
         status, fields, payload = response
         if not 200 <= status < 300 or not payload.lstrip().startswith(b"{") or not json_object(body or b"").get("stream"):
@@ -54,6 +70,27 @@ class OpenCodeRun:
     stream: EvalStream | None
     status: str = field(default="pending", init=False)
     steps: int = field(default=0, init=False)
+    started: float = field(default=0, init=False)
+    handoff: str | None = field(default=None, init=False)
+
+    def wrap_up(self, request: dict) -> dict | None:
+        """End exploration with a real, metered summary. Ignore title calls and count parallel reads once."""
+        messages = request.get("messages")
+        if not request.get("tools") or not isinstance(messages, list):
+            return None
+        rounds = sum(1 for m in messages
+                     if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls"))
+        if rounds >= _SCOUT_ROUNDS:
+            self.handoff = "rounds"
+        elif time.monotonic() - self.started >= _SCOUT_WRAP_S:
+            self.handoff = "time"
+        if self.handoff is None:
+            return None
+        # OpenCode 1.19.6's steps setting prompts for an answer but still advertises tools.
+        # Drop them only for this last scout request. Keep all previous results and usage accounting.
+        data = {k: v for k, v in request.items() if k not in ("tools", "tool_choice", "parallel_tool_calls")}
+        data["messages"] = [*messages, {"role": "user", "content": _SCOUT_HANDOFF}]
+        return data
 
     def _replay(self, log: Path) -> None:
         for event in json_events(log):
@@ -88,6 +125,7 @@ class OpenCodeRun:
                        tools="read,grep,find" if scout else None, system_append=_SCOUT_PROMPT if scout else None)
         runner = LocalOpenCodeRunner(str(self.path), runs_dir=state_dir / "opencode-runs", port=port,
                                      profile=profile, redact=redact)
+        self.started = time.monotonic()
         self.status = "running"
         try:
             result = runner.run(workdir, prompt, cfg, run_id=f"{run_id}.opencode")

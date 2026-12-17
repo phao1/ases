@@ -94,6 +94,9 @@ function executionStats(ases) {
     ases.simulated && '模拟数据', ases.opencode && 'OpenCode ' + (ases.opencode_version ?? '') +
       ' ' + roles[ases.opencode] + ' · ' + (states[ases.opencode_status] ?? '未报告状态'),
     ases.opencode_steps != null && ases.opencode_steps + ' 步',
+    ases.scout_timeout_s && '探查超时（' + ases.scout_timeout_s + ' 秒）',
+    ases.scout_handoff === 'rounds' && '按搜索轮数收尾',
+    ases.scout_handoff === 'time' && '按探查用时收尾',
     calls.opencode != null && 'OpenCode 调用 ' + calls.opencode + ' 次',
     calls.main != null && 'ASES 主控调用 ' + calls.main + ' 次',
     ases.requested_window && '计划窗口 ' + number.format(ases.requested_window),
