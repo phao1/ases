@@ -294,3 +294,43 @@ def test_smoke_responses_fallback_preserves_confirmed_facts_and_keeps_raw_text_l
     assert "private" not in str(two) and "同因" in two["instructions"]
     assert report["source"] == "inferhub" and report["route"] == "/v1/responses"
     assert report["findings"][0]["confirmed"] and "unsupported" not in str(report)
+
+
+def test_scout_timeout_and_failed_tests_have_independent_evidence():
+    plan, arms, _ = _smoke()
+    for arm in arms:
+        arm["rounds"][0]["attempts"][0]["tool_calls"] = 0
+    arms[1]["rounds"][0]["attempts"][0].update(status="done", agent_exit=0, resolved=False)
+    event = {"type": "result", "is_error": True, "subtype": "error_during_execution", "num_turns": 0,
+             "result": "OpenCode scout timed out after 300s", "duration_ms": 304621,
+             "ases": {"opencode": "scout", "opencode_status": "failed", "opencode_steps": 17,
+                      "calls": {"opencode": 19, "main": 0}, "rejected": 0}}
+    trace = eval_trace.parse(json.dumps(event) + " ases-agent: ignored")["summary"]
+    traces = {"full": {(1, "200"): {**trace, "tools": {"opencode_read": 32, "opencode_glob": 10}}},
+              "reference": {(1, "100"): {"turns": 80, "errors": 1, "tools": {"opencode_read": 92}}}}
+    client = Mock()
+    client.tests.return_value = [{"passed": i not in (6, 38, 47, 59, 80, 100)} for i in range(1, 1080)]
+    report = _run(plan, arms, traces, client=client)
+    a, b = report["findings"]
+    assert a["confirmed"] and a["title"] == "OpenCode 只读探查超时" and a["evidence_ids"] == ["E1"]
+    assert b["title"] == "判题用例未通过" and b["evidence_ids"] == ["E2"]
+    facts = "".join(report["evidence"][0]["facts"])
+    assert all(s in facts for s in ("300 秒", "17 步", "ASES 解题阶段记录 0 轮", "未进入 ASES 主控", "OpenCode 19 次", "42 次"))
+    assert "6、38、47、59、80、100" in "".join(report["evidence"][1]["facts"])
+    comparison = experiment_metrics(plan, arms, traces)["comparisons"][0]
+    cells = comparison["single_task"]["arms"]
+    assert [(c["tool_calls"], c["tool_calls_source"]) for c in cells] == [(42, "trace"), (92, "trace")]
+    assert cells[0]["scout_timeout_s"] == 300 and cells[1]["scout_timeout_s"] is None
+    assert comparison["pairs"] == 0 and comparison["time_ratio"] is comparison["token_ratio"] is None
+
+
+def test_scout_timeout_requires_exact_terminal_evidence():
+    ases = {"opencode": "scout", "opencode_status": "failed"}
+    msg = "OpenCode scout timed out after 300s"
+    event = {"type": "result", "is_error": True, "duration_ms": 304621, "ases": ases}
+    for row in (event, dict(event, result=msg + " private"), dict(event, result=msg, is_error=False),
+                dict(event, result=msg, ases={**ases, "opencode": "native"}),
+                dict(event, result=msg, ases={**ases, "timed_out": True})):
+        assert "scout_timeout_s" not in eval_trace.parse(json.dumps(row))["summary"]["ases"]
+    row = {"type": "error", "error": {"data": {"message": msg}}, "ases": ases}
+    assert eval_trace.parse(json.dumps(row))["summary"]["ases"]["scout_timeout_s"] == 300

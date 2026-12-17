@@ -8,7 +8,8 @@ from collections import defaultdict
 from http.client import HTTPConnection, HTTPException
 
 from ases import eval_experiments, eval_observability
-from ases.eval_metrics import _resources, execution_evidence, execution_failed, graded_result, matching_attempts
+from ases.eval_metrics import (_resources, execution_evidence, execution_failed, graded_result, matching_attempts,
+                               trace_tool_calls)
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 from ases.eval_tools import ACTIONS
 from ases.gateway.chat import encode_request, json_object, strip_thinking
@@ -44,6 +45,8 @@ _STARTUP = {
 _RULES = {
     **_STARTUP,
     "timeout": ("联调时间已用完", "本次在限定时间内未完成。", "核对最后一次模型请求和工具调用耗时，再决定是否用标准时限复测。"),
+    "scout_timeout": ("OpenCode 只读探查超时", "探查达到单独的时限，未能把计划交给 ASES 主控。",
+                      "检查探查步数和最后一次模型请求。更新程序后新建单题联调，确认探查成功且主控至少调用一次模型。"),
     "scout": ("OpenCode 探查失败", "只读探查阶段可能没有交付可用计划。", "先核对探查退出状态、工具记录与模型回执，再复测探查完成率和同题通过率。"),
     "window": ("上下文超窗", "请求被拒后，压缩上下文时可能漏掉关键证据。", "核对首次超窗前后的原文地址，在相同窗口下只调整保留策略，比较超窗次数与同题通过率。"),
     "execution": ("执行失败 · 原因待核实", "有异常退出记录，现有摘要无法确定直接原因。",
@@ -51,8 +54,9 @@ _RULES = {
     "patch": ("空补丁", "修改可能没有进入平台采集的差异。", "核对工作树中新增和已跟踪文件的差异，复跑后比较空补丁率与通过率。"),
     "handoff": ("专家陈述未全部保留", "最终上下文可能遗漏了与修改相关的专家陈述。", "按原文地址核对未保留的陈述，在开发题上只改变交接保留策略，比较陈述保留率与同题成功率。"),
     "review_claims": ("黑板条目尚未复核", "部分与修改相关的黑板条目可能缺少核实。", "先核对这些条目是否被用于修改，再在开发题上只切换复核，比较复核覆盖率与同题成功率。"),
-    "tools": ("工具调用报错", "工具报错后，下一轮可能没有恢复所需的上下文。", "检查首个报错及下一步操作，单独改变重试策略，比较同题工具错误数与通过率。"),
-    "test": ("判题用例未通过", "修改可能只覆盖了部分行为。", "对照失败用例和最后一次修改，在独立开发题上加做针对性验证，比较同题通过率。"),
+    "test": ("判题用例未通过", "判题明细记录了失败用例。仅凭失败数量无法确定代码中的原因。",
+             "先查看所列失败用例的期望值、实际值和对应补丁，再核对报错的工具调用是否影响了这些用例。"),
+    "tools": ("工具调用报错", "日志中记录了工具错误，尚不能确定它与判题结果的关系。", "核对报错后是否重试成功，再对照最终补丁。"),
     "trace": ("缺少轨迹", "当前材料只能定位到未通过的记录。", "先补取答题日志和判题明细，确认模型、工具和退出状态后再判断原因。"),
     "review": ("需要回放", "现有摘要不足以确定失败环节。", "对照同题成功轨迹，定位首次操作分歧，再在开发集只改一个因素复测。"),
 }
@@ -128,7 +132,7 @@ def _detail(client: EvalPlatform, case: dict, facts: list[str]) -> str | None:
             tests = eval_observability._tests(client.tests(evaluation, aid))
             failed = [i for i, test in enumerate(tests, 1) if test["passed"] is False]
             if failed:
-                indices = "、".join(map(str, failed[:3]))
+                indices = "、".join(map(str, failed[:8]))
                 facts.append(f"判题明细共 {len(tests)} 条，{len(failed)} 条失败，可核对第 {indices} 条。")
                 return "test"
     except (EvalPlatformError, OSError):
@@ -140,12 +144,20 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
     if not trace:
         facts.append("轨迹摘要暂缺。")
         return "trace"
+    ases = trace.get("ases") or {}
     if trace.get("turns") is not None:
-        facts.append(f"轨迹记录 {trace['turns']} 轮，工具报错 {trace.get('errors', 0)} 次。")
+        role = "ASES 解题阶段记录" if ases.get("opencode") == "scout" else "轨迹记录"
+        facts.append(f"{role} {trace['turns']} 轮，整份日志记录工具报错 {trace.get('errors', 0)} 次。")
+    if ases.get("opencode") == "scout":
+        if type(steps := ases.get("opencode_steps")) is int:
+            facts.append(f"OpenCode 探查已完成 {steps} 步。")
+        if ases.get("scout_handoff") in ("rounds", "time"):
+            limit_name = "搜索轮数" if ases["scout_handoff"] == "rounds" else "探查用时"
+            facts.append(f"{limit_name}达到收尾阈值，已要求 OpenCode 根据现有证据汇总计划。")
     if errors := trace.get("tool_errors"):
         locations = "、".join(f"#{row['n']} {row['tool']}" for row in errors)
         facts.append(f"可回放的报错事件有 {locations}。")
-    config = (trace.get("ases") or {}).get("opencode_config")
+    config = ases.get("opencode_config")
     config_facts = {
         "default": "已从 OpenCode 默认配置读取模型服务地址。",
         "no_default_file": "没有找到 OpenCode 默认配置文件。请在答题容器内核对 HOME、XDG_CONFIG_HOME 和 OPENCODE_CONFIG_DIR。",
@@ -173,8 +185,8 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
     for key, label in (("total_input_tokens", "输入（含缓存）"), ("output_tokens", "输出")):
         if type(value := trace.get(key)) in (int, float):
             facts.append(f"{label} {value} Token。")
-    if isinstance(tools := trace.get("tools"), dict):
-        facts.append(f"记录到工具调用 {sum(n for n in tools.values() if type(n) is int)} 次。")
+    if (tools := trace_tool_calls(trace)) is not None:
+        facts.append(f"记录到工具调用 {tools} 次。")
     if (patch := trace.get("patch")) in ("nonempty", "empty", "missing", "listed", "ambiguous"):
         label = {"nonempty": "非空", "empty": "为空", "missing": "未列出", "listed": "大小未知", "ambiguous": "有多份"}[patch]
         facts.append(f"当前补丁{label}。")
@@ -183,7 +195,6 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
         if code == "missing_base_url":
             facts.append("启动报错匹配 Supply OPENAI_BASE_URL, ANTHROPIC_BASE_URL or provider.options.baseURL。")
         return code
-    ases = trace.get("ases") or {}
     if ases.get("timed_out"):
         facts.append("已触发最小联调的作答时限。")
         return "timeout"
@@ -200,6 +211,11 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
     if ases.get("rejected"):
         facts.append(f"网关因上下文超限拒绝了 {ases['rejected']} 次请求。")
     if ases.get("opencode") == "scout" and ases.get("opencode_status") == "failed":
+        if (limit := execution.get("ases", {}).get("scout_timeout_s")) and trace.get("failed") is True:
+            facts.append(f"程序结束事件确认 OpenCode 只读探查达到 {limit} 秒时限。")
+            if calls.get("main") == 0:
+                facts.append("本轮未进入 ASES 主控解题阶段。")
+            return "scout_timeout"
         facts.append("OpenCode 只读探查阶段报告失败。")
         return "scout"
     if ases.get("rejected"):
@@ -399,7 +415,7 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
     for issue, ids in groups.items():
         title, hypothesis, suggestion = _RULES[issue]
         findings.append({"title": title, "hypothesis": hypothesis, "suggestion": suggestion, "evidence_ids": ids,
-                         "confirmed": issue in _STARTUP})
+                         "confirmed": issue in _STARTUP or issue == "scout_timeout"})
     summary = (f"ASES 各组共 {total} 次未通过或执行出错，选取 {len(cases)} 次，另有 {total - len(cases)} 次未展开。"
                if cases else "尚无可分析的 ASES 失败记录。")
     if plan.get("key") == "smoke":
@@ -435,7 +451,7 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
         except (ValueError, KeyError, IndexError, TypeError, RecursionError):
             result["note"] = "InferHub 返回的分析内容格式不符合要求。已采用本机规则。"
         else:
-            # A model hypothesis must never overwrite a confirmed configuration error.
+            # A model hypothesis must never overwrite a confirmed execution error.
             confirmed = [item for item in findings if item["confirmed"]]
             known = {key for item in confirmed for key in item["evidence_ids"]}
             suggestions = [item for item in generated if known.isdisjoint(item["evidence_ids"])]
@@ -443,5 +459,5 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
             missing = [item for item in findings if not item["confirmed"] and covered.isdisjoint(item["evidence_ids"])]
             result.update(source="inferhub", model=selected, route=route,
                           findings=confirmed + suggestions + (missing if plan.get("key") == "smoke" else []),
-                          note="启动错误由本机核实，模型提出的假设需另行验证。" if confirmed else "模型提出的假设需另行验证。")
+                          note="已确认的错误来自执行日志，模型提出的假设需另行验证。" if confirmed else "模型提出的假设需另行验证。")
     return result

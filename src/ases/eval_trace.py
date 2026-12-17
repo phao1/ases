@@ -105,6 +105,8 @@ def _telemetry(value: dict) -> dict:
         result["opencode_config"] = value["opencode_config"]
     if value.get("opencode") in ("scout", "native"):
         result["opencode"] = value["opencode"]
+    if value.get("scout_handoff") in ("time", "rounds") and result.get("opencode") == "scout":
+        result["scout_handoff"] = value["scout_handoff"]
     if value.get("timed_out") is True:
         result["timed_out"] = True
     if value.get("simulated") is True:
@@ -178,6 +180,14 @@ class _Trace:
     result: dict = field(default_factory=dict)
     failed: bool | None = None
     startup_code: str | None = None
+    scout_timeout_s: int | None = None
+
+    def failure_message(self, message: object) -> None:
+        self.startup_code = _startup_code(message)
+        # Terminal messages only. A quoted error in a prompt or tool result is not evidence.
+        match = re.fullmatch(r"OpenCode scout timed out after ([1-9][0-9]{0,4})s",
+                             message.strip() if isinstance(message, str) else "")
+        self.scout_timeout_s = int(match[1]) if match else None
 
     def add(self, kind: str, **fields: object) -> dict:
         self.total += 1
@@ -298,14 +308,14 @@ class _Trace:
             self.finished = timestamp if self.finished is None else max(self.finished, timestamp)
         if kind == "result":
             self.result = record
-            self.startup_code = _startup_code(record.get("result"))
+            self.failure_message(record.get("result"))
         elif kind in ("assistant", "user") and isinstance(message := record.get("message"), dict):
             self.cc_message(kind, message)
         elif kind == "error":
             self.failed = True
             error = record.get("error")
             data = error.get("data") if isinstance(error, dict) else None
-            self.startup_code = _startup_code(data.get("message")) if isinstance(data, dict) else None
+            self.failure_message(data.get("message") if isinstance(data, dict) else None)
             if isinstance(record.get("ases"), dict):
                 self.result["ases"] = record["ases"]
         elif isinstance(part := record.get("part"), dict):
@@ -334,6 +344,9 @@ class _Trace:
         if millis is not None and (api is not None or failed is True):
             details["duration_ms"] = millis
         if failed is True:
+            if (self.scout_timeout_s and ases and ases.get("opencode") == "scout"
+                    and ases.get("opencode_status") == "failed" and not ases.get("timed_out")):
+                ases["scout_timeout_s"] = self.scout_timeout_s
             if self.result.get("subtype") in ("error_during_execution", "error_max_turns"):
                 details["subtype"] = self.result["subtype"]
             if self.startup_code and not (turns or self.turns or self.steps or self.total or api
