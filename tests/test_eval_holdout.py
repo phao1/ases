@@ -72,6 +72,19 @@ def test_split_registration_and_drift(tmp_path, stub, capsys):
     assert file.read_bytes() == original and not stub.run_payloads
 
 
+def test_round_sender_rejects_unauthorized_or_unfrozen_submissions(stub):
+    client = stub.client
+    assert not hasattr(client, "post_authorized")
+    with pytest.raises(EvalPlatformError, match="授权"):
+        client._post_authorized_round(spec(stub, "swe-bench-verified"))
+    halves = eval_dispatch.split(client, register=True)
+    for slug, other in ((policy.DIAG, "holdout"), (policy.HOLDOUT, "diag")):
+        for extra in ({}, {"tasks": []}, {"tasks": halves[other][:1]}):
+            with pytest.raises(EvalPlatformError, match="冻结"):
+                client._post_authorized_round({**spec(stub, slug), **extra}, authorized_suite=slug)
+    assert not stub.run_payloads
+
+
 def test_halves_enforce_membership_and_use_real_suite_on_wire(tmp_path, stub):
     client = stub.client
     for slug in (policy.PRO_V2, policy.DIAG):
@@ -134,6 +147,35 @@ def test_cli_gate_repeat_and_shared_portal_history(stub, tmp_path, capsys):
     with pytest.raises(SystemExit):
         cli.main(args + ["--confirm-previous", first["id"]])
     assert len(json.loads(history.read_bytes())) == len(stub.run_payloads) == 2
+
+
+@pytest.mark.parametrize("field", ["token=", "PASSWORD = ", "Bearer ", "bearer ", "api_key: ", "密钥client_secret=",
+                                  '"password":', "Cookie: ", "Authorization: Basic "])
+def test_credentials_are_rejected_before_audit_or_echo(field, stub, tmp_path, capsys):
+    slug = "deepswe"
+    reason = "验收 " + field + "placeholder"
+    with pytest.raises(SystemExit):
+        cli.main(command(stub, slug) + ["--unlock-holdout", slug, "--reason", reason])
+    message = capsys.readouterr().err
+    assert "凭据" in message and "placeholder" not in message
+    with pytest.raises(EvalPlatformError, match="凭据"):
+        eval_dispatch.Unlock(slug, reason).record()
+    assert not stub.run_payloads and not (tmp_path / "eval-holdout/dispatched.json").exists()
+
+
+def test_old_unsafe_reason_is_hidden_in_both_confirmation_views(stub, tmp_path, capsys):
+    slug = "deepswe"
+    eval_dispatch.Unlock(slug, "验收").record()
+    path = tmp_path / "eval-holdout/dispatched.json"
+    entry, = json.loads(path.read_bytes())
+    old = json.dumps([{**entry, "reason": "token=placeholder"}])
+    path.write_text(old)
+    with pytest.raises(SystemExit):
+        cli.main(command(stub, slug) + ["--unlock-holdout", slug, "--reason", "复核"])
+    previous = next(s["previous"] for s in catalog(stub.client)["suites"] if s["slug"] == slug)
+    for view in (capsys.readouterr().err, str(previous)):
+        assert "placeholder" not in view and "已隐藏" in view and entry["id"] in view
+    assert path.read_text() == old and not stub.run_payloads
 
 
 def test_portal_confirmation_and_one_audit_per_job(stub, tmp_path):
@@ -203,9 +245,20 @@ def test_default_recipes_and_knockout_packages(tmp_path, stub, monkeypatch):
     full, *arms = plan["arms"]
     assert full["abilities"] == list(abilities.ALL) and len(arms) == 8
     assert {arm["knockout"] for arm in arms} == set(abilities.ALL)
+    effective = {"map": ["board", "verify"], "knowledge": ["map", "experts", "board", "verify", "consult"],
+                 "experts": ["map", "knowledge", "overview", "board", "verify"],
+                 "board": ["map", "knowledge", "experts", "overview"]}
+    labels = {item["id"]: item["title"] for item in catalog(client)["focus"]}
     for i, (arm, pair) in enumerate(zip(arms, plan["comparisons"], strict=True), 1):
         assert pair["left"] == 0 and pair["right"] == i and pair["ability"] == arm["knockout"]
-        assert arm["abilities"] == [item for item in abilities.ALL if item != arm["knockout"]]
+        single = [item for item in abilities.ALL if item != arm["knockout"]]
+        assert arm["abilities"] == effective.get(arm["knockout"], single)
+        assert list(abilities.validate(arm["abilities"])) == arm["abilities"]
+        assert set(pair["disabled"]) == set(abilities.ALL) - set(arm["abilities"])
+        assert arm["name"] == "关闭" + pair["name"] == "关闭" + "、".join(labels[k] for k in pair["disabled"])
+        if arm["knockout"] in effective:
+            with pytest.raises(ValueError, match="需要"):
+                abilities.validate(single, knockout=arm["knockout"])
     # Exercise actual package serialization and the mock's decoding, without the large runtime.
     runtime = tmp_path / "runtime"
     runtime.write_bytes(b"fixture")
@@ -219,6 +272,10 @@ def test_default_recipes_and_knockout_packages(tmp_path, stub, monkeypatch):
     tasks = EvalTasks(tmp_path / "db", client)
     job = tasks.submit({"experiment": selection, "digest": plan["digest"]})
     _settle(tasks, limit=100)
-    assert tasks.get(job)["experiment"] == plan
+    result = tasks.get(job)
+    assert result["experiment"] == plan
+    assert [a["abilities"] for a in result["arms"]] == [a["abilities"] for a in plan["arms"]]
+    assert [c["disabled"] for c in result["experiment_metrics"]["comparisons"]] == [
+        c["disabled"] for c in plan["comparisons"]]
     assert list(stub.mock.version_abilities.values()) == [tuple(arm["abilities"]) for arm in plan["arms"]]
     assert len(stub.run_payloads) == 9

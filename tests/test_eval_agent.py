@@ -711,24 +711,26 @@ def test_ablated_edit_tool_schemas_prompt_and_execution(disabled, mock_attempt, 
 @pytest.mark.parametrize("disabled", abilities.ALL)
 def test_knockout_keeps_other_tools_usable(disabled, mock_attempt, monkeypatch, tmp_path):
     (tmp_path / "guide.md").write_text("# Guide\n", encoding="utf-8")
-    selected = [name for name in abilities.ALL if name != disabled]
+    # The temporary repository has no tracked files in the enclosing worktree.
+    monkeypatch.setattr(cli_solve.index_cache, "_tracked_files", lambda root: None)
+    selected = list(abilities.without(disabled))
     raw = json.dumps({"abilities": selected, "knockout": disabled}).encode()
     monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: raw)
     actions = []
-    if disabled != "overview":
+    if "overview" in selected:
         actions.append(_function("expand", node="root"))
-    if disabled != "consult":
+    if "consult" in selected:
         actions.extend([_function("consult", question="Check", rounds=[{"scope": "code", "ask": "Check"}]),
                         _reply(text='{"kind":"finding","claims":[],"requests":[]}')])
     requests, events, _ = mock_attempt([*actions, _edit(), _done()])
     names = {schema["function"]["name"] for schema in requests[0]["tools"]}
     for switch, tools in _SWITCH_TOOLS.items():
-        assert (tools <= names) == (switch != disabled)
+        assert (tools <= names) == (switch in selected)
     assert ("# Repository map" in _user(requests[0])) == ("map" in selected)
     if disabled == "knowledge":
         assert "guide.md" not in _user(requests[0]) and "documents and configuration" not in requests[0]["messages"][0]["content"]
     assert events[-1]["ases"]["abilities"] == selected
-    if disabled != "consult":
+    if "consult" in selected:
         assert events[-1]["ases"]["calls"]["consult"] == 1
     assert all("unknown action" not in _user(body).lower() for body in requests if "tools" in body)
 
@@ -764,11 +766,13 @@ def test_full_agent_only_verifies_complete_lines_delivered_by_plain_read(mock_at
     assert telemetry["expert_claims"] == telemetry["retained_claims"] == 1
 
 
-@pytest.mark.parametrize("recursive", [True, False])
-def test_result_counts_actual_recursive_edit_splits_and_expert_calls(recursive, mock_attempt, tmp_path, monkeypatch):
+@pytest.mark.parametrize("disabled,recursive", [(None, True), ("verify", True), ("recursive", False),
+                                               ("map", False), ("knowledge", False), ("experts", False), ("board", False)])
+def test_result_counts_actual_recursive_edit_splits_and_expert_calls(disabled, recursive, mock_attempt, tmp_path, monkeypatch):
     monkeypatch.setattr(eval_agent.config, "SMALL_WINDOW", 32_000)
-    enabled = [ability for ability in abilities.ALL if recursive or ability != "recursive"]
-    monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: json.dumps({"abilities": enabled}).encode())
+    enabled = abilities.without(disabled) if disabled else abilities.ALL
+    raw = json.dumps({"abilities": enabled, "knockout": disabled}).encode()
+    monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: raw)
     files = [f"part{i}.py" for i in range(5)]
     for name in files:
         (tmp_path / name).write_text("# This source is longer than the region window allows.\n" * 350, encoding="utf-8")
@@ -784,8 +788,11 @@ def test_result_counts_actual_recursive_edit_splits_and_expert_calls(recursive, 
     requests, events, _ = mock_attempt(repeat(lambda body: next(main) if "tools" in body else
                                                _reply(text='{"kind":"finding","claims":[],"requests":[]}')))
     telemetry = events[-1]["ases"]
-    assert telemetry["regions"] == 13 and telemetry["splits"] == int(recursive)
+    assert telemetry["regions"] == (None if disabled == "map" else 13)
+    assert ("recursive" in telemetry["abilities"]) is recursive
+    assert telemetry["splits"] == int(recursive)
     expert = sum("tools" not in body for body in requests)
+    assert (expert > 0) == ("experts" in enabled)
     assert telemetry["calls"] == {"main": 3, "expert": expert, "consult": 0}
     assert (expert > 1) is recursive
 

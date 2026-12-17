@@ -17,9 +17,7 @@ class RegistrationRequired(EvalPlatformError):
 
 def missing_cli_rejection(exc: EvalPlatformError) -> bool:
     """A definitive rejection of this request, never an ambiguous POST or arbitrary 422."""
-    return exc.http_status == 422 and bool(re.search(
-        r"(?:执行侧|执行端|运行侧|记录中心|theseus|backend).{0,64}?(?:无|没有|缺少|缺失|不存在|未找到|找不到)\s*"
-        r"cli_package(?![a-z0-9_])|\bhas no cli_package artifact\b|\bmissing_cli_package\b", str(exc), re.I))
+    return exc.http_status == 422 and (exc.code == "missing_cli_package" or str(exc).strip() == "missing_cli_package")
 
 
 def _sync_result(value: object) -> str:
@@ -114,7 +112,9 @@ def inspection(client: EvalPlatform, version: dict, sha256: str, *, expected_siz
             item = cli_receipt
         try:
             checked = client.verify_cli_download(str(ident or version["label"]), item, sha256, expected_size)
-        except EvalPlatformError:
+        except EvalPlatformError as exc:
+            if exc.status in (408, 429) or exc.status is not None and exc.status >= 500:
+                raise
             state["download_unavailable"] = True
             return state
         if checked is not None:
@@ -176,7 +176,7 @@ def _controller_check(client: EvalPlatform, package: AgentPackage, audit: dict, 
     if stage_pair:
         return ref
     if progress:
-        progress(f"正在通过控制机核验 {package.label}…")
+        progress("正在通过控制机核验程序包…")
     audit["controller_status"] = "failed"
     audit["controller_status"], = eval_controller.verify(client.base_url, [(audit["version_id"], size, package.sha256)])
     if progress:
@@ -208,7 +208,7 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
             raise _missing_package(package) from None
     label = package.label
     if progress:
-        progress(f"正在查找平台版本 {label}…")
+        progress("正在查找平台版本…")
     version = _find_version(client, label)
     expected_ref = original_ref or resync_ref
     if expected_ref is not None and (not version or str(version.get("id")) != expected_ref):
@@ -216,7 +216,7 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
     created = False
     if version is None:
         if progress:
-            progress(f"正在登记版本 {label}…")
+            progress("正在登记版本…")
         try:
             version = client.register_version(label, "opencode")
         except EvalPlatformError as exc:
@@ -262,11 +262,11 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
                 and state["size"] in (None, size)):
             audit["source"] = "reuse"
             if progress:
-                progress(f"平台已有 {label}，可以直接评测。")
+                progress("平台已有相同程序包，可以直接评测。")
             return ref
 
     if progress:
-        progress(f"正在上传 {label}…")
+        progress("正在上传程序包…")
     try:
         with package.path.open("rb") as stream:
             digest = file_digest(stream, "sha256").hexdigest()
@@ -336,7 +336,7 @@ def ensure_version(client: EvalPlatform, package: AgentPackage, *, confirmed_ref
             raise EvalPlatformError(f"版本 {label} 同步回执与平台文件无法交叉核实，未下发。", status=422)
         if audit.get("theseus_sync") is True:
             if progress:
-                progress(f"平台已确认 {label} 同步到执行侧。")
+                progress("平台已确认程序包同步到执行侧。")
             return ref
         if audit.get("sync_status") in ("missing_version", "failed_unspecified"):
             raise RegistrationRequired(f"版本 {label} 尚未同步到执行侧，需由平台建立版本记录。", status=422)

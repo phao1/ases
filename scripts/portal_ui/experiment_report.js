@@ -249,7 +249,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   function comparisons() {
     const knockout = plan.key === 'ablation-knockout';
     const section = evalSection(north ? 'ASES 和大窗口 OpenCode 的通过率差' :
-      knockout ? '每次只关一项能力后的变化' : '逐项开启能力后的变化', '');
+      knockout ? '关闭能力后的变化' : '逐项开启能力后的变化', '');
     const labels = {
       pending: ['run', '等待配对'], pilot: ['idle', '试跑'], incomplete: ['warn', '数据不全'],
       unverified: ['warn', '配置待核验'], unclear: ['idle', '证据不足'], inferior: ['bad', '低于合格线'],
@@ -270,7 +270,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       const direction = `${name(primary.left)} − ${name(primary.right)}`;
       section.append(summary, element('p', `${direction}。 ${primary.reason}`));
     } else if (knockout) {
-      section.append(element('p', '用八项全开组减去只关一项的组。差值为正，表示少了这一项后答对的题变少了。'));
+      section.append(element('p', '用八项全开组的通过率减去各组的通过率。一起关闭多项能力时，差值只能说明它们的共同影响。'));
     } else {
       section.append(element('p', '从基础工具开始，按顺序每次增加一项能力。每个差值只反映该步骤在前置能力已开启时带来的变化。'));
     }
@@ -444,7 +444,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       const {stats} = arm;
       const label = plan.formal ? element('strong', name(arm.index))
         : button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
-      const heading = job.progress ? [label] : [label, element('small', arm.version)];
+      const heading = [label];
       const count = [element('strong', `${stats.passed} / ${stats.graded}`), element('small', rate(stats.pass_rate))];
       const status = [arm.rounds.some(row => row.runner_fault) ? evalPill('bad', '平台未能获取程序包') :
         evalPill(evalTone(arm.status), evalStatus(arm.status))];

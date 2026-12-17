@@ -163,9 +163,9 @@ function mountEvalJob(request, choose, reload) {
     stop.hidden = Boolean(job.finished_at);
     parent.hidden = !job.group;
     const tasks = job.spec.tasks?.length;
-    const program = job.spec.program === 'ases' ? `ASES（${job.spec.version}）` : `${evalEngine(job.spec.agent_engine)} · ${job.spec.version}`;
+    const program = job.spec.program === 'ases' ? 'ASES' : evalEngine(job.spec.agent_engine) + ' · ' + job.spec.version;
     byId('eval-job-meta').textContent = [
-      job.kind === 'ablation' ? null : job.experiment_arm ? job.spec.version : program,
+      job.kind === 'ablation' || job.experiment_arm ? null : program,
       job.experiment && suiteDisplay(job.spec.eval_set), job.spec.model, tasks ? `${tasks} 题` : '整套题',
       job.experiment && `${job.spec.repeats.length} 轮 · ${job.arms.length} 组`,
       job.suite_note,
@@ -292,7 +292,7 @@ function mountEvalJob(request, choose, reload) {
       opencode_text: '检测到 OpenCode 终端输出，不能证明 ASES 已执行',
       parsed: '已读到 ASES 执行字段', legacy_unknown: '旧版未记录失败原因', not_collected: '尚未采集日志',
     };
-    const patch = {nonempty: '补丁非空', empty: '补丁为空', listed: '补丁大小未知', missing: '未列出补丁', ambiguous: '多份补丁'};
+    const patch = {nonempty: '补丁非空', empty: '补丁为空', listed: '无法核实补丁内容', missing: '未列出补丁', ambiguous: '多份补丁'};
     const box = element('div', undefined, 'eval-execution');
     if (!blocked) box.append(element('strong', '执行记录'));
     if (!reads.length && !blocked && round.status !== 'aborted') {
@@ -363,7 +363,7 @@ function mountEvalJob(request, choose, reload) {
       if (!delivery.blocked && (!eid || (!fault && !quick && (job.arms || job.spec.program !== 'ases')))) continue;
       const version = round.version ?? arm.version ?? job.spec.version;
       const line = [eid ? '平台编号 ' + eid : delivery.sync_retry || delivery.guard_rejected ? '平台拒绝缺包请求（HTTP 422）' : '未提交评测',
-        round.task, '第 ' + (round.repeat_index ?? round.rep) + ' 轮', version];
+        round.task, '第 ' + (round.repeat_index ?? round.rep) + ' 轮'];
       if (eid) line.push('平台状态 · ' + evalStatus(round.status));
       if (delivery.version_id) line.push('版本编号 ' + delivery.version_id);
       if (delivery.size) line.push(number.format(delivery.size) + ' 字节');
@@ -465,7 +465,7 @@ function mountEvalJob(request, choose, reload) {
     const sum = key => valid.some(round => round.run[key] != null)
       ? valid.reduce((total, round) => total + (round.run[key] ?? 0), 0) : null;
     const each = key => attempts.length && sum(key) != null ? sum(key) / attempts.length : null;
-    const ended = job.rounds.filter(round => ['complete', 'rejected', 'unconfirmed'].includes(round.phase)).length;
+    const ended = job.rounds.filter(round => ['complete', 'rejected', 'unconfirmed', 'ambiguous'].includes(round.phase)).length;
     evalTiles([
       ['通过', graded ? `${passed} / ${graded}` : '—', graded ? evalPercent(passed / graded) : '还没有判题结果'],
       ['轮次', `${ended} / ${job.rounds.length}`, '已完成的轮数'],
@@ -599,7 +599,7 @@ function mountEvalJob(request, choose, reload) {
       latest: element('span', '尚未复查')}));
     const table = evalTable(['方案与版本', '程序大小', '提交情况', '最新清单'], 'eval-plans');
     for (const {arm, recorded, latest} of pair) {
-      const version = [recorded.version_id, arm.version].filter(Boolean).join(' · ');
+      const version = recorded.version_id ? '版本编号 ' + recorded.version_id : '版本编号待确认';
       const size = recorded.expected_size ?? recorded.size;
       evalRow(table.body, [nameOf(arm), element('small', version)], [
         size ? number.format(size) + ' 字节' : '—',
@@ -711,7 +711,7 @@ function mountEvalJob(request, choose, reload) {
       missing_patch: '无法核实补丁', simulated: '模拟作答', execution_failed: '程序执行异常',
       ungraded: '判题结果缺失', attempt_mismatch: '作答与计划不符', missing_attempt: '缺少答题记录',
       events_unavailable: '缺少执行器事件', run_incomplete: '运行未正常完成', upload_failed: '上传或核验失败',
-      unconfirmed: '未找到提交回执', rejected: '平台拒绝提交'};
+      unconfirmed: '未确认评测编号', ambiguous: '同标签运行不止一条', rejected: '平台拒绝提交'};
     for (const item of p.excluded) {
       list.append(element('p', '第 ' + item.task + ' 题 · ' + p.groups[item.arm].name + ' · 第 ' + item.rep +
         ' 轮 · ' + (reasons[item.code] ?? '无法核实执行记录') + '（' + item.code + '）' +

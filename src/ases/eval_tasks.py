@@ -17,13 +17,13 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from ases import abilities, agent_package, eval_ablation, eval_controller, eval_diagnosis, eval_experiments
 from ases import eval_batch, eval_dispatch, eval_holdout, eval_metrics, eval_observability
-from ases.eval_platform import RUNS_PAGE_SIZE, EvalPlatform, EvalPlatformError
+from ases.eval_platform import EVENTS_LIMIT, RUNS_PAGE_SIZE, EvalPlatform, EvalPlatformError, public_message
 from ases.eval_delivery import matching_binary, progress_signature, runner_fault, used_local_binary
 from ases.eval_program import RegistrationRequired, ensure_version, inspect_label, missing_cli_rejection
 
 _LOG = logging.getLogger(__name__)
 _FINAL = {"done", "partial", "failed", "aborted"}
-_ENDED = {"complete", "rejected", "unconfirmed"}
+_ENDED = {"complete", "rejected", "unconfirmed", "ambiguous"}
 _POLL = 15  # seconds between run-detail reads while a round is active
 _REFRESH = 60  # re-read attempts and events at least this often, or whenever the run detail changes
 _CONFIRM_TIMEOUT = 15 * 60  # full scans of the run list without a match before a dispatch is declared lost
@@ -32,6 +32,7 @@ _CLAIM_LEASE = 120
 _UPLOAD_LEASE = 900
 _TRACE_RETRY = (60, 120, 240, 480)
 _QUICK_TRACE_RETRY = (15, 25, 35, 45)
+_INCOMPLETE_EVENTS = "平台事件已达返回上限，无法核实是否回退到本地程序。"
 
 
 def _quick(row: sqlite3.Row) -> bool:
@@ -64,6 +65,56 @@ def _needs_backend(state: dict) -> bool:
 
 def _encode(data: object) -> str:
     return json.dumps(data, sort_keys=True, ensure_ascii=False)
+
+
+def _confirm_round(row: sqlite3.Row, client: EvalPlatform, suite: str) -> dict:
+    """Keep the candidate across page leases. Only a completed scan proves uniqueness."""
+    page, registration = row["page"], row["registration"]
+    if registration is not None and page == 1:
+        # Some deployments allow a POST receipt ID to address the detail endpoint.
+        # Only accept that direct lookup if the unique round label agrees.
+        try:
+            detail = client.run(registration)
+        except EvalPlatformError as exc:
+            if (exc.http_status or exc.status) not in {404, 422}:
+                raise
+        else:
+            eid = detail.get("evaluation_id", registration)
+            if detail.get("label") == row["label"] and type(eid) is int and 0 < eid < 2**63:
+                return {"evaluation": eid, "phase": "active", "due": time(), "waiting": None}
+
+    rows = client.runs(suite=eval_holdout.platform_suite(suite), page=page)
+    candidate = json.loads(row["candidate"]) if row["candidate"] else None
+    reset = {"page": 1, "candidate": None, "waiting": None}
+    for run in rows:
+        if run.get("label") != row["label"]:
+            continue
+        if candidate is not None:
+            return {**reset, "phase": "ambiguous", "status": "failed", "finished": time(), "due": None,
+                    "error": "平台有多条同标签运行，无法唯一确认本次作答。请在平台核对，ASES 不会自动重发。"}
+        # A list row's id is a registration, never evidence of an evaluation ID.
+        candidate = {k: n for k in ("id", "evaluation_id")
+                     if type(n := run.get(k)) is int and 0 < n < 2**63}
+    message = "正在核对派发记录，等待平台返回评测编号。"
+    if len(rows) >= RUNS_PAGE_SIZE:
+        return {"page": page + 1, "candidate": _encode(candidate), "due": time() + 1, "error": message}
+    if candidate and candidate.get("evaluation_id") and (registration is None or candidate.get("id") == registration):
+        return {**reset, "registration": candidate.get("id"), "evaluation": candidate["evaluation_id"],
+                "phase": "active", "due": time()}
+    waiting = row["waiting"] if row["waiting"] is not None else time()
+    if time() - waiting >= _CONFIRM_TIMEOUT:
+        record = "本次提交" if _batch(row) else f"标签 {row['label']}"
+        return {**reset, "phase": "unconfirmed", "status": "failed", "finished": time(), "due": None,
+                "waiting": waiting, "error": f"未能确认{record}的评测编号。请在平台核对，ASES 不会自动重发。"}
+    return {**reset, "due": time() + _POLL, "waiting": waiting, "error": message}
+
+
+def _missing_results(row: sqlite3.Row, message: str) -> dict:
+    waiting = row["waiting"] if row["waiting"] is not None else time()
+    if time() - waiting >= (90 if _quick(row) or _batch(row) else _LATE_RESULTS_TIMEOUT):
+        return {"phase": "complete", "status": "failed", "finished": time(), "due": None,
+                "error": f"平台持续未返回{message}，无法核实本次作答。"}
+    return {"waiting": waiting, "due": time() + _POLL, "error": f"等待平台返回{message}。"}
 
 
 def _attach_readbacks(rounds: list[dict], records: dict) -> None:
@@ -203,6 +254,9 @@ class EvalTasks:
             if "readback" not in {col[1] for col in db.execute("PRAGMA table_info(traces)")}:
                 db.execute("ALTER TABLE traces ADD COLUMN readback TEXT DEFAULT '{}'")
             round_columns = {column[1] for column in db.execute("PRAGMA table_info(rounds)")}
+            if "candidate" not in round_columns:
+                db.execute("ALTER TABLE rounds ADD COLUMN candidate TEXT")
+                db.execute("UPDATE rounds SET page=1 WHERE phase='confirm'")
             for column, kind in (("waiting", "REAL"), ("abort_attempted", "INTEGER"), ("abort_error", "TEXT"),
                                  ("delivery", "TEXT DEFAULT '{}'"), ("runner_fault", "TEXT DEFAULT ''"),
                                  ("progress_at", "REAL"), ("build_sha256", "TEXT"), ("retries", "INTEGER DEFAULT 0")):
@@ -396,7 +450,7 @@ class EvalTasks:
                     raise EvalPlatformError("该请求编号已用于其他任务设置。", status=409)
                 return job
             scope = shared if shared is not None else members[0][0]
-            eval_dispatch.authorize(client, scope, unlock)
+            authorized_suite = eval_dispatch.authorize(client, scope, unlock)
             if scope.get("tasks"):
                 for spec, _ in members:
                     spec["tasks"] = scope["tasks"]
@@ -425,7 +479,7 @@ class EvalTasks:
                            (member_id, client.base_url, _encode(spec), now, request if shared is None else None,
                             package.path.name if package else None, package.sha256 if package else None,
                             job if shared is not None else None, index if shared is not None else None,
-                            _encode(selected) if selected is not None else None, spec["eval_set"]))
+                            _encode(selected) if selected is not None else None, authorized_suite))
                 phase, status = ("upload", "uploading") if package else ("queued", "queued")
                 prefix = spec.get("label", "ases")
                 rounds = range(1, len(spec["tasks"]) * len(spec["repeats"]) + 1) if batch else spec["repeats"]
@@ -455,6 +509,7 @@ class EvalTasks:
         if client is None:
             raise EvalPlatformError("请先连接原评测平台。")
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
             for row in db.execute("""SELECT id,spec,request FROM ablation_groups
                                    WHERE endpoint=? ORDER BY created DESC,rowid DESC""", (client.base_url,)):
                 plan = json.loads(row["spec"]).get("experiment", {})
@@ -465,6 +520,15 @@ class EvalTasks:
                     continue
                 if any(original.get(k) != v for k, v in selection.items() if k not in ("model", "batch", "max_retries")):
                     continue
+                # Keep the expired deadline so a miss ends after one more read-only scan.
+                recheck = db.execute("""UPDATE rounds SET phase='confirm',status='queued',page=1,candidate=NULL,
+                                       due=?,waiting=COALESCE(waiting,finished-?),finished=NULL,error=''
+                                       WHERE phase='unconfirmed' AND job IN (
+                                           SELECT id FROM jobs WHERE group_id=? AND stop_requested IS NULL)""",
+                                     (time(), _CONFIRM_TIMEOUT, row["id"]))
+                db.execute("""UPDATE experiment_reviews SET state='waiting',report=NULL,ticket=NULL
+                              WHERE group_id=? AND (state='running' OR (? AND state!='skipped'))""",
+                           (row["id"], recheck.rowcount))
                 return row["id"]
         raise EvalPlatformError("未找到与方案和平台匹配的批量任务，请核对任务目录和设置。")
 
@@ -631,17 +695,16 @@ class EvalTasks:
                         updates.update(phase="rejected", status="failed", finished=time(), due=None,
                                        error="平台补传后仍返回执行侧缺少 cli_package，未继续重试。",
                                        delivery=_encode({**previous, "blocked": True, "guard_rejected": True}))
-                elif exc.status == 408 and (guard or batch) and not exc.unsent:
-                    # Keep the persisted 'confirm' claim. A proxy timeout can hide acceptance.
-                    updates["phase"] = "confirm"
-                elif exc.unsent or exc.status in {408, 429}:
-                    # The platform provably did not create a run, so the next pass may POST again.
+                elif exc.unsent:
                     updates["phase"] = "queued"
+                elif exc.status in {408, 429}:
+                    # A timeout or rate limit can arrive after the platform accepted the run.
+                    updates["phase"] = "confirm"
                 elif rejected:
                     updates.update(phase="rejected", status="failed", finished=time(), due=None)
                     if batch:
                         updates["error"] = "平台拒绝提交，请检查评测设置。"
-            elif row["phase"] == "upload" and (repairing or rejected and exc.status not in {408, 409, 429}):
+            elif row["phase"] == "upload" and rejected and exc.status not in {408, 409, 429}:
                 updates.update(phase="rejected", status="failed", finished=time(), due=None)
                 if repairing:
                     audit = {**(audit or previous), "sync_retry": True, "registration_pending": False}
@@ -795,10 +858,13 @@ class EvalTasks:
             spec.update(tasks=[spec["tasks"][index]], version=agent_package.package_label(row["build_sha256"]))
         if row["phase"] == "queued":
             # A pre-gate job may still be queued on upgrade. Never re-gate reads or polling.
-            if (row["authorized_suite"] != spec["eval_set"]
-                    and spec["eval_set"] not in (eval_holdout.PRIMARY, eval_holdout.DEMO)):
+            authorized_suite = row["authorized_suite"]
+            if authorized_suite is None and spec["eval_set"] in (eval_holdout.PRIMARY, eval_holdout.DEMO):
+                authorized_suite = spec["eval_set"]
+            if authorized_suite != spec["eval_set"]:
                 raise EvalPlatformError("旧任务缺少题单下发确认，请重新选择评测集并提交。", status=403)
-            receipt = client.post_authorized({**spec, "repeats": [rep], "label": row["label"]})
+            receipt = client._post_authorized_round({**spec, "repeats": [rep], "label": row["label"]},
+                                                    authorized_suite=authorized_suite)
             eid = receipt.get("evaluation_id")
             updates = {"registration": receipt.get("id"), "evaluation": eid, "phase": "active" if eid else "confirm",
                        "status": receipt.get("status") or "queued", "due": time()}
@@ -807,41 +873,7 @@ class EvalTasks:
                 updates["delivery"] = _encode({**delivery, "registration_pending": False})
             return updates
         if row["phase"] == "confirm":
-            page = row["page"]
-            registration = row["registration"]
-            if registration is not None and page == 1:
-                # Current runners accept the receipt id directly. Older deployments give
-                # registrations and evaluations separate id spaces, which can overlap.
-                try:
-                    detail = client.run(registration)
-                except EvalPlatformError as exc:
-                    if exc.http_status not in {404, 422}:
-                        raise
-                else:
-                    eid = detail.get("evaluation_id", registration)
-                    if detail.get("label") == row["label"] and type(eid) is int and 0 < eid < 2**63:
-                        return {"evaluation": eid, "phase": "active", "due": time(), "waiting": None}
-            rows = client.runs(suite=eval_holdout.platform_suite(spec["eval_set"]), page=page)
-            for run in rows:
-                matches = (run.get("id") == row["registration"] if row["registration"] is not None
-                           else run.get("label") == row["label"])
-                eid = run.get("evaluation_id", run.get("id"))
-                if batch and run.get("label") != row["label"]:
-                    continue
-                if matches and type(eid) is int and 0 < eid < 2**63:
-                    return {"registration": run.get("id"), "evaluation": eid, "phase": "active", "due": time(),
-                            "page": 1, "waiting": None}
-            message = "正在核对派发记录，等待平台返回评测编号。"
-            if len(rows) == RUNS_PAGE_SIZE:
-                return {"page": page + 1, "due": time() + 1, "error": message}
-            waiting = row["waiting"] or time()
-            if time() - waiting >= _CONFIRM_TIMEOUT:
-                record = "本次提交" if batch else (f"登记号 {row['registration']}" if row["registration"] is not None
-                                                   else f"标签 {row['label']}")
-                return {"phase": "unconfirmed", "status": "failed", "finished": time(), "due": None, "page": 1,
-                        "waiting": None, "error": f"平台运行记录中找不到{record} 的运行。为避免重复评测，ASES 不会自动重发。"
-                                                  "请在平台核对；确认没有这条运行后重新下发。"}
-            return {"page": 1, "due": time() + 15, "waiting": waiting, "error": message}
+            return _confirm_round(row, client, spec["eval_set"])
         eid = row["evaluation"]
         delivery = json.loads(row["delivery"])
         if (row["stop_requested"] is not None or delivery.get("auto_stop")) and not row["abort_attempted"]:
@@ -852,7 +884,12 @@ class EvalTasks:
                 abort_error = (f"平台没有接受停止请求（{exc.http_status}）。请在平台查看运行状态。"
                                if exc.http_status else "暂时无法通知平台停止评测。请在平台查看运行状态。")
             return {"abort_attempted": 1, "abort_error": abort_error, "due": time()}
-        detail = client.run(eid)
+        try:
+            detail = client.run(eid)
+        except EvalPlatformError as exc:
+            if (exc.http_status or exc.status) == 404:
+                return _missing_results(row, "运行详情")
+            raise
         status = detail.get("status")
         if not isinstance(status, str) or not status:
             if batch:
@@ -874,6 +911,10 @@ class EvalTasks:
         try:
             events = client.events(eid)
             updates.update(events=json.dumps(events, ensure_ascii=False), events_error="")
+            # The event API is a tail, with no guaranteed pagination. Keep positive
+            # evidence of a fallback, but a full tail cannot prove its absence.
+            if len(events) >= EVENTS_LIMIT:
+                updates["events_error"] = _INCOMPLETE_EVENTS
         except EvalPlatformError as exc:
             updates["events_error"] = "暂时无法读取平台事件。" if batch else str(exc)
         if row["package_sha256"]:
@@ -899,12 +940,14 @@ class EvalTasks:
         try:
             attempts = client.attempts(eid)
         except EvalPlatformError as exc:
+            if (exc.http_status or exc.status) == 404:
+                return {**updates, **_missing_results(row, "答题记录")}
             return {**updates, "error": "等待平台答题记录。" if batch else str(exc),
                     "due": updates.get("due", time() + 30)}
         previous = progress_signature(json.loads(row["detail"]), previous_events, json.loads(row["attempts"]))
         if row["progress_at"] is None or previous != progress_signature(detail, events, attempts):
             updates["progress_at"] = time()
-        updates.update(attempts=json.dumps(attempts, ensure_ascii=False), synced=time())
+        updates.update(attempts=json.dumps(attempts, ensure_ascii=False), synced=time(), waiting=None)
         if terminal:
             if batch and status == "done" and not updates.get("runner_fault"):
                 current = [a for a in attempts if not eval_observability._flag(a.get("historical"))]
@@ -954,7 +997,7 @@ class EvalTasks:
         if group:
             title = f"能力对比 · {spec['eval_set']} · {spec['model']}"
         else:
-            version = f"ASES（{spec['version']}）" if job["package_sha256"] else spec["version"]
+            version = f"ASES（{job['package_sha256'][:8]}）" if job["package_sha256"] else spec["version"]
             title = " · ".join((spec["eval_set"], version, spec["model"]))
         return {"id": job["id"], "kind": "ablation" if group else "eval", "title": spec.get("label") or title,
                 **({"suite_note": eval_holdout.DEMO_NOTE} if spec["eval_set"] == eval_holdout.DEMO else {}),
@@ -1076,7 +1119,7 @@ class EvalTasks:
 
     @staticmethod
     def _rounds_view(rounds: list[sqlite3.Row]) -> list[dict]:
-        return [{"rep": r["rep"], "label": r["label"], "status": r["status"], "phase": r["phase"],
+        rows = [{"rep": r["rep"], "label": r["label"], "status": r["status"], "phase": r["phase"],
                  **({"version": agent_package.package_label(r["build_sha256"]), "retries": r["retries"]}
                     if _batch(r) else {}),
                  "runner_fault": r["runner_fault"], "delivery": json.loads(r["delivery"]),
@@ -1086,6 +1129,16 @@ class EvalTasks:
                  "synced_at": r["synced"], "error": " ".join(filter(None, (r["error"], r["abort_error"]))),
                  "events_error": r["events_error"], "run": json.loads(r["detail"]),
                  "attempts": json.loads(r["attempts"]), "events": json.loads(r["events"])} for r in rounds]
+        for row in rows:
+            # Apply the same display and evidence rules to snapshots saved before the upgrade.
+            if len(row["events"]) >= EVENTS_LIMIT and not row["events_error"]:
+                row["events_error"] = _INCOMPLETE_EVENTS
+            row["error"] = public_message(row["error"])
+            for item in (row["run"], *row["events"]):
+                for key in ("error", "message", "detail", "msg", "text"):
+                    if isinstance(item.get(key), str):
+                        item[key] = public_message(item[key])
+        return rows
 
     def _collect_group(self, db: sqlite3.Connection, group: sqlite3.Row) -> tuple[dict, dict]:
         members = list(db.execute("SELECT * FROM jobs WHERE group_id=? ORDER BY arm_index", (group["id"],)))

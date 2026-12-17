@@ -1,7 +1,7 @@
 """Exercise platform evidence without any service or task submissions."""
 
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -13,8 +13,16 @@ def _client(data: bytes = b"", *, clipped=False):
     client = Mock()
     client.artifacts.return_value = [{"id": 1, "kind": "agent_log", "historical": True},
                                      {"artifact_id": "2", "kind": "agent_log", "historical": "false"},
-                                     {"id": 3, "kind": "patch", "bytes": 17}]
-    client.artifact.return_value = EvalContent(data, len(data), clipped)
+                                     {"id": 3, "kind": "patch", "bytes": 15}]
+
+    def artifact(eid, aid, ident, *, download=False):
+        if ident == 3:
+            assert not download
+            return EvalContent(b"diff --git a b\n", 15, False)
+        assert ident == "2"
+        return EvalContent(data, len(data), clipped)
+
+    client.artifact.side_effect = artifact
     return client
 
 
@@ -30,7 +38,7 @@ def test_parse_current_log_only_and_keep_telemetry(envelope, event):
     data = json.dumps({envelope: log, "attempt_id": 9, "evaluation_id": 7}) if envelope else log
     client = _client(data.encode())
     result = trace(client, 7, "9", full=True, verify_patch=True)
-    client.artifact.assert_called_once_with(7, "9", "2", download=True)
+    assert client.artifact.call_args_list == [call(7, "9", "2", download=True), call(7, "9", 3)]
     assert result["summary"]["ases"] == telemetry
     assert result["summary"]["patch"] == "nonempty"
     assert result["readback"]["historical_logs"] == 1 and result["readback"]["current_logs"] == 1

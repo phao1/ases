@@ -103,14 +103,16 @@ def _patch_status(client: EvalPlatform, evaluation_id: int, aid: str, rows: list
     patches = [row for row in rows if row["kind"] == "patch" and not row["historical"]]
     if len(patches) != 1:
         return "missing" if not patches else "ambiguous"
-    size = patches[0]["bytes"]
-    if size is None:
-        # Some platforms list only kind and ID. Keep just the outcome of a bounded preview.
-        try:
-            size = len(client.artifact(evaluation_id, aid, patches[0]["id"]).data.strip())
-        except EvalPlatformError:
-            return "listed"
-    return "nonempty" if size else "empty"
+    if patches[0]["bytes"] == 0:
+        return "empty"
+    # A positive byte count can be just whitespace. Retain only the preview verdict.
+    try:
+        preview = client.artifact(evaluation_id, aid, patches[0]["id"])
+    except EvalPlatformError:
+        return "listed"
+    if preview.text.strip():
+        return "nonempty"
+    return "listed" if preview.clipped else "empty"
 
 
 class TraceReadError(EvalPlatformError):

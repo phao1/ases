@@ -111,7 +111,7 @@ def matching_attempts(plan: dict, arm: dict) -> dict[tuple[str, int], tuple[dict
     duplicates = set()
     tasks = set(plan.get("tasks", []))
     for row in arm["rounds"]:
-        if row.get("runner_fault"):
+        if row.get("runner_fault") or row.get("events_error"):
             continue
         rep, run = row.get("repeat_index", row["rep"]), row.get("run", {})
         if plan.get("repeats") and rep not in plan["repeats"]:
@@ -290,6 +290,8 @@ def _decision(plan: dict, row: dict, statuses: set[str]) -> tuple[str, str]:
     if row["key"] != "north":
         if row["window_checked"] != row["window_expected"]:
             return "unverified", "能力组合、OpenCode 模式或窗口尚未完成逐题核验。"
+        if len(row.get("disabled", [])) > 1:
+            return "exploratory", "多项能力一起关闭，差值不能归因于其中一项。"
         if row.get("ability") and not row["activated_pairs"]:
             if row["ability"] in ("experts", "consult", "recursive"):
                 return "exploratory", "配对记录中没有观察到该能力触发，当前差值无法说明使用它的收益。"
@@ -349,7 +351,8 @@ def _comparison(plan: dict, comparison: dict, observations: list[dict], arms: li
             calls = a["ability_calls"]
             if comparison.get("ability") and isinstance(calls, dict):
                 traced += 1
-                activated += int(bool(_number(calls.get(comparison["ability"]))))
+                switches = comparison.get("disabled", [comparison["ability"]])
+                activated += int(any(_number(calls.get(name)) for name in switches))
             pairs.append({"task": task, "rep": rep, "left": a["evidence"], "right": b["evidence"]})
         if not cells:
             continue
@@ -467,7 +470,7 @@ def execution_check(row: dict, attempt: dict, trace: dict, config: dict, version
                 attempt.get("agent_exit") in (0, None) and
                 ("time_limit_s" not in config or ases.get("time_limit_s") == config["time_limit_s"]))
     complete = (submitted and row["status"] == "done"
-                and not row.get("runner_fault") and not simulated and agent_ok
+                and not row.get("runner_fault") and not row.get("events_error") and not simulated and agent_ok
                 and score is not None and trace.get("patch") == "nonempty")
     return {"submitted": submitted, "simulated": simulated, "trace": bool(trace), "window_ok": window_ok,
             "preflight_blocked": bool(row.get("delivery", {}).get("blocked")),

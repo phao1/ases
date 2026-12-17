@@ -99,12 +99,37 @@ def _history() -> list[dict]:
     return rows
 
 
+_SENSITIVE = re.compile(
+    r"://|ases-[a-f0-9]{12}|(?:bearer|basic)\s+\S+|"
+    r"""(?:token|password|passwd|pwd|secret|credentials?|api[-_]?key|authorization|cookie)["']?\s*[:=：]""",
+    re.I,
+)
+
+
+def _check_reason(reason: str, base_url: str | None = None) -> None:
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 500 or not reason.isprintable():
+        raise EvalPlatformError("请填写解锁理由（--reason），限 500 字。")
+    redact = SecretRedactor(None, base_url=base_url, credential_fields=True)
+    if redact.text(reason) != reason or _SENSITIVE.search(reason):
+        raise EvalPlatformError("请勿在解锁理由中填写地址、凭据或版本标签。")
+
+
+def _public_dispatch(row: dict) -> dict:
+    # Older audit files may contain credentials. Keep the original record and confirmation ID.
+    try:
+        _check_reason(row["reason"])
+    except EvalPlatformError:
+        return {**row, "reason": "旧记录的理由未通过安全检查，已隐藏"}
+    return row
+
+
 def last_dispatch(slug: str) -> dict | None:
-    return next((row for row in reversed(_history()) if row["suite"] == slug), None)
+    return next((_public_dispatch(row) for row in reversed(_history()) if row["suite"] == slug), None)
 
 
 def _check_previous(previous: dict | None, confirmation: str | None) -> None:
     if previous and confirmation != previous["id"]:
+        previous = _public_dispatch(previous)
         raise EvalPlatformError(f"上次下发 {previous['suite']} 的时间为 {previous['time']}，"
                                 f"理由为「{previous['reason']}」，ASES 提交号为 {previous['commit']}。"
                                 f"请刷新后再次确认，命令行需加 --confirm-previous {previous['id']}。", status=409)
@@ -133,6 +158,7 @@ class Unlock:
         """Recheck under a cross-process lock, before the queued job or POST can escape."""
         if not self.slug:
             return
+        _check_reason(self.reason)
         path = _path(_HISTORY)
         path.parent.mkdir(parents=True, exist_ok=True)
         with platform.open_locked(path.parent / ".dispatch.lock", "a+b"):
@@ -147,7 +173,7 @@ class Unlock:
             _write(path, rows)
 
 
-def authorize(client: EvalPlatform, spec: dict, unlock: Unlock, *, allow_excluded: bool = False) -> None:
+def authorize(client: EvalPlatform, spec: dict, unlock: Unlock, *, allow_excluded: bool = False) -> str:
     """Check a normalized spec. Freeze a half as an explicit nonempty subset in the job."""
     slug = spec["eval_set"]
     tier = policy.classify(slug)
@@ -159,12 +185,7 @@ def authorize(client: EvalPlatform, spec: dict, unlock: Unlock, *, allow_exclude
         if unlock.slug != slug:
             raise EvalPlatformError(f"保留集仅用于最终版本。请勾选并键入题单名，或使用 --unlock-holdout {slug}。")
         _check_previous(last_dispatch(slug), unlock.confirm_previous)
-        reason = unlock.reason
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500 or not reason.isprintable():
-            raise EvalPlatformError("请填写解锁理由（--reason），限 500 字。")
-        redact = SecretRedactor(None, base_url=client.base_url, credential_fields=True)
-        if redact.text(reason) != reason or re.search(r"://|\bases-[a-f0-9]{12}\b", reason, re.I):
-            raise EvalPlatformError("请勿在解锁理由中填写地址、凭据或版本标签。")
+        _check_reason(unlock.reason, client.base_url)
     elif unlock != Unlock():
         raise EvalPlatformError("解锁设置与目标题单不符。")
     if slug in (policy.DIAG, policy.HOLDOUT):
@@ -172,6 +193,7 @@ def authorize(client: EvalPlatform, spec: dict, unlock: Unlock, *, allow_exclude
         if set(spec.get("tasks", [])) - set(ids):
             raise EvalPlatformError("所选题目不属于这半份，已停止下发。")
         spec["tasks"] = spec.get("tasks") or ids
+    return slug
 
 
 def suite_choices(suites: list[dict], *, local: bool = True) -> list[dict]:
@@ -199,5 +221,5 @@ def suite_choices(suites: list[dict], *, local: bool = True) -> list[dict]:
         latest = {entry["suite"]: entry for entry in _history()}
         for row in choices:
             if row["slug"] in latest:
-                row["previous"] = latest[row["slug"]]
+                row["previous"] = _public_dispatch(latest[row["slug"]])
     return choices

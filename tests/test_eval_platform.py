@@ -562,7 +562,7 @@ def test_uncertain_dispatch_is_reconciled_after_restart_and_late_results_are_col
         pages = []
         tries = 0
 
-        def post_authorized(self, data):
+        def _post_authorized_round(self, data, *, authorized_suite):
             self.sent.append(data)
             raise EvalPlatformError("派发回执丢失", status=502)
 
@@ -665,7 +665,7 @@ def test_running_job_keeps_last_results_on_outage_and_only_resumes_on_original_p
         status = "running"
         result_available = True
 
-        def post_authorized(self, data):
+        def _post_authorized_round(self, data, *, authorized_suite):
             return {"id": 12, "evaluation_id": 37, "status": "queued"}
 
         def run(self, eid):
@@ -723,7 +723,7 @@ class _FakePlatform:
 @pytest.mark.parametrize("separate_ids", [False, True])
 def test_receipt_id_can_address_a_run_without_confusing_overlapping_ids(tmp_path, separate_ids):
     class Platform(_FakePlatform):
-        def post_authorized(self, data):
+        def _post_authorized_round(self, data, *, authorized_suite):
             self.posts.append(data)
             return {"id": 17}
 
@@ -756,7 +756,7 @@ def test_unsent_dispatch_is_retried_and_a_lost_dispatch_ends_with_an_actionable_
     class Refused(_FakePlatform):
         down = True
 
-        def post_authorized(self, data):
+        def _post_authorized_round(self, data, *, authorized_suite):
             self.posts.append(data)
             if self.down:
                 raise EvalPlatformError("无法连接评测平台。", status=502, unsent=True)
@@ -773,7 +773,7 @@ def test_unsent_dispatch_is_retried_and_a_lost_dispatch_ends_with_an_actionable_
     assert len(client.posts) == 2 and tasks.get(job)["rounds"][0]["evaluation_id"] == 4
 
     class Lost(_FakePlatform):
-        def post_authorized(self, data):
+        def _post_authorized_round(self, data, *, authorized_suite):
             self.posts.append(data)
             raise EvalPlatformError("连接中断", status=502)
 
@@ -792,16 +792,16 @@ def test_unsent_dispatch_is_retried_and_a_lost_dispatch_ends_with_an_actionable_
     assert not tasks.sync_once()
 
 
-def test_rate_limited_dispatch_is_retried_not_failed(tmp_path, monkeypatch):
+def test_unsent_rate_limited_dispatch_is_retried(tmp_path, monkeypatch):
     from ases.eval_tasks import EvalTasks
 
     clock = _fake_clock(monkeypatch)
 
     class Busy(_FakePlatform):
-        def post_authorized(self, data):
+        def _post_authorized_round(self, data, *, authorized_suite):
             self.posts.append(data)
             if len(self.posts) == 1:
-                raise EvalPlatformError("评测平台返回 HTTP 429。", status=429)
+                raise EvalPlatformError("评测平台返回 HTTP 429。", status=429, unsent=True)
             return {"id": 3, "evaluation_id": 4, "status": "queued"}
 
     client = Busy()
@@ -820,7 +820,7 @@ def test_subset_run_finishes_and_missing_results_do_not_block_forever(tmp_path, 
     class Finished(_FakePlatform):
         attempts_rows = [{"short_id": "a", "resolved": False}]
 
-        def post_authorized(self, data):
+        def _post_authorized_round(self, data, *, authorized_suite):
             return {"id": 1, "evaluation_id": 2, "status": "queued"}
 
         def run(self, eid):
@@ -861,7 +861,7 @@ def test_active_round_reads_results_only_when_the_run_changes_or_a_minute_passes
         detail = {"status": "running", "task_count": 500}
         attempt_reads = 0
 
-        def post_authorized(self, data):
+        def _post_authorized_round(self, data, *, authorized_suite):
             return {"id": 1, "evaluation_id": 2, "status": "queued"}
 
         def run(self, eid):

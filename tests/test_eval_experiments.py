@@ -57,7 +57,7 @@ class Platform:
         self.builds[package.label] = config
         return package
 
-    def post_authorized(self, payload):
+    def _post_authorized_round(self, payload, *, authorized_suite):
         self.payloads.append(self.submission(payload))
         return {"evaluation_id": len(self.payloads)}
 
@@ -179,7 +179,7 @@ def test_pair_without_sync_field(tmp_path, platform, monkeypatch, case):
     tasks = EvalTasks(tmp_path / "db", platform)
     versions, writes, posts = {}, [], []
     registered = set()
-    accept = platform.post_authorized
+    accept = platform._post_authorized_round
     platform.artifact_contract = lambda: ArtifactAPI(documented=True, listing=True, implicit_kind=True)
     platform.versions = lambda: list(versions.values())
 
@@ -204,7 +204,7 @@ def test_pair_without_sync_field(tmp_path, platform, monkeypatch, case):
             receipt["theseus_sync"] = "failed: 403"
         return receipt
 
-    def submit(payload):
+    def submit(payload, *, authorized_suite):
         writes.append("run")
         posts.append(payload)
         if case == "other_422":
@@ -213,11 +213,11 @@ def test_pair_without_sync_field(tmp_path, platform, monkeypatch, case):
             raise EvalPlatformError("timeout", status=408, http_status=408)
         if case != "accepted" and (case == "again" or payload["version"] not in registered):
             registered.add(payload["version"])
-            raise EvalPlatformError("该版本在执行侧无 cli_package artifact", status=422, http_status=422)
-        return accept(payload)
+            raise EvalPlatformError("缺包", status=422, http_status=422, code="missing_cli_package")
+        return accept(payload, authorized_suite=authorized_suite)
 
     platform.register_version, platform.version_artifacts = register, listing
-    platform.upload_binary, platform.post_authorized = upload, submit
+    platform.upload_binary, platform._post_authorized_round = upload, submit
     platform.runs = Mock(return_value=[])
 
     def old_upload(client, package, *, audit, confirmed_ref, paired, original_ref=None):
@@ -277,7 +277,7 @@ def test_pair_without_sync_field(tmp_path, platform, monkeypatch, case):
                 rejected = tasks.retry_pair(group, after_repair=True)
                 _sync(tasks)
                 assert writes == ["run", "run"] and tasks.get(rejected)["needs_backend_repair"]
-                platform.post_authorized = accept
+                platform._post_authorized_round = accept
                 repaired = tasks.retry_pair(rejected, after_repair=True)
                 _sync(tasks)
                 assert tasks.retry_pair(rejected, after_repair=True) == repaired
@@ -534,7 +534,7 @@ def test_failed_download_persists_stage_and_patch_without_remote_errors(tmp_path
     result = tasks.get(job)
     evidence, = result["arms"][0]["rounds"][0]["reads"]
     assert evidence["code"] == "download_error" and evidence["pending"] and evidence["failures"] == 1
-    assert evidence["patch"] == result["experiment_metrics"]["check"]["patch"] == "nonempty"
+    assert evidence["patch"] == result["experiment_metrics"]["check"]["patch"] == "listed"
     assert evidence["http_status"] == 403 and "private upstream error" not in json.dumps(result)
     assert not result["experiment_metrics"]["check"]["trace"]
 
@@ -559,7 +559,8 @@ def test_failed_manual_refresh_preserves_prior_capture_without_using_it_to_verif
 
 
 @pytest.mark.parametrize("size,data,expected", [
-    (0, b"", "empty"), (12, b"", "nonempty"), (None, b"   ", "empty"), (None, b"diff --git", "nonempty"),
+    (0, b"", "empty"), (12, b"", "empty"), (1, b"\n", "empty"), (10, b"diff --git", "nonempty"),
+    (None, b"   ", "empty"), (None, b"diff --git", "nonempty"),
 ])
 def test_check_patch_never_uses_historical_files_or_stores_contents(size, data, expected):
     client = Mock()
@@ -570,9 +571,17 @@ def test_check_patch_never_uses_historical_files_or_stores_contents(size, data, 
                                    EvalContent(data, len(data), False)]
     trace = eval_observability.trace(client, 13, "2", full=True, verify_patch=True)
     assert trace["summary"]["patch"] == expected and "diff --git" not in json.dumps(trace)
-    assert client.artifact.call_count == (1 if size is not None else 2)
-    if size is None:
+    assert client.artifact.call_count == (1 if size == 0 else 2)
+    if size != 0:
         assert client.artifact.call_args.args == (13, "2", 3)
+
+
+def test_clipped_blank_preview_cannot_prove_patch_is_empty_or_nonempty():
+    client = Mock()
+    client.artifact.return_value = EvalContent(b"   ", 12, True)
+    rows = [{"id": 1, "kind": "patch", "historical": False, "bytes": 12}]
+    assert eval_observability._patch_status(client, 13, "2", rows) == "listed"
+    client.artifact.assert_called_once_with(13, "2", 1)
 
 
 def test_preview_is_stable_and_uses_same_tasks_for_single_switch_retests(platform):
@@ -770,7 +779,7 @@ def test_controller_pair_verifies_both_before_any_run(tmp_path, platform, monkey
     versions, uploads, requests, submitted = {}, [], [], []
     platform.versions = lambda: list(versions.values())
     tasks = EvalTasks(tmp_path / "db", platform)
-    accept = platform.post_authorized
+    accept = platform._post_authorized_round
 
     def register(label, engine):
         ref = len(versions) + 443
@@ -794,14 +803,14 @@ def test_controller_pair_verifies_both_before_any_run(tmp_path, platform, monkey
         return {"version_id": int(ref), "label": row["label"],
                 "items": [{"kind": "binary", "size": row["file_size"], "sha256": digest}]}
 
-    def submit(payload):
+    def submit(payload, *, authorized_suite):
         submitted.append(payload["version"])
         if case == "rejected" or case == "original" and not requests:
-            raise EvalPlatformError("该版本在执行侧无 cli_package artifact", status=422, http_status=422)
+            raise EvalPlatformError("缺包", status=422, http_status=422, code="missing_cli_package")
         if case == "timeout":
             raise EvalPlatformError("timeout", status=408, http_status=408)
         assert requests
-        return accept(payload)
+        return accept(payload, authorized_suite=authorized_suite)
 
     def controller(endpoint, packages):
         assert endpoint == platform.base_url
@@ -818,7 +827,7 @@ def test_controller_pair_verifies_both_before_any_run(tmp_path, platform, monkey
         return ["verified", "repaired"]
 
     platform.register_version, platform.version_artifacts = register, listing
-    platform.upload_binary, platform.post_authorized = upload, submit
+    platform.upload_binary, platform._post_authorized_round = upload, submit
     platform.runs = Mock(return_value=[])
     monkeypatch.setattr(eval_controller, "verify", controller)
     selection = {**PILOT, "key": "smoke"}

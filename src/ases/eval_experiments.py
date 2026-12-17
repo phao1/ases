@@ -133,11 +133,15 @@ def _design(key: str, focus: str) -> tuple[list[dict], list[dict]]:
     if key == "ablation-knockout":
         arms = [_arm("full", "八项全开", list(abilities.ALL))]
         comparisons = []
-        for ability, (label, purpose) in _ORDER.items():
-            selected = [name for name in abilities.ALL if name != ability]
+        for ability, (_, purpose) in _ORDER.items():
+            selected = list(abilities.without(ability))
+            disabled = [name for name in _ORDER if name not in selected]
+            label = "、".join(_ORDER[name][0] for name in disabled)
             arms.append(_arm("without-" + ability, "关闭" + label, selected, knockout=ability))
+            if len(disabled) > 1:
+                purpose = "比较这些能力一起关闭后的变化，不能单独判断其中一项的作用。"
             comparisons.append({"key": ability, "name": label, "left": 0, "right": len(arms) - 1,
-                                "goal": purpose, "ability": ability})
+                                "goal": purpose, "ability": ability, "disabled": disabled})
         return arms, comparisons
     if key in {"ablation", "focus"}:
         # Prefix pairs differ by precisely one switch, even for abilities with dependants.

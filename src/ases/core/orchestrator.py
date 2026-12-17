@@ -74,15 +74,6 @@ class EditOptions:
     tool_names: Mapping[str, str] | None = None
     on_split: Callable[[], None] | None = None
 
-    @property
-    def needs_index(self) -> bool:
-        # A knockout can hide the code map while keeping tree and region tools.
-        return self.show_map or bool(self.tool_names and "expand" in self.tool_names)
-
-    @property
-    def code_only_tree(self) -> bool:
-        return bool(self.tool_names and "expand" in self.tool_names and "read" not in self.tool_names)
-
 
 class PromptOverflow(ValueError):
     """The fixed parts of a prompt exceed the available context."""
@@ -1062,7 +1053,6 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             idx.question_splits.clear()
             return
         fresh = build_index(workdir, llm=llm, run_id=run_id, window=window, profile="knowledge",
-                            paths=list(codegraph.source_paths(workdir)) if options.code_only_tree else None,
                             halo_tokens=view.halo_tokens, summaries=view.summarize, cards_dir=view.summary_cache,
                             previous=idx, omit=view.omit)
         idx.graph, idx.repo_map, idx.regions, idx.knowledge = fresh.graph, fresh.repo_map, fresh.regions, fresh.knowledge
@@ -1092,7 +1082,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         _git(workdir, "-c", "user.email=ases@local", "-c", "user.name=ases", "commit", "-qm", "base")
     initial_paths = git_patch.initial_paths(workdir) if user_task or options.bash else None
     system = _system("edit", multi_agent, user_task=user_task,
-                     knowledge=idx.knowledge is not None and not options.code_only_tree,
+                     knowledge=idx.knowledge is not None,
                      protocol=techniques.protocol, consulting=techniques.consult == "on",
                      verifying=techniques.verify == "on", hierarchy=not flat, paged_regions=flat,
                      java=options.show_map and _has_java(idx.graph, workdir), can_delegate=pi is not None,
@@ -1114,7 +1104,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     def refresh_changed(paths: set[str]) -> None:
         try:
             if options.defer_index:
-                if options.needs_index:
+                if options.show_map:
                     dirty_paths.update(paths)
             else:
                 refresh_index()
@@ -1274,15 +1264,9 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             out = f"{reason}. Call exactly one listed function per turn. Use done when the task is complete."
         else:
             try:
-                tool_context, tool_techniques = context, techniques
-                if context is None and action.action == "consult" and tool_names and "consult" in tool_names:
-                    # Without the shared board, premises live only for this consultation.
-                    tool_context = ProtocolRun(workdir, recorder, omit=idx.knowledge.omit if idx.knowledge else idx.omit,
-                                               large_python=idx.knowledge is None)
-                    tool_techniques = replace(techniques, protocol="v2", consult="on")
                 out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
-                                   user_task=user_task, recorder=recorder, step=st.steps, context=tool_context,
-                                   techniques=tool_techniques, paged_regions=flat, recursive=recursive,
+                                   user_task=user_task, recorder=recorder, step=st.steps, context=context,
+                                   techniques=techniques, paged_regions=flat, recursive=recursive,
                                    track_file_reads=options.tool_mode and techniques.verify == "on",
                                    on_split=options.on_split)
             except LLMError as exc:

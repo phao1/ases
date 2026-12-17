@@ -102,6 +102,19 @@ def _settle(tasks, limit=30):
     pytest.fail("Unexpected repeated synchronization at the same time")
 
 
+@pytest.mark.parametrize("body,missing", [
+    ({"code": "missing_cli_package"}, True), ({"detail": {"code": "missing_cli_package"}}, True),
+    ({"detail": "missing_cli_package"}, True), (b"missing_cli_package", True),
+    ({"code": "invalid_model", "detail": "missing_cli_package"}, False),
+    ({"detail": "invalid model missing_cli_package"}, False),
+])
+def test_missing_package_requires_unambiguous_rejection(platform, body, missing):
+    platform.respond = lambda *args: (422, body)
+    with pytest.raises(EvalPlatformError) as error:
+        platform.client.submit({"eval_set": _SUITE, "version": "v", "agent_engine": "opencode", "model": "demo"})
+    assert eval_program.missing_cli_rejection(error.value) is missing
+
+
 def test_launch_snapshots_sources_and_posts_the_exact_run_payload(tmp_path, platform, packages):
     source, builds = packages
     tasks = eval_tasks.EvalTasks(tmp_path / "eval.sqlite3", platform.client)
@@ -257,7 +270,8 @@ def test_upload_rejects_mismatched_platform_hashes(tmp_path, platform, packages,
     assert tasks.sync_once()
     result = tasks.get(job)
     assert result["status"] == "failed" and result["rounds"][0]["phase"] == "rejected"
-    assert label in result["rounds"][0]["error"] and "校验值" in result["rounds"][0]["error"]
+    assert label not in result["rounds"][0]["error"] and "校验值" in result["rounds"][0]["error"]
+    assert label not in result["title"] and label not in tasks.history()[0]["title"]
     assert platform.mock.upload_posts == (where == "receipt")
     assert not tasks.sync_once() and not platform.run_payloads
 
@@ -814,8 +828,9 @@ def test_cli_package_is_offline_and_run_ases_prints_progress(tmp_path, platform,
     version = packages[1][-1].label
     assert version != packaged["label"]
     assert sha256(platform.mock.uploads[1]).hexdigest() == packages[1][-1].sha256
-    assert [line.split()[0] for line in streams.err.splitlines()] == [
-        "正在打包", "正在查找平台版本", "正在登记版本", "正在上传", "正在下发评测任务…",
+    assert version not in streams.err + streams.out
+    assert streams.err.splitlines() == [
+        "正在打包 ASES…", "正在查找平台版本…", "正在登记版本…", "正在上传程序包…", "正在下发评测任务…",
     ]
     assert platform.run_payloads == [{"version": version, "agent_engine": "opencode", "eval_set": _SUITE,
                                       "model": "myai/deepseek-v3.2", "tasks": [_TASK, "pro-21-02"], "repeats": [3],
@@ -1259,7 +1274,7 @@ def test_unknown_or_failed_sync_is_not_runner_evidence(tmp_path, platform, packa
     assert not service.posts and platform.mock.upload_posts == 1
 
 
-@pytest.mark.parametrize("fault", ["wrong_hash", "another_422", "failed_again", "guard_again", "lost", "accepted",
+@pytest.mark.parametrize("fault", ["wrong_hash", "another_422", "model_422", "failed_again", "guard_again", "lost", "accepted",
                                    "version_changed", "no_confirmation"])
 def test_only_one_safe_registration_and_repair(tmp_path, platform, packages, monkeypatch, fault):
     service = SplitVersionService(platform, monkeypatch)
@@ -1268,6 +1283,8 @@ def test_only_one_safe_registration_and_repair(tmp_path, platform, packages, mon
         service.mismatch = True
     if fault == "another_422":
         service.rejection = "任务选项有误，cli_package 格式不兼容"
+    if fault == "model_422":
+        service.rejection = "invalid model missing_cli_package"
     if fault == "failed_again":
         service.second = service.first
     if fault == "no_confirmation":

@@ -22,7 +22,7 @@ def _state(row: dict, matched: bool, check: dict) -> tuple[str, str]:
         return "pending", ""
     if phase in ("confirm", "active"):
         return "submitted", ""
-    if phase in ("unconfirmed", "rejected"):
+    if phase in ("unconfirmed", "ambiguous", "rejected"):
         delivery = row["delivery"]
         if delivery.get("guard_rejected"):
             return "engineering_failed", "missing_cli_package"

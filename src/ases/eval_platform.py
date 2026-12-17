@@ -25,6 +25,7 @@ from ases.privacy import SecretRedactor
 
 ENGINES = ("opencode", "claude-code")
 RUNS_PAGE_SIZE = 50
+EVENTS_LIMIT = 50
 _MODELS_TIMEOUT_S = 2
 _MAX_JSON_BYTES = 16 * 1024 * 1024
 PREVIEW_BYTES = 2 * 1024 * 1024
@@ -37,15 +38,21 @@ _CREDENTIAL_KEYS = {
 }
 
 
+def public_message(message: str) -> str:
+    """Shorten package labels echoed by the platform without changing protocol fields."""
+    return re.sub(r"ases-(?:agent-)?([a-f0-9]{8})[a-f0-9]{4}(?![a-f0-9])", r"\1", message, flags=re.I)
+
+
 class EvalPlatformError(ValueError):
     def __init__(self, message: str, *, status: int | None = None, unsent: bool = False,
-                 http_status: int | None = None, field: str | None = None) -> None:
-        super().__init__(message)
+                 http_status: int | None = None, field: str | None = None, code: str | None = None) -> None:
+        super().__init__(public_message(message))
         self.status = status
         # True only when the request provably never reached the platform (no connection was made).
         self.unsent = unsent
         self.http_status = http_status
         self.field = field
+        self.code = code
 
 
 class KeepEndpoint(HTTPRedirectHandler):
@@ -96,15 +103,20 @@ def observation_segment(value: object, field: str) -> str:
     return quote(value, safe="")
 
 
-def _detail(raw: bytes) -> str:
+def _detail(raw: bytes) -> tuple[str, str | None]:
+    if raw.strip() == b"missing_cli_package":
+        return "执行侧缺少 cli_package。", "missing_cli_package"
     try:
         error = json.loads(raw)
     except (ValueError, UnicodeError, RecursionError):
-        return ""
+        return "", None
     detail = error.get("detail") if isinstance(error, dict) else None
-    for item in (error, detail):
-        if isinstance(item, dict) and item.get("code") == "missing_cli_package":
-            return "执行侧缺少 cli_package。"
+    # Older servers report the same rejection as a fixed detail instead of a code.
+    codes = [item["code"] for item in (error, detail) if isinstance(item, dict) and "code" in item]
+    if (codes and all(code == "missing_cli_package" for code in codes)
+            or not codes and (error == "missing_cli_package"
+                              or detail in ("missing_cli_package", "该版本在执行侧无 cli_package artifact，无法提交"))):
+        return "执行侧缺少 cli_package。", "missing_cli_package"
     if isinstance(detail, list):
         lines = []
         for item in detail[:4]:
@@ -113,7 +125,7 @@ def _detail(raw: bytes) -> str:
                 fields = ".".join(str(x) for x in location if isinstance(x, (str, int))) if isinstance(location, list) else ""
                 lines.append(f"{fields} {item['msg']}".strip())
         detail = "。".join(lines)
-    return detail if isinstance(detail, str) else ""
+    return (detail if isinstance(detail, str) else ""), None
 
 
 def platform_url(address: str) -> str:
@@ -261,19 +273,21 @@ class EvalPlatform:
                 raw = response.read(max_bytes + 1)
                 length = getattr(response, "headers", {}).get("Content-Length") if content else None
         except HTTPError as exc:
+            code = None
             with exc:
                 if exc.code in _LOGIN_REDIRECTS:
                     hint = _LOGIN_HINT
                 else:
                     try:
-                        detail = " ".join(self._redact.text(_detail(exc.read(8_192))).split())[:400]
+                        detail, code = _detail(exc.read(8_192))
+                        detail = " ".join(self._redact.text(detail).split())[:400]
                     except (HTTPException, OSError):
                         detail = ""
                     hint = detail or "请检查评测平台返回的状态。"
                     if exc.code in {401, 403}:
                         hint = f"请检查鉴权配置，确认凭据有效且有访问权限。{detail}"
             raise EvalPlatformError(f"评测平台返回 HTTP {exc.code}。{hint}" + (unknown if exc.code >= 500 else ""),
-                                    status=exc.code, http_status=exc.code) from None
+                                    status=exc.code, http_status=exc.code, code=code) from None
         except (HTTPException, OSError) as exc:
             reason = exc.reason if isinstance(exc, URLError) else exc
             certificate = isinstance(reason, ssl.SSLCertVerificationError)
@@ -311,7 +325,8 @@ class EvalPlatform:
             raise EvalPlatformError("评测平台返回的记录格式不兼容。", status=502)
         return value
 
-    def _rows(self, path: str, *, valid_row: Callable[[dict], bool] | None = None) -> list[dict]:
+    def _rows(self, path: str, *, valid_row: Callable[[dict], bool] | None = None,
+              require_complete: bool = False) -> list[dict]:
         value = self._request(path)
         rows = value
         if isinstance(value, dict):
@@ -321,6 +336,10 @@ class EvalPlatform:
             shape = _shape(value)
             raise EvalPlatformError(f"平台返回了无法识别的列表格式。字段结构为 {shape}。请核对平台地址或联系平台管理员。",
                                     status=502, http_status=200)
+        if require_complete and isinstance(value, dict):
+            total = value.get("total")
+            if value.get("has_more") or value.get("next") or total is not None and total != len(rows):
+                raise EvalPlatformError("平台只返回了部分记录，无法核实。", status=502)
         return rows
 
     def suites(self) -> list[dict]:
@@ -372,6 +391,9 @@ class EvalPlatform:
         remaining = size
         try:
             with self._opener.open(request, timeout=120) as response:
+                if response.status in (408, 429) or response.status >= 500:
+                    raise EvalPlatformError("暂时无法回读程序包，稍后重试。", status=response.status,
+                                            http_status=response.status)
                 if response.status != 200:
                     return False
                 while block := response.read(min(1024 * 1024, remaining + 1)):
@@ -379,8 +401,11 @@ class EvalPlatform:
                     if remaining < 0:
                         return False
                     result.update(block)
+        except HTTPError as exc:
+            exc.close()
+            raise EvalPlatformError("无法回读 cli_package，未下发。", status=exc.code, http_status=exc.code) from None
         except (HTTPException, OSError):
-            raise EvalPlatformError("无法回读 cli_package，请核对下载接口和访问权限，未下发。", status=422) from None
+            raise EvalPlatformError("暂时无法回读程序包，稍后重试。", status=502) from None
         return remaining == 0 and result.hexdigest() == digest
 
     def models(self) -> list[str]:
@@ -518,16 +543,23 @@ class EvalPlatform:
         data = data.copy()
         unlock = Unlock.from_portal(data.pop("holdout", None))
         spec = self.submission(data)
-        authorize(self, spec, unlock)
+        authorized_suite = authorize(self, spec, unlock)
         unlock.record()
-        return self.post_authorized(spec)
+        return self._post_authorized_round(spec, authorized_suite=authorized_suite)
 
-    def post_authorized(self, spec: dict) -> dict:
-        """Send one already authorized round, including retries of that round."""
-        from ases.eval_holdout import platform_suite
+    def _post_authorized_round(self, spec: dict, *, authorized_suite: str | None = None) -> dict:
+        """Send or replay only a previously authorized round. Never expand its frozen tasks."""
+        from ases import eval_holdout as policy
 
         payload = self.submission(spec)
-        payload["eval_set"] = platform_suite(payload["eval_set"])
+        slug = payload["eval_set"]
+        if slug in (policy.DIAG, policy.HOLDOUT):
+            tasks = payload.get("tasks")
+            if not tasks or policy.split_ids(tasks)[slug.partition("#")[2]] != sorted(tasks):
+                raise EvalPlatformError("分半题单必须指定已冻结且属于这半份的题目，未下发。", status=403)
+        if slug != authorized_suite or slug == policy.PRO_V2:
+            raise EvalPlatformError("本轮缺少对应题单的下发授权。", status=403)
+        payload["eval_set"] = policy.platform_suite(slug)
         receipt = self._object("/api/runs", payload=payload)
         ids = {key: receipt[key] for key in ("id", "evaluation_id")
                if type(receipt.get(key)) is int and 0 < receipt[key] < 2**63}
@@ -560,7 +592,8 @@ class EvalPlatform:
         return self._rows(f"/api/runs/{_evaluation_id(evaluation_id)}/attempts")
 
     def events(self, evaluation_id: int) -> list[dict]:
-        return self._rows(f"/api/runs/{_evaluation_id(evaluation_id)}/events?limit=50")
+        return self._rows(f"/api/runs/{_evaluation_id(evaluation_id)}/events?limit={EVENTS_LIMIT}",
+                          require_complete=True)
 
     @staticmethod
     def _attempt_path(evaluation_id: int, attempt_id: object) -> str:

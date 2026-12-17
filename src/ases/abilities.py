@@ -18,6 +18,16 @@ ALL = tuple(NEEDS)
 CONFIG_FILE = "agent_config.json"
 
 
+def without(knockout: str) -> tuple[str, ...]:
+    """Drop the requested ability and all of its transitive dependants."""
+    if knockout not in ALL:
+        raise ValueError("请指定要关闭的能力。")
+    disabled = {knockout}
+    while dependants := {name for name, needs in NEEDS.items() if disabled.intersection(needs)} - disabled:
+        disabled.update(dependants)
+    return tuple(name for name in ALL if name not in disabled)
+
+
 def validate(selected: Sequence[str] | None = None, *, knockout: str | None = None) -> tuple[str, ...]:
     if selected is None:
         selected = ALL
@@ -30,20 +40,17 @@ def validate(selected: Sequence[str] | None = None, *, knockout: str | None = No
         if ability in enabled:
             raise ValueError(f"能力 {ability} 重复选择。")
         enabled.add(ability)
-    # Only the frozen one-out design may retain dependants of a disabled switch.
-    if knockout is not None:
-        if knockout not in ALL or enabled != set(ALL) - {knockout}:
-            raise ValueError("单关式消融必须且只能关闭指定的一项能力。")
-        return tuple(ability for ability in ALL if ability in enabled)
     for ability, needs in NEEDS.items():
         if ability in enabled and (missing := [need for need in needs if need not in enabled]):
             raise ValueError(f"开启能力 {ability} 时需要同时开启 {'、'.join(missing)}。")
-    return tuple(ability for ability in ALL if ability in enabled)
+    result = tuple(ability for ability in ALL if ability in enabled)
+    if knockout is not None and result != without(knockout):
+        raise ValueError("单关式消融应关闭指定能力和所有依赖它的能力。")
+    return result
 
 
 def techniques(selected: Sequence[str]) -> Techniques:
-    # The hierarchy still needs its tree when direct address lookup is disabled.
-    return Techniques(index="knowledge" if "knowledge" in selected or "overview" in selected else "code",
+    return Techniques(index="knowledge" if "knowledge" in selected else "code",
                       protocol="v2" if "board" in selected else "v1",
                       global_view="auto" if "overview" in selected else "off",
                       verify="auto" if "verify" in selected else "off",

@@ -57,11 +57,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
                                   help="打包 OpenCode，作为只读前哨（scout）或独立对照（native）。")
         configurable.add_argument("--abilities", type=_abilities, metavar="a,b,c",
                                   help="以逗号分隔的能力列表，留空字符串关闭全部能力。默认全部开启，native 模式禁用。")
-    for run in (submit, run_ases):
-        run.add_argument("--suite", required=True)
+    for run in (submit, run_ases, batch):
         run.add_argument("--unlock-holdout", metavar="SLUG", default="", help="填写本次解锁的保留集名称")
         run.add_argument("--reason", "--holdout-reason", default="", help="说明解锁理由，不要填写敏感信息")
         run.add_argument("--confirm-previous", metavar="ID", help="确认已看过上一次下发记录，填写提示中的编号")
+    for run in (submit, run_ases):
+        run.add_argument("--suite", required=True)
         run.add_argument("--allow-excluded", action="store_true", help="允许下发默认排除的题单")
         run.add_argument("--model", required=True)
         run.add_argument("--variant", choices=("new", "baseline"))
@@ -158,7 +159,7 @@ def _run(args: argparse.Namespace) -> None:
                     data[name] = value
             data = client.submission(data, version_required=args.eval_command == "submit")
             unlock = eval_dispatch.Unlock(args.unlock_holdout, args.reason, args.confirm_previous)
-            eval_dispatch.authorize(client, data, unlock, allow_excluded=args.allow_excluded)
+            authorized_suite = eval_dispatch.authorize(client, data, unlock, allow_excluded=args.allow_excluded)
             if args.eval_command == "run-ases":
 
                 def progress(message: str) -> None:
@@ -176,16 +177,16 @@ def _run(args: argparse.Namespace) -> None:
                     progress("正在下发评测任务…")
                     unlock.record()
                     try:
-                        result = client.post_authorized(data)
+                        result = client._post_authorized_round(data, authorized_suite=authorized_suite)
                     except EvalPlatformError as exc:
                         if audit.get("controller_status") or "theseus_sync" not in audit or not missing_cli_rejection(exc):
                             raise
                         progress("平台明确拒绝缺包请求，正在补传同一程序。")
                         ensure_version(client, package, progress=progress, resync_ref=str(audit["version_id"]))
-                        result = client.post_authorized(data)
+                        result = client._post_authorized_round(data, authorized_suite=authorized_suite)
             else:
                 unlock.record()
-                result = client.post_authorized(data)
+                result = client._post_authorized_round(data, authorized_suite=authorized_suite)
         case "runs":
             result = client.runs(suite=eval_holdout.platform_suite(args.suite) if args.suite else None, page=args.page)
         case "run":

@@ -57,7 +57,12 @@ def run(args: argparse.Namespace) -> None:
             if not args.model:
                 selection["model"] = eval_experiments.catalog(client)["defaults"]["model"]
             plan = eval_experiments.preview(client, selection)
-            job_id = tasks.submit({"experiment": selection, "digest": plan["digest"]})
+            request = {"experiment": selection, "digest": plan["digest"]}
+            if args.unlock_holdout or args.reason or args.confirm_previous is not None:
+                request["holdout"] = {"checked": True, "slug": args.unlock_holdout, "reason": args.reason}
+                if args.confirm_previous is not None:
+                    request["holdout"]["confirm_previous"] = args.confirm_previous
+            job_id = tasks.submit(request)
         except EvalPlatformError as exc:
             if exc.http_status:
                 raise EvalPlatformError(f"平台返回 HTTP {exc.http_status}，未创建任务。") from None
