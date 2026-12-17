@@ -741,6 +741,44 @@ def test_exhausted_trace_retries_allow_analysis_and_stopped_jobs_skip_it(tmp_pat
     assert not result["experiment_metrics"]["comparisons"][0]["baseline_verified"]
 
 
+def test_smoke_exit_124_checks_rounds_only_until_the_current_log_arrives(tmp_path, platform, monkeypatch):
+    monkeypatch.setattr(eval_tasks.eval_diagnosis, "diagnose", _real_diagnose)
+    monkeypatch.setattr(eval_tasks.eval_observability, "trace", _real_trace)
+    monkeypatch.setattr(eval_tasks, "_TRACE_RETRY", ())
+    attempts = platform.attempts
+
+    def outcome(eid):
+        rows = attempts(eid)
+        if eid == 1:
+            rows[0].update(status="failed", agent_exit=124, tool_calls=0, resolved=False)
+        else:
+            rows[0].update(agent_exit=0, resolved=True)
+        return rows
+
+    platform.attempts = outcome
+    platform.artifacts = lambda eid, aid: [] if eid == 1 else [{"id": 9, "kind": "agent_log"}]
+    platform.artifact = Mock(return_value=EvalContent(b'{"type":"result","is_error":false}', None, False))
+    platform.rounds = Mock(return_value=EvalContent(b'[{"request":{"messages":["private-sample"]}}]', None, False))
+    tasks = EvalTasks(tmp_path / "db", platform)
+    job = _submit(tasks, {**PILOT, "key": "smoke", "inferhub": False})
+    _sync(tasks)
+    assert tasks.review_once()
+    first = tasks.get(job)
+    assert "1/2 组轨迹摘要" in first["diagnosis"]["summary"]
+    assert "1 条请求记录" in str(first["diagnosis"]) and "private-sample" not in str(first)
+    assert first["experiment_metrics"]["comparisons"][0]["single_task"]["arms"][0]["missing_log"]
+    platform.artifacts = lambda eid, aid: [{"id": 9, "kind": "agent_log"}]
+    tasks.retry_review(job)
+    _sync(tasks)
+    assert tasks.review_once()
+    updated = tasks.get(job)
+    assert "2/2 组轨迹摘要" in updated["diagnosis"]["summary"]
+    assert "1 条请求记录" not in str(updated["diagnosis"])
+    assert not updated["experiment_metrics"]["comparisons"][0]["single_task"]["arms"][0]["missing_log"]
+    platform.rounds.assert_called_once_with(1, "1")
+    assert len(platform.payloads) == len(platform.builds) == 2
+
+
 def test_smoke_reanalysis_refreshes_both_legacy_logs_without_resubmission(tmp_path, platform, monkeypatch):
     tasks = EvalTasks(tmp_path / "db", platform)
     job = _submit(tasks, {**PILOT, "key": "smoke", "inferhub": False})

@@ -164,6 +164,12 @@ def execution_failed(attempt: dict, trace: dict) -> bool:
             or type(code) is int and code != 0)
 
 
+def attempt_readback(row: dict, aid: str | None) -> dict:
+    """Never use a different attempt's read failure to explain a missing trace."""
+    matches = [r for r in row.get("reads", []) if aid and r.get("attempt") == aid]
+    return matches[0] if len(matches) == 1 else {}
+
+
 def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
     observations = {}
     for key, (row, attempt) in matching_attempts(plan, arm).items():
@@ -209,6 +215,12 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
                 cell.update(tool_calls=logged, tool_calls_source="trace")
             info = execution_evidence(trace)
             cell["execution_failed"] = execution_failed(attempt, trace)
+            code = attempt.get("agent_exit")
+            cell["exit_124"] = type(code) is int and code == 124
+            cell["missing_log"] = not trace and attempt_readback(row, ident).get("code") == "missing_log"
+            if cell["execution_failed"] and not trace and platform_tools == 0:
+                # The platform can return an unverified zero when no log was collected.
+                cell.update(tool_calls=None, tool_calls_source=None)
             cell["startup_code"] = info.get("startup_code")
             cell["duration_ms"] = info.get("duration_ms")
             cell["duration_api_ms"] = info.get("duration_api_ms")
@@ -235,7 +247,9 @@ def _single_task(plan: dict, observations: list[dict], paired: bool) -> dict:
         row = {"passed": cell["evidence"]["passed"], "window_ok": cell["window_ok"], "usage": cell["usage"],
                "tool_calls": cell["tool_calls"], "tool_calls_source": cell["tool_calls_source"],
                "scout_timeout_s": cell["scout_timeout_s"], "usd": cell["usd"],
-               **{k: cell[k] for k in ("execution_failed", "startup_code", "duration_ms", "duration_api_ms")}}
+               "platform_tokens": cell["tokens"] or None, "trace_tokens": cell["trace_tokens"] or None,
+               **{k: cell[k] for k in ("execution_failed", "exit_124", "missing_log", "startup_code",
+                                       "duration_ms", "duration_api_ms")}}
         for metric in ("tokens", "seconds"):
             # Prefer the same source for both values, as in _ratio.
             source = metric
@@ -481,7 +495,7 @@ def execution_check(row: dict, attempt: dict, trace: dict, config: dict, version
     simulated = bool(row.get("run", {}).get("simulated") or any(a.get("simulated") for a in row["attempts"]))
     ases = trace.get("ases") or {}
     simulated = simulated or bool(ases.get("simulated"))
-    read = next((e for e in row.get("reads", []) if e["attempt"] == attempt_id(attempt)), {})
+    read = attempt_readback(row, attempt_id(attempt))
     score = graded_result(attempt) if attempt.get("status") != "failed" else None
     issues = _window_issues(trace, config, version)
     window_ok = not issues

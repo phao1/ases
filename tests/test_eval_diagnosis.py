@@ -5,7 +5,7 @@ import pytest
 
 from ases import eval_diagnosis, eval_trace
 from ases.eval_metrics import experiment_metrics
-from ases.eval_platform import EvalPlatformError
+from ases.eval_platform import EvalContent, EvalPlatformError
 
 
 def _experiment(tasks=("a", "b", "c")):
@@ -322,6 +322,79 @@ def test_scout_timeout_and_failed_tests_have_independent_evidence():
     assert [(c["tool_calls"], c["tool_calls_source"]) for c in cells] == [(42, "trace"), (92, "trace")]
     assert cells[0]["scout_timeout_s"] == 300 and cells[1]["scout_timeout_s"] is None
     assert comparison["pairs"] == 0 and comparison["time_ratio"] is comparison["token_ratio"] is None
+
+
+def test_exit_124_without_log_is_not_a_confirmed_scout_timeout_or_zero_usage():
+    plan, arms, _ = _smoke()
+    row = arms[0]["rounds"][0]
+    row["attempts"][0].update(agent_exit=124, tool_calls=0, duration_seconds=None)
+    row["reads"] = [{"attempt": "100", "code": "empty_log"},
+                    {"attempt": "200", "code": "missing_log", "patch": "nonempty", "text": "private-output"}]
+    arms[1]["rounds"][0]["attempts"][0].update(status="done", agent_exit=0, resolved=True, tokens_total=425395)
+    traces = {"reference": {(1, "100"): {"input_tokens": 356653, "cached_tokens": 10454528,
+                                         "total_input_tokens": 10811181, "output_tokens": 68742}}}
+    client = Mock()
+    client.rounds.return_value = EvalContent(b'[{"request":{"body":"private-input"},"response":"private-output"}]',
+                                            None, False)
+    report = _run(plan, arms, traces, client=client)
+    client.rounds.assert_called_once_with(91, "200")
+    assert "2/2 组平台记录、1/2 组轨迹摘要" in report["summary"] and report["total_failures"] == 1
+    finding, = report["findings"]
+    assert "疑似外层超时" in finding["title"] and not finding["confirmed"]
+    assert "300 秒" not in str(report) and "private-" not in str(report["evidence"][0]["facts"])
+    failure = next(r for r in report["evidence"] if r["arm"] == 0)
+    facts = "".join(failure["facts"])
+    assert failure["no_trace"] and "agent_exit 为 124" in facts and "未列出做题日志" in facts
+    assert "当前补丁非空" in facts and "1 条请求记录" in facts and "内容为空" not in facts
+    assert "private-output" not in str(report) and "private-input" not in str(report)
+    comparison = experiment_metrics(plan, arms, traces)["comparisons"][0]
+    a, b = comparison["single_task"]["arms"]
+    assert a["exit_124"] and a["missing_log"] and not a["scout_timeout_s"]
+    assert a["tool_calls"] is a["tool_calls_source"] is a["tokens"] is a["seconds"] is None
+    assert b["passed"] and b["platform_tokens"] == 425395 and b["trace_tokens"] == 10879923
+    assert not comparison["pairs"] and comparison["token_ratio"] is comparison["time_ratio"] is None
+
+
+@pytest.mark.parametrize("read, message", [
+    ("empty_log", "内容为空"), ("list_error", "清单读取失败"), ("download_error", "下载失败"),
+    ("historical_only", "历史做题日志"), ("clipped", "超出下载上限"), ("private-field", "轨迹摘要暂缺"),
+])
+def test_missing_trace_uses_only_known_readback_states_and_does_not_probe_other_exits(read, message):
+    plan, arms, _ = _smoke()
+    row = arms[0]["rounds"][0]
+    row["attempts"][0].update(agent_exit=143, tool_calls=7)
+    row["reads"] = [{"attempt": "200", "code": read}, {"attempt": "100", "code": "missing_log"}]
+    client = Mock()
+    report = _run(plan, arms, client=client)
+    client.rounds.assert_not_called()
+    facts = "".join(report["evidence"][0]["facts"])
+    assert message in facts and "private-field" not in facts and "未列出做题日志" not in facts
+    assert "超时" not in report["findings"][0]["title"]
+    cell = experiment_metrics(plan, arms, {})["comparisons"][0]["single_task"]["arms"][0]
+    assert not cell["exit_124"] and not cell["missing_log"] and cell["tool_calls"] == 7
+
+
+@pytest.mark.parametrize("result, message", [
+    (EvalContent(b"[]", None, False), "不能据此认定没有模型请求"),
+    (EvalContent(b'[{"request":', None, True), "超出预览上限"),
+    (EvalContent(b'[{"other":"private-content"}]', None, False), "格式无法核实"),
+    (EvalContent(b"invalid", None, False), "未能读取"),
+    (EvalPlatformError("private-content"), "未能读取"),
+])
+def test_exit_124_rounds_does_not_guess_from_unavailable_or_partial_records(result, message):
+    client = Mock()
+    client.rounds.side_effect = [result]
+    fact = eval_diagnosis._rounds_fact(client, 91, "200")
+    assert message in fact and "private-content" not in fact and "条请求记录" not in fact
+
+
+def test_exit_124_does_not_override_a_confirmed_program_error():
+    plan, arms, traces = _smoke()
+    arms[0]["rounds"][0]["attempts"][0]["agent_exit"] = 124
+    client = Mock()
+    report = _run(plan, arms, traces, client=client)
+    client.rounds.assert_not_called()
+    assert report["findings"][0]["confirmed"] and "缺少模型服务地址" in report["findings"][0]["title"]
 
 
 def test_scout_timeout_requires_exact_terminal_evidence():

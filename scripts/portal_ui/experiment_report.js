@@ -85,6 +85,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       if (arm.rounds.some(r => r.delivery?.blocked)) return '未提交';
       if (cell?.startup_code) return '启动失败';
       if (cell?.scout_timeout_s) return '探查超时';
+      if (cell?.exit_124) return '退出码 124';
       if (cell?.execution_failed) return '执行异常';
       return cell ? (cell.passed ? '通过' : '未通过') : job.finished_at ? '未核实' : evalStatus(arm.status);
     };
@@ -93,6 +94,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       ...job.arms.map(arm => [name(arm.index), verdict(arms[arm.index], arm),
         primary.simulated ? '模拟数据' : arms[arm.index]?.startup_code ? '未进入模型请求' :
           arms[arm.index]?.scout_timeout_s ? '探查限时 ' + arms[arm.index].scout_timeout_s + ' 秒' :
+          arms[arm.index]?.missing_log ? '平台未列出做题日志' :
+          arms[arm.index]?.exit_124 ? '疑似外层超时' :
           arms[arm.index]?.window_ok ? '执行窗口已核实' : '执行窗口待核实']),
       ['Token 用量比', ratio(primary.token_ratio), basis],
       ['耗时比', ratio(primary.time_ratio), basis],
@@ -108,6 +111,13 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       return values.length ? [values[0], ...values.slice(1).map(v => element('small', v))] : '—';
     };
     const measured = (value, source) => source === 'trace' ? [value, element('small', '据执行日志')] : value;
+    const tokens = cell => {
+      if (!cell?.platform_tokens && !cell?.trace_tokens) return measured(count(cell?.tokens), cell?.tokens_source);
+      const platform = cell.platform_tokens && '平台 ' + count(cell.platform_tokens);
+      const trace = cell.trace_tokens && '日志（含缓存）' + count(cell.trace_tokens);
+      if (!platform || !trace || cell.platform_tokens === cell.trace_tokens) return platform || trace;
+      return cell.tokens_source === 'trace' ? [trace, element('small', platform)] : [platform, element('small', trace)];
+    };
     for (const arm of job.arms) {
       const cell = arms[arm.index];
       const link = button(name(arm.index), () => choose('eval', arm.id, true), 'link-button');
@@ -125,7 +135,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
           round.phase === 'rejected' ? '平台已拒绝' : round.phase === 'confirm' ? '正在核对提交结果' :
           round.phase === 'queued' ? '等待平台核对程序' : '未返回同步状态') : '';
       evalRow(table.body, [link, element('small', [evalStatus(arm.status), receipt, sync].filter(Boolean).join(' · '))], [
-        verdict(cell, arm), measured(count(cell?.tokens), cell?.tokens_source),
+        verdict(cell, arm), tokens(cell),
         timing(cell), measured(count(cell?.tool_calls), cell?.tool_calls_source),
         cell?.usd == null ? '—' : decimals(cell.usd, 4),
       ]);
@@ -388,7 +398,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     const cases = new Map((diagnosis.evidence ?? []).map(row => [row.id, row]));
     if (plan.key === 'smoke' && job.finished_at) {
       section.append(element('p', job.can_sync
-        ? '重新分析会重新读取两组现有的做题日志，不会提交任务或重新判题。'
+        ? '重新分析会重新读取两组做题日志。退出码为 124 且缺少轨迹时，还会检查平台模型请求记录。不会提交任务或重新判题。'
         : '当前未连接原评测平台，重新分析只能使用本机已存的摘要。', 'note'));
     }
     const findings = diagnosis.findings ?? [];
@@ -433,8 +443,10 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       const alias = 'T' + (job.tasks.findIndex(item => item.task === row.task) + 1);
       box.append(element('summary', `${row.id} · ${alias} · ${row.task} · ${name(row.arm)} · 第 ${row.rep} 轮`));
       for (const fact of row.facts) box.append(element('p', fact));
-      const title = row.attempt_id ? `查看做题日志 · ${row.attempt_id}` : '查看方案详情';
-      box.append(attemptLink(row.arm, row.task, row.rep, row.attempt_id, title, {status: row.status, resolved: row.passed}));
+      const label = row.no_trace ? '查看全部文件' : '查看做题日志';
+      const title = row.attempt_id ? `${label} · ${row.attempt_id}` : '查看方案详情';
+      box.append(attemptLink(row.arm, row.task, row.rep, row.attempt_id, title,
+        {status: row.status, resolved: row.passed, execution_failed: row.execution_failed, no_trace: row.no_trace}));
       section.append(box);
     }
     return section;

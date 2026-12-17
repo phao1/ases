@@ -8,8 +8,8 @@ from collections import defaultdict
 from http.client import HTTPConnection, HTTPException
 
 from ases import eval_experiments, eval_observability
-from ases.eval_metrics import (_resources, execution_evidence, execution_failed, graded_result, matching_attempts,
-                               trace_tool_calls)
+from ases.eval_metrics import (_resources, attempt_readback, execution_evidence, execution_failed, graded_result,
+                               matching_attempts, trace_tool_calls)
 from ases.eval_platform import EvalPlatform, EvalPlatformError
 from ases.eval_tools import ACTIONS
 from ases.gateway.chat import encode_request, json_object, strip_thinking
@@ -42,11 +42,28 @@ _STARTUP = {
     "invalid_workdir": ("启动失败 · 工作目录无效", "程序找不到指定的题目工作目录。",
                         "核对答题容器中的工作树挂载位置和启动目录。"),
 }
+_LOG_FACTS = {
+    "missing_log": "本次产物清单未列出做题日志（agent_log）。",
+    "historical_only": "平台仅列出历史做题日志，未用于本次分析。",
+    "empty_log": "平台列出了本次做题日志，但读取内容为空。",
+    "list_error": "产物清单读取失败，无法确认是否有做题日志。",
+    "download_error": "平台列出了本次做题日志，但下载失败。",
+    "invalid_id": "本次做题日志缺少可用的产物编号。",
+    "ambiguous_log": "平台列出多份当前做题日志，无法唯一确认。",
+    "clipped": "日志超出下载上限，无法核对末尾执行记录。",
+    "unrecognized": "已下载日志，但未识别到支持的执行事件。",
+    "opencode_text": "日志含 OpenCode 终端输出，无法核验 ASES 执行记录。",
+}
+_PATCH_LABELS = {"nonempty": "非空", "empty": "为空", "missing": "未列出", "listed": "大小未知", "ambiguous": "有多份"}
 _RULES = {
     **_STARTUP,
     "timeout": ("联调时间已用完", "本次在限定时间内未完成。", "核对最后一次模型请求和工具调用耗时，再决定是否用标准时限复测。"),
     "scout_timeout": ("OpenCode 只读探查超时", "探查达到单独的时限，未能把计划交给 ASES 主控。",
                       "检查探查步数和最后一次模型请求。更新程序后新建单题联调，确认探查成功且主控至少调用一次模型。"),
+    "exit_124": ("退出码 124 · 疑似外层超时", "限时命令超时常返回 124。仅凭退出码无法确定限时、计时方或中止阶段。",
+                 "核对执行器中返回 124 的命令、实际时限和起止时间。再查 Worker 的最后活动、实录代理请求和日志归档结果。"),
+    "no_log": ("执行失败 · 缺少可用轨迹", "现有记录无法确定程序在哪一步退出。",
+               "在「全部文件」查看模型请求和平台运行日志，再核对 Worker 的标准输出、错误输出和日志归档结果。"),
     "scout": ("OpenCode 探查失败", "只读探查阶段可能没有交付可用计划。", "先核对探查退出状态、工具记录与模型回执，再复测探查完成率和同题通过率。"),
     "window": ("上下文超窗", "请求被拒后，压缩上下文时可能漏掉关键证据。", "核对首次超窗前后的原文地址，在相同窗口下只调整保留策略，比较超窗次数与同题通过率。"),
     "execution": ("执行失败 · 原因待核实", "有异常退出记录，现有摘要无法确定直接原因。",
@@ -106,7 +123,8 @@ def _sample(plan: dict, arms: list[dict], metrics: dict, traces: dict) -> tuple[
             trace = traces.get(arm["id"], {}).get((row["rep"], aid))
             priority = (not any(key == "north" for key, _ in peers), not peers, not full, trace is None)
             cases.append({"arm": index, "smoke": smoke, "task": task, "rep": rep, "evaluation_id": row.get("evaluation_id"),
-                          "attempt_id": aid, "attempt": attempt, "trace": trace, "peers": peers, "priority": priority})
+                          "attempt_id": aid, "attempt": attempt, "trace": trace, "peers": peers, "priority": priority,
+                          "read": attempt_readback(row, aid) if smoke and not trace else {}})
     # Give different tasks a chance to appear before a second repetition of the same task.
     ordered = sorted(cases, key=lambda case: (*case["priority"], case["task"], case["rep"], case["arm"]))
     seen, unique, extra = set(), [], []
@@ -138,6 +156,23 @@ def _detail(client: EvalPlatform, case: dict, facts: list[str]) -> str | None:
     except (EvalPlatformError, OSError):
         facts.append("本次未取到对应判题明细或产物清单。")
     return None
+
+
+def _rounds_fact(client: EvalPlatform, evaluation: int, aid: str) -> str:
+    """Inspect one bounded preview locally. Never persist request or response contents."""
+    try:
+        content = client.rounds(evaluation, aid)
+        if content.clipped:
+            return "平台 rounds 超出预览上限，未统计请求条数。"
+        rows = json.loads(content.data)
+    except (OSError, ValueError, RecursionError):
+        return "未能读取平台 rounds，无法核实模型请求。"
+    if isinstance(rows, list):
+        if not rows:
+            return "平台 rounds 返回空列表，不能据此认定没有模型请求。"
+        if all(isinstance(r, dict) and isinstance(r.get("request"), dict) and r["request"] for r in rows):
+            return f"平台 rounds 列出 {len(rows)} 条请求记录，无法据此确认调用角色或请求是否成功。"
+    return "平台 rounds 格式无法核实，未统计请求条数。"
 
 
 def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
@@ -187,8 +222,7 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
             facts.append(f"{label} {value} Token。")
     if (tools := trace_tool_calls(trace)) is not None:
         facts.append(f"记录到工具调用 {tools} 次。")
-    if (patch := trace.get("patch")) in ("nonempty", "empty", "missing", "listed", "ambiguous"):
-        label = {"nonempty": "非空", "empty": "为空", "missing": "未列出", "listed": "大小未知", "ambiguous": "有多份"}[patch]
+    if label := _PATCH_LABELS.get(trace.get("patch")):
         facts.append(f"当前补丁{label}。")
     if (code := execution.get("startup_code")) in _STARTUP:
         facts.append(_STARTUP[code][1])
@@ -284,9 +318,23 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     issues = {trace, detail}
     if error:
         issues.add("execution")
+        if type(code) is int and code == 124:
+            issues.add("exit_124")
+        if case["smoke"] and not summary:
+            read = case["read"]
+            if message := _LOG_FACTS.get(read.get("code")):
+                facts.append(message)
+            if label := _PATCH_LABELS.get(read.get("patch")):
+                facts.append(f"当前补丁{label}。")
+            facts.append("仅凭缺少轨迹无法判断程序是否启动、是否调用模型或使用工具。")
+            issues.add("no_log")
+            if "exit_124" in issues and client and case["evaluation_id"] and case["attempt_id"]:
+                facts.append(_rounds_fact(client, case["evaluation_id"], case["attempt_id"]))
     issue = next((key for key in _RULES if key in issues), "review")
     evidence = {key: case[key] for key in ("arm", "task", "rep", "evaluation_id", "attempt_id")}
     evidence.update(id=ident, facts=facts, status=attempt.get("status"), passed=passed, execution_failed=error)
+    if case["smoke"] and not summary and error:
+        evidence["no_trace"] = True
     return evidence, issue
 
 
@@ -355,6 +403,7 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
         '请用中文逐组分析编程助手的做题记录。先定位最早有证据的失败环节（启动配置、模型请求、工具、补丁、判题），'
         '再区分已知原因和待验证假设。已确认的启动错误优先，未发起模型请求时不得归因于题目、提示词、窗口或模型能力。'
         '平台时长与程序及 API 耗时口径不同。没有记录不等于零。两组耗时接近或用量为零不能证明同因。'
+        '退出码 124 只能提示可能有外层超时，不能推断具体限时或中止阶段。缺少做题日志时优先核查执行器与归档记录。'
         '仅在各组均有直接证据时合并原因。通过时说明已验证的环节与未覆盖项，不要推断有故障或性能提升。'
         '只输出 JSON 对象 {"findings":[{"title":"环节","hypothesis":"待验证假设",'
         '"suggestion":"下一轮只改一个因素的实验与观测指标","evidence_ids":["E1"]}]}，最多 4 项。'
@@ -420,7 +469,8 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
                if cases else "尚无可分析的 ASES 失败记录。")
     if plan.get("key") == "smoke":
         total = sum(map(len, groups.values()))
-        summary = f"单题联调取得 {len(evidence)}/2 组可分析记录，其中 {total} 组未通过或执行出错。"
+        captured = sum(bool(case["trace"]) for case in cases)
+        summary = f"单题联调取得 {len(evidence)}/2 组平台记录、{captured}/2 组轨迹摘要。{total} 组未通过或执行出错。"
         if any(len(ids) == 2 and code in _STARTUP for code, ids in groups.items()):
             summary += "两组日志均确认同一启动错误，请先查共用的执行器配置。"
         elif any(row["execution_failed"] for row in evidence):
