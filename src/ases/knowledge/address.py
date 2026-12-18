@@ -10,7 +10,7 @@ from urllib.parse import unquote
 IndexProfile = Literal["code", "knowledge"]
 PROFILES = ("code", "knowledge")
 AddressKind = Literal["file", "lines", "heading", "symbol", "key", "api", "table", "log"]
-_LINE_RANGE = re.compile(r"L([1-9][0-9]*)-([1-9][0-9]*)")
+_LINE_RANGE_TOLERANT = re.compile(r"L?\s*0*([0-9]+)\s*(?:-\s*L?\s*0*([0-9]+))?")
 _LOG_RANGE = re.compile(r"L([1-9][0-9]*)-L([1-9][0-9]*)")
 _ESCAPE = {
     "": re.compile(r"[%#:\\\x00-\x1f\x7f]"),
@@ -64,40 +64,50 @@ class Address:
 
     @classmethod
     def parse(cls, value: str) -> Address:
+        """Parse and normalise a possibly near-miss address into canonical form.
+
+        Surrounding whitespace, prefix case, line-range spelling variants and
+        percent-encoded paths are normalised; the returned address satisfies
+        ``parse(address.format()) == address``.
+        """
         if not isinstance(value, str):
             raise ValueError("Address must be a string")
-        if value.startswith("sym:"):
-            address = cls("symbol", symbol=unquote(value[4:], errors="strict"))
-        elif value.startswith(("key:", "api:", "table:", "log:")):
-            prefix, _, rest = value.partition(":")
+        text = value.strip()
+        head = text.split(":", 1)[0].lower() if ":" in text else ""
+        if head == "sym":
+            symbol = unquote(text[len(text.split(":", 1)[0]) + 1:].strip(), errors="strict")
+            return cls("symbol", symbol=symbol)
+        if head in {"key", "api", "table", "log"}:
+            _, _, rest = text.partition(":")
             path, sep, fragment = rest.partition("#")
             if not sep:
-                raise ValueError(f"Expected {prefix}:path#fragment")
+                raise ValueError(f"Expected {head}:path#fragment")
             path = unquote(path, errors="strict")
-            if prefix == "log" and (match := _LOG_RANGE.fullmatch(fragment)):
-                address = cls("log", path, start=int(match[1]), end=int(match[2]))
-            else:
-                delimiter = "." if prefix in {"key", "table"} else "/"
-                raw = ([fragment] if prefix == "api" and not fragment.startswith(("schema/", "message/"))
-                       else fragment.split(delimiter))
-                parts = tuple("" if prefix == "key" and part == "%00" else unquote(part, errors="strict")
-                              for part in raw)
-                address = cls(prefix, path, parts)
-        elif "#" in value:
-            path, _, fragment = value.partition("#")
-            address = cls("heading", unquote(path, errors="strict"),
-                          tuple(unquote(p, errors="strict") for p in fragment.split("/")))
-        elif ":" in value:
-            path, _, lines = value.partition(":")
-            match = _LINE_RANGE.fullmatch(lines)
+            if head == "log":
+                match = _LOG_RANGE.fullmatch(fragment)
+                if match:
+                    return cls("log", path, start=int(match[1]), end=int(match[2]))
+            if head == "key" and any(part == "" for part in fragment.split(".")):
+                raise ValueError("Invalid key fragment")
+            delimiter = "." if head in {"key", "table"} else "/"
+            raw = ([fragment] if head == "api" and not fragment.startswith(("schema/", "message/"))
+                   else fragment.split(delimiter))
+            parts = tuple("" if head == "key" and part == "%00" else unquote(part, errors="strict")
+                          for part in raw)
+            return cls(head, path, parts)
+        if "#" in text:
+            path, _, fragment = text.partition("#")
+            return cls("heading", unquote(path, errors="strict"),
+                       tuple(unquote(part, errors="strict") for part in fragment.split("/")))
+        if ":" in text:
+            path, _, lines = text.partition(":")
+            match = _LINE_RANGE_TOLERANT.fullmatch(lines.strip())
             if not match:
                 raise ValueError("Expected path:Lstart-end")
-            address = cls("lines", unquote(path, errors="strict"), start=int(match[1]), end=int(match[2]))
-        else:
-            address = cls("file", unquote(value, errors="strict"))
-        if address.format() != value:
-            raise ValueError("Address is not in canonical form")
-        return address
+            start = int(match[1])
+            end = int(match[2]) if match[2] is not None else start
+            return cls("lines", unquote(path, errors="strict"), start=start, end=end)
+        return cls("file", unquote(text, errors="strict"))
 
     def format(self) -> str:
         path = _escape(self.path)

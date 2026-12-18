@@ -22,8 +22,8 @@ def test_address_round_trip(value: str) -> None:
 
 
 @pytest.mark.parametrize("value", [
-    "", "../a.py", "/a.py", "a//b", "a.py:L10-2", "a.py:L0-2", "a.py:L01-2",
-    "a.md#x//y", "a.md#", "sym:", "key:a.json", "key:a.json#a..b", "a%2Fb",
+    "", "../a.py", "/a.py", "a//b", "a.py:L10-2", "a.py:L0-2",
+    "a.md#x//y", "a.md#", "sym:", "key:a.json", "key:a.json#a..b",
 ])
 def test_reject_invalid_or_noncanonical_addresses(value: str) -> None:
     with pytest.raises(ValueError):
@@ -136,9 +136,11 @@ def test_index_and_resolver_apply_source_policy(tmp_path: Path) -> None:
     (root / "large.log").write_text("x" * (MAX_SOURCE_BYTES + 1), encoding="utf-8", newline="\n")
     (root / "large.txt").write_text("x" * (MAX_SOURCE_BYTES + 1), encoding="utf-8", newline="\n")
     (root / "unlisted.ext").write_text("other", encoding="utf-8", newline="\n")
-    assert set(build(root).files) == {"large.log"}
+    # Oversized plain text is now indexed (fragmented) instead of being silently dropped.
+    assert set(build(root).files) == {"large.log", "large.txt"}
     assert "1 lines" in resolve(root, "log:large.log#template/1")
-    for path in ("image.txt", "large.txt", "unlisted.ext"):
+    assert "No readable source" not in resolve(root, "large.txt")
+    for path in ("image.txt", "unlisted.ext"):
         assert "No readable source" in resolve(root, path)
     assert "Invalid address" in resolve(root, "../elsewhere.md")
 
@@ -183,6 +185,47 @@ def test_knowledge_sources_follow_gitignore(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     names = {path.relative_to(tmp_path).as_posix() for path in source_paths(tmp_path)}
     assert "docs/spec.md" in names and "scratch/copy.py" not in names
+
+
+def test_oversized_python_is_fragmented_and_reads_back(tmp_path: Path) -> None:
+    from ases.knowledge.spans import SourceReader
+
+    text = "def a():\n    return 1\n\n" + "# padding line\n" * 16000 + "def b():\n    return 2\n"
+    assert len(text.encode("utf-8")) > MAX_SOURCE_BYTES
+    (tmp_path / "big.py").write_text(text, encoding="utf-8", newline="\n")
+    graph = build(tmp_path)
+    units = graph.units["big.py"]
+    assert len(units) >= 2
+    assert all(unit.address.startswith("big.py:L") for unit in units)
+    reader = SourceReader(tmp_path, graph)
+    original = text.splitlines(keepends=True)
+    for unit in units:
+        address = Address.parse(unit.address)
+        loaded = reader.read(address)
+        start, end = loaded.spans[0]
+        assert loaded.file.text[start:end] == "".join(original[address.start - 1:address.end])
+
+
+def test_oversized_plain_text_is_fragmented_and_resolvable(tmp_path: Path) -> None:
+    text = "".join(f"row {i}\n" for i in range(1, 30_001))
+    assert len(text.encode("utf-8")) > MAX_SOURCE_BYTES
+    (tmp_path / "big.txt").write_text(text, encoding="utf-8", newline="\n")
+    graph = build(tmp_path)
+    addresses = [unit.address for unit in graph.units["big.txt"]]
+    assert addresses[0] == "big.txt:L1-200"
+    assert all(value.startswith("big.txt:L") for value in addresses)
+    assert "1| row 1" in resolve(tmp_path, "big.txt")
+
+
+def test_oversized_markdown_is_fragmented_by_headings(tmp_path: Path) -> None:
+    padding = "filler line\n" * 20_000
+    text = "# Alpha\nalpha body\n" + padding + "# Beta\nbeta body\n"
+    assert len(text.encode("utf-8")) > MAX_SOURCE_BYTES
+    (tmp_path / "big.md").write_text(text, encoding="utf-8", newline="\n")
+    graph = build(tmp_path)
+    addresses = {unit.address for unit in graph.units["big.md"]}
+    assert any(value.startswith("big.md#") for value in addresses)
+    assert "beta body" in resolve(tmp_path, "big.md#beta")
 
 
 def test_tree_titles_describe_contents_not_first_file():
