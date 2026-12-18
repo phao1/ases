@@ -118,8 +118,13 @@ def _text(value: object) -> str:
         return ""
 
 
+OPENING_COUNTERS = ("opening_regions", "opening_replies", "opening_evidence", "opening_calls",
+                    "opening_peak", "opening_ms", "opening_tokens")
+
+
 def _telemetry(value: dict) -> dict:
     counters = ("splits", "regions", "window", "requested_window", "max_delivered_tokens", "time_limit_s",
+                *OPENING_COUNTERS,
                 "output_cutoffs", "reasoning_cutoffs", "extended_output", "resumed_after_cutoff", "recovery_expert",
                 "unmetered", "rejected", "opencode_steps", "new_files", "expert_claims", "retained_claims",
                 "board_claims", "reviewed_claims")
@@ -362,6 +367,12 @@ class _Trace:
         source_steps = _source_steps(value.get("source_steps")) if isinstance(value, dict) else []
         if ases and ases.get("splits", 0):
             self.abilities["recursive"] = ases["splits"]
+        # Automatic opening requests aren't assistant tool events or main turns.
+        abilities = self.abilities.copy()
+        if ases and ases.get("opening_calls"):
+            abilities["experts"] += ases["opening_calls"]
+        if ases and ases.get("opening_evidence"):
+            abilities["board"] += 1  # The batch is merged in one board operation.
         turns = _number(n) if type(n := self.result.get("num_turns")) is int else None
         millis = _number(self.result.get("duration_ms"))
         seconds = (millis / 1000 if millis is not None else
@@ -398,7 +409,7 @@ class _Trace:
                             "tools": dict(self.tools), "errors": self.errors, "total_input_tokens": input_total,
                             **{key: usage.get(key) for key in ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens")},
                             "seconds": seconds, "failed": failed, **details,
-                            "abilities": {key: value for key, value in self.abilities.items() if value > 0}, "ases": ases}}
+                            "abilities": {key: value for key, value in abilities.items() if value > 0}, "ases": ases}}
 
 
 def _cc_usage(value: object) -> dict[str, int | float]:

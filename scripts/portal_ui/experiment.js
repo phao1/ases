@@ -93,7 +93,7 @@ function mountExperiments(request, choose) {
     }
     card.append(element('p', '窗口是模型一次能处理的输入和输出总量。200K 表示 20 万个 token（文本长度单位），1M 表示 100 万个。', 'note'));
     if (plan.key === 'smoke') {
-      card.append(element('p', '两组各提交一次，平台可以并行调度。ASES 按需调用专家，各次模型调用的用量都会计入总量。', 'note'));
+      card.append(element('p', '两组各提交一次，平台可以并行调度。ASES 探查后，若有多个区域且预算充足，最多 5 个专家会同时分析，每个专家独立使用最多 200K。主控汇总线索、修改并测试。全部调用都计入总量。', 'note'));
       if (!plan.baseline_verified) {
         card.append(element('p', '网关未公布窗口上限。请核实所选模型支持 1M，否则对照结果会标为待核实。', 'experiment-warning'));
       }

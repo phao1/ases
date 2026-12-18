@@ -60,7 +60,8 @@ _REPLY_CAUSES = {
     "reasoning_limit": ("推理阶段已达到输出上限，没有生成正文或工具调用",
                         "查看主控缩短历史后的首个动作、重试的输出额度，以及是否收到了区域专家的证据。"),
     "prose": ("只有文字，没有可执行动作", "核对主控请求是否带有工具定义，模型是否按要求返回工具调用。"),
-    "output_limit": ("输出达到上限而被截断", "核对最后几次请求的 finish_reason，尝试把大段编辑拆成小补丁。"),
+    "output_limit": ("输出达到上限而被截断", "核对最后几次请求的输出用量、推理用量和工具调用记录。"),
+    "tool_limit": ("输出被截断时已出现工具调用，该调用未执行", "核对工具参数是否完整，将大段编辑拆成小补丁。"),
     "tool_json": ("工具参数 JSON 无法解析", "核对返回的工具参数是否完整，再检查网关转换和模型输出上限。"),
     "tool_object": ("工具参数不是 JSON 对象", "核对工具参数的编码和类型。"),
     "unknown_tool": ("工具名不在可用列表中", "对照本轮工具定义和返回的函数名。"),
@@ -256,6 +257,15 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
     if calls:
         counts = "、".join(f"{label} {calls[key]} 次" for key, label in roles.items() if key in calls)
         facts.append(f"已记录的模型调用为{counts}。")
+    if "opening_regions" in measured and "opening_replies" in measured:
+        facts.append(f"主控首轮前已安排 {measured['opening_regions']} 个区域只读分析，"
+                     f"其中 {measured['opening_replies']} 个区域返回有效回复。")
+        if "opening_evidence" in measured:
+            facts.append(f"其中 {measured['opening_evidence']} 个区域提供了带已读原文地址的线索，仍需主控核实。")
+        if "opening_peak" in measured:
+            facts.append(f"开局专家请求在本地网关的并发峰值为 {measured['opening_peak']}。")
+        if "opening_ms" in measured and "opening_tokens" in measured:
+            facts.append(f"开局分析用时 {measured['opening_ms']} 毫秒，消耗 {measured['opening_tokens']} Token，已计入总量。")
     if type(total := ases.get("output_cutoffs")) is int and total > 0:
         facts.append(f"主控共有 {total} 轮输出被截断。")
         if type(n := ases.get("reasoning_cutoffs")) is int and 0 < n <= total:

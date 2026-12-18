@@ -66,6 +66,22 @@ def _north(*args):
     return experiment_metrics(*args)["comparisons"][0]
 
 
+def test_opening_costs_are_already_in_the_total_and_only_counts_are_exported():
+    plan, arms, traces = _experiment(1)
+    plan.update(key="smoke", formal=False)
+    trace = traces["full"][1, "1"]
+    trace.update(input_tokens=90, cached_tokens=60, total_input_tokens=150, output_tokens=50)
+    trace["ases"].update(opening_regions=5, opening_replies=4, opening_evidence=3,
+                         opening_peak=4, opening_ms=1300, opening_tokens=100, opening_calls=5,
+                         opening_text="untrusted source")
+    result = _north(plan, arms, traces)
+    a, b = result["single_task"]["arms"]
+    assert a["usage"]["opening"] == {"regions": 5, "replies": 4, "evidence": 3,
+                                     "peak": 4, "ms": 1300, "tokens": 100, "calls": 5}
+    assert a["trace_tokens"] == 200 and "opening" not in b["usage"]
+    assert "untrusted source" not in json.dumps(result)
+
+
 def test_single_task_uses_only_paired_attempt_intervals_and_comparable_usage():
     plan, arms, traces = _experiment(1)
     plan.update(key="smoke", formal=False)

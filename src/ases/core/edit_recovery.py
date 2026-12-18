@@ -10,11 +10,14 @@ from ases import tokens
 from ases.core.protocol import Action
 from ases.index.partition import Region
 
-OUTPUT_LIMIT = "The model reply was truncated at the output limit. Use smaller tool arguments"
+OUTPUT_LIMIT = "The model reply was truncated at the output limit"
+TOOL_LIMIT = "The model reply was truncated during a tool call. Use smaller tool arguments"
 REASONING_LIMIT = "The model reached the output limit with reasoning only and no action"
 _REPLIES = {
     "The reply was prose without an action": "prose",
     OUTPUT_LIMIT: "output_limit",
+    OUTPUT_LIMIT + ". Use smaller tool arguments": "output_limit",  # Older executables
+    TOOL_LIMIT: "tool_limit",
     REASONING_LIMIT: "reasoning_limit",
     "Malformed or truncated JSON in tool arguments": "tool_json",
     "Tool arguments must be a JSON object": "tool_object",
@@ -44,10 +47,9 @@ def reply_category(reason: object) -> str:
 
 @dataclass
 class EditRecovery:
-    """One per attempt. Only an actual length stop can trigger an automatic expert."""
+    """One per attempt. Only an actual length stop can trigger a recovery expert."""
 
-    length_stop: bool = False
-    reasoning_stop: bool = False
+    length_stop: str = ""
     reasoning_cutoffs: int = 0
     extended_output: int = 0
     streak: list[str] = field(default_factory=list)
@@ -67,18 +69,15 @@ class EditRecovery:
 
     def record(self, action: Action) -> None:
         if self.length_stop:
-            self.length_stop = False
             self.total_cutoffs += 1
             self.cutoffs += 1
-            if self.reasoning_stop:
-                self.reasoning_stop = False
+            if self.length_stop == "reasoning_limit":
                 self.reasoning_cutoffs += 1
-                self.streak.append("reasoning_limit")
-            else:
-                self.streak.append("output_limit")
+            self.streak.append(self.length_stop)
+            self.length_stop = ""
         elif action.action == "invalid":
             code = reply_category(action.args.get("error"))
-            self.streak.append("other" if code in ("output_limit", "reasoning_limit") else code)
+            self.streak.append("other" if code in ("output_limit", "reasoning_limit", "tool_limit") else code)
         elif action.action == "prose":
             self.streak.append("prose")
         else:
@@ -111,7 +110,7 @@ class EditRecovery:
     def advisory(self, regions: list[Region], task: str) -> Action | None:
         # Use only a real indexed region of an already retrieved file. No inferred paths.
         if (self.expert_requested or self.cutoffs != 2 or not self.multiple_files
-                or self.streak[-1] not in ("output_limit", "reasoning_limit") or len(self.streak) >= 8):
+                or self.streak[-1] not in ("output_limit", "reasoning_limit", "tool_limit") or len(self.streak) >= 8):
             return None
         region = next((r.id for r in regions if self.last_file in r.files), None)
         if region is None:

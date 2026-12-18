@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from ases import tokens
 from ases.abilities import ALL
-from ases.core.edit_recovery import OUTPUT_LIMIT, REASONING_LIMIT, EditRecovery
+from ases.core.edit_recovery import OUTPUT_LIMIT, REASONING_LIMIT, TOOL_LIMIT, EditRecovery, reply_category
 from ases.gateway.chat import estimate_prompt
 from ases.gateway.client import ChatResult, ContextOverflow, LLMError, ProxyClient, ReplyTruncated
 
@@ -183,8 +183,11 @@ class EvalToolClient(ProxyClient):
                      json_mode: bool, temperature: float) -> ChatResult:
         for attempt in range(2):
             try:
-                return super().chat(messages, run_id=run_id, window=window, max_tokens=MAX_OUTPUT,
-                                    json_mode=json_mode, temperature=temperature)
+                reply = super().chat(messages, run_id=run_id, window=window, max_tokens=MAX_OUTPUT,
+                                     json_mode=json_mode, temperature=temperature)
+                if reply.raw["choices"][0].get("finish_reason") == "length":
+                    raise ReplyTruncated()
+                return reply
             except LLMError as exc:
                 # Retry the other 5xx responses once. The local gateway handles 502/503/504.
                 if attempt or exc.status is None or not 500 <= exc.status < 600 or exc.status in {502, 503, 504}:
@@ -209,16 +212,15 @@ class EvalToolClient(ProxyClient):
             result = self.complete(body, run_id=run_id, window=window)
             # ProxyClient catches length stops with no visible text. A partial
             # completion can also contain prose and even a parseable tool call.
-            if result.raw["choices"][0].get("finish_reason") == "length":
-                raise ReplyTruncated()
+            choice = result.raw["choices"][0]
+            if choice.get("finish_reason") == "length":
+                raise ReplyTruncated.from_choice(choice, result.usage)
         except LLMError as exc:
             self.exchange.previous = []
             if isinstance(exc, ReplyTruncated):
-                recovery.length_stop = True
-                if exc.reasoning_only:
-                    recovery.reasoning_stop = True
-                    return _invalid(REASONING_LIMIT)
-                return _invalid(OUTPUT_LIMIT)
+                reason = REASONING_LIMIT if exc.reasoning_only else TOOL_LIMIT if exc.has_tool_call else OUTPUT_LIMIT
+                recovery.length_stop = reply_category(reason)
+                return _invalid(reason)
             if body["max_tokens"] > MAX_OUTPUT and exc.status in (400, 422):
                 return _invalid("The gateway rejected the extended output request. Return to the normal allowance")
             if exc.status is None:

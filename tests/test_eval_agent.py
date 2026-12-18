@@ -6,6 +6,7 @@ import socket
 from contextlib import nullcontext
 from dataclasses import replace
 from itertools import repeat
+from threading import Barrier
 from urllib.error import HTTPError
 from unittest.mock import Mock
 
@@ -16,6 +17,7 @@ from ases import eval_tools, eval_trace, eval_transport, platform
 from ases.bench.schema import Task
 from ases.core import git_patch, orchestrator
 from ases.core.bash import BashResult
+from ases.core.edit_opening import select_regions
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.techniques import Techniques
 from ases.gateway.chat import estimate_prompt
@@ -1207,4 +1209,127 @@ def test_streamed_reasoning_limit_excludes_partial_tool_calls(monkeypatch):
         monkeypatch.setattr(client, "request", lambda *a, **kw: payload)
         result = client.chat([], run_id="run", window=200_000)
         assert ("reasoning only" in result.text) is not partial
+        assert ("Use smaller tool arguments" in result.text) is partial
         assert "private-reasoning-marker" not in result.text and not client.exchange.call
+
+
+def test_length_stop_reports_only_observed_tool_calls(mock_attempt, tmp_path):
+    call = _reply(_call("Write", {"file": "never.py", "content": "bad"}), finish="length")
+    requests, events, stderr = mock_attempt([_reply(text="text", finish="length")] * 7 + [call], status=1)
+    assert "Use smaller tool arguments" not in str(requests)
+    assert "invalid invalid" not in stderr and "invalid " in stderr
+    assert not (tmp_path / "never.py").exists()
+    trace = eval_trace.parse_records(events)["summary"]
+    assert trace["last_reply"] == "tool_limit"
+    assert trace["ases"]["unusable_tail"] == ["output_limit"] * 7 + ["tool_limit"]
+
+
+def _opening_checkout(tmp_path, monkeypatch, *, n=5, **settings):
+    _lock_window(monkeypatch, 200_000, opencode="scout", **settings)
+    monkeypatch.setattr(eval_bundle, "extract_opencode", lambda state: state / "opencode")
+
+    def scout(self, *args, **kw):
+        self.status = "succeeded"
+        return "Investigate part0.py"
+
+    monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", scout)
+    for i in range(n):
+        (tmp_path / f"part{i}.py").write_text(f"value{i} = {i}\n")
+    build = cli_solve.index_cache.load_or_build
+
+    def partition(*args, **kw):
+        idx = build(*args, **kw)
+        idx.regions = [Region(f"r{i}", [f"part{i}.py"], 10) for i in range(n)]
+        return idx
+
+    monkeypatch.setattr(cli_solve.index_cache, "load_or_build", partition)
+
+
+def test_opening_is_parallel_metered_ordered_and_before_main(mock_attempt, tmp_path, monkeypatch):
+    _opening_checkout(tmp_path, monkeypatch)
+    barrier = Barrier(5, timeout=6)
+
+    def expert(body):
+        assert not body.get("tools")
+        text = _user(body)
+        assert "Fix value.py" in text and "Investigate part0.py" in text
+        i, = re.findall(r"### part(\d).py", text)
+        barrier.wait()
+        claim = {"id": "f1", "text": f"local finding {i}", "basis": "read", "confidence": "high",
+                 "addresses": [f"part{i}.py:L1-1"]}
+        return _reply(text=json.dumps({"kind": "finding", "claims": [claim], "requests": ["value.py"]}))
+
+    requests, events, _ = mock_attempt([expert] * 5 + [_edit(), _done()])
+    assert len(requests) == 7 and all("tools" in r for r in requests[5:])
+    assert all(estimate_prompt(r) + r["max_tokens"] <= 200_000 for r in requests)
+    assert re.findall(r"local finding (\d)", _user(requests[5])) == list("01234")
+    assert "value0 = 0" not in _user(requests[5])
+    trace = eval_trace.parse_records(events)["summary"]
+    assert trace["turns"] == 2 and trace["abilities"]["experts"] == 5
+    assert trace["abilities"]["board"] == 1 and "board" not in trace["tools"]
+    assert "ask_region" not in trace["tools"]
+    assert trace["total_input_tokens"] == 700 and trace["output_tokens"] == 70
+    stats = trace["ases"]
+    assert stats["opening_regions"] == stats["opening_replies"] == stats["opening_evidence"] == 5
+    assert stats["opening_peak"] == stats["opening_calls"] == stats["board_claims"] == 5
+    assert stats["opening_tokens"] == 550 and stats["calls"] == {"main": 2, "expert": 5, "consult": 0}
+    assert (tmp_path / "value.py").read_text() == "value = 2\n"
+
+
+def test_opening_survives_compaction_and_recovery_is_separate(mock_attempt, tmp_path, monkeypatch):
+    _opening_checkout(tmp_path, monkeypatch, n=2)
+
+    def expert(body):
+        i, = re.findall(r"### part(\d).py", _user(body))
+        claim = {"id": "a", "text": f"lead from part{i}", "basis": "read", "confidence": "high",
+                 "addresses": [f"part{i}.py:L1-1"]}
+        return _reply(text=json.dumps({"kind": "finding", "claims": [claim], "requests": []}))
+
+    requests, events, _ = mock_attempt([
+        expert, expert, _function("Read", file="part0.py"), _function("Read", file="part1.py"),
+        _reasoning_limit(), _reasoning_limit(32_768), _reply(text='{"kind":"finding","claims":[],"requests":[]}'),
+        _function("Edit", file="part0.py", old="value0 = 0", new="value0 = 7"), _done(),
+    ])
+    assert requests[5]["max_tokens"] == 32_768 and "[ASES automatic recovery]" in _user(requests[6])
+    for i in (2, 5, 7):
+        assert "lead from part0" in _user(requests[i]) and "lead from part1" in _user(requests[i])
+    assert "Stale: 1" in _user(requests[8]) and "lead from part0" not in _user(requests[8])
+    stats = events[-1]["ases"]
+    assert stats["opening_calls"] == 2 and stats["opening_tokens"] == 220
+    assert stats["calls"]["expert"] == 3 and stats["recovery_expert"] == 1
+    assert stats["calls"]["main"] == events[-1]["num_turns"] == 6
+
+
+def test_opening_failures_and_unseen_claims_are_not_evidence(mock_attempt, tmp_path, monkeypatch):
+    _opening_checkout(tmp_path, monkeypatch)
+    claim = {"id": "f1", "text": "unseen marker", "basis": "read", "confidence": "high",
+             "addresses": ["value.py:L1-1"]}
+    valid = json.dumps({"kind": "finding", "claims": [claim], "requests": []})
+    requests, events, _ = mock_attempt([
+        _reply(text=valid), _reply(text="bad response"), _reply(text=valid, finish="length"),
+        (403, {"error": "upstream marker"}), _reasoning_limit(), _edit(), _done(),
+    ])
+    stats = events[-1]["ases"]
+    assert stats["opening_regions"] == 5 and stats["opening_replies"] == 1
+    assert stats["opening_evidence"] == stats["board_claims"] == 0
+    assert "output_cutoffs" not in stats
+    assert not any(marker in _user(requests[5]) for marker in ("unseen marker", "bad response", "upstream marker"))
+    assert requests[5]["max_tokens"] == 16_384
+
+
+@pytest.mark.parametrize("options", [{"abilities": abilities.without("experts")}, {"time_limit_s": 300}, {"n": 1}])
+def test_skip_opening_for_disabled_experts_quick_or_one_region(mock_attempt, tmp_path, monkeypatch, options):
+    _opening_checkout(tmp_path, monkeypatch, **options)
+    requests, events, _ = mock_attempt([_edit(), _done()])
+    assert len(requests) == 2 and "opening_regions" not in events[-1]["ases"]
+
+
+def test_opening_caps_and_prioritizes_paths_without_using_last_main_calls(mock_attempt, tmp_path, monkeypatch):
+    regions = [Region(f"r{i}", [f"p/file{i}.py"], 10) for i in range(8)]
+    assert [r.id for r in select_regions(regions, "inspect p/file7.py:L5", 50)] == ["r7", "r0", "r1", "r2", "r3"]
+    _opening_checkout(tmp_path, monkeypatch, n=8, abilities=abilities.without("board"))
+    monkeypatch.setattr(eval_agent, "MAX_CALLS", 4)
+    requests, events, _ = mock_attempt([_reply(text='{"answer":"v1 expert lead","evidence":[]}')] * 2 + [_edit(), _done()])
+    assert "v1 expert lead" in _user(requests[2]) and "# BOARD" not in _user(requests[2])
+    assert events[-1]["ases"]["opening_regions"] == 2 and events[-1]["num_turns"] == 2
+    assert "opening_evidence" not in events[-1]["ases"]

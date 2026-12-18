@@ -33,6 +33,7 @@ from ases.core.answer_review import AUDIT_TYPES, AnswerReview, Disputes
 from ases.core.bash import BashResult
 from ases.core.call_budget import CallBudget, account
 from ases.core.consult import CONSULT_TOOL, consult
+from ases.core.edit_opening import OpeningReport, opening_review
 from ases.core.edit_recovery import EditRecovery
 from ases.core.expert_messages import STRUCTURED_ADDRESSES
 from ases.core.experts import ask_region
@@ -75,6 +76,7 @@ class EditOptions:
     tool_names: Mapping[str, str] | None = None
     on_split: Callable[[], None] | None = None
     recovery: EditRecovery | None = None
+    on_opening: Callable[[OpeningReport], None] | None = None
 
 
 class PromptOverflow(ValueError):
@@ -1135,6 +1137,14 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     if not manual_tests:
         last_ok, first = run_tests("initial")
         st.observations.append("[run_tests (initial)]\n" + first)
+    if (options.on_opening and options.tool_mode and multi_agent and max_steps >= 2
+            and (tool_names is None or "ask_region" in tool_names) and len(idx.regions) >= 2
+            and isinstance(llm, CallBudget) and llm.split and not (cancelled and cancelled.is_set())):
+        opening = opening_review(idx, workdir, task.prompt, llm=llm, run_id=run_id, window=window,
+                                 context=context, recorder=recorder)
+        if opening:
+            st.observations.append(opening.observation)
+            options.on_opening(opening)
     edited = False
     refused_done = previous_prose = False
     unusable_replies = 0

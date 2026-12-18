@@ -148,12 +148,19 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     usage.dataset.key = 'paired-usage';
     usage.append(element('summary', '查看输入、输出和各角色的模型调用次数'));
     const breakdown = evalTable(['方案', '输入（含缓存）', '输出', '单次最多 Token', 'OpenCode', '主控', '专家', '会商'], 'experiment-pairs');
+    const openings = [];
     for (const arm of job.arms) {
       const data = arms[arm.index]?.usage;
       evalRow(breakdown.body, name(arm.index), [count(data?.input), count(data?.output), count(data?.peak),
         ...['opencode', 'main', 'expert', 'consult'].map(role => count(data?.calls?.[role]))]);
+      const start = data?.opening;
+      if (start) {
+        const evidence = start.evidence == null ? '' : `，其中 ${count(start.evidence)} 个区域提供了原文线索`;
+        openings.push(element('p', `${name(arm.index)} 开局收到 ${count(start.replies)} / ${count(start.regions)} 个区域的有效回复${evidence}。` +
+          `本地网关并发峰值 ${count(start.peak)}，用时 ${count(start.ms)} 毫秒，消耗 ${count(start.tokens)} Token，已计入总量。`, 'note'));
+      }
     }
-    usage.append(breakdown.wrap, element('p', '明细取自执行日志，可能与平台的缓存计量方式不同。一个专家可以多次调用模型。', 'note'));
+    usage.append(breakdown.wrap, ...openings, element('p', '明细取自执行日志，可能与平台的缓存计量方式不同。一个专家可以多次调用模型。API 耗时是每次请求耗时之和，并行时可能超过程序耗时。', 'note'));
     section.append(usage);
     if (!plan.baseline_verified || primary.pairs && primary.window_checked < 2) {
       section.append(element('p', '尚未核实模型的 1M 容量或两组实际执行窗口。', 'experiment-warning'));

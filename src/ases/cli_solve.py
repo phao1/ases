@@ -21,6 +21,7 @@ from ases.agents.pi import LocalPiRunner
 from ases.bench.runners import infra_error
 from ases.bench.schema import QA_TYPES, Task
 from ases.core import index_cache, orchestrator
+from ases.core.edit_opening import SCOUT_HEADING
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import PROTOCOLS
 from ases.core.source_metrics import source_steps
@@ -145,7 +146,7 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
                                     redact=redact)
                 if opencode.mode == "native":
                     return orchestrator.SolveOutcome(text, {"steps": opencode.steps})
-                task = replace(task, prompt=task.prompt + "\n\n## Read-only OpenCode findings (verify before use)\n" + text)
+                task = replace(task, prompt=task.prompt + SCOUT_HEADING + text)
             recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact.text)
             selected = techniques.for_run(multi_agent=multi_agent, qa=task.type in QA_TYPES)
             omit = profile.private_paths()

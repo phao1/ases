@@ -5,8 +5,10 @@ Run from the repository root with PYTHONPATH=src python3 scripts/e2e/eval_openco
 TMPDIR must allow execution of the packaged binaries.
 """
 
+import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -130,6 +132,48 @@ def check_scout_handoff(binary: Path) -> None:
     print("PASS scout bounded search, metered handoff and main edit", flush=True)
 
 
+def check_parallel_opening(binary: Path) -> None:
+    # Force five real index partitions and require five overlapping requests
+    # at the loopback provider. A serial implementation cannot pass the barrier.
+    files = {f"part{i}.py": f"block{i} = {i}\n#" + "x" * 180_000 + "\n" for i in range(5)}
+    responding = threading.Barrier(5, timeout=12)
+    scout = fixture(True, False, False)
+
+    def respond(number: int, body: dict, root: Path) -> dict:
+        messages = str(body["messages"])
+        tools = {item["function"]["name"] for item in body.get("tools", [])}
+        if "done" in tools:
+            require(number in (9, 10) and PLAN in messages, "Main started before the opening finished")
+            require(all(f"lead for {file}" in messages for file in files), "Missing evidence in the main prompt")
+            return completion(call("Edit", EDIT)) if number == 9 else completion(call("done", {"summary": "Updated"}))
+        if "[ASES opening]" in messages:
+            require(not tools and PLAN in messages, "Opening should be read-only and include the handoff")
+            matches = [file for file in files if f"### {file}" in messages]
+            require(len(matches) == 1, "Each expert must see one distinct partition")
+            responding.wait()
+            file = matches[0]
+            claim = {"id": "fact", "text": f"lead for {file}", "addresses": [file + ":L1-1"],
+                     "confidence": "high", "basis": "read"}
+            return completion(text=json.dumps({"kind": "finding", "claims": [claim], "requests": []}))
+        return scout(number, body, root)
+
+    with Contract(binary).run(respond, prepare=checkout, files=files) as run:
+        summary = parse(run.stdout)["summary"]
+        stats = summary["ases"]
+        require(stats["opening_peak"] == stats["opening_evidence"] == stats["opening_replies"] == 5,
+                "Did not receive five concurrent, source-backed reviews")
+        require(stats["opening_tokens"] == 550 and stats["opening_calls"] == stats["calls"]["expert"] == 5,
+                "Bad opening ledger")
+        require(stats["calls"]["main"] == summary["turns"] == 2 and stats["window"] == 200_000,
+                "Opening counted as a main turn or changed the window")
+        require(len(run.requests) == sum(stats["calls"].values()) == 10 and summary["total_input_tokens"] == 1000,
+                "Bad total usage")
+        require(summary["abilities"]["experts"] == 5 and "ask_region" not in summary["tools"],
+                "Missing opening coverage or spurious tool calls")
+        require(git(run.root, "diff", "--name-only").strip() == "value.py", "Unexpected patch")
+    print("PASS scout, 5 concurrent regional experts, metered evidence, main edit and finish", flush=True)
+
+
 def check_length_recovery(binary: Path) -> None:
     main = 0
     scout = fixture(True, False, False)
@@ -217,6 +261,7 @@ def main() -> None:
             check(binary, mode, window, "openai", create=window == 1_000_000)
             if mode == "scout":
                 check_scout_handoff(binary)
+                check_parallel_opening(binary)
                 check_length_recovery(binary)
             if mode == "scout" or window == 1_000_000:
                 check(binary, mode, window, "anthropic", create=mode == "scout")

@@ -14,7 +14,7 @@ from ases.eval_catalog import _NO_DATE, _date
 from ases.eval_experiments import LARGE, SMALL
 from ases.eval_holdout import DEMO, DEMO_NOTE, platform_suite
 from ases.eval_observability import _flag, attempt_id
-from ases.eval_trace import STARTUP_CODES
+from ases.eval_trace import OPENING_COUNTERS, STARTUP_CODES
 
 _MIN_FORMAL_TASKS = 30
 _RESAMPLES = 2_000
@@ -78,6 +78,8 @@ def execution_evidence(trace: dict) -> dict:
         if type(limit := ases.get("scout_timeout_s")) is int and 0 < limit < 100_000:
             result["ases"]["scout_timeout_s"] = limit
         calls = ases.get("calls", {})
+        result["ases"].update({k: ases[k] for k in OPENING_COUNTERS
+                               if type(ases.get(k)) is int and ases[k] >= 0})
         result["ases"].update(numeric_metrics(ases))
         result["ases"]["calls"] = {role: calls[role] for role in ("opencode", "main", "expert", "consult")
                                    if isinstance(calls, dict) and type(calls.get(role)) is int}
@@ -187,7 +189,7 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
             # Small, numeric counters for comparing the two paths without exporting tool contents.
             record = trace.get("ases") or {}
             counters = ("window", "max_delivered_tokens", "rejected", "regions", "splits", "expert_claims",
-                        "retained_claims", "board_claims", "reviewed_claims", "opencode_steps")
+                        "retained_claims", "board_claims", "reviewed_claims", "opencode_steps", *OPENING_COUNTERS)
             evidence["diagnostics"] = {"window_ok": verified, "tool_errors": trace.get("errors"),
                                        **numeric_metrics(record),
                                        **{k: record[k] for k in counters if k in record}}
@@ -230,6 +232,9 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
                              "output": _number(trace.get("output_tokens")),
                              "peak": _number(telemetry.get("max_delivered_tokens")),
                              "calls": telemetry.get("calls", {})}
+            if "opening_regions" in telemetry:
+                cell["usage"]["opening"] = {k.removeprefix("opening_"): telemetry[k]
+                                            for k in OPENING_COUNTERS if k in telemetry}
             cell["start"] = _date(attempt.get("started_at"))
             cell["end"] = _date(attempt.get("finished_at"))
     return observations

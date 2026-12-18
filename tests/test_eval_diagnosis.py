@@ -508,6 +508,18 @@ def test_only_verified_streak_categories_explain_the_eight_main_replies():
         assert "private" not in str(summary)
 
 
+def test_opening_facts_distinguish_regions_evidence_and_concurrency():
+    row = {"type": "result", "is_error": True,
+           "ases": {"opening_regions": 5, "opening_replies": 4, "opening_evidence": 3,
+                    "opening_peak": 2, "opening_tokens": 321, "opening_ms": 123,
+                    "opening_detail": "untrusted text", "calls": {"main": 1, "expert": 5}}}
+    trace = eval_trace.parse_records([row])["summary"]
+    facts = []
+    eval_diagnosis._trace_facts(trace, facts)
+    assert all(label in str(facts) for label in ("5 个区域", "4 个区域", "3 个区域", "并发峰值为 2", "321 Token"))
+    assert "untrusted text" not in str(facts) + str(trace)
+
+
 def test_distinguish_eight_reasoning_stops_from_one_confirmed_length_stop():
     plan, arms, _ = _smoke()
     record = {"type": "result", "is_error": True, "num_turns": 57,

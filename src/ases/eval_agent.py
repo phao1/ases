@@ -23,6 +23,7 @@ from ases.agent_package import AgentSettings
 from ases.bench.schema import Task
 from ases.cli_solve import solve_workspace
 from ases.core.bash import run_bash
+from ases.core.edit_opening import OpeningReport
 from ases.core.handoff import read_events
 from ases.core.handoff_context import FINAL_CONTEXT
 from ases.core.orchestrator import EditOptions, PromptOverflow
@@ -149,6 +150,32 @@ def _model(route: str | None, *, opencode_alias: bool = False, window: int | Non
 def _attempt_secrets(*values: str | None) -> tuple[str, ...]:
     return tuple(value for value in values
                  if value and len(value) >= 12 and value.strip("/ ").casefold().replace("_", "-") not in _PLACEHOLDERS)
+
+
+def _opening_counts(report: OpeningReport, entries: list[dict]) -> dict[str, int]:
+    """Only opening experts have used this ledger role before the first main turn."""
+    counts = {"opening_regions": report.regions, "opening_replies": report.replies,
+              "opening_ms": report.elapsed_ms, "opening_calls": len(entries)}
+    if report.evidence is not None:
+        counts["opening_evidence"] = report.evidence
+    usage = summarize(entries)
+    if not usage["unmetered"]:
+        counts["opening_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    # Match half-open intervals at the local gateway. Queuing at the provider
+    # is outside our visibility. Never infer concurrency from the pool size.
+    edges = []
+    for entry in entries:
+        if entry.get("pre_rejected") or entry.get("budget_exhausted"):
+            continue
+        if "ts" not in entry or not entry.get("secs"):
+            return counts
+        edges.extend(((entry["ts"], 1), (entry["ts"] + entry["secs"], -1)))
+    active = peak = 0
+    for _, delta in sorted(edges):
+        active += delta
+        peak = max(peak, active)
+    counts["opening_peak"] = peak
+    return counts
 
 
 def _handoff_counts(state_dir: Path, run_id: str) -> dict[str, int]:
@@ -322,7 +349,15 @@ def _run(args: argparse.Namespace) -> int:
 
         def activity(event: dict) -> None:
             if event["type"] == "activity":
-                print(redact.text(f"{event['kind']} {event['detail']}")[:300], file=sys.stderr, flush=True)
+                detail = event["detail"]
+                if not detail.startswith(event["kind"] + " "):
+                    detail = f"{event['kind']} {detail}"
+                print(redact.text(detail)[:300], file=sys.stderr, flush=True)
+
+        def opening(report: OpeningReport) -> None:
+            telemetry.update(_opening_counts(report, ledger.entries(run_id + ".expert")))
+            activity({"type": "activity", "kind": "opening",
+                      "detail": f"{report.replies}/{report.regions} regional replies in {report.elapsed_ms} ms"})
 
         def on_action(action: Action, result: str | None) -> None:
             if stream is not None:
@@ -338,8 +373,11 @@ def _run(args: argparse.Namespace) -> int:
         bash = partial(run_bash, private_values=tuple(value for value in (key, profile.base_url) if value),
                        redact=redact.text)
         names = {action: name for name, action in exchange.actions.items()} if selected != abilities.ALL else None
+        parallel = (settings.opencode == "scout" and settings.window == 200_000
+                    and settings.time_limit_s is None and "experts" in selected)
         edit = EditOptions(tool_mode=True, bash=bash, defer_index=True, show_map="map" in selected,
-                           tool_names=names, on_split=split, recovery=exchange.recovery)
+                           tool_names=names, on_split=split, recovery=exchange.recovery,
+                           on_opening=opening if parallel else None)
         with TemporaryDirectory(prefix="ases-eval-") as temp, _attempt_limit(settings.time_limit_s, telemetry):
             state_dir = Path(temp)
             opencode = None
