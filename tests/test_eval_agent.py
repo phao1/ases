@@ -563,7 +563,24 @@ def test_unusable_limit_with_prose_and_an_unchanged_checkout(mock_attempt, tmp_p
     requests, events, _ = mock_attempt([_reply(text="I might be done")] * 9, status=1)
     assert len(requests) == events[-1]["num_turns"] == 8
     assert "consecutive unusable" in events[-1]["result"]
+    summary = eval_trace.parse_records(events)["summary"]
+    assert summary["stop_code"] == "unusable" and summary["last_reply"] == "prose"
     assert (tmp_path / "value.py").read_text() == "value = 1\n"
+
+
+def test_same_successful_read_can_precede_different_solver_failures(mock_attempt):
+    reads = []
+    for reply, expected in [
+        (_reply(text="", finish="length"), "output_limit"),
+        (_reply(_call("Edit", '{"file":"value.py","new":')), "tool_json"),
+    ]:
+        requests, events, _ = mock_attempt([_function("Read", file="value.py")] + [reply] * 8, status=1)
+        parsed = eval_trace.parse_records(events)
+        assert len(requests) == parsed["summary"]["turns"] == 9
+        assert parsed["summary"]["stop_code"] == "unusable" and parsed["summary"]["last_reply"] == expected
+        assert "value = 1" in parsed["events"][0]["result"]
+        reads.append(parsed["source_steps"][0]["retrieval"])
+    assert reads[0] == reads[1] and reads[0]["hit"] is False
 
 
 def test_context_retry_recomposes_and_preserves_the_pair_and_full_gateway_window(mock_attempt, tmp_path):
@@ -604,6 +621,7 @@ def test_evaluation_step_and_call_limits(mock_attempt, monkeypatch):
         requests, events, _ = mock_attempt([read] * 4, status=1)
     assert len(requests) == events[-1]["num_turns"] == 3
     assert events[-1]["subtype"] == "error_max_turns" and "Step limit" in events[-1]["result"]
+    assert eval_trace.parse_records(events)["summary"]["stop_code"] == "step_limit"
 
     monkeypatch.setattr(eval_agent, "MAX_CALLS", 3)
     missing = (404, {"error": {"code": "model_not_found", "message": "Unknown model"}})

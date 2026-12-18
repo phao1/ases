@@ -94,6 +94,28 @@ function mountEvalDetail(request) {
     return node;
   }
 
+  function exitInfo(path) {
+    const box = element('div');
+    const note = element('p', '只读取本次做题日志。报错片段仅在本页显示，不会发送给分析模型。', 'note');
+    const load = button('查看程序退出信息', async () => {
+      load.disabled = true;
+      note.textContent = '正在读取日志末尾的结束事件…';
+      try {
+        const exit = await request(path);
+        const status = exit.failed === true ? '程序报告失败' : exit.failed === false ? '程序报告成功' : '未找到明确的结束状态';
+        note.textContent = [status, exit.subtype, exit.turns != null && '解题 ' + exit.turns + ' 轮'].filter(Boolean).join(' · ');
+        if (exit.message) box.append(block(exit.clipped ? '报错开头（已截断）' : '程序报错', exit.message, 'pre-bad'));
+        else if (exit.failed !== false) box.append(element('p', '没有可读的报错文字，请对照平台退出码和运行日志。', 'note'));
+        load.remove();
+      } catch (error) {
+        note.textContent = launchErrorText(error);
+        load.disabled = false;
+      }
+    }, 'link-button');
+    box.append(load, note);
+    return box;
+  }
+
   async function showTrace() {
     const trace = await request(`${base}/trace`);
     const {summary} = trace;
@@ -106,19 +128,21 @@ function mountEvalDetail(request) {
       chip('缓存写入', evalCount(summary.cache_write_tokens)),
       chip('输出 token', evalCount(summary.output_tokens)), chip('用时', evalDuration(summary.seconds)));
     const nodes = [head];
-    if (summary.ases) nodes.push(element('p', executionStats(summary.ases), 'note'));
+    if (summary.failed !== false || trace.readback?.clipped) nodes.push(exitInfo(`${base}/terminal`));
+    if (summary.ases) nodes.push(element('p', executionStats(summary.ases, summary.failed), 'note'));
     if (trace.source_steps?.length) {
       const path = element('details');
       path.append(element('summary', '查看导航路径和取回明细'));
+      if (summary.failed) path.append(element('p', '程序异常结束，无法核对最终答案引用了哪些内容。', 'note'));
       for (const {step, expansion, retrieval} of trace.source_steps) {
         const details = [`第 ${step + 1} 步`];
-        if (expansion) details.push(`第 ${expansion.depth} 层 ${expansion.node}`, expansion.used ? '有证据' : '没用上');
-        if (retrieval) details.push(retrieval.address, `${retrieval.tokens} token`, retrieval.hit ? '命中' : '未命中');
+        if (expansion) details.push(`第 ${expansion.depth} 层 ${expansion.node}`, summary.failed ? '已展开' : expansion.used ? '有证据' : '没用上');
+        if (retrieval) details.push(retrieval.address, `${retrieval.tokens} token`, summary.failed ? '已取回' : retrieval.hit ? '命中' : '未命中');
         path.append(element('p', details.join(' · '), 'note'));
       }
       nodes.push(path);
     }
-    if (trace.readback?.clipped) nodes.push(element('p', '这里只预览日志开头，末行执行数据请查看完整文件或补取执行记录。', 'eval-notice'));
+    if (trace.readback?.clipped) nodes.push(element('p', '这里只预览日志开头。可点「查看程序退出信息」单独核对日志末尾。', 'eval-notice'));
     const enabled = summary.ases?.abilities;
     if (enabled || Object.keys(summary.abilities ?? {}).length) {
       const used = element('div', undefined, 'chips');

@@ -592,6 +592,9 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     case ["trace"] if not download:
                         self._json(200, eval_observability.trace(client, eid, aid))
                         return
+                    case ["terminal"] if not download:
+                        self._json(200, eval_observability.trace(client, eid, aid, terminal_only=True))
+                        return
                     case ["artifacts", artifact]:
                         content, filename = client.artifact(eid, aid, artifact, download=download), "artifact.txt"
                     case ["model-io", name]:

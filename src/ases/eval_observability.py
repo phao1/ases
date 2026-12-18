@@ -179,7 +179,9 @@ def _log_events(text: str, evaluation_id: int, aid: str, details: dict) -> Itera
     shape.setdefault("kind", "json" if shape["json_values"] else "terminal" if shape["ansi"] else "text")
 
 
-def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = False, verify_patch: bool = False) -> dict:
+def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = False, verify_patch: bool = False,
+          terminal_only: bool = False) -> dict:
+    full = full or terminal_only
     try:
         raw = client.artifacts(evaluation_id, aid)
     except EvalPlatformError as exc:
@@ -213,7 +215,10 @@ def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = Fa
         if b"\x00" in content.data[:4096] or content.data.startswith(b"\x1f\x8b"):
             details["format"] = {"kind": "gzip" if content.data.startswith(b"\x1f\x8b") else "binary"}
             raise TraceReadError("unrecognized", "做题日志不是可直接核验的文本。", details, status=422)
-        parsed = eval_trace.parse_records(_log_events(text, evaluation_id, str(aid), details))
+        events = _log_events(text, evaluation_id, str(aid), details)
+        if terminal_only:
+            return eval_trace.terminal(events)
+        parsed = eval_trace.parse_records(events)
         stats = parsed["summary"]
         if details["format"]["kind"] == "opencode_text":
             raise TraceReadError("opencode_text", "日志含 OpenCode 终端输出，无法核验 ASES 执行记录。", details, status=422)

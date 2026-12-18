@@ -1032,6 +1032,8 @@ def test_portal_attempt_log_metadata_previews_download_and_partial_failure(eval_
         code, trace = request("GET", attempt_path + "/trace")
         assert code == 200 and trace["source"] == "agent_log" and trace["summary"]["errors"] == 1
         assert trace["summary"]["ases"]["calls"]["main"] == trace["summary"]["turns"]
+        code, terminal = request("GET", attempt_path + "/terminal")
+        assert code == 200 and terminal["turns"] == trace["summary"]["turns"] and "events" not in terminal
         patch_path = attempt_path + f"/artifacts/{artifacts['patch']['id']}"
         assert request("GET", patch_path)[1]["text"].startswith("diff --git")
         for ending in ("model-io/turns.json", "model-io/turns-incremental.json", "rounds"):

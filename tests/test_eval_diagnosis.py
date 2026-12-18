@@ -423,3 +423,66 @@ def test_terminal_sigterm_is_different_from_scout_timeout_or_quoted_output():
     client.rounds.assert_not_called()
     for change in ({"is_error": False}, {"result": "quoted Attempt stopped by SIGTERM"}, {"type": "user"}):
         assert "sigterm" not in eval_trace.parse(json.dumps(event | change))["summary"]
+
+
+@pytest.mark.parametrize("observation, clue", [
+    ("The model reply was truncated at the output limit. Use smaller tool arguments", "达到上限而被截断"),
+    ("Malformed or truncated JSON in tool arguments", "工具参数 JSON 无法解析"),
+    ("The upstream model gateway returned HTTP 503. Retry the previous action", "网关返回 HTTP 503"),
+    ("The reply was prose without an action", "只有文字"),
+    ("Unknown tool name\n2 additional tool call(s) were not run. Call one function per turn.", "工具名"),
+    ("private reply containing HTTP 503", "停止条件"),
+])
+def test_solver_stop_after_scout_only_exports_fixed_evidence(observation, clue):
+    plan, arms, _ = _smoke()
+    arms[0]["rounds"][0]["attempts"][0]["meta"] = {"failure": "agent", "other": "private"}
+    event = {"type": "result", "is_error": True, "subtype": "error_during_execution", "num_turns": 56,
+             "result": f"8 consecutive unusable model replies. Last observation: {observation}. "
+                       "Call exactly one listed function per turn. Use done when the task is complete.",
+             "ases": {"opencode": "scout", "opencode_status": "succeeded", "opencode_steps": 6,
+                      "scout_handoff": "rounds", "calls": {"main": 56}, "window": 200000, "unmetered": 0,
+                      "max_delivered_tokens": 112612, "retrievals": 12, "retrieval_hits": 0,
+                      "expansions": 2, "unused_expansions": 2}}
+    summary = eval_trace.parse_records([event])["summary"]
+    report = _run(plan, arms, {"full": {(1, "200"): summary}})
+    finding = report["findings"][0]
+    facts = "".join(report["evidence"][0]["facts"])
+    assert finding["confirmed"] and "连续 8 轮" in finding["title"]
+    assert all(s in facts for s in (clue, "主控 56 次", "只读探查已成功", "取回原文 12 次", "meta.failure=agent"))
+    assert all(s not in facts for s in ("命中 0 次", "没用上", "private"))
+    if "private" in observation:
+        assert "HTTP 503" not in facts and "private" not in str(summary)
+
+
+@pytest.mark.parametrize("message, code", [("Step limit reached", "step_limit"),
+                                           ("Model call limit reached", "call_limit")])
+def test_solver_limit_needs_evidence_from_a_failed_end_event(message, code):
+    event = {"type": "error", "error": {"data": {"message": message}}}
+    summary = eval_trace.parse_records([event])["summary"]
+    assert eval_diagnosis._trace_facts(summary, []) == code
+    assert "stop_code" not in eval_trace.parse_records([event, {"type": "result", "is_error": False, "result": message}])["summary"]
+    assert "stop_code" not in eval_trace.parse_records([{"type": "result", "is_error": True, "result": "quote " + message}])["summary"]
+
+
+def test_scout_success_does_not_identify_solver_error_or_prove_platform_success():
+    plan, arms, _ = _smoke()
+    event = {"type": "result", "is_error": True, "result": "private unknown error",
+             "ases": {"opencode": "scout", "opencode_status": "succeeded", "calls": {"main": 48}}}
+    for error, title in [(True, "探查完成后执行失败"), (False, "程序报告成功")]:
+        summary = eval_trace.parse_records([event | {"is_error": error}])["summary"]
+        report = _run(plan, arms, {"full": {(1, "200"): summary}})
+        assert title in report["findings"][0]["title"]
+        assert "private unknown error" not in str(report)
+        assert report["findings"][0]["confirmed"] is not error
+
+
+@pytest.mark.parametrize("code, tag", [(124, "timeout"), (125, "orphan"), (130, "infra"), (131, "canceled")])
+def test_only_known_platform_failure_tags_are_evidence(code, tag):
+    plan, arms, _ = _smoke()
+    attempt = arms[0]["rounds"][0]["attempts"][0]
+    attempt.update(agent_exit=code, meta={"failure": tag})
+    finding = _run(plan, arms)["findings"][0]
+    assert finding["confirmed"] and f"meta.failure={tag}" in finding["hypothesis"]
+    attempt["meta"]["failure"] = "private-tag"
+    report = _run(plan, arms)
+    assert "private-tag" not in str(report) and not report["findings"][0]["confirmed"]

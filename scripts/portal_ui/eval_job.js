@@ -85,7 +85,7 @@ function evalSection(title, note, ...content) {
   return section;
 }
 
-function executionStats(ases) {
+function executionStats(ases, failed = false) {
   if (!ases) return '';
   const roles = {scout: '只读探查', native: '独立解题'};
   const states = {succeeded: '成功', failed: '失败', running: '进行中', pending: '尚未开始'};
@@ -103,7 +103,7 @@ function executionStats(ases) {
     ases.window && '生效窗口 ' + number.format(ases.window),
     ases.max_delivered_tokens != null && '单次最多 ' + number.format(ases.max_delivered_tokens) + ' token',
     ases.unmetered != null && '未计量 ' + ases.unmetered + ' 次',
-    ...sourceNotes(ases),
+    ...(failed ? [] : sourceNotes(ases)),
   ];
   return entries.filter(Boolean).join(' · ');
 }
@@ -315,7 +315,7 @@ function mountEvalJob(request, choose, reload) {
         {id: read.attempt, short_id: '答题编号 ' + read.attempt, resolved: read.platform_passed, status: round.status}), 'link-button');
       line.append(' ', open);
       box.append(line);
-      if (read.ases) box.append(element('p', executionStats(read.ases), 'note'));
+      if (read.ases) box.append(element('p', executionStats(read.ases, read.failed), 'note'));
     }
     const failure = element('p', undefined, 'launch-error');
     failure.hidden = true;

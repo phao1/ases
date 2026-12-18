@@ -56,6 +56,41 @@ _LOG_FACTS = {
     "opencode_text": "日志含 OpenCode 终端输出，无法核验 ASES 执行记录。",
 }
 _PATCH_LABELS = {"nonempty": "非空", "empty": "为空", "missing": "未列出", "listed": "大小未知", "ambiguous": "有多份"}
+_REPLY_CAUSES = {
+    "prose": ("只有文字，没有可执行动作", "核对主控请求是否带有工具定义，模型是否按要求返回工具调用。"),
+    "output_limit": ("输出达到上限而被截断", "核对最后几次请求的 finish_reason，尝试把大段编辑拆成小补丁。"),
+    "tool_json": ("工具参数 JSON 无法解析", "核对返回的工具参数是否完整，再检查网关转换和模型输出上限。"),
+    "tool_object": ("工具参数不是 JSON 对象", "核对工具参数的编码和类型。"),
+    "unknown_tool": ("工具名不在可用列表中", "对照本轮工具定义和返回的函数名。"),
+    "disabled_review": ("尝试使用本轮禁用的黑板核验操作", "核对本组工具定义与模型看到的核验权限。"),
+    "message": ("返回的消息结构无效", "检查模型代理是否返回了完整的消息对象。"),
+    "action_format": ("没有可解析的动作对象", "核对是否返回了工具调用或带 action 字段的完整 JSON。"),
+    "tool_format": ("工具调用结构不完整", "核对工具调用列表、函数对象和调用编号是否齐全。"),
+    "gateway": ("模型网关返回 HTTP 错误", "按请求时间核对代理状态码、重试结果与限流记录。"),
+}
+_STOPS = {
+    "step_limit": ("解题步数达到上限", "程序报告 Step limit reached，解题循环用完了允许的步数。",
+                   "检查主控末几轮是否重复读取或修改相同内容，核对是否已经生成补丁。"),
+    "call_limit": ("模型调用次数达到上限", "程序报告 Model call limit reached，本轮调用额度已用完。",
+                   "核对主控、专家、会商和探查各自的调用次数，找出重复调用。"),
+    "unusable": ("主控连续 8 轮未取得可执行动作", "ASES 触发了连续 8 轮无可用动作的停止条件。",
+                 "对照最后 8 次主控请求的响应状态、结束原因与工具参数格式。"),
+}
+for _code, (_reason, _check) in _REPLY_CAUSES.items():
+    _STOPS["unusable_" + _code] = (_STOPS["unusable"][0], f"最后一轮{_reason}。前 7 轮的原因需分别核对。", _check)
+
+_PLATFORM_FAILURES = {"timeout": "超时", "orphan": "执行器失去任务跟踪", "infra": "基础设施异常",
+                      "canceled": "任务取消", "agent": "答题程序异常"}
+_PLATFORM_CHECKS = {
+    "timeout": "对照容器实际开始时间、执行器限时和终止前最后一次请求，核实触发时限的环节。",
+    "orphan": "核对执行器重启时间、任务归属和接管记录，再检查实时日志是否归档。",
+    "infra": "核对 Worker 上创建容器、挂载工作目录和收集产物时的错误。",
+    "canceled": "核对平台取消记录、发起时间和执行器停止任务的时间。",
+}
+_PLATFORM_STOPS = {
+    "platform_" + tag: ("平台标记为" + _PLATFORM_FAILURES[tag], f"执行器记录了 meta.failure={tag}。", check)
+    for tag, check in _PLATFORM_CHECKS.items()
+}
 _RULES = {
     **_STARTUP,
     "timeout": ("联调时间已用完", "本次在限定时间内未完成。", "核对最后一次模型请求和工具调用耗时，再决定是否用标准时限复测。"),
@@ -63,14 +98,20 @@ _RULES = {
                       "检查探查步数和最后一次模型请求。更新程序后新建单题联调，确认探查成功且主控至少调用一次模型。"),
     "sigterm": ("执行被中止 · 收到 SIGTERM", "程序结束事件确认收到终止信号。信号来源仍需核对。",
                 "对照 Worker 的限时命令、停止操作和容器事件，检查中止前最后一条模型请求。"),
+    **_STOPS,
+    "exit_mismatch": ("程序报告成功，平台记录执行异常", "程序结束事件标记成功，但平台记录了异常退出或执行错误。",
+                      "核对同一次作答的容器退出码、执行器收尾日志和平台状态写回过程。"),
+    **_PLATFORM_STOPS,
     "exit_124": ("退出码 124 · 疑似外层超时", "限时命令超时常返回 124。仅凭退出码无法确定限时、计时方或中止阶段。",
                  "核对执行器中返回 124 的命令、实际时限和起止时间。再查 Worker 的最后活动、实录代理请求和日志归档结果。"),
     "no_log": ("执行失败 · 缺少可用轨迹", "现有记录无法确定程序在哪一步退出。",
                "在「全部文件」查看模型请求和平台运行日志，再核对 Worker 的标准输出、错误输出和日志归档结果。"),
     "scout": ("OpenCode 探查失败", "只读探查阶段可能没有交付可用计划。", "先核对探查退出状态、工具记录与模型回执，再复测探查完成率和同题通过率。"),
     "window": ("上下文超窗", "请求被拒后，压缩上下文时可能漏掉关键证据。", "核对首次超窗前后的原文地址，在相同窗口下只调整保留策略，比较超窗次数与同题通过率。"),
+    "after_scout": ("探查完成后执行失败", "OpenCode 已完成只读探查，程序随后报告错误。现有摘要无法确定直接原因。",
+                    "打开「查看做题日志 → 过程 → 查看程序退出信息」，对照最后一次主控请求与返回。"),
     "execution": ("执行失败 · 原因待核实", "有异常退出记录，现有摘要无法确定直接原因。",
-                  "查看本组做题日志最后的 result.result 或 error.data.message，并对照模型请求记录。不能仅凭零用量认定缺少配置。"),
+                  "打开「查看做题日志 → 过程 → 查看程序退出信息」，核对结束事件和平台退出码。"),
     "patch": ("空补丁", "修改可能没有进入平台采集的差异。", "核对工作树中新增和已跟踪文件的差异，复跑后比较空补丁率与通过率。"),
     "handoff": ("专家陈述未全部保留", "最终上下文可能遗漏了与修改相关的专家陈述。", "按原文地址核对未保留的陈述，在开发题上只改变交接保留策略，比较陈述保留率与同题成功率。"),
     "review_claims": ("黑板条目尚未复核", "部分与修改相关的黑板条目可能缺少核实。", "先核对这些条目是否被用于修改，再在开发题上只切换复核，比较复核覆盖率与同题成功率。"),
@@ -171,6 +212,8 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
         role = "ASES 解题阶段记录" if ases.get("opencode") == "scout" else "轨迹记录"
         facts.append(f"{role} {trace['turns']} 轮，整份日志记录工具报错 {trace.get('errors', 0)} 次。")
     if ases.get("opencode") == "scout":
+        if ases.get("opencode_status") == "succeeded":
+            facts.append("OpenCode 只读探查已成功完成。")
         if type(steps := ases.get("opencode_steps")) is int:
             facts.append(f"OpenCode 探查已完成 {steps} 步。")
         if ases.get("scout_handoff") in ("rounds", "time"):
@@ -190,10 +233,14 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
         facts.append(config_facts[config])
     execution = execution_evidence(trace)
     measured = execution.get("ases", {})
-    if "expansions" in measured and "unused_expansions" in measured:
-        facts.append(f"总指挥展开了 {measured['expansions']} 次，其中 {measured['unused_expansions']} 次没用上。")
-    if "retrievals" in measured and "retrieval_hits" in measured:
-        facts.append(f"取回原文 {measured['retrievals']} 次，命中 {measured['retrieval_hits']} 次。")
+    if trace.get("failed") is True:
+        if measured.get("retrievals"):
+            facts.append(f"已取回原文 {measured['retrievals']} 次。程序异常结束，无法核对最终引用。")
+    else:
+        if "expansions" in measured and "unused_expansions" in measured:
+            facts.append(f"总指挥展开了 {measured['expansions']} 次，其中 {measured['unused_expansions']} 次没用上。")
+        if "retrievals" in measured and "retrieval_hits" in measured:
+            facts.append(f"取回原文 {measured['retrievals']} 次，命中 {measured['retrieval_hits']} 次。")
     if trace.get("subtype") in ("error_during_execution", "error_max_turns"):
         facts.append(f"结束事件为 {trace['subtype']}。")
     for key, label in (("duration_ms", "程序耗时"), ("duration_api_ms", "模型 API 耗时")):
@@ -231,8 +278,6 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
         facts.append("程序结束事件标记执行失败。")
         if trace.get("sigterm") is True:
             facts.append("程序结束事件确认收到 SIGTERM。")
-            if ases.get("opencode") == "scout" and ases.get("opencode_status") == "succeeded":
-                facts.append("收到信号前，OpenCode 只读探查已成功完成。")
             return "sigterm"
     if ases.get("rejected"):
         facts.append(f"网关因上下文超限拒绝了 {ases['rejected']} 次请求。")
@@ -244,9 +289,19 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
             return "scout_timeout"
         facts.append("OpenCode 只读探查阶段报告失败。")
         return "scout"
+    if trace.get("failed") is True and (stop := trace.get("stop_code")) in ("step_limit", "call_limit", "unusable"):
+        facts.append(_STOPS[stop][1])
+        if stop == "unusable" and isinstance(last := trace.get("last_reply"), str) and last in _REPLY_CAUSES:
+            stop += "_" + last
+            facts.append(_STOPS[stop][1])
+            if last == "gateway" and type(status := trace.get("last_http_status")) is int and 400 <= status <= 599:
+                facts.append(f"最后一轮网关返回 HTTP {status}。")
+        return stop
     if ases.get("rejected"):
         return "window"
     if trace.get("failed") is True:
+        if ases.get("opencode") == "scout" and ases.get("opencode_status") == "succeeded":
+            return "after_scout"
         return "execution"
     experts, consult = usage.get("experts", 0), usage.get("consult", 0)
     if experts or consult or usage.get("board"):
@@ -311,6 +366,14 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     issues = {trace, detail}
     if error:
         issues.add("execution")
+        meta = attempt.get("meta")
+        if isinstance(meta, dict) and isinstance(tag := meta.get("failure"), str) and tag in _PLATFORM_FAILURES:
+            facts.append(f"平台标记为{_PLATFORM_FAILURES[tag]}（meta.failure={tag}）。")
+            if tag in _PLATFORM_CHECKS:
+                issues.add("platform_" + tag)
+        if summary.get("failed") is False:
+            facts.append(_RULES["exit_mismatch"][1])
+            issues.add("exit_mismatch")
         if type(code) is int and code == 124:
             issues.add("exit_124")
         if case["smoke"] and not summary:
@@ -461,8 +524,10 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
     findings = []
     for issue, ids in groups.items():
         title, hypothesis, suggestion = _RULES[issue]
+        confirmed = (issue in _STARTUP or issue in _STOPS or issue in _PLATFORM_STOPS
+                     or issue in ("scout_timeout", "sigterm", "exit_mismatch"))
         findings.append({"title": title, "hypothesis": hypothesis, "suggestion": suggestion, "evidence_ids": ids,
-                         "confirmed": issue in _STARTUP or issue in ("scout_timeout", "sigterm")})
+                         "confirmed": confirmed})
     summary = (f"ASES 各组共 {total} 次未通过或执行出错，选取 {len(cases)} 次，另有 {total - len(cases)} 次未展开。"
                if cases else "尚无可分析的 ASES 失败记录。")
     if plan.get("key") == "smoke":

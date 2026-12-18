@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 
 from ases.core.source_metrics import numeric_metrics
+from ases.privacy import SecretRedactor
 
 _ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
 _LINES = re.compile(r"[^\r\n]+")
@@ -32,6 +33,42 @@ _STARTUP_ERRORS = {
     "Task workdir must be a directory": "invalid_workdir",
 }
 STARTUP_CODES = frozenset(_STARTUP_ERRORS.values())
+
+# These strings come from the edit loop and EvalToolClient. The observation can
+# include arbitrary upstream output. Only carry fixed categories into reports.
+_UNUSABLE = "8 consecutive unusable model replies. Last observation: "
+_GUIDANCE = ". Call exactly one listed function per turn. Use done when the task is complete."
+_REPLIES = {
+    "The reply was prose without an action": "prose",
+    "The model reply was truncated at the output limit. Use smaller tool arguments": "output_limit",
+    "Malformed or truncated JSON in tool arguments": "tool_json",
+    "Tool arguments must be a JSON object": "tool_object",
+    "Unknown tool name": "unknown_tool",
+    "Board review is disabled for this run": "disabled_review",
+    "Invalid chat completion message": "message",
+    "Expected a JSON object with an action name": "action_format",
+    "Expected a list of tool calls": "tool_format",
+    "Expected a tool call with a function and ID": "tool_format",
+    "Tool call is missing an ID": "tool_format",
+    "Tool call is missing a function": "tool_format",
+}
+
+
+def _stop_details(message: str) -> dict:
+    if message == "Step limit reached":
+        return {"stop_code": "step_limit"}
+    if message == "Model call limit reached":
+        return {"stop_code": "call_limit"}
+    if not message.startswith(_UNUSABLE):
+        return {}
+    result: dict[str, str | int] = {"stop_code": "unusable"}
+    reason = message.removeprefix(_UNUSABLE).removesuffix(_GUIDANCE)
+    reason = re.sub(r"\n[1-9][0-9]* additional tool call\(s\) were not run\. Call one function per turn\.$", "", reason)
+    if code := _REPLIES.get(reason):
+        result["last_reply"] = code
+    elif match := re.fullmatch(r"The upstream model gateway returned HTTP ([45][0-9]{2})\. Retry the previous action", reason):
+        result.update(last_reply="gateway", last_http_status=int(match[1]))
+    return result
 
 
 def _startup_code(message: object) -> str | None:
@@ -182,13 +219,14 @@ class _Trace:
     startup_code: str | None = None
     scout_timeout_s: int | None = None
     sigterm: bool = False
+    terminal_text: str = field(default="", repr=False)
 
     def failure_message(self, message: object) -> None:
+        self.terminal_text = message.strip() if isinstance(message, str) else ""
         self.startup_code = _startup_code(message)
         self.sigterm = message == "Attempt stopped by SIGTERM"
         # Terminal messages only. A quoted error in a prompt or tool result is not evidence.
-        match = re.fullmatch(r"OpenCode scout timed out after ([1-9][0-9]{0,4})s",
-                             message.strip() if isinstance(message, str) else "")
+        match = re.fullmatch(r"OpenCode scout timed out after ([1-9][0-9]{0,4})s", self.terminal_text)
         self.scout_timeout_s = int(match[1]) if match else None
 
     def add(self, kind: str, **fields: object) -> dict:
@@ -309,11 +347,14 @@ class _Trace:
             self.started = timestamp if self.started is None else min(self.started, timestamp)
             self.finished = timestamp if self.finished is None else max(self.finished, timestamp)
         if kind == "result":
+            self.failed = None
             self.result = record
             self.failure_message(record.get("result"))
         elif kind in ("assistant", "user") and isinstance(message := record.get("message"), dict):
             self.cc_message(kind, message)
         elif kind == "error":
+            if self.result.get("type") == "result":
+                self.result = {}
             self.failed = True
             error = record.get("error")
             data = error.get("data") if isinstance(error, dict) else None
@@ -346,6 +387,7 @@ class _Trace:
         if millis is not None and (api is not None or failed is True):
             details["duration_ms"] = millis
         if failed is True:
+            details.update(_stop_details(self.terminal_text))
             if self.sigterm:
                 details["sigterm"] = True
             if (self.scout_timeout_s and ases and ases.get("opencode") == "scout"
@@ -382,6 +424,20 @@ def parse_records(events: Iterable[dict]) -> dict:
     for record in events:
         trace.record(record)
     return trace.snapshot()
+
+
+def terminal(events: Iterable[dict]) -> dict:
+    """On-demand local view only. Do not store this text in the trace or diagnosis."""
+    trace = _Trace()
+    for record in events:
+        if record.get("type") in ("result", "error"):
+            trace.record(record)
+    summary = trace.snapshot()["summary"]
+    view = {key: summary[key] for key in ("failed", "subtype", "turns") if key in summary}
+    if summary["failed"] is True and trace.terminal_text:
+        text = SecretRedactor(None, credential_fields=True).text(_clean(trace.terminal_text))
+        view.update(message=text[:600], clipped=len(text) > 600)
+    return view
 
 
 def parse(text: str) -> dict:

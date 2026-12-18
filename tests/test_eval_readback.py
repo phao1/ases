@@ -75,6 +75,29 @@ def test_disambiguate_artifact_list_failures(rows, code):
     client.artifact.assert_not_called()
 
 
+def test_terminal_view_only_returns_the_current_error_on_explicit_request():
+    events = [{"type": "error", "error": {"data": {"message": "earlier"}}},
+              {"type": "result", "is_error": True, "subtype": "error_during_execution", "num_turns": 54,
+               "result": "local failure Authorization: Bearer synthetic-text\n" + "x" * 900,
+               "ases": {"source_steps": [{"step": 47, "retrieval": {"address": "private-path", "tokens": 3, "hit": False}}]}}]
+    client = _client(json.dumps({"evaluation_id": 7, "attempt_id": 9, "events": events}).encode())
+    assert "local failure" not in str(trace(client, 7, "9", full=True))
+    view = trace(client, 7, "9", terminal_only=True)
+    client.artifact.assert_called_with(7, "9", "2", download=True)
+    assert view["turns"] == 54 and view["clipped"] and len(view["message"]) == 600
+    assert view["message"].startswith("local failure") and "[REDACTED]" in view["message"]
+    assert all(raw not in str(view) for raw in ("earlier", "synthetic-text", "private-path"))
+    events.append({"type": "result", "is_error": False, "result": "answer"})
+    view = trace(_client(json.dumps(events).encode()), 7, "9", terminal_only=True)
+    assert view["failed"] is False and "message" not in view
+    events.append({"type": "error", "error": {"data": {"message": "new error"}}})
+    view = trace(_client(json.dumps(events).encode()), 7, "9", terminal_only=True)
+    assert view["failed"] is True and view["message"] == "new error" and view["turns"] is None
+    for client in (_client(b'{"attempt_id":10,"type":"error"}'), _client(b'{"type":"error"}', clipped=True)):
+        with pytest.raises(TraceReadError):
+            trace(client, 7, "9", terminal_only=True)
+
+
 def test_do_not_treat_a_clipped_download_as_a_complete_log():
     client = _client(b'{"type":"result","is_error":false,"ases":{"opencode":"scout"}}', clipped=True)
     assert trace(client, 7, "9")["readback"]["clipped"]
