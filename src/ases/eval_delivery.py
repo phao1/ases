@@ -244,9 +244,16 @@ def runner_fault(events: list[dict]) -> str:
     return "runner_fallback" if used_local_binary(events) else ""
 
 
-def progress_signature(detail: dict, events: list[dict], attempts: list[dict]) -> list:
-    """Ignore heartbeat timestamps when determining whether any useful progress occurred."""
-    return [*[detail.get(k) for k in ("status", "resolved_count", "tokens_total", "tool_calls")],
-            [[event.get(k) for k in ("event_type", "message", "detail", "msg", "text")] for event in events],
-            [[attempt.get(k) for k in ("id", "status", "resolved", "agent_exit", "tokens_total", "tool_calls")]
-             for attempt in attempts]]
+def progress_signature(detail: dict, events: list[dict], attempts: list[dict]) -> dict:
+    """Compare locally. Only the changed category may be exposed in a comparison."""
+    return {
+        "status": detail.get("status"),
+        "attempt": (detail.get("resolved_count"), [
+            (a.get("id", a.get("attempt_id")), a.get("status"), a.get("resolved"), a.get("agent_exit"))
+            for a in attempts]),
+        **{key: (detail.get(key), [a.get(key) for a in attempts])
+           for key in ("tool_calls", "model_calls", "tokens_total")},
+        "event": [[event.get(k) for k in ("event_type", "message", "detail", "msg", "text")] for event in events
+                  if str(event.get("event_type") or event.get("type")).lower() not in
+                  {"heartbeat", "keepalive", "keep_alive", "ping"}],
+    }

@@ -1000,6 +1000,13 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 .eval-steps li:is([data-state="past"], [data-state="now"])::after { background: var(--electric); }
 .eval-steps li[data-state="now"] { color: var(--ink); font-weight: 600; }
 .eval-steps li[data-state="now"]::before { box-shadow: 0 0 0 4px var(--run-soft); }
+.eval-live { margin-top: 1rem; border-top: 1px solid var(--grid); padding-top: .85rem; font-variant-numeric: tabular-nums; }
+.eval-live .eval-head-top button { margin-inline-start: auto; font-size: .82rem; }
+.eval-live-cards { display: grid; gap: .75rem; margin: .6rem 0 0; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); }
+.eval-live-card { display: grid; align-content: start; gap: .4rem; padding: .8rem .9rem; border-radius: .6rem; background: var(--map-paper);
+  border: 1px solid var(--grid); font-size: .88rem; overflow-wrap: anywhere; }
+.eval-live [role=status]:not(:empty) { display: block; margin-top: .5rem; }
+.eval-live-counts { display: flex; flex-wrap: wrap; gap: .15rem 1rem; }
 .eval-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: .7rem; margin-top: 1.2rem; }
 .eval-tiles:empty { display: none; }
 .eval-tile { display: grid; gap: .1rem; align-content: start; padding: .75rem .9rem; border-radius: .6rem; background: var(--map-paper); border: 1px solid var(--grid); min-width: 0; }
@@ -4378,6 +4385,119 @@ function executionStats(ases, failed = false) {
   return entries.filter(Boolean).join(' · ');
 }
 
+// Platform polling and the browser's cache reads have different clocks.
+function mountEvalProgress(request, reload, detail) {
+  const panel = element('section', undefined, 'eval-live');
+  const head = element('div', undefined, 'eval-head-top');
+  const elapsed = element('span', undefined, 'note');
+  const cards = element('div', undefined, 'eval-live-cards');
+  const notice = element('span', undefined, 'note');
+  notice.setAttribute('role', 'status');
+  let selected, sending = false, rows = [], feedbackUntil = 0;
+  const refresh = button('刷新进度', async () => {
+    const id = selected?.id;
+    if (!id || sending) return;
+    sending = refresh.disabled = true;
+    notice.textContent = '正在请求同步…';
+    try {
+      const response = await request('/api/eval/jobs/' + id + '/refresh-progress', {});
+      if (selected?.id !== id) return;
+      notice.textContent = response.queued ? '已请求刷新 ' + response.queued + ' 条运行记录。' : '已有同步请求或本轮已结束。';
+      await reload();
+    } catch (error) {
+      if (selected?.id === id) notice.textContent = launchErrorText(error);
+    } finally {
+      if (selected?.id === id) {
+        sending = false;
+        feedbackUntil = Date.now() + 6000;
+        tick();
+      }
+    }
+  });
+  refresh.title = '只读取已接收的运行，不重新提交或判题';
+  head.append(element('strong', '运行进度'), elapsed, refresh);
+  panel.append(head, cards, notice);
+  panel.hidden = true;
+  byId('eval-job-progress').after(panel);
+
+  function tick() {
+    if (!selected || panel.hidden) return;
+    const now = Date.now() / 1000;
+    const age = stamp => Math.max(0, Math.floor(now - stamp));
+    const changes = {initial: '首次收到状态', status: '阶段变化', attempt: '答题记录更新', event: '平台事件更新',
+      tool_calls: '工具次数更新', model_calls: '模型请求数更新', tokens_total: 'Token 更新', log: '日志增长'};
+    const clock = stamp => stamp ? new Date(stamp * 1000).toLocaleTimeString('zh-CN', {hour12: false}) : '待同步';
+    const active = rows.filter(({round}) => round.live);
+    const pending = active.length > 0 && active.every(({round}) => round.live.pending);
+    refresh.disabled = sending || !selected.can_sync || pending || !active.length;
+    refresh.textContent = sending || pending ? '同步中…' : '刷新进度';
+    elapsed.textContent = '任务已用时 ' + evalDuration(age(selected.created_at)) +
+      (selected.can_sync ? ' · 约每 15 秒查一次平台' : ' · 同步已暂停');
+    if (!sending && Date.now() >= feedbackUntil) notice.textContent = '';
+    for (const {round, timing, warning} of rows) {
+      const live = round.live;
+      const checked = live?.checked_at ?? round.synced_at;
+      const changed = round.progress_at;
+      const since = changed ? evalDuration(age(changed)) + '前' + (changes[live?.change] ?? '有变化') : '等待首次同步';
+      timing.textContent = '平台同步 ' + clock(checked) + (live && checked ? '（' + evalDuration(age(checked)) + '前）' : '')
+        + (live ? ' · ' + since : '');
+      let note = '';
+      if (live && selected.can_sync) {
+        if (live.incomplete || round.events_error || checked && age(checked) >= 60) {
+          note = '平台数据未及时同步，显示上次取得的记录。暂时无法判断执行进度。';
+        } else if (changed && checked - changed >= 300) {
+          note = round.status === 'running' ? '平台仍有响应，超过 5 分钟未看到新进展。可能在等待模型，或平台未回传中间数据。可核对执行机实时日志。'
+            : '平台仍有响应，当前阶段超过 5 分钟未见变化。';
+        }
+      }
+      warning.hidden = !note;
+      warning.textContent = note;
+    }
+  }
+
+  function draw(job) {
+    if (job?.id !== selected?.id) {
+      sending = false;
+      feedbackUntil = 0;
+      notice.textContent = '';
+    }
+    selected = job;
+    rows = [];
+    cards.replaceChildren();
+    panel.hidden = !job || Boolean(job.finished_at) || job.experiment?.formal || job.experiment?.batch ||
+      !(job.arms ?? [job]).some(arm => arm.rounds.some(r => r.live));
+    if (panel.hidden) return;
+    for (const arm of job.arms ?? [job]) {
+      const name = job.experiment?.arms[arm.index]?.name ?? job.experiment_arm?.name ??
+        (job.arms ? planName(arm).name : job.spec.version);
+      for (const round of arm.rounds) {
+        if (!round.live && arm.rounds.length > 1) continue;
+        const card = element('div', undefined, 'eval-live-card');
+        const title = element('div', undefined, 'eval-head-top');
+        const timing = element('div', undefined, 'note');
+        const warning = element('div', undefined, 'eval-notice');
+        const eid = round.evaluation_id;
+        title.append(element('strong', name + (arm.rounds.length > 1 ? ' · 第 ' + round.rep + ' 轮' : '')),
+          evalPill(evalTone(round.status), evalStatus(round.status)));
+        if (eid) title.append(button('平台 ' + eid + ' · 日志',
+          () => detail.openLog({id: arm.id, spec: job.spec}, round), 'link-button'));
+        const info = round.live ?? round.run ?? round;
+        const counts = element('div', undefined, 'eval-live-counts');
+        for (const [key, unit] of [['model_calls', ' 次模型请求'], ['tool_calls', ' 次工具调用'],
+          ['tokens_total', ' Token'], ['log_bytes', ' 字节日志']]) {
+          if (Number.isFinite(info[key])) counts.append(element('span', number.format(info[key]) + unit));
+        }
+        if (!counts.childElementCount) counts.textContent = '平台暂未返回用量和日志大小';
+        card.append(title, counts, timing, warning);
+        rows.push({round, timing, warning});
+        cards.append(card);
+      }
+    }
+    tick();
+  }
+  return {draw, tick};
+}
+
 function mountEvalJob(request, choose, reload) {
   const report = byId('eval-job-report');
   const stop = byId('eval-job-stop');
@@ -4385,10 +4505,12 @@ function mountEvalJob(request, choose, reload) {
   const status = byId('eval-job-status');
   const body = byId('eval-job-rounds');
   const detail = mountEvalDetail(request);
+  const progress = mountEvalProgress(request, reload, detail);
   let shown;
 
   function reset() {
     shown = undefined;
+    progress.draw();
     byId('eval-job-title').textContent = '公司评测任务';
     byId('eval-job-meta').textContent = '正在读取任务';
     status.textContent = '';
@@ -5077,9 +5199,11 @@ function mountEvalJob(request, choose, reload) {
 
   return {
     reset,
+    tick: progress.tick,
     draw(job) {
       shown = job;
       drawHead(job);
+      progress.draw(job);
       if (job.kind === 'ablation') drawComparison(job);
       else drawRun(job);
     },
@@ -5790,7 +5914,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       return cell ? (cell.passed ? '通过' : '未通过') : job.finished_at ? '未核实' : evalStatus(arm.status);
     };
     const basis = primary.simulated ? '模拟数据' : primary.pairs ? 'ASES ÷ OpenCode' : failed ? '本轮不可比' : '等待有效配对';
-    evalTiles([
+    const showingProgress = !job.finished_at && job.arms.some(arm => arm.rounds.some(r => r.live));
+    evalTiles(showingProgress ? [] : [
       ...job.arms.map(arm => [name(arm.index), verdict(arms[arm.index], arm),
         primary.simulated ? '模拟数据' : arms[arm.index]?.startup_code ? '未进入模型请求' :
           arms[arm.index]?.scout_timeout_s ? '探查限时 ' + arms[arm.index].scout_timeout_s + ' 秒' :
@@ -6745,12 +6870,13 @@ function mountLaunch() {
         }
       } else if (onPlatform(current?.kind) && !(evalFinished && Date.now() - evalRead < 15000)) {
         const job = await request(`/api/jobs/${current.id}`);
+        if (current !== selected) return;
         const key = JSON.stringify(job);
-        if (current === selected && key !== evalKey) {
+        if (key !== evalKey) {
           selected.group = job.group;
           evalView.draw(job);
           evalKey = key;
-        }
+        } else evalView.tick();
         const reading = (job.arms ?? [job]).some(arm => arm.rounds.some(row => row.reads?.some(read => read.pending)));
         evalFinished = reading || ['waiting', 'running'].includes(job.diagnosis?.status) ? undefined : job.finished_at;
         evalRead = Date.now();

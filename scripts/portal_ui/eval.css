@@ -142,6 +142,13 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 .eval-steps li:is([data-state="past"], [data-state="now"])::after { background: var(--electric); }
 .eval-steps li[data-state="now"] { color: var(--ink); font-weight: 600; }
 .eval-steps li[data-state="now"]::before { box-shadow: 0 0 0 4px var(--run-soft); }
+.eval-live { margin-top: 1rem; border-top: 1px solid var(--grid); padding-top: .85rem; font-variant-numeric: tabular-nums; }
+.eval-live .eval-head-top button { margin-inline-start: auto; font-size: .82rem; }
+.eval-live-cards { display: grid; gap: .75rem; margin: .6rem 0 0; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); }
+.eval-live-card { display: grid; align-content: start; gap: .4rem; padding: .8rem .9rem; border-radius: .6rem; background: var(--map-paper);
+  border: 1px solid var(--grid); font-size: .88rem; overflow-wrap: anywhere; }
+.eval-live [role=status]:not(:empty) { display: block; margin-top: .5rem; }
+.eval-live-counts { display: flex; flex-wrap: wrap; gap: .15rem 1rem; }
 .eval-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: .7rem; margin-top: 1.2rem; }
 .eval-tiles:empty { display: none; }
 .eval-tile { display: grid; gap: .1rem; align-content: start; padding: .75rem .9rem; border-radius: .6rem; background: var(--map-paper); border: 1px solid var(--grid); min-width: 0; }

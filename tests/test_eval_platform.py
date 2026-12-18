@@ -519,6 +519,30 @@ def test_batch_dispatch_collects_results_without_browser_and_keeps_them_after_re
             assert row["events"][-1]["message"] == "判题完成。" and row["synced_at"]
 
 
+def test_progress_route_only_schedules_reads_for_existing_runs(eval_endpoint, serve_portal, monkeypatch):
+    remote_time, clock = [0.0], _fake_clock(monkeypatch)
+    with eval_endpoint(clock=lambda: remote_time[0]) as (url, mock), serve_portal(eval_platform=EvalPlatform(url)) as request:
+        ident = request("POST", "/api/batches", _portal_spec(), authorized=True)[1]["id"]
+        path = f"/api/eval/jobs/{ident}/refresh-progress"
+        def snapshot():
+            return request("GET", f"/api/jobs/{ident}")[1]["rounds"][0]
+
+        _wait_for(lambda: snapshot()["synced_at"])
+        assert request("POST", path, {})[0] == 403
+        assert request("POST", path, {"evaluation_id": 77}, authorized=True)[0] == 400
+        clock[0] += 1
+        remote_time[0] = 4
+        assert request("POST", path, {}, authorized=True) == (202, {"queued": 1})
+        _wait_for(lambda: snapshot()["status"] == "running")
+        assert snapshot()["live"]["change"] == "status"
+        remote_time[0] = 10
+        clock[0] += 1
+        assert request("POST", path, {}, authorized=True) == (202, {"queued": 1})
+        _wait_for(lambda: snapshot()["phase"] == "complete")
+        assert request("POST", path, {}, authorized=True) == (202, {"queued": 0})
+        assert mock.run_posts == 1
+
+
 def test_in_flight_job_keeps_its_original_connection_across_swap_and_restart(eval_endpoint, serve_portal, monkeypatch):
     remote_time, worker_time = [0.0], _fake_clock(monkeypatch)
     with eval_endpoint(clock=lambda: remote_time[0], auth_token=_CREDENTIAL) as (original, old), \

@@ -109,6 +109,71 @@ def _sync(tasks):
     pytest.fail("Unexpected repeated work without clock advance")
 
 
+def test_running_pair_refresh_tracks_activity_without_resubmission(tmp_path, platform):
+    tasks = EvalTasks(tmp_path / "db", platform)
+    job = _submit(tasks, {**PILOT, "key": "smoke"})
+    sizes = {1: 1024, 2: 2000}
+    platform.run = lambda eid: {"status": "running", "tool_calls": 0}
+    platform.attempts = lambda eid: [{"id": eid, "model_calls": 5, "tool_calls": 3, "tokens_total": 123},
+                                     {"id": 100, "historical": True, "tool_calls": 99}]
+    platform.events = lambda eid: [{"event_type": "heartbeat", "message": str(platform.now)}]
+    platform.artifacts = lambda eid, aid: [{"id": 1, "kind": "agent_log", "bytes": sizes[int(aid)]},
+                                           {"id": 2, "kind": "agent_log", "bytes": platform.now, "historical": True}]
+    def rounds():
+        return [arm["rounds"][0] for arm in tasks.get(job)["arms"]]
+
+    assert not tasks.refresh_progress(job)  # no accepted runs
+    _sync(tasks)
+    a, b = rounds()
+    assert a["live"] == {"checked_at": 1000, "change": "initial", "pending": False, "incomplete": False,
+                         "tokens_total": 123, "tool_calls": 3, "model_calls": 5, "log_bytes": 1024}
+    assert "events" not in a and "attempts" not in a
+    assert a["progress_at"] == b["progress_at"] == 1000
+    platform.now += 15
+    sizes[2] += 20
+    _sync(tasks)
+    a, b = rounds()
+    assert a["progress_at"] == 1000 < a["synced_at"] == b["progress_at"] == 1015
+    assert b["live"]["log_bytes"] == 2020 and b["live"]["change"] == "log"
+    platform.now += 2
+    assert tasks.refresh_progress(job) == 2 and not tasks.refresh_progress(job)
+    assert all(r["live"]["pending"] for r in rounds())
+    platform.artifacts = Mock(side_effect=EvalPlatformError("not published", status=404))
+    _sync(tasks)
+    assert all(r["synced_at"] == 1017 and not r["live"]["pending"] for r in rounds())
+    assert rounds()[0]["progress_at"] == 1000
+    platform.run = Mock(side_effect=EvalPlatformError("unavailable", status=503))
+    platform.now += 20
+    _sync(tasks)
+    a, b = rounds()
+    assert a["live"]["incomplete"] and a["live"]["checked_at"] == a["synced_at"] == 1017
+    assert a["progress_at"] == 1000 and b["progress_at"] == 1015
+    platform.run = lambda eid: {"status": "failed"}
+    platform.attempts = lambda eid: []
+    assert tasks.refresh_progress(job) == 2
+    _sync(tasks)
+    assert not tasks.refresh_progress(job) and all("live" not in r for r in rounds())
+    assert len(platform.payloads) == 2
+    with pytest.raises(FileNotFoundError):
+        tasks.refresh_progress("unknown")
+
+
+def test_progress_refresh_preserves_claims_and_endpoint(tmp_path, platform):
+    tasks = EvalTasks(tmp_path / "db", platform)
+    job = _submit(tasks, {**PILOT, "key": "smoke"})
+    platform.run = lambda eid: {"status": "running"}
+    _sync(tasks)
+    with tasks._db() as db:
+        db.execute("UPDATE rounds SET ticket='held', due=1100 WHERE evaluation=1")
+    assert tasks.refresh_progress(job) == 1
+    _sync(tasks)
+    with tasks._db() as db:
+        assert tuple(db.execute("SELECT ticket,due FROM rounds WHERE evaluation=1").fetchone()) == ("held", 1100)
+    tasks.set_client(None, previous={})
+    with pytest.raises(EvalPlatformError, match="平台地址"):
+        tasks.refresh_progress(job)
+
+
 def test_new_smoke_jobs_build_four_distinct_packages_but_request_replay_keeps_them(tmp_path, platform, monkeypatch):
     runtime = tmp_path / "runtime"
     runtime.write_bytes(b"\x7fELF-test")

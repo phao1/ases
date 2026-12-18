@@ -60,6 +60,19 @@ def _artifacts(rows: list[dict]) -> list[dict]:
     return artifacts
 
 
+def running_log_size(client: EvalPlatform, eid: int, attempts: list[dict]) -> int | None:
+    """Single-task progress only. Never download log content or count previous attempts."""
+    current = [a for a in attempts if not _flag(a.get("historical"))]
+    if len(current) != 1 or not (aid := attempt_id(current[0])):
+        return None
+    try:
+        rows = _artifacts(client.artifacts(eid, aid))
+    except EvalPlatformError:
+        return None  # Many installations publish the manifest only after execution.
+    logs = [r for r in rows if r["kind"] == "agent_log" and not r["historical"]]
+    return logs[0]["bytes"] if len(logs) == 1 else None
+
+
 def _model_files(rows: list) -> list[str]:
     names = []
     for row in rows:

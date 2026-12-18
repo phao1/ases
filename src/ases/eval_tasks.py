@@ -259,7 +259,9 @@ class EvalTasks:
                 db.execute("UPDATE rounds SET page=1 WHERE phase='confirm'")
             for column, kind in (("waiting", "REAL"), ("abort_attempted", "INTEGER"), ("abort_error", "TEXT"),
                                  ("delivery", "TEXT DEFAULT '{}'"), ("runner_fault", "TEXT DEFAULT ''"),
-                                 ("progress_at", "REAL"), ("build_sha256", "TEXT"), ("retries", "INTEGER DEFAULT 0")):
+                                 ("progress_at", "REAL"), ("build_sha256", "TEXT"), ("retries", "INTEGER DEFAULT 0"),
+                                 ("checked_at", "REAL"), ("log_bytes", "INTEGER"), ("progress_kind", "TEXT"),
+                                 ("refresh_requested", "INTEGER NOT NULL DEFAULT 0")):
                 if column not in round_columns:
                     db.execute(f"ALTER TABLE rounds ADD COLUMN {column} {kind}")
             job_columns = {column[1] for column in db.execute("PRAGMA table_info(jobs)")}
@@ -630,7 +632,7 @@ class EvalTasks:
         if row is None:
             self._fetch_trace(trace, clients[trace["endpoint"]], ticket)
             return True
-        updates = {"due": time() + _POLL, "error": ""}
+        updates = {"due": time() + _POLL, "error": "", "refresh_requested": 0}
         audit = {}
         previous = json.loads(row["delivery"] or "{}")
         batch = _batch(row)
@@ -902,10 +904,13 @@ class EvalTasks:
         encoded = json.dumps(detail, ensure_ascii=False)
         terminal = status in _FINAL or status == "agent_done" and not spec.get("start_judge", True)
         quick = _quick(row)
-        if (not terminal and not quick and encoded == row["detail"] and row["synced"] is not None
+        smoke = json.loads(row["group_spec"] or "{}").get("experiment", {}).get("key") == "smoke"
+        checked = time()
+        if (not terminal and not quick and not smoke and not row["refresh_requested"]
+                and encoded == row["detail"] and row["synced"] is not None
                 and time() - row["synced"] < _REFRESH):
-            return {"error": row["error"]}  # nothing new to fetch; keep any pending warning visible
-        updates = {"detail": encoded, "status": status}
+            return {"error": row["error"], "checked_at": checked}
+        updates = {"detail": encoded, "status": status, "checked_at": checked}
         previous_events = json.loads(row["events"])
         events = previous_events
         try:
@@ -944,9 +949,22 @@ class EvalTasks:
                 return {**updates, **_missing_results(row, "答题记录")}
             return {**updates, "error": "等待平台答题记录。" if batch else str(exc),
                     "due": updates.get("due", time() + 30)}
-        previous = progress_signature(json.loads(row["detail"]), previous_events, json.loads(row["attempts"]))
-        if row["progress_at"] is None or previous != progress_signature(detail, events, attempts):
-            updates["progress_at"] = time()
+        old_attempts = json.loads(row["attempts"])
+        previous = progress_signature(json.loads(row["detail"]), previous_events, old_attempts)
+        current = progress_signature(detail, events, attempts)
+        changed = next((key for key in current if current[key] != previous[key]), None)
+        if row["progress_at"] is None:
+            changed = "initial"
+        if smoke and status == "running" and hasattr(client, "artifacts"):
+            size = eval_observability.running_log_size(client, eid, attempts)
+            if changed in ("initial", "attempt", "status"):
+                updates["log_bytes"] = None
+            if size is not None:
+                if size > (row["log_bytes"] or 0) and changed in (None, "event"):
+                    changed = "log"
+                updates["log_bytes"] = size
+        if changed:
+            updates.update(progress_at=time(), progress_kind=changed)
         updates.update(attempts=json.dumps(attempts, ensure_ascii=False), synced=time(), waiting=None)
         if terminal:
             if batch and status == "done" and not updates.get("runner_fault"):
@@ -1076,6 +1094,26 @@ class EvalTasks:
             evidence["run_version_matches"] = run["version_label"] == label
         return evidence
 
+    def refresh_progress(self, job_id: str) -> int:
+        """Bring forward the next read of accepted runs, leaving dispatch and live leases alone."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = list(db.execute("""SELECT r.*, j.endpoint, j.stop_requested FROM rounds r
+                                      JOIN jobs j ON j.id=r.job WHERE j.id=? OR j.group_id=?""", (job_id, job_id)))
+            if not rows:
+                raise FileNotFoundError(job_id)
+            if self.client_for(rows[0]["endpoint"]) is None:
+                raise EvalPlatformError("请恢复该任务原来的平台地址以继续同步。", status=409)
+            now = time()
+            pending = [(now, r["job"], r["rep"]) for r in rows
+                       if r["phase"] == "active" and r["evaluation"] and r["due"] is not None
+                       and r["ticket"] is None and not r["refresh_requested"] and r["stop_requested"] is None
+                       and not json.loads(r["delivery"]).get("auto_stop")]
+            db.executemany("UPDATE rounds SET due=min(?,due), refresh_requested=1 WHERE job=? AND rep=?", pending)
+        if pending:
+            self._wake.set()
+        return len(pending)
+
     def refresh_traces(self, job_id: str, rep: int) -> int:
         """Queue one read per current attempt. Even excluded rounds can be inspected."""
         client, eid = self.round_connection(job_id, rep)
@@ -1129,7 +1167,17 @@ class EvalTasks:
                  "synced_at": r["synced"], "error": " ".join(filter(None, (r["error"], r["abort_error"]))),
                  "events_error": r["events_error"], "run": json.loads(r["detail"]),
                  "attempts": json.loads(r["attempts"]), "events": json.loads(r["events"])} for r in rounds]
-        for row in rows:
+        for row, stored in zip(rows, rounds):
+            if row["phase"] == "active":
+                attempts = [a for a in row["attempts"] if not eval_observability._flag(a.get("historical"))]
+                single = attempts[0] if len(attempts) == 1 else {}
+                row["live"] = {"checked_at": stored["checked_at"] or stored["synced"],
+                               "change": stored["progress_kind"],
+                               "pending": bool(stored["refresh_requested"] or stored["ticket"]),
+                               "log_bytes": stored["log_bytes"], "incomplete": bool(stored["error"])}
+                for key in ("tokens_total", "tool_calls", "model_calls"):
+                    values = (row["run"].get(key), single.get(key))
+                    row["live"][key] = max((n for n in values if type(n) is int and n >= 0), default=None)
             # Apply the same display and evidence rules to snapshots saved before the upgrade.
             if len(row["events"]) >= EVENTS_LIMIT and not row["events_error"]:
                 row["events_error"] = _INCOMPLETE_EVENTS
@@ -1295,6 +1343,7 @@ class EvalTasks:
                     for row in arm["rounds"]:
                         row.pop("reads", None)
             arm["rounds"] = [{**{key: row[key] for key in fields}, "reads": row.get("reads", []),
+                              **({"live": row["live"]} if "live" in row else {}),
                               "tokens_total": row["run"].get("tokens_total"),
                               "tool_calls": row["run"].get("tool_calls")}
                              for row in arm["rounds"]]

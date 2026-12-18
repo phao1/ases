@@ -552,12 +552,13 @@ function mountLaunch() {
         }
       } else if (onPlatform(current?.kind) && !(evalFinished && Date.now() - evalRead < 15000)) {
         const job = await request(`/api/jobs/${current.id}`);
+        if (current !== selected) return;
         const key = JSON.stringify(job);
-        if (current === selected && key !== evalKey) {
+        if (key !== evalKey) {
           selected.group = job.group;
           evalView.draw(job);
           evalKey = key;
-        }
+        } else evalView.tick();
         const reading = (job.arms ?? [job]).some(arm => arm.rounds.some(row => row.reads?.some(read => read.pending)));
         evalFinished = reading || ['waiting', 'running'].includes(job.diagnosis?.status) ? undefined : job.finished_at;
         evalRead = Date.now();

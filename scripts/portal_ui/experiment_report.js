@@ -90,7 +90,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       return cell ? (cell.passed ? '通过' : '未通过') : job.finished_at ? '未核实' : evalStatus(arm.status);
     };
     const basis = primary.simulated ? '模拟数据' : primary.pairs ? 'ASES ÷ OpenCode' : failed ? '本轮不可比' : '等待有效配对';
-    evalTiles([
+    const showingProgress = !job.finished_at && job.arms.some(arm => arm.rounds.some(r => r.live));
+    evalTiles(showingProgress ? [] : [
       ...job.arms.map(arm => [name(arm.index), verdict(arms[arm.index], arm),
         primary.simulated ? '模拟数据' : arms[arm.index]?.startup_code ? '未进入模型请求' :
           arms[arm.index]?.scout_timeout_s ? '探查限时 ' + arms[arm.index].scout_timeout_s + ' 秒' :

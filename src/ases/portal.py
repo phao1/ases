@@ -658,6 +658,11 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 job_id = connection.submit({"experiment": body["selection"], "digest": body["digest"], "holdout": holdout},
                                            request_id=body["request_id"])
                 self._json(202, {"id": job_id})
+            elif match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/refresh-progress", path):
+                connection = self._local_eval_settings()
+                if self._body(optional=True):
+                    raise _RequestError(400, "刷新进度仅使用原任务的运行编号。")
+                self._json(202, {"queued": connection.tasks.refresh_progress(match[1])})
             elif match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/([1-9][0-9]{{0,18}})/refresh-traces", path):
                 connection = self._local_eval_settings()
                 if self._body(optional=True) or int(match[2]) >= 2**63:
