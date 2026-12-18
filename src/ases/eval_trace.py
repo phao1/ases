@@ -9,6 +9,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from math import isfinite
 
+from ases.core.edit_recovery import HTTP_ERROR, REPLY_CODES, reply_category
 from ases.core.source_metrics import numeric_metrics
 from ases.privacy import SecretRedactor
 
@@ -38,20 +39,6 @@ STARTUP_CODES = frozenset(_STARTUP_ERRORS.values())
 # include arbitrary upstream output. Only carry fixed categories into reports.
 _UNUSABLE = "8 consecutive unusable model replies. Last observation: "
 _GUIDANCE = ". Call exactly one listed function per turn. Use done when the task is complete."
-_REPLIES = {
-    "The reply was prose without an action": "prose",
-    "The model reply was truncated at the output limit. Use smaller tool arguments": "output_limit",
-    "Malformed or truncated JSON in tool arguments": "tool_json",
-    "Tool arguments must be a JSON object": "tool_object",
-    "Unknown tool name": "unknown_tool",
-    "Board review is disabled for this run": "disabled_review",
-    "Invalid chat completion message": "message",
-    "Expected a JSON object with an action name": "action_format",
-    "Expected a list of tool calls": "tool_format",
-    "Expected a tool call with a function and ID": "tool_format",
-    "Tool call is missing an ID": "tool_format",
-    "Tool call is missing a function": "tool_format",
-}
 
 
 def _stop_details(message: str) -> dict:
@@ -63,11 +50,10 @@ def _stop_details(message: str) -> dict:
         return {}
     result: dict[str, str | int] = {"stop_code": "unusable"}
     reason = message.removeprefix(_UNUSABLE).removesuffix(_GUIDANCE)
-    reason = re.sub(r"\n[1-9][0-9]* additional tool call\(s\) were not run\. Call one function per turn\.$", "", reason)
-    if code := _REPLIES.get(reason):
+    if (code := reply_category(reason)) != "other":
         result["last_reply"] = code
-    elif match := re.fullmatch(r"The upstream model gateway returned HTTP ([45][0-9]{2})\. Retry the previous action", reason):
-        result.update(last_reply="gateway", last_http_status=int(match[1]))
+    if match := HTTP_ERROR.fullmatch(reason):
+        result["last_http_status"] = int(match[1])
     return result
 
 
@@ -134,10 +120,15 @@ def _text(value: object) -> str:
 
 def _telemetry(value: dict) -> dict:
     counters = ("splits", "regions", "window", "requested_window", "max_delivered_tokens", "time_limit_s",
+                "output_cutoffs", "reasoning_cutoffs", "extended_output", "resumed_after_cutoff", "recovery_expert",
                 "unmetered", "rejected", "opencode_steps", "new_files", "expert_claims", "retained_claims",
                 "board_claims", "reviewed_claims")
     result = {key: value[key] for key in counters if key in value and
               (type(value[key]) is int and _number(value[key]) is not None or key == "regions" and value[key] is None)}
+    tail = value.get("unusable_tail")
+    if (isinstance(tail, list) and 1 <= len(tail) <= 8
+            and all(isinstance(item, str) and item in REPLY_CODES for item in tail)):
+        result["unusable_tail"] = tail
     if value.get("opencode_config") in ("default", "no_default_file", "provider_not_found", "no_base_url"):
         result["opencode_config"] = value["opencode_config"]
     if value.get("opencode") in ("scout", "native"):

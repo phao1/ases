@@ -1078,3 +1078,133 @@ def test_trace_counts_write_edit_done_with_reused_call_id(mock_attempt):
     trace = parse("\n".join(json.dumps(record) for record in records))
     assert trace["summary"]["tools"] == {"Write": 1, "Edit": 1, "done": 1}
     assert all(not event["pending"] for event in trace["events"] if event["kind"] == "tool")
+
+
+def test_recover_after_length_stop_without_executing_partial_edits(mock_attempt, tmp_path, monkeypatch):
+    _lock_window(monkeypatch, 200_000)
+    (tmp_path / "another.py").write_text("other_value = 11\n")
+    (tmp_path / "earlier.py").write_text("early_evidence = 42\n")
+    truncated = _reply(_call("Write", {"file": "partial.py", "content": "bad"}), text="partial", finish="length")
+    requests, events, _ = mock_attempt([
+        _function("Read", file="earlier.py"), _function("Read", file="another.py"),
+        _function("Read", file="value.py", scratchpad="Keep my plan"), truncated, _reply(text="", finish="length"),
+        _reply(text='{"kind":"finding","claims":[],"requests":[]}'), _edit(), _done(),
+    ])
+    assert len(requests) == 8
+    assert "at most 20 changed lines" in _user(requests[4]) and "early_evidence = 42" in _user(requests[4])
+    assert "tools" not in requests[5] and "[ASES automatic recovery]" in _user(requests[5])
+    compact = _user(requests[6])
+    assert "early_evidence = 42" not in compact
+    assert all(x in compact for x in ("Keep my plan", "value = 1", "Fix value.py", "temporarily hidden", "ask_region"))
+    assert "early_evidence = 42" in _user(requests[7]) and "temporarily hidden" not in _user(requests[7])
+    assert not (tmp_path / "partial.py").exists() and (tmp_path / "value.py").read_text() == "value = 2\n"
+    assert all("partial.py" not in str(row) for row in requests + events)
+    assert all(estimate_prompt(req) + req["max_tokens"] <= 200_000 for req in requests)
+    summary = eval_trace.parse_records(events)["summary"]
+    assert summary["turns"] == 7 and summary["tools"]["ask_region"] == 1
+    stats = summary["ases"]
+    assert stats["calls"] == {"main": 7, "expert": 1, "consult": 0}
+    assert stats["output_cutoffs"] == 2 and stats["recovery_expert"] == stats["resumed_after_cutoff"] == 1
+    assert "unusable_tail" not in stats
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_cutoff_advisory_obeys_expert_switch_and_eight_turn_stop(mock_attempt, tmp_path, monkeypatch, disabled):
+    _lock_window(monkeypatch, 200_000, abilities=abilities.without("experts") if disabled else abilities.ALL)
+    (tmp_path / "another.py").write_text("other_value = 11\n")
+    cutoff = _reply(text="", finish="length")
+    helper = [] if disabled else [_reply(text='{"kind":"finding","claims":[],"requests":[]}')]
+    requests, events, _ = mock_attempt([
+        _function("Read", file="another.py"), _function("Read", file="value.py"), cutoff, cutoff, *helper,
+        _reply(text="try again"), _reply(_call("Edit", '{"file":')), *([cutoff] * 4),
+    ], status=1)
+    assert len(requests) == 10 + len(helper) and "consecutive unusable" in events[-1]["result"]
+    summary = eval_trace.parse_records(events)["summary"]
+    stats = summary["ases"]
+    assert stats["calls"]["main"] == summary["turns"] == 10
+    assert stats["recovery_expert"] == stats["calls"]["expert"] == len(helper)
+    assert stats["output_cutoffs"] == 6 and stats["resumed_after_cutoff"] == 0
+    assert stats["unusable_tail"] == ["output_limit"] * 2 + ["prose", "tool_json"] + ["output_limit"] * 4
+    assert (tmp_path / "value.py").read_text() == "value = 1\n"
+
+
+def test_cutoff_cannot_consume_last_main_call_or_complete_an_edit(mock_attempt, tmp_path, monkeypatch):
+    _lock_window(monkeypatch, 200_000)
+    monkeypatch.setattr(eval_agent, "MAX_CALLS", 6)
+    (tmp_path / "another.py").write_text("other_value = 11\n")
+    cutoff = _reply(text="Incomplete text", finish="length")
+    requests, events, _ = mock_attempt([
+        _function("Read", file="another.py"), _function("Read", file="value.py"), _edit(), cutoff, cutoff, _done("real finish"),
+    ])
+    assert len(requests) == 6 and events[-1]["result"] == "real finish"
+    assert events[-1]["ases"]["recovery_expert"] == 0 and all("tools" in req for req in requests)
+
+
+def _reasoning_limit(total=16_384):
+    reply = _reply(text=None, finish="length")
+    reply["choices"][0]["message"]["reasoning_content"] = "private-reasoning-marker"
+    reply["usage"].update(completion_tokens=total, output_tokens_details={"reasoning_tokens": total})
+    return reply
+
+
+@pytest.mark.parametrize("cap, retry", [(None, 32_768), (65_536, 32_768), (24_000, 24_000), (4096, 4096)])
+def test_reasoning_only_shortens_prompt_and_raises_one_request_within_caps(mock_attempt, tmp_path, monkeypatch, cap, retry):
+    _lock_window(monkeypatch, 200_000)
+    if cap is not None:
+        monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"provider": {"myai": {
+            "models": {"model": {"limit": {"output": cap}}}}}}))
+    (tmp_path / "past.py").write_text("old_observation = 42\n")
+    normal = min(16_384, cap or 16_384)
+    requests, events, stderr = mock_attempt([
+        _function("Read", file="past.py"), _function("Read", file="value.py"),
+        _function("Read", file="value.py", scratchpad="verified public checkpoint"),
+        _reasoning_limit(normal), _edit(), _done(),
+    ])
+    assert [req["max_tokens"] for req in requests] == [normal] * 4 + [retry, normal]
+    assert all(estimate_prompt(req) + req["max_tokens"] <= 200_000 for req in requests)
+    assert "private-reasoning-marker" not in str(requests) + str(events) + stderr
+    assert "old_observation = 42" in _user(requests[3]) and "old_observation = 42" not in _user(requests[4])
+    assert all(item in _user(requests[4]) for item in ("past.py:L1-1", "verified public checkpoint", "one local subgoal"))
+    assert "old_observation = 42" in _user(requests[5])
+    stats = eval_trace.parse_records(events)["summary"]["ases"]
+    assert stats["output_cutoffs"] == stats["reasoning_cutoffs"] == stats["resumed_after_cutoff"] == 1
+    assert stats["extended_output"] == (retry if retry > normal else 0)
+    assert (tmp_path / "value.py").read_text() == "value = 2\n"
+
+
+def test_eight_reasoning_only_replies_keep_stop_and_do_not_replay_or_repeat_raise(mock_attempt, monkeypatch):
+    _lock_window(monkeypatch, 200_000)
+    requests, events, _ = mock_attempt([_reasoning_limit()] * 8, status=1)
+    assert [req["max_tokens"] for req in requests] == [16_384, 32_768] + [16_384] * 6
+    stats = eval_trace.parse_records(events)["summary"]
+    assert stats["last_reply"] == "reasoning_limit" and stats["turns"] == 8
+    assert stats["ases"]["unusable_tail"] == ["reasoning_limit"] * 8
+    assert "private-reasoning-marker" not in str(events) + str(requests)
+    assert events[-1]["usage"]["output_tokens"] == 131_072
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_extended_output_refusal_returns_to_normal_allowance(mock_attempt, monkeypatch, status):
+    _lock_window(monkeypatch, 200_000)
+    reply = _reasoning_limit()
+    del reply["choices"][0]["message"]["reasoning_content"]
+    requests, events, _ = mock_attempt([
+        reply, (status, {"error": {"message": "max_tokens is too high"}}), _edit(), _done(),
+    ])
+    assert [req["max_tokens"] for req in requests] == [16_384, 32_768, 16_384, 16_384]
+    assert events[-1]["ases"]["calls"]["main"] == 4 and not events[-1]["is_error"]
+
+
+def test_streamed_reasoning_limit_excludes_partial_tool_calls(monkeypatch):
+    client = eval_tools.EvalToolClient(exchange=eval_tools.ToolExchange("run"), context_window=200_000, model="m",
+                                       port=1, timeout_s=5)
+    for partial in (True, False):
+        delta = {"reasoning_content": "private-reasoning-marker"}
+        if partial:
+            delta["tool_calls"] = [{"index": 0, "function": {"name": "Edit", "arguments": '{"file":'}}]
+        payload = ("data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": "length"}]})
+                   + "\n\ndata: [DONE]\n\n").encode()
+        monkeypatch.setattr(client, "request", lambda *a, **kw: payload)
+        result = client.chat([], run_id="run", window=200_000)
+        assert ("reasoning only" in result.text) is not partial
+        assert "private-reasoning-marker" not in result.text and not client.exchange.call

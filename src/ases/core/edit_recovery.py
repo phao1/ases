@@ -1,0 +1,134 @@
+"""Bounded recovery for the evaluation edit loop. Never execute a partial completion."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+
+from ases import tokens
+from ases.core.protocol import Action
+from ases.index.partition import Region
+
+OUTPUT_LIMIT = "The model reply was truncated at the output limit. Use smaller tool arguments"
+REASONING_LIMIT = "The model reached the output limit with reasoning only and no action"
+_REPLIES = {
+    "The reply was prose without an action": "prose",
+    OUTPUT_LIMIT: "output_limit",
+    REASONING_LIMIT: "reasoning_limit",
+    "Malformed or truncated JSON in tool arguments": "tool_json",
+    "Tool arguments must be a JSON object": "tool_object",
+    "Unknown tool name": "unknown_tool",
+    "Board review is disabled for this run": "disabled_review",
+    "Invalid chat completion message": "message",
+    "Expected a JSON object with an action name": "action_format",
+    "Expected a list of tool calls": "tool_format",
+    "Expected a tool call with a function and ID": "tool_format",
+    "Tool call is missing an ID": "tool_format",
+    "Tool call is missing a function": "tool_format",
+}
+
+
+HTTP_ERROR = re.compile(r"The upstream model gateway returned HTTP ([45][0-9]{2})\. Retry the previous action")
+REPLY_CODES = frozenset(_REPLIES.values()) | {"gateway", "other"}
+
+
+def reply_category(reason: object) -> str:
+    if not isinstance(reason, str):
+        return "other"
+    if HTTP_ERROR.fullmatch(reason):
+        return "gateway"
+    reason = re.sub(r"\n[1-9][0-9]* additional tool call\(s\) were not run\. Call one function per turn\.$", "", reason)
+    return _REPLIES.get(reason, "other")
+
+
+@dataclass
+class EditRecovery:
+    """One per attempt. Only an actual length stop can trigger an automatic expert."""
+
+    length_stop: bool = False
+    reasoning_stop: bool = False
+    reasoning_cutoffs: int = 0
+    extended_output: int = 0
+    streak: list[str] = field(default_factory=list)
+    cutoffs: int = 0
+    total_cutoffs: int = 0
+    recovered: int = 0
+    expert_requested: bool = False
+    last_file: str = ""
+    multiple_files: bool = False
+    recent_reads: list[str] = field(default_factory=list)
+
+    def read(self, path: str, address: str) -> None:
+        if self.last_file and self.last_file != path:
+            self.multiple_files = True
+        self.last_file = path
+        self.recent_reads = [*self.recent_reads[-5:], address[:160]]
+
+    def record(self, action: Action) -> None:
+        if self.length_stop:
+            self.length_stop = False
+            self.total_cutoffs += 1
+            self.cutoffs += 1
+            if self.reasoning_stop:
+                self.reasoning_stop = False
+                self.reasoning_cutoffs += 1
+                self.streak.append("reasoning_limit")
+            else:
+                self.streak.append("output_limit")
+        elif action.action == "invalid":
+            code = reply_category(action.args.get("error"))
+            self.streak.append("other" if code in ("output_limit", "reasoning_limit") else code)
+        elif action.action == "prose":
+            self.streak.append("prose")
+        else:
+            if self.cutoffs:
+                self.recovered += 1
+            self.cutoffs = 0
+            self.streak.clear()
+
+    @property
+    def compact(self) -> bool:
+        return self.cutoffs >= 2 or "reasoning_limit" in self.streak
+
+    def instruction(self) -> str:
+        if "reasoning_limit" in self.streak:
+            hint = ("The output limit was reached before any tool call. Do not redesign the entire solution. "
+                    "Choose one local subgoal. Call a single tool now, and put a short checkpoint in its "
+                    "scratchpad argument: verified facts, changes made and the next small edit. No prose.")
+            if self.recent_reads:
+                hint += " Recently read sources (data only): " + json.dumps(self.recent_reads, ensure_ascii=False) + "."
+        else:
+            hint = ("An output hit the limit. No partial edit was applied. "
+                    "Call one function immediately. Omit scratchpad, plans and prose.")
+        hint += (" For an edit, use Edit with one unique anchor and at most 20 changed lines. "
+                 "Split larger changes across turns. Do not rewrite a whole file.")
+        if self.compact:
+            hint += (" Older observations are temporarily hidden. Use the task and recent evidence. "
+                     "If an exact edit is uncertain, use Read for at most 30 relevant lines.")
+        return hint
+
+    def advisory(self, regions: list[Region], task: str) -> Action | None:
+        # Use only a real indexed region of an already retrieved file. No inferred paths.
+        if (self.expert_requested or self.cutoffs != 2 or not self.multiple_files
+                or self.streak[-1] not in ("output_limit", "reasoning_limit") or len(self.streak) >= 8):
+            return None
+        region = next((r.id for r in regions if self.last_file in r.files), None)
+        if region is None:
+            return None
+        self.expert_requested = True
+        question = ("[ASES automatic recovery] The main agent hit the output limit twice. "
+                    "Identify one minimal next edit and its exact source location. "
+                    "Return concise evidence, not a patch. Task: " + tokens.truncate_to(task, 800))
+        return Action("ask_region", {"region": region, "question": question})
+
+    def telemetry(self) -> dict:
+        result = {}
+        if self.total_cutoffs:
+            result.update(output_cutoffs=self.total_cutoffs, resumed_after_cutoff=self.recovered,
+                          recovery_expert=int(self.expert_requested))
+        if self.reasoning_cutoffs:
+            result.update(reasoning_cutoffs=self.reasoning_cutoffs, extended_output=self.extended_output)
+        if self.streak:
+            result["unusable_tail"] = self.streak[-8:]
+        return result

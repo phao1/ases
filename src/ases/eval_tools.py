@@ -6,10 +6,12 @@ from dataclasses import dataclass, field
 
 from ases import tokens
 from ases.abilities import ALL
+from ases.core.edit_recovery import OUTPUT_LIMIT, REASONING_LIMIT, EditRecovery
 from ases.gateway.chat import estimate_prompt
 from ases.gateway.client import ChatResult, ContextOverflow, LLMError, ProxyClient, ReplyTruncated
 
 MAX_OUTPUT = 16_384
+RECOVERY_OUTPUT = 2 * MAX_OUTPUT
 _REPLAY_RESULT = 512
 _REPLAY_RESERVE = 4_000  # typical call and result; a larger call is handled by recomposing the prompt
 _TRANSIENT = {408, 425, 429}
@@ -115,6 +117,7 @@ class ToolExchange:
     previous: list[dict] = field(default_factory=list)
     skipped_calls: int = 0
     tools: Mapping[str, dict] = field(default_factory=lambda: TOOLS)
+    recovery: EditRecovery = field(default_factory=EditRecovery)
 
     @property
     def actions(self) -> dict[str, str]:
@@ -162,15 +165,17 @@ def _first_call(call: object, actions: Mapping[str, str] = ACTIONS) -> tuple[str
 
 
 class EvalToolClient(ProxyClient):
-    def __init__(self, *, exchange: ToolExchange, context_window: int, model: str, port: int, timeout_s: float):
+    def __init__(self, *, exchange: ToolExchange, context_window: int, model: str, port: int, timeout_s: float,
+                 recovery_output: int = MAX_OUTPUT):
         super().__init__(model=model, port=port, timeout_s=timeout_s)
         self.exchange = exchange
         self.actions = exchange.actions
         self.context_window = context_window
+        self.recovery_output = min(recovery_output, RECOVERY_OUTPUT)
 
     def complete(self, body: dict, *, run_id: str, window: int) -> ChatResult:
         # Use the same serialized estimate as the gateway so it never clips the output allowance.
-        if estimate_prompt(body) + MAX_OUTPUT > self.context_window:
+        if estimate_prompt(body) + body.get("max_tokens", MAX_OUTPUT) > self.context_window:
             raise ContextOverflow("Task, tools and replay exceed the available context window")
         return super().complete(body, run_id=run_id, window=self.context_window)
 
@@ -192,12 +197,30 @@ class EvalToolClient(ProxyClient):
                                      json_mode=json_mode, temperature=temperature)
         body = {"model": self.model, "messages": [*messages, *self.exchange.previous], "tools": list(self.exchange.tools.values()),
                 "parallel_tool_calls": False, "max_tokens": MAX_OUTPUT, "temperature": temperature, "stream": False}
+        recovery = self.exchange.recovery
+        # The next ordinary main turn consumes the retry. Never exceed the
+        # provider's declared output limit or the remaining context window.
+        if (not recovery.extended_output and recovery.streak[-1:] == ["reasoning_limit"]
+                and self.recovery_output > MAX_OUTPUT):
+            room = self.context_window - estimate_prompt(body) - _CONTEXT_MARGIN
+            if room > MAX_OUTPUT:
+                body["max_tokens"] = recovery.extended_output = min(self.recovery_output, room)
         try:
             result = self.complete(body, run_id=run_id, window=window)
+            # ProxyClient catches length stops with no visible text. A partial
+            # completion can also contain prose and even a parseable tool call.
+            if result.raw["choices"][0].get("finish_reason") == "length":
+                raise ReplyTruncated()
         except LLMError as exc:
             self.exchange.previous = []
             if isinstance(exc, ReplyTruncated):
-                return _invalid("The model reply was truncated at the output limit. Use smaller tool arguments")
+                recovery.length_stop = True
+                if exc.reasoning_only:
+                    recovery.reasoning_stop = True
+                    return _invalid(REASONING_LIMIT)
+                return _invalid(OUTPUT_LIMIT)
+            if body["max_tokens"] > MAX_OUTPUT and exc.status in (400, 422):
+                return _invalid("The gateway rejected the extended output request. Return to the normal allowance")
             if exc.status is None:
                 return _invalid(str(exc))
             if exc.status in _TRANSIENT or 500 <= exc.status < 600:

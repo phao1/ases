@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
 from ases import config
-from ases.gateway.chat import REPLY_TRUNCATED_HINT, budget_error, json_object, strip_thinking
+from ases.gateway.chat import (REPLY_TRUNCATED_HINT, budget_error, completion_from_sse, json_object,
+                               response_usage, strip_thinking, token_count)
 
 
 class ContextOverflow(RuntimeError):
@@ -30,8 +31,27 @@ class LLMError(RuntimeError):
 class ReplyTruncated(LLMError):
     """The completion used its output allowance before producing an answer."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, reasoning_only: bool = False) -> None:
         super().__init__(REPLY_TRUNCATED_HINT)
+        self.reasoning_only = reasoning_only
+
+
+def _reasoning_only(choice: dict, usage: object) -> bool:
+    """Keep only the stop category. A partial function call is a different failure."""
+    message = choice.get("message") or choice.get("delta") or {}
+    if not isinstance(message, dict) or message.get("tool_calls") or message.get("function_call"):
+        return False
+    if isinstance(content := message.get("content"), str) and strip_thinking(content).strip():
+        return False
+    if isinstance(value := message.get("reasoning_content"), str) and value.strip():
+        return True
+    if isinstance(usage, dict):
+        total = token_count(usage, "completion_tokens") or token_count(usage, "output_tokens")
+        for key in ("completion_tokens_details", "output_tokens_details"):
+            details = usage.get(key)
+            if total and isinstance(details, dict) and token_count(details, "reasoning_tokens") == total:
+                return True
+    return False
 
 
 @dataclass
@@ -70,7 +90,10 @@ class ProxyClient:
 
     def complete(self, body: dict, *, run_id: str, window: int) -> ChatResult:
         """Return a decoded response, including any tool calls in the original message."""
-        raw = json_object(self.request(body, run_id=run_id, window=window))
+        payload = self.request(body, run_id=run_id, window=window)
+        raw = json_object(payload)
+        if not raw and payload.lstrip().startswith(b"data:"):
+            raw = completion_from_sse(payload, response_usage(payload))
         choices = raw.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise LLMError("Invalid chat completion response")
@@ -79,7 +102,7 @@ class ProxyClient:
         content = message.get("content") if isinstance(message, dict) else None
         text = strip_thinking(content) if isinstance(content, str) else ""
         if not text.strip() and choice.get("finish_reason") == "length":
-            raise ReplyTruncated()
+            raise ReplyTruncated(reasoning_only=_reasoning_only(choice, raw.get("usage")))
         return ChatResult(text=text, usage=raw.get("usage") or {}, raw=raw)
 
     def request(self, body: dict, *, run_id: str, window: int) -> bytes:

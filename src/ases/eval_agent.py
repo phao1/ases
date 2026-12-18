@@ -30,7 +30,7 @@ from ases.core.protocol import Action
 from ases.core.source_metrics import source_steps
 from ases.eval_provider import parse_config, with_defaults
 from ases.eval_stream import EvalStream
-from ases.eval_tools import MAX_OUTPUT, EvalToolClient, ToolExchange, prompt_window, tools_for
+from ases.eval_tools import MAX_OUTPUT, RECOVERY_OUTPUT, EvalToolClient, ToolExchange, prompt_window, tools_for
 from ases.eval_transport import attempt_transport
 from ases.gateway.client import BudgetExhausted
 from ases.ledger import Ledger, summarize
@@ -68,7 +68,7 @@ class _AttemptModel:
     anthropic: bool = False
 
 
-def _model(route: str | None, *, opencode_alias: bool = False, window: int | None = None,
+def _model(route: str | None, *, opencode_alias: bool = False, window: int | None = None, recovery: bool = False,
            telemetry: dict | None = None) -> _AttemptModel:
     filename = os.environ.get("OPENCODE_CONFIG")
     path = Path(filename).expanduser().resolve() if filename else None
@@ -115,10 +115,11 @@ def _model(route: str | None, *, opencode_alias: bool = False, window: int | Non
         if type(context) is not int or context < 1:
             raise ValueError("Model context limit must be a positive integer")
         context = min(window, context)
-        output = limits.get("output", MAX_OUTPUT)
+        ceiling = RECOVERY_OUTPUT if recovery else MAX_OUTPUT
+        output = limits.get("output", ceiling)
         if type(output) is not int or output < 1:
             raise ValueError("Model output limit must be a positive integer")
-        max_output = min(output, MAX_OUTPUT)
+        max_output = min(output, ceiling)
         if definition.get("id", route) != route:
             upstream_model = definition["id"]
     if injected:
@@ -310,7 +311,7 @@ def _run(args: argparse.Namespace) -> int:
         if not prompt.strip():
             raise ValueError("Supply a task prompt as an argument or on stdin")
         selection = _model(args.model, opencode_alias=args.format == "json", window=settings.window,
-                           telemetry=telemetry)
+                           telemetry=telemetry, recovery=settings.opencode != "native")
         profile, key = selection.profile, selection.key
         if settings.window is not None:
             telemetry.update(requested_window=settings.window, window=profile.context_window)
@@ -338,7 +339,7 @@ def _run(args: argparse.Namespace) -> int:
                        redact=redact.text)
         names = {action: name for name, action in exchange.actions.items()} if selected != abilities.ALL else None
         edit = EditOptions(tool_mode=True, bash=bash, defer_index=True, show_map="map" in selected,
-                           tool_names=names, on_split=split)
+                           tool_names=names, on_split=split, recovery=exchange.recovery)
         with TemporaryDirectory(prefix="ases-eval-") as temp, _attempt_limit(settings.time_limit_s, telemetry):
             state_dir = Path(temp)
             opencode = None
@@ -364,7 +365,8 @@ def _run(args: argparse.Namespace) -> int:
                                          upstream=attempt_transport(profile, anthropic=selection.anthropic,
                                                                     original_model=selection.route, max_calls=MAX_CALLS),
                                          client_factory=partial(EvalToolClient, exchange=exchange,
-                                                                context_window=profile.context_window),
+                                                                context_window=profile.context_window,
+                                                                recovery_output=profile.max_output or MAX_OUTPUT),
                                          on_action=on_action, edit_options=edit, opencode=opencode,
                                          on_region_count=regions if "map" in selected else None,
                                          reply_redactor=SecretRedactor(None, secrets=secrets))
@@ -373,6 +375,7 @@ def _run(args: argparse.Namespace) -> int:
                     if steps := source_steps(result.meta):
                         telemetry["source_steps"] = steps
             finally:
+                telemetry.update(exchange.recovery.telemetry())
                 if opencode is not None:
                     telemetry.update(opencode_status=opencode.status, opencode_steps=opencode.steps)
                     if opencode.handoff:

@@ -486,3 +486,40 @@ def test_only_known_platform_failure_tags_are_evidence(code, tag):
     attempt["meta"]["failure"] = "private-tag"
     report = _run(plan, arms)
     assert "private-tag" not in str(report) and not report["findings"][0]["confirmed"]
+
+
+def test_only_verified_streak_categories_explain_the_eight_main_replies():
+    row = {"type": "result", "is_error": True, "num_turns": 57,
+           "result": "8 consecutive unusable model replies. Last observation: "
+                     "The model reply was truncated at the output limit. Use smaller tool arguments",
+           "ases": {"unusable_tail": ["prose", "tool_json", "other"] + ["output_limit"] * 5,
+                    "output_cutoffs": 5, "resumed_after_cutoff": 0, "recovery_expert": 1}}
+    facts = []
+    assert eval_diagnosis._trace_facts(eval_trace.parse_records([row])["summary"], facts) == "unusable_output_limit"
+    history = next(fact for fact in facts if "末 8 轮" in fact)
+    assert "只有文字" in history and "JSON 无法解析" in history and history.count("达到上限而被截断") == 5
+    assert "自动发起" in str(facts)
+    for invalid in (["private"] * 8, ["prose"] * 9, [{}] * 8, ["prose"] * 7, ["prose"] * 8, None):
+        row["ases"]["unusable_tail"] = invalid
+        summary = eval_trace.parse_records([row])["summary"]
+        facts = []
+        eval_diagnosis._trace_facts(summary, facts)
+        assert "未取得完整的逐轮原因" in str(facts) and "末 8 轮" not in str(facts)
+        assert "private" not in str(summary)
+
+
+def test_distinguish_eight_reasoning_stops_from_one_confirmed_length_stop():
+    plan, arms, _ = _smoke()
+    record = {"type": "result", "is_error": True, "num_turns": 57,
+              "result": "8 consecutive unusable model replies. Last observation: "
+                        "The model reached the output limit with reasoning only and no action",
+              "ases": {"output_cutoffs": 8, "reasoning_cutoffs": 8, "extended_output": 32768,
+                       "unusable_tail": ["reasoning_limit"] * 8, "calls": {"main": 57}}}
+    summary = eval_trace.parse_records([record])["summary"]
+    report = _run(plan, arms, {"full": {(1, "200"): summary}})
+    finding = report["findings"][0]
+    assert finding["confirmed"] and "连续 8 轮在推理阶段" in finding["title"]
+    assert "32768 Token" in str(report["evidence"]) and "没有产生正文或工具调用" in finding["hypothesis"]
+    del summary["ases"]["unusable_tail"]
+    finding = _run(plan, arms, {"full": {(1, "200"): summary}})["findings"][0]
+    assert "最后一轮" in finding["hypothesis"] and "末 8 轮" not in finding["hypothesis"]

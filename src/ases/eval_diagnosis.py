@@ -57,6 +57,8 @@ _LOG_FACTS = {
 }
 _PATCH_LABELS = {"nonempty": "非空", "empty": "为空", "missing": "未列出", "listed": "大小未知", "ambiguous": "有多份"}
 _REPLY_CAUSES = {
+    "reasoning_limit": ("推理阶段已达到输出上限，没有生成正文或工具调用",
+                        "查看主控缩短历史后的首个动作、重试的输出额度，以及是否收到了区域专家的证据。"),
     "prose": ("只有文字，没有可执行动作", "核对主控请求是否带有工具定义，模型是否按要求返回工具调用。"),
     "output_limit": ("输出达到上限而被截断", "核对最后几次请求的 finish_reason，尝试把大段编辑拆成小补丁。"),
     "tool_json": ("工具参数 JSON 无法解析", "核对返回的工具参数是否完整，再检查网关转换和模型输出上限。"),
@@ -75,9 +77,12 @@ _STOPS = {
                    "核对主控、专家、会商和探查各自的调用次数，找出重复调用。"),
     "unusable": ("主控连续 8 轮未取得可执行动作", "ASES 触发了连续 8 轮无可用动作的停止条件。",
                  "对照最后 8 次主控请求的响应状态、结束原因与工具参数格式。"),
+    "reasoning_streak": ("主控连续 8 轮在推理阶段用尽输出额度",
+                         "末 8 轮都没有产生正文或工具调用，主控达到连续失败上限后退出。",
+                         "核对模型实际允许的单次输出上限、加额请求的响应和专家返回的证据。"),
 }
 for _code, (_reason, _check) in _REPLY_CAUSES.items():
-    _STOPS["unusable_" + _code] = (_STOPS["unusable"][0], f"最后一轮{_reason}。前 7 轮的原因需分别核对。", _check)
+    _STOPS["unusable_" + _code] = (_STOPS["unusable"][0], f"最后一轮{_reason}。", _check)
 
 _PLATFORM_FAILURES = {"timeout": "超时", "orphan": "执行器失去任务跟踪", "infra": "基础设施异常",
                       "canceled": "任务取消", "agent": "答题程序异常"}
@@ -251,6 +256,16 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
     if calls:
         counts = "、".join(f"{label} {calls[key]} 次" for key, label in roles.items() if key in calls)
         facts.append(f"已记录的模型调用为{counts}。")
+    if type(total := ases.get("output_cutoffs")) is int and total > 0:
+        facts.append(f"主控共有 {total} 轮输出被截断。")
+        if type(n := ases.get("reasoning_cutoffs")) is int and 0 < n <= total:
+            facts.append(f"其中 {n} 轮只有推理，没有生成正文或工具调用。")
+        if type(limit := ases.get("extended_output")) is int and limit > 0:
+            facts.append(f"曾申请将一次主控请求的输出上限提高到 {limit} Token。")
+        if type(count := ases.get("resumed_after_cutoff")) is int and 0 <= count <= total:
+            facts.append(f"截断后恢复到可执行动作 {count} 次。")
+        if ases.get("recovery_expert") == 1:
+            facts.append("ASES 在截断后自动发起了一次只读区域专家请求。")
     for key, label in (("total_input_tokens", "输入（含缓存）"), ("output_tokens", "输出")):
         if type(value := trace.get(key)) in (int, float):
             facts.append(f"{label} {value} Token。")
@@ -291,6 +306,18 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
         return "scout"
     if trace.get("failed") is True and (stop := trace.get("stop_code")) in ("step_limit", "call_limit", "unusable"):
         facts.append(_STOPS[stop][1])
+        if stop == "unusable":
+            tail = ases.get("unusable_tail")
+            if (isinstance(tail, list) and len(tail) == 8
+                    and all(isinstance(item, str) and (item == "other" or item in _REPLY_CAUSES) for item in tail)
+                    and tail[-1] == trace.get("last_reply", "other")):
+                if tail == ["reasoning_limit"] * 8:
+                    facts.append(_STOPS["reasoning_streak"][1])
+                    return "reasoning_streak"
+                labels = [_REPLY_CAUSES[item][0] if item != "other" else "原因未识别" for item in tail]
+                facts.append("末 8 轮从早到晚依次为" + "、".join(labels) + "。")
+            else:
+                facts.append("未取得完整的逐轮原因，不能从末轮报错推断前 7 轮。")
         if stop == "unusable" and isinstance(last := trace.get("last_reply"), str) and last in _REPLY_CAUSES:
             stop += "_" + last
             facts.append(_STOPS[stop][1])

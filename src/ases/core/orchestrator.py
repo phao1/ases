@@ -33,6 +33,7 @@ from ases.core.answer_review import AUDIT_TYPES, AnswerReview, Disputes
 from ases.core.bash import BashResult
 from ases.core.call_budget import CallBudget, account
 from ases.core.consult import CONSULT_TOOL, consult
+from ases.core.edit_recovery import EditRecovery
 from ases.core.expert_messages import STRUCTURED_ADDRESSES
 from ases.core.experts import ask_region
 from ases.core.grep import GREP_TOOL, TOOLS_VERSION, GrepResult, search
@@ -73,6 +74,7 @@ class EditOptions:
     show_map: bool = True
     tool_names: Mapping[str, str] | None = None
     on_split: Callable[[], None] | None = None
+    recovery: EditRecovery | None = None
 
 
 class PromptOverflow(ValueError):
@@ -353,8 +355,8 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
         rules = rules.split("\nReply with exactly ONE JSON object", 1)[0]
         rules += ("\nCall exactly one function per turn. Use its scratchpad argument for your updated plan and "
                   "working notes. Store source-backed facts on the board when available.\n")
-        tools_text = ("Use the supplied function definitions. Browse from the map to an outline, then read the "
-                      "original source. Fix the root cause and keep existing tests passing. Make minimal edits.\n")
+        tools_text = ("Browse from the map to an outline, then read the original source. "
+                      "Fix the root cause in small edits. Keep tests passing.\n")
         if knowledge or protocol == "v2":
             tools_text += ADDRESS_GUIDANCE
         if tool_names is not None:
@@ -378,6 +380,8 @@ def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
                 tools_text += "Use list_regions to page through the repository directory.\n"
             if "ask_region" in tool_names and paged_regions:
                 tools_text += "Use region IDs from that directory when calling ask_region.\n"
+        if multi_agent and (tool_names is None or "ask_region" in tool_names):
+            tools_text += "For cross-component work use ask_region and verify its evidence.\n"
         if manual_tests:
             tools_text += BASH_TEST_GUIDANCE
     elif can_bash:
@@ -407,7 +411,7 @@ def _prompt_size(messages: list[dict], *, tool_mode: bool) -> int:
 
 def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "Budgets", *,
              view: PromptView | None = None, context: ProtocolRun | None = None,
-             tool_mode: bool = False) -> list[dict]:
+             tool_mode: bool = False, recovery: EditRecovery | None = None) -> list[dict]:
     """Assemble the prompt under budget: drop old observations, then shrink the map."""
     budget = window - MAX_OUTPUT - 200
     obs = st.observations[-b.obs_keep:]
@@ -415,6 +419,12 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
     board_budget = min(window // 6, b.obs_max)
     board = context.board.render(board_budget) if context is not None else None
     instruction = "Call exactly one function." if tool_mode else "Reply with one JSON object."
+    if recovery is not None and recovery.cutoffs:
+        instruction = recovery.instruction()
+        if recovery.compact:
+            # Keep a contiguous suffix so handoff evidence still matches what
+            # the model sees. Do not mutate history or drop the original task.
+            obs = obs[-(len(recovery.streak) + 2):]
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this
         # keeps the provider's prefix cache valid from one step to the next.
@@ -503,7 +513,7 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
                stop_on_overflow: bool, on_event: Callable[[dict], None] | None,
                handoff: OrchestratorHandoff | None, context: ProtocolRun | None = None,
                flat_map: str | None = None, tool_mode: bool = False,
-               show_map: bool = True) -> tuple[Action, PromptView | None]:
+               show_map: bool = True, recovery: EditRecovery | None = None) -> tuple[Action, PromptView | None]:
     view = PromptView() if handoff is not None or context is not None else None
     delivered = None
     if view is not None:
@@ -517,7 +527,7 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
     while True:
         repo_map = (idx.repo_map if flat_map is None else flat_map) if show_map else None
         msgs = _compose(system, repo_map, st, compose_window,
-                        idx.budgets, view=view, context=context, tool_mode=tool_mode)
+                        idx.budgets, view=view, context=context, tool_mode=tool_mode, recovery=recovery)
         started = time.time() if view is not None else 0.0
         try:
             action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow,
@@ -603,7 +613,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                  user_task: bool = False, recorder: HandoffRecorder | None = None,
                  step: int = 0, context: ProtocolRun | None = None, techniques: Techniques = Techniques(),
                  file_tools: bool = False, recursive: bool = False, track_file_reads: bool = False,
-                 on_split: Callable[[], None] | None = None) -> str | ToolResult | None:
+                 on_split: Callable[[], None] | None = None, advisory: bool = False) -> str | ToolResult | None:
     a, g = action.args, idx.graph
     view = idx.knowledge
     budget = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
@@ -632,7 +642,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
             options = {"recursive": True} if recursive else {}
             if on_split is not None:
                 options["on_split"] = on_split
-            if remaining == 1:
+            if remaining == 1 or advisory:
                 options["request_limit"] = 0
             result = ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")),
                                 llm=llm, run_id=run_id, window=window, recorder=recorder, step=step, protocol="v2",
@@ -1149,7 +1159,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         try:
             action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
                                       stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
-                                      flat_map=flat_map, tool_mode=options.tool_mode, show_map=options.show_map)
+                                      flat_map=flat_map, tool_mode=options.tool_mode, show_map=options.show_map,
+                                      recovery=options.recovery)
         except BudgetExhausted:
             if not isinstance(llm, CallBudget) or not llm.split:
                 raise
@@ -1165,6 +1176,18 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         if prose and previous_prose and edited:
             action = Action("done", action.args)
         previous_prose = prose
+        recovery = options.recovery
+        advisory = None
+        if recovery is not None:
+            recovery.record(action)
+            # Spend at most one read-only expert request, with no recursive
+            # fan-out, and leave a main turn to use its advice.
+            if (recovery.cutoffs == 2 and multi_agent and (tool_names is None or "ask_region" in tool_names)
+                    and not dirty_paths and st.steps + 1 < max_steps
+                    and isinstance(llm, CallBudget) and llm.split and llm.remaining(1)):
+                advisory = recovery.advisory(idx.regions, task.prompt)
+                if advisory is not None:
+                    action = advisory
         if on_action is not None:
             on_action(action, None)
         path_error = ""
@@ -1180,7 +1203,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 context.board.invalidate(dirty_paths, context.reader(idx.graph), step=st.steps)
             dirty_paths.clear()
         a = action.args
-        unusable = False
+        # Orchestrator assistance is not a usable reply from the main model.
+        unusable = advisory is not None
         if path_error:
             out = path_error
         elif options.tool_mode and action.action == "done" and not edited and not refused_done:
@@ -1296,9 +1320,9 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             try:
                 out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
                                    user_task=user_task, recorder=recorder, step=st.steps, context=context,
-                                   techniques=techniques, paged_regions=flat, recursive=recursive,
+                                   techniques=techniques, paged_regions=flat, recursive=recursive and advisory is None,
                                    track_file_reads=options.tool_mode and techniques.verify == "on",
-                                   on_split=options.on_split)
+                                   on_split=options.on_split, advisory=advisory is not None)
             except LLMError as exc:
                 if not options.tool_mode:
                     raise
@@ -1312,6 +1336,10 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         if on_action is not None and not options.tool_mode:
             on_action(action, out.text if isinstance(out, ToolResult) else out)
         _observe(st, action, out, idx.budgets, handoff, context, sources)
+        if recovery is not None and action.action in ("read", "read_file", "read_symbol"):
+            text = st.observations[-1].removeprefix(_observation_head(action))
+            if retrieved := source_trace.retrieved(action, text, idx.graph):
+                recovery.read(retrieved[1][0].location, retrieved[0])
         if on_action is not None and options.tool_mode:
             on_action(action, st.observations[-1].removeprefix(_observation_head(action)))
         st.steps += 1

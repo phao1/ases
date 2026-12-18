@@ -130,6 +130,47 @@ def check_scout_handoff(binary: Path) -> None:
     print("PASS scout bounded search, metered handoff and main edit", flush=True)
 
 
+def check_length_recovery(binary: Path) -> None:
+    main = 0
+    scout = fixture(True, False, False)
+
+    def respond(number: int, body: dict, root: Path) -> dict:
+        nonlocal main
+        tools = {item["function"]["name"] for item in body.get("tools", [])}
+        messages = str(body["messages"])
+        if "done" not in tools:
+            if "[ASES automatic recovery]" in messages:
+                require(not tools, "Recovery expert received write tools")
+                return completion(text='{"kind":"finding","claims":[],"requests":[]}')
+            return scout(number, body, root)
+        main += 1
+        require(PLAN in messages, "Recovery lost the scout handoff")
+        if main in (1, 2):
+            return completion(call("Read", {"file": "other.py" if main == 1 else "value.py"}))
+        if main in (3, 4):
+            limit = 16_384 if main == 3 else 32_768
+            require(body["max_tokens"] == limit, "Expected exactly one extended retry")
+            reply = completion(reason="length")
+            reply["choices"][0]["message"]["reasoning_content"] = "private-reasoning-marker"
+            reply["usage"].update(completion_tokens=limit, output_tokens_details={"reasoning_tokens": limit})
+            return reply
+        if main == 5:
+            require("temporarily hidden" in messages and "ask_region" in messages, "Missing compact recovery turn")
+            require(body["max_tokens"] == 16_384, "Extended allowance persisted past retry")
+            return completion(call("Edit", EDIT))
+        require(main == 6, "Unexpected additional main turn")
+        return completion(call("done", {"summary": "Updated"}))
+
+    with Contract(binary).run(respond, prepare=checkout, files={"other.py": "other = 0\n"}) as run:
+        stats = parse(run.stdout)["summary"]["ases"]
+        require(stats["reasoning_cutoffs"] == 2 and stats["resumed_after_cutoff"] == 1, "Missing recovery evidence")
+        require("private-reasoning-marker" not in run.stdout + run.stderr + str(run.requests), "Replayed hidden text")
+        require(stats["calls"]["expert"] == 1 and stats["calls"]["main"] == 6, "Incorrect expert accounting")
+        require(sum(stats["calls"].values()) == len(run.requests), "Unmetered recovery")
+        require("+value = 2" in git(run.root, "diff"), "Main agent failed to edit after a length stop")
+    print("PASS scout, two output cutoffs, metered recovery expert, main edit and finish", flush=True)
+
+
 def check_quick() -> None:
     class Suite:
         base_url = "https://example.invalid/eval"
@@ -176,6 +217,7 @@ def main() -> None:
             check(binary, mode, window, "openai", create=window == 1_000_000)
             if mode == "scout":
                 check_scout_handoff(binary)
+                check_length_recovery(binary)
             if mode == "scout" or window == 1_000_000:
                 check(binary, mode, window, "anthropic", create=mode == "scout")
 
