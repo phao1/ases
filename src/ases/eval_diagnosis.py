@@ -11,6 +11,7 @@ from ases import eval_experiments, eval_observability
 from ases.eval_metrics import (_resources, attempt_readback, execution_evidence, execution_failed, graded_result,
                                matching_attempts, trace_tool_calls)
 from ases.eval_platform import EvalPlatform, EvalPlatformError
+from ases.eval_recordings import rounds_fact as _rounds_fact, runner_fact
 from ases.eval_tools import ACTIONS
 from ases.gateway.chat import encode_request, json_object, strip_thinking
 from ases.privacy import SecretRedactor
@@ -60,6 +61,8 @@ _RULES = {
     "timeout": ("联调时间已用完", "本次在限定时间内未完成。", "核对最后一次模型请求和工具调用耗时，再决定是否用标准时限复测。"),
     "scout_timeout": ("OpenCode 只读探查超时", "探查达到单独的时限，未能把计划交给 ASES 主控。",
                       "检查探查步数和最后一次模型请求。更新程序后新建单题联调，确认探查成功且主控至少调用一次模型。"),
+    "sigterm": ("执行被中止 · 收到 SIGTERM", "程序结束事件确认收到终止信号。信号来源仍需核对。",
+                "对照 Worker 的限时命令、停止操作和容器事件，检查中止前最后一条模型请求。"),
     "exit_124": ("退出码 124 · 疑似外层超时", "限时命令超时常返回 124。仅凭退出码无法确定限时、计时方或中止阶段。",
                  "核对执行器中返回 124 的命令、实际时限和起止时间。再查 Worker 的最后活动、实录代理请求和日志归档结果。"),
     "no_log": ("执行失败 · 缺少可用轨迹", "现有记录无法确定程序在哪一步退出。",
@@ -124,6 +127,7 @@ def _sample(plan: dict, arms: list[dict], metrics: dict, traces: dict) -> tuple[
             priority = (not any(key == "north" for key, _ in peers), not peers, not full, trace is None)
             cases.append({"arm": index, "smoke": smoke, "task": task, "rep": rep, "evaluation_id": row.get("evaluation_id"),
                           "attempt_id": aid, "attempt": attempt, "trace": trace, "peers": peers, "priority": priority,
+                          "single": len(row["attempts"]) == 1 and row.get("run", {}).get("task_count", 1) == 1,
                           "read": attempt_readback(row, aid) if smoke and not trace else {}})
     # Give different tasks a chance to appear before a second repetition of the same task.
     ordered = sorted(cases, key=lambda case: (*case["priority"], case["task"], case["rep"], case["arm"]))
@@ -156,23 +160,6 @@ def _detail(client: EvalPlatform, case: dict, facts: list[str]) -> str | None:
     except (EvalPlatformError, OSError):
         facts.append("本次未取到对应判题明细或产物清单。")
     return None
-
-
-def _rounds_fact(client: EvalPlatform, evaluation: int, aid: str) -> str:
-    """Inspect one bounded preview locally. Never persist request or response contents."""
-    try:
-        content = client.rounds(evaluation, aid)
-        if content.clipped:
-            return "平台 rounds 超出预览上限，未统计请求条数。"
-        rows = json.loads(content.data)
-    except (OSError, ValueError, RecursionError):
-        return "未能读取平台 rounds，无法核实模型请求。"
-    if isinstance(rows, list):
-        if not rows:
-            return "平台 rounds 返回空列表，不能据此认定没有模型请求。"
-        if all(isinstance(r, dict) and isinstance(r.get("request"), dict) and r["request"] for r in rows):
-            return f"平台 rounds 列出 {len(rows)} 条请求记录，无法据此确认调用角色或请求是否成功。"
-    return "平台 rounds 格式无法核实，未统计请求条数。"
 
 
 def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
@@ -242,6 +229,11 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
                      f"层级展开 {usage.get('overview', 0)} 次。")
     if trace.get("failed") is True:
         facts.append("程序结束事件标记执行失败。")
+        if trace.get("sigterm") is True:
+            facts.append("程序结束事件确认收到 SIGTERM。")
+            if ases.get("opencode") == "scout" and ases.get("opencode_status") == "succeeded":
+                facts.append("收到信号前，OpenCode 只读探查已成功完成。")
+            return "sigterm"
     if ases.get("rejected"):
         facts.append(f"网关因上下文超限拒绝了 {ases['rejected']} 次请求。")
     if ases.get("opencode") == "scout" and ases.get("opencode_status") == "failed":
@@ -315,6 +307,7 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
         facts.append(f"agent_exit 为 {code}。")
     trace = _trace_facts(case["trace"], facts)
     detail = _detail(client, case, facts) if client and not error and not passed else None
+    checks = []
     issues = {trace, detail}
     if error:
         issues.add("execution")
@@ -329,12 +322,17 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
             facts.append("仅凭缺少轨迹无法判断程序是否启动、是否调用模型或使用工具。")
             issues.add("no_log")
             if "exit_124" in issues and client and case["evaluation_id"] and case["attempt_id"]:
-                facts.append(_rounds_fact(client, case["evaluation_id"], case["attempt_id"]))
+                checks.append(_rounds_fact(client, case["evaluation_id"], case["attempt_id"]))
+                if case["single"]:
+                    checks.append(runner_fact(client, case["evaluation_id"]))
+                facts.extend(checks)
     issue = next((key for key in _RULES if key in issues), "review")
     evidence = {key: case[key] for key in ("arm", "task", "rep", "evaluation_id", "attempt_id")}
     evidence.update(id=ident, facts=facts, status=attempt.get("status"), passed=passed, execution_failed=error)
     if case["smoke"] and not summary and error:
         evidence["no_trace"] = True
+    if checks:
+        evidence["recording_checks"] = checks
     return evidence, issue
 
 
@@ -464,7 +462,7 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
     for issue, ids in groups.items():
         title, hypothesis, suggestion = _RULES[issue]
         findings.append({"title": title, "hypothesis": hypothesis, "suggestion": suggestion, "evidence_ids": ids,
-                         "confirmed": issue in _STARTUP or issue == "scout_timeout"})
+                         "confirmed": issue in _STARTUP or issue in ("scout_timeout", "sigterm")})
     summary = (f"ASES 各组共 {total} 次未通过或执行出错，选取 {len(cases)} 次，另有 {total - len(cases)} 次未展开。"
                if cases else "尚无可分析的 ASES 失败记录。")
     if plan.get("key") == "smoke":

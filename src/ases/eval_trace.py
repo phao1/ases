@@ -181,9 +181,11 @@ class _Trace:
     failed: bool | None = None
     startup_code: str | None = None
     scout_timeout_s: int | None = None
+    sigterm: bool = False
 
     def failure_message(self, message: object) -> None:
         self.startup_code = _startup_code(message)
+        self.sigterm = message == "Attempt stopped by SIGTERM"
         # Terminal messages only. A quoted error in a prompt or tool result is not evidence.
         match = re.fullmatch(r"OpenCode scout timed out after ([1-9][0-9]{0,4})s",
                              message.strip() if isinstance(message, str) else "")
@@ -344,6 +346,8 @@ class _Trace:
         if millis is not None and (api is not None or failed is True):
             details["duration_ms"] = millis
         if failed is True:
+            if self.sigterm:
+                details["sigterm"] = True
             if (self.scout_timeout_s and ases and ases.get("opencode") == "scout"
                     and ases.get("opencode_status") == "failed" and not ases.get("timed_out")):
                 ases["scout_timeout_s"] = self.scout_timeout_s

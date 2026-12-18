@@ -407,3 +407,19 @@ def test_scout_timeout_requires_exact_terminal_evidence():
         assert "scout_timeout_s" not in eval_trace.parse(json.dumps(row))["summary"]["ases"]
     row = {"type": "error", "error": {"data": {"message": msg}}, "ases": ases}
     assert eval_trace.parse(json.dumps(row))["summary"]["ases"]["scout_timeout_s"] == 300
+
+
+def test_terminal_sigterm_is_different_from_scout_timeout_or_quoted_output():
+    plan, arms, _ = _smoke()
+    arms[0]["rounds"][0]["attempts"][0]["agent_exit"] = 124
+    event = {"type": "result", "is_error": True, "result": "Attempt stopped by SIGTERM",
+             "ases": {"opencode": "scout", "opencode_status": "succeeded", "calls": {"main": 1}}}
+    trace = eval_trace.parse(json.dumps(event))["summary"]
+    client = Mock()
+    report = _run(plan, arms, {"full": {(1, "200"): trace}}, client=client)
+    assert "SIGTERM" in report["findings"][0]["title"] and report["findings"][0]["confirmed"]
+    assert "只读探查已成功完成" in str(report["evidence"])
+    client.run_log.assert_not_called()
+    client.rounds.assert_not_called()
+    for change in ({"is_error": False}, {"result": "quoted Attempt stopped by SIGTERM"}, {"type": "user"}):
+        assert "sigterm" not in eval_trace.parse(json.dumps(event | change))["summary"]

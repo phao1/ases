@@ -759,6 +759,7 @@ def test_smoke_exit_124_checks_rounds_only_until_the_current_log_arrives(tmp_pat
     platform.artifacts = lambda eid, aid: [] if eid == 1 else [{"id": 9, "kind": "agent_log"}]
     platform.artifact = Mock(return_value=EvalContent(b'{"type":"result","is_error":false}', None, False))
     platform.rounds = Mock(return_value=EvalContent(b'[{"request":{"messages":["private-sample"]}}]', None, False))
+    platform.run_log = Mock(return_value=EvalContent(b"(no log)", None, False))
     tasks = EvalTasks(tmp_path / "db", platform)
     job = _submit(tasks, {**PILOT, "key": "smoke", "inferhub": False})
     _sync(tasks)
@@ -776,6 +777,7 @@ def test_smoke_exit_124_checks_rounds_only_until_the_current_log_arrives(tmp_pat
     assert "1 条请求记录" not in str(updated["diagnosis"])
     assert not updated["experiment_metrics"]["comparisons"][0]["single_task"]["arms"][0]["missing_log"]
     platform.rounds.assert_called_once_with(1, "1")
+    platform.run_log.assert_called_once_with(1)
     assert len(platform.payloads) == len(platform.builds) == 2
 
 
