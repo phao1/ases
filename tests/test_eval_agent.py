@@ -1246,6 +1246,57 @@ def test_repeated_reasoning_stops_keep_focus_across_usable_actions_and_measure_c
     assert stats["reasoning_cutoffs"] == stats["resumed_after_cutoff"] == 2
     assert stats["reasoning_wait_ms"] == 2000 and stats["reasoning_output_tokens"] == 32_768
     assert stats["focused_turns"] == 8 and "closing_turns" not in stats
+    assert stats["focus_after"] == 2 and stats["reasoning_relapses"] == 1
+
+
+def test_eval_scout_keeps_short_history_after_first_recovery_without_losing_checkpoint(
+        mock_attempt, monkeypatch, tmp_path):
+    _lock_window(monkeypatch, 200_000, opencode="scout")
+    monkeypatch.setattr(eval_bundle, "extract_opencode", lambda state: state / "opencode")
+    monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", lambda *a, **kw: "Investigate value.py")
+    (tmp_path / "past.py").write_text("old_observation = 42\n")
+    read = _function("Read", file="value.py", scratchpad="verified public checkpoint")
+    requests, events, stderr = mock_attempt([
+        _function("Read", file="past.py"), read, read, _reasoning_limit(), *([read] * 7), _edit(), _done(),
+    ])
+    assert "old_observation = 42" in _user(requests[3])
+    for body in requests[5:12]:
+        text = _user(body)
+        assert "old_observation = 42" not in text
+        assert "verified public checkpoint" in text and "Fix value.py" in text
+        assert "Reasoning limit." in text and "Repeated reasoning limits" not in text
+    assert "Reasoning limit." not in _user(requests[-1])
+    assert "private-reasoning-marker" not in str(requests) + str(events) + stderr
+    assert all(estimate_prompt(req) + req["max_tokens"] <= 200_000 for req in requests)
+    assert [r["max_tokens"] for r in requests].count(32_768) == 1
+    stats = eval_trace.parse_records(events)["summary"]["ases"]
+    assert stats["focus_after"] == 1 and stats["focused_turns"] == 8 and stats["reasoning_relapses"] == 0
+    assert stats["resumed_after_cutoff"] == 1 and (tmp_path / "value.py").read_text() == "value = 2\n"
+
+
+def test_early_focus_sends_less_history_in_controlled_replay(mock_attempt, monkeypatch, tmp_path):
+    _lock_window(monkeypatch, 200_000, opencode="scout")
+    monkeypatch.setattr(eval_bundle, "extract_opencode", lambda state: state / "opencode")
+    monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", lambda *a, **kw: "Investigate value.py")
+    (tmp_path / "past.py").write_text("".join(f"original_{i} = {i}\n" for i in range(200)))
+    read = _function("Read", file="value.py", scratchpad="public checkpoint")
+    replies = [_function("Read", file="past.py"), read, read, _reasoning_limit(), read, read,
+               _reasoning_limit(), read, _edit(), _done()]
+    record = orchestrator.EditRecovery.record
+
+    def prior(self, action):
+        self.focus_on_first = False
+        return record(self, action)
+
+    current, after, _ = mock_attempt(replies)
+    result = (tmp_path / "value.py").read_bytes()
+    (tmp_path / "value.py").write_text("value = 1\n")
+    monkeypatch.setattr(orchestrator.EditRecovery, "record", prior)
+    control, before, _ = mock_attempt(replies)
+    assert result == (tmp_path / "value.py").read_bytes() == b"value = 2\n"
+    assert [r["max_tokens"] for r in current] == [r["max_tokens"] for r in control]
+    assert after[-1]["ases"]["reasoning_relapses"] == before[-1]["ases"]["reasoning_relapses"] == 1
+    assert sum(map(estimate_prompt, current)) < sum(map(estimate_prompt, control))
 
 
 def test_standard_scout_soft_finish_preserves_actual_edit_and_done(mock_attempt, monkeypatch, tmp_path):

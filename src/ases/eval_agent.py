@@ -382,6 +382,9 @@ def _run(args: argparse.Namespace) -> int:
         standard = settings.opencode == "scout" and settings.window == 200_000 and settings.time_limit_s is None
         if standard:
             exchange.recovery.finish_by = started + _SOFT_FINISH_S
+            # Keep the same short history after the first recovery action. No
+            # change to the output allowance, retry limit or expert trigger.
+            exchange.recovery.focus_on_first = True
         parallel = standard and "experts" in selected
         edit = EditOptions(tool_mode=True, bash=bash, defer_index=True, show_map="map" in selected,
                            tool_names=names, on_split=split, recovery=exchange.recovery,
