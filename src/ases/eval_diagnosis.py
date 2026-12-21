@@ -7,7 +7,7 @@ import re
 from collections import defaultdict
 from http.client import HTTPConnection, HTTPException
 
-from ases import eval_experiments, eval_observability
+from ases import eval_experiments, eval_observability, eval_performance, eval_profile_inputs
 from ases.eval_metrics import (_resources, attempt_readback, execution_evidence, execution_failed, graded_result,
                                matching_attempts, trace_tool_calls)
 from ases.eval_platform import EvalPlatform, EvalPlatformError
@@ -143,6 +143,7 @@ def trace_markers(trace: dict) -> dict:
         if len(errors) == 3:
             break
     markers = {"tool_errors": errors} if errors else {}
+    markers.update(eval_profile_inputs.tool_marks(trace.get("events", [])))
     if trace.get("summary", {}).get("stop_code") == "step_limit":
         tail = [e for e in trace.get("events", []) if e["kind"] == "tool"
                 and not e["tool"].startswith("opencode_")][-10:]
@@ -582,7 +583,11 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
         '平台判题与程序退出分别报告。若平台判题通过但程序异常结束，保留通过结论并单列退出原因。'
         '退出码 124 只能提示可能有外层超时，不能推断具体限时或中止阶段。缺少做题日志时优先核查执行器与归档记录。'
         '仅在各组均有直接证据时合并原因。通过时说明已验证的环节与未覆盖项，不要推断有故障或性能提升。'
-        '只输出 JSON 对象 {"findings":[{"title":"环节","hypothesis":"待验证假设",'
+        '同题同轮要结合两组证据，分别解释调用次数、平均用量、非缓存输入、输出、并行开销与截止条件。'
+        '不要把缓存量当成账单，不能将并发 API 累计时长当作程序时长。即使通过也要分析高成本路径。'
+        '逐条按影响排序，指出支持数字、反证或缺失信息。先解释可执行动作在哪里中断，再提单变量实验、验收指标和回退条件。'
+        '如有优化候选，optimization_id 只可选对应证据列出的候选编号。不要编造技术名或代码路径。'
+        '只输出 JSON 对象 {"findings":[{"title":"环节","optimization_id":"候选编号或空字符串","hypothesis":"待验证假设",'
         '"suggestion":"下一轮只改一个因素的实验与观测指标","evidence_ids":["E1"]}]}，最多 4 项。'
         '每项引用输入中直接支持该假设的证据编号。轨迹计数不代表通信内容或成功率，相关性不能证明原因。'
         '仅基于给定事实，证据不足时写明缺少什么。不得猜测代码、题意、具体模型或失败用例内容。'
@@ -600,6 +605,10 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
         if not isinstance(ids, list) or not 1 <= len(ids) <= _SAMPLE or any(i not in observations for i in ids):
             raise _AnalysisError("InferHub 返回的证据编号无法核对。")
         finding = {"evidence_ids": list(dict.fromkeys(ids))}
+        candidate = row.get("optimization_id")
+        if isinstance(candidate, str) and candidate and any(
+                fact.startswith(f"优化候选 {candidate} · ") for i in ids for fact in observations[i]):
+            finding["optimization_id"] = candidate
         for field in ("title", "hypothesis", "suggestion"):
             value = row[field]
             if not isinstance(value, str) or not value.strip() or len(value) > 500:
@@ -699,6 +708,10 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
             result["summary"] += "两组日志均确认同一启动错误，请先查共用的执行器配置。"
         elif any(row["execution_failed"] and row["passed"] is not True for row in evidence):
             result["summary"] += "请分别核对两组的执行记录，执行失败不能用来判断解题能力。"
+    if plan.get("key") and any(arm.get("rounds") for arm in arms):
+        profile = eval_performance.build(plan, arms, traces, evidence, client)
+        if profile["panels"]:
+            result["performance"] = profile
     if inferhub and evidence:
         try:
             selected, route, generated = _infer(evidence, model)
@@ -710,6 +723,14 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
             result["note"] = "InferHub 返回的分析内容格式不符合要求。已采用本机规则。"
         else:
             # A model hypothesis must never overwrite a confirmed execution error.
+            for panel in result.get("performance", {}).get("panels", []):
+                for action in panel["actions"]:
+                    ident = next((r.get("evidence") for r in panel["rows"] if r["index"] == action["index"]), None)
+                    match = next((g for g in generated if g.get("optimization_id") == action["id"]
+                                  and ident in g["evidence_ids"]), None)
+                    if match:
+                        action["hypothesis"] = match["hypothesis"]
+                        action["experiment"] = match["suggestion"]
             confirmed = [item for item in findings if item["confirmed"]]
             known = {key for item in confirmed for key in item["evidence_ids"]}
             suggestions = [item for item in generated if known.isdisjoint(item["evidence_ids"])]

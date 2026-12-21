@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from ases import abilities, config, eval_archive, eval_controller, eval_dispatch, eval_experiments
-from ases import eval_holdout, eval_observability
+from ases import eval_holdout, eval_observability, eval_report
 from ases import eval_platform as platform_api
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
 from ases.agents.kernels import KernelUnavailable
@@ -542,6 +542,18 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 raise _RequestError(400, "评测平台查询参数不能重复。")
             if path == "/api/eval/settings" and not fields:
                 self._json(200, self._local_eval_settings().public())
+                return
+            if match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/analysis\.html", path):
+                if fields and fields != {"download": ["1"]}:
+                    raise _RequestError(400, "报告参数有误。")
+                job = self._local_eval_settings().tasks.get(match[1])
+                review = job.get("diagnosis", {})
+                if not eval_archive.allowed(job):
+                    raise _RequestError(403, "正式验收不提供逐题诊断。")
+                if review.get("status") != "ready" or not review.get("performance"):
+                    raise _RequestError(404, "暂无性能报告，请在任务页面查看分析状态。")
+                self._send(200, eval_report.render(review), "text/html",
+                           filename=f"ases-analysis-{match[1]}.html" if fields else None)
                 return
             if match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/logs\.zip", path):
                 if query:

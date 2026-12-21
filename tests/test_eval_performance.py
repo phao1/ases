@@ -1,0 +1,200 @@
+"""Paired review contract. The fixtures are synthetic counters, never prompt bodies."""
+
+import json
+from io import BytesIO
+from unittest.mock import Mock
+from zipfile import ZipFile
+
+import pytest
+
+from ases import eval_archive, eval_diagnosis, eval_metrics, eval_profile_inputs, eval_report, eval_trace
+
+
+class Platform:
+    def __init__(self):
+        self.fetched = []
+
+    def artifacts(self, eid, aid):
+        return [{"id": 2, "kind": "grade"}, {"id": 1, "kind": "agent_log"},
+                {"id": 3, "kind": "grade", "historical": True}]
+
+    def tests(self, eid, aid):
+        return [{"status": "failed", "name": "private-test"}]
+
+    def model_io(self, eid, aid):
+        return ["turns.json", "turns-incremental.json"]
+
+    def review_json(self, eid, record, *, aid, item):
+        self.fetched.append((eid, record, item))
+        if record == "artifacts":
+            grade = {"tests_status": {"FAIL_TO_PASS": {"success": 79 if eid == 11 else 73,
+                                                       "failure": 0 if eid == 11 else 6},
+                                      "PASS_TO_PASS": {"success": 1000, "failure": []}}}
+            return grade
+        else:
+            assert item == "turns-incremental.json"
+            return {"turns": [{"request": {"model": "private-model"},
+                               "response": {"choices": [{"finish_reason": "length", "message": {
+                                   "content": None, "reasoning_content": "private-detail"}}]}}]}
+
+
+def pair():
+    configs, arms, traces = [], [], {}
+    for i in range(2):
+        key = "large" if i else "full"
+        configs.append({"name": "OpenCode" if i else "ASES", "opencode": "native" if i else "scout",
+                        "abilities": [], "key": key, "window": 1000000 if i else 200000})
+        info = {"opencode": configs[i]["opencode"], "opencode_version": "1.19.6", "opencode_status": "succeeded",
+                "opencode_steps": 6, "abilities": [], "requested_window": configs[i]["window"],
+                "window": configs[i]["window"], "max_delivered_tokens": 138994 if i else 165679,
+                "unmetered": 0, "rejected": 0,
+                "calls": {"main": 0 if i else 200, "opencode": 73 if i else 7, "expert": 0 if i else 5, "consult": 0}}
+        if not i:
+            info.update(reasoning_cutoffs=12, reasoning_wait_ms=1163986, reasoning_output_tokens=196608,
+                        opening_ms=135269, opening_tokens=765377, opening_calls=5, opening_regions=5, opening_peak=5,
+                        opening_replies=3, opening_evidence=2, closing_turns=60, focused_turns=48, output_cutoffs=14,
+                        retrievals=28, repeat_retrievals=2, retrieval_tokens=35940, retrieval_hits=0,
+                        board_claims=6, reviewed_claims=0)
+        event = {"type": "result", "is_error": not i, "subtype": "success" if i else "error_max_turns",
+                 "result": "ok" if i else "Step limit reached", "duration_ms": 1034071 if i else 4435209,
+                 "duration_api_ms": 632676 if i else 4755711, "ases": info,
+                 "usage": {"input_tokens": 281674 if i else 2027140, "output_tokens": 56774 if i else 584220,
+                           "cache_read_input_tokens": 5987072 if i else 14961408, "cache_creation_input_tokens": 0}}
+        stats = eval_trace.parse_records([event])["summary"]
+        stats["tools"] = {"Read": 71 if i else 204}
+        traces[key] = {(1, str(20 + i)): stats}
+        attempt = {"id": 20 + i, "status": "done", "short_id": "private-task", "resolved": not i,
+                   "duration_seconds": 1336 if i else 5145, "agent_exit": 0 if i else 1,
+                   "tokens_total": 338448 if i else 2611360}
+        arms.append({"id": key, "status": "done", "abilities": [], "rounds": [
+            {"rep": 1, "evaluation_id": 11 + i, "attempts": [attempt]}]})
+    plan = {"key": "smoke", "tasks": ["private-task"], "repeats": [1], "arms": configs, "opencode_version": "1.19.6",
+            "comparisons": [{"key": "north", "left": 0, "right": 1}]}
+    return plan, arms, traces
+
+
+def review(plan, arms, traces, **kwargs):
+    return eval_diagnosis.diagnose(plan, arms, traces, metrics=eval_metrics.experiment_metrics(plan, arms, traces), **kwargs)
+
+
+def test_passing_step_stop_has_attributable_costs_technical_actions_and_portable_evidence():
+    client = Platform()
+    d = review(*pair(), client=client)
+    panel, = d["performance"]["panels"]
+    left, right = panel["rows"]
+    assert left["verified"] and right["verified"] and left["passed"] and left["failed"] and not right["passed"]
+    assert left["requests"] == 212 and right["requests"] == 73
+    assert left["scores"]["f2p"] == [79, 79] and right["scores"]["f2p"] == [73, 79]
+    assert left["scores"]["p2p"] == [1000, 1000] and left["total"] == 17572768
+    assert left["cutoff_time_share"] == pytest.approx(1163986 / 4435209)
+    assert left["cutoff_output_share"] == pytest.approx(196608 / 584220)
+    assert left["opening_share"] == pytest.approx(765377 / 17572768)
+    assert left["sources"]["recording"]["positions"] == [1] and len(client.fetched) == 4
+    assert [a["id"] for a in panel["actions"]] == ["reasoning", "finish", "steps", "knowledge", "verify", "experts"]
+    assert all(a["code"].startswith("src/ases/") and a["verify"] and a["tech"] for a in panel["actions"])
+    ratios = panel["ratios"]
+    for name, val in {"total": 2.78, "uncached": 7.72, "requests": 2.90, "platform_s": 3.85,
+                      "program_s": 4.29, "output": 10.29, "minus_total": 2.75, "minus_uncached": 7.13}.items():
+        assert ratios[name] == pytest.approx(val, abs=.005)
+    d["performance"]["title"] = '<script>alert("x")</script>'
+    page = eval_report.render(d).decode()
+    assert 'href="#actions-1"' in page and 'id="actions-1"' in page and "相差 6 个通过用例" in page
+    assert "优先排查主控的输出预算" in page and "3.05%" in page
+    assert all(s in page for s in ("2.78×", "7.72×", "3.85×", "error_max_turns", "79/79", "73/79", "1,163.986 秒"))
+    assert not any(s in page for s in ("private-detail", "<script>", "private-model", "private-test"))
+    buf = BytesIO()
+    eval_archive.write_archive(buf, Mock(), {"id": "a", "rounds": [], "diagnosis": {**d, "status": "ready"}})
+    with ZipFile(buf) as archive:
+        assert archive.read("analysis.html").decode() == page
+
+
+def test_no_inferred_cost_for_missing_peer_or_partial_stop():
+    plan, arms, traces = pair()
+    attempt = arms[0]["rounds"][0]["attempts"][0]
+    attempt.update(agent_exit=124, meta={"failure": "timeout"})
+    panel = review(plan, arms, traces)["performance"]["panels"][0]
+    assert panel["ratios"] == {}
+    arms[1]["rounds"][0]["attempts"][0]["historical"] = True
+    panel = review(plan, arms, {})["performance"]["panels"][0]
+    assert len(panel["rows"]) == 1 and panel["rows"][0]["total"] is None and not panel["actions"]
+    assert "performance" not in eval_diagnosis.diagnose({**plan, "formal": True}, arms, traces, metrics={})
+
+
+def test_client_404_preserves_report_and_agent_gets_fixed_facts_with_technology(monkeypatch):
+    def infer(path, payload):
+        sent = payload.get("input") or payload["messages"][1]["content"]
+        assert "优化候选 reasoning" in sent and "2.78×" in sent and "7.72×" in sent
+        assert "private-" not in sent
+        raise eval_diagnosis._RouteError("HTTP 404")
+
+    monkeypatch.setattr(eval_diagnosis, "_inferhub", infer)
+    args = dict(inferhub=True, model="test", client=Platform())
+    d = review(*pair(), **args)
+    assert d["source"] == "rules" and "404" in d["note"] and d["performance"]["panels"][0]["actions"]
+    ident = next(e["id"] for e in d["evidence"] if e["arm"] == 0)
+    suggestion = {"optimization_id": "reasoning", "title": "生成", "hypothesis": "模型假设",
+                  "suggestion": "固定补丁复测", "evidence_ids": [ident]}
+    monkeypatch.setattr(eval_diagnosis, "_completion", lambda *a: ("chat", json.dumps({"findings": [suggestion]})))
+    d = review(*pair(), **args)
+    assert d["source"] == "inferhub"
+    assert d["performance"]["panels"][0]["actions"][0]["experiment"] == "固定补丁复测"
+    assert d["performance"]["panels"][0]["rows"][0]["passed"]
+
+
+def test_grade_and_proxy_require_explicit_current_evidence():
+    assert eval_profile_inputs.scores({"f2p": "8/9", "p2p_passed": 3, "p2p_total": 3}, 1, "2") == {
+        "f2p": [8, 9], "p2p": [3, 3]}
+    assert not eval_profile_inputs.scores({"attempt_id": 3, "f2p": "1/1"}, 1, "2")
+    assert not eval_profile_inputs.scores({"FAIL_TO_PASS": ["only-an-expectation"]}, 1, "2")
+    assert not eval_profile_inputs.scores({"f2p": {"success": 3, "failure": 1, "total": 3}}, 1, "2")
+    assert not eval_profile_inputs.inspect_turns([{"request": {"x": 1}, "historical": True}], 1, "2")
+    assert not eval_profile_inputs.inspect_turns({"attempt_id": 9, "turns": [{"request": {"x": 1}}]}, 1, "2")
+    marks = eval_profile_inputs.tool_marks([{"kind": "tool", "tool": "Bash", "n": 10,
+                                             "input": {"command": "git commit -m private"}}])
+    assert marks == {"milestones": {"commit": 10}}
+
+
+def test_conflicting_grade_does_not_overwrite_platform_or_make_ratios():
+    class Inconsistent(Platform):
+        def review_json(self, eid, record, *, aid, item):
+            if record == "artifacts":
+                return {"private-task": {"RESOLVED": False, "f2p": "73/79"}}
+            else:
+                return super().review_json(eid, record, aid=aid, item=item)
+
+    diagnosis = review(*pair(), client=Inconsistent())
+    panel = diagnosis["performance"]["panels"][0]
+    left, right = panel["rows"]
+    assert left["passed"] and left["verdict_conflict"] and not right["verdict_conflict"]
+    assert left["scores"]["f2p"] == [73, 79]
+    assert not panel["ratios"] and "与答题记录冲突" in eval_report.render(diagnosis).decode()
+
+
+def test_recording_without_finish_reasons_does_not_claim_observed_finish():
+    detail = eval_profile_inputs.inspect_turns([
+        {"request": {"model": "private"}, "response": {"choices": [{}]}},
+        {"choices": [{"finish_reason": "length", "message": {"content": "partial"}}]},
+        {"finish_reason": "stop", "usage": {"total_tokens": 11}},
+    ], 1, "2")
+    assert detail == {"rows": 3, "requests": 1, "responses": 2, "metered": 1,
+                      "cutoffs": 1, "reasoning_only": 0, "positions": []}
+
+
+def test_oversized_optional_evidence_keeps_local_diagnosis():
+    client = Platform()
+    client.review_json = Mock(side_effect=ValueError("analysis input too large"))
+    panel = review(*pair(), client=client)["performance"]["panels"][0]
+    assert client.review_json.call_count == 6
+    assert panel["actions"] and panel["ratios"]["requests"] == pytest.approx(212 / 73)
+    assert all(not r["scores"] and "recording" not in r["sources"] for r in panel["rows"])
+
+
+def test_last_action_uses_response_calls_and_counts_only_later_recognizable_requests():
+    call = {"function": {"name": "Bash", "arguments": json.dumps({"command": "go test private-path"})}}
+    request = {"request": {"model": "private"}}
+    turns = [{**request, "response": {"choices": [{"message": {"tool_calls": [call]}}]}},
+             {"unrecognized": True}, request, request]
+    data = eval_profile_inputs.inspect_turns(turns, 1, "2")
+    assert data["proposals"] == {"test": {"position": 1, "later_requests": 2}}
+    facts = "".join(eval_profile_inputs.proposal_facts(data))
+    assert "不能证明" in facts and "private" not in str(data) + facts

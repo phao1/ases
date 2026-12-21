@@ -30,6 +30,7 @@ ARCHIVE_EVENTS_LIMIT = 200
 _MODELS_TIMEOUT_S = 2
 _MAX_JSON_BYTES = 16 * 1024 * 1024
 PREVIEW_BYTES = 2 * 1024 * 1024
+REVIEW_BYTES = 32 * 1024 * 1024
 DOWNLOAD_BYTES = 64 * 1024 * 1024
 _LOGIN_REDIRECTS = {301, 302, 303, 307, 308}
 _LOGIN_HINT = "平台要求单点登录跳转，请改用 token 或 Cookie。"
@@ -623,6 +624,19 @@ class EvalPlatform:
     def _content(self, path: str, *, download: bool) -> EvalContent:
         return self._read_observation(path, content=True, headers={"Accept": "*/*", "Accept-Encoding": "identity"},
                                       max_bytes=DOWNLOAD_BYTES if download else PREVIEW_BYTES)
+
+    def review_json(self, evaluation_id: int, record: str, *, aid: str, item: str | int | None = None) -> object:
+        """Read one bounded attempt document on the background review thread."""
+        path = self._attempt_path(evaluation_id, aid)
+        if record == "rounds" and item is None:
+            path += "/rounds"
+        elif ((record == "artifacts" and item is not None) or
+              (record == "model-io" and item in ("turns.json", "turns-incremental.json"))):
+            path += f"/{record}/{observation_segment(item, '文件编号')}"
+        else:
+            raise EvalPlatformError("无法分析这类记录。", status=400)
+        return self._read_observation(path, headers={"Accept": "*/*", "Accept-Encoding": "identity"},
+                                      max_bytes=REVIEW_BYTES)
 
     def archive_chunks(self, evaluation_id: int, record: str, *, aid: str | None = None,
                        item: str | int | None = None) -> Iterator[bytes]:

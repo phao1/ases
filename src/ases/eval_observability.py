@@ -184,6 +184,7 @@ def _log_events(text: str, evaluation_id: int, aid: str, details: dict) -> Itera
             validate(event)
             if event.get("type") in ("result", "step_finish", "step-finish"):
                 shape["finish_events"] += 1
+                shape["last_finish_event"] = shape["events"] + 1
             if isinstance(event.get("type"), str):
                 shape["events"] += 1
             yield event
