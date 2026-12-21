@@ -20,7 +20,8 @@ from time import time
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
-from ases import abilities, config, eval_controller, eval_dispatch, eval_experiments, eval_holdout, eval_observability
+from ases import abilities, config, eval_archive, eval_controller, eval_dispatch, eval_experiments
+from ases import eval_holdout, eval_observability
 from ases import eval_platform as platform_api
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
 from ases.agents.kernels import KernelUnavailable
@@ -475,6 +476,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     except FileNotFoundError:
                         pass
                     else:
+                        snapshot["can_download_logs"] = local and eval_archive.allowed(snapshot)
                         self._json(200, snapshot)
                         return
                 if path.startswith("/api/batches/"):
@@ -507,6 +509,30 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 raise _RequestError(403, "请在运行门户的电脑上设置评测平台。")
             return server.eval_connection
 
+        def _download_eval_logs(self, job_id: str) -> None:
+            tasks = self._local_eval_settings().tasks
+            if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                raise _RequestError(403, "请从本机门户下载原始日志。")
+            job = tasks.get(job_id)
+            if not eval_archive.allowed(job):
+                raise _RequestError(403, "正式评测不提供原始日志包。")
+            job["can_download_logs"] = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="ases-logs-{job_id}.zip"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            try:
+                eval_archive.write_archive(self.wfile, tasks, job)
+            except OSError:
+                # The browser closed the download. Never append an HTTP error to a ZIP.
+                return
+
         def _get_eval(self, path: str, query: str) -> None:
             try:
                 fields = parse_qs(query, keep_blank_values=True, max_num_fields=2)
@@ -516,6 +542,11 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 raise _RequestError(400, "评测平台查询参数不能重复。")
             if path == "/api/eval/settings" and not fields:
                 self._json(200, self._local_eval_settings().public())
+                return
+            if match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/logs\.zip", path):
+                if query:
+                    raise _RequestError(400, "下载日志不接受额外参数。")
+                self._download_eval_logs(match[1])
                 return
             if path == "/api/eval/experiments" and not fields:
                 self._local_eval_settings()

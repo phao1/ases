@@ -122,7 +122,7 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 .eval-head-top { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .8rem; }
 .eval-head-top h3 { margin: 0; font-size: 1.25rem; overflow-wrap: anywhere; }
 #eval-job-title:focus { outline: none; }
-.eval-head-actions { display: flex; gap: .5rem; margin-inline-start: auto; }
+.eval-head-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-inline-start: auto; }
 .eval-head-actions button { min-height: 2.1rem; font-size: .85rem; border-color: var(--band-border); }
 #eval-job-stop { color: var(--critical); }
 #eval-job-parent { display: block; margin-bottom: .5rem; font-size: .85rem; }

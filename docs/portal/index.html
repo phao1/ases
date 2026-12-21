@@ -980,7 +980,7 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 .eval-head-top { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .8rem; }
 .eval-head-top h3 { margin: 0; font-size: 1.25rem; overflow-wrap: anywhere; }
 #eval-job-title:focus { outline: none; }
-.eval-head-actions { display: flex; gap: .5rem; margin-inline-start: auto; }
+.eval-head-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-inline-start: auto; }
 .eval-head-actions button { min-height: 2.1rem; font-size: .85rem; border-color: var(--band-border); }
 #eval-job-stop { color: var(--critical); }
 #eval-job-parent { display: block; margin-bottom: .5rem; font-size: .85rem; }
@@ -1598,9 +1598,11 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
           <div class="eval-head-actions">
             <button type="button" id="eval-job-stop" hidden>停止</button>
             <a id="eval-job-report" class="button-link" download="eval-results.json" hidden>下载结果</a>
+            <a id="eval-job-logs" class="button-link" download aria-describedby="eval-job-logs-note" hidden>下载原始日志 ZIP</a>
           </div>
         </div>
         <p id="eval-job-meta" class="eval-meta"></p>
+        <p id="eval-job-logs-note" class="eval-meta" hidden></p>
         <p id="eval-job-error" class="launch-error" role="alert" hidden></p>
         <ol id="eval-job-progress" class="eval-steps" aria-label="评测进度" hidden></ol>
         <div id="eval-job-tiles" class="eval-tiles"></div>
@@ -4511,6 +4513,8 @@ function mountEvalProgress(request, reload, detail) {
 
 function mountEvalJob(request, choose, reload) {
   const report = byId('eval-job-report');
+  const logs = byId('eval-job-logs');
+  const logsNote = byId('eval-job-logs-note');
   const stop = byId('eval-job-stop');
   const parent = byId('eval-job-parent');
   const status = byId('eval-job-status');
@@ -4526,6 +4530,7 @@ function mountEvalJob(request, choose, reload) {
     byId('eval-job-meta').textContent = '正在读取任务';
     status.textContent = '';
     status.hidden = report.hidden = stop.hidden = parent.hidden = byId('eval-job-progress').hidden = true;
+    logs.hidden = logsNote.hidden = true;
     body.replaceChildren();
     evalTiles([]);
     showLaunchError('eval-job-error');
@@ -4567,6 +4572,14 @@ function mountEvalJob(request, choose, reload) {
     status.hidden = false;
     report.hidden = job.experiment?.formal === true;
     report.href = `/api/jobs/${job.id}/report`;
+    logs.hidden = logsNote.hidden = !job.can_download_logs;
+    if (job.can_download_logs) {
+      logs.href = `/api/eval/jobs/${job.id}/logs.zip`;
+      logs.download = `ases-logs-${job.id}.zip`;
+      logsNote.textContent = '原始日志未脱敏，可能含模型请求、响应、代码和凭据，仅供内网分析。' +
+        (!job.can_sync ? '未连接原平台，当前只能导出本机快照。' :
+          !job.finished_at ? '任务进行中，仅打包当前可读取的记录。' : '缺失或未取全的文件见包内 manifest.json。');
+    }
     stop.hidden = Boolean(job.finished_at);
     parent.hidden = !job.group;
     const tasks = job.spec.tasks?.length;

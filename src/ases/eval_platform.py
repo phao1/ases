@@ -26,6 +26,7 @@ from ases.privacy import SecretRedactor
 ENGINES = ("opencode", "claude-code")
 RUNS_PAGE_SIZE = 50
 EVENTS_LIMIT = 50
+ARCHIVE_EVENTS_LIMIT = 200
 _MODELS_TIMEOUT_S = 2
 _MAX_JSON_BYTES = 16 * 1024 * 1024
 PREVIEW_BYTES = 2 * 1024 * 1024
@@ -622,6 +623,41 @@ class EvalPlatform:
     def _content(self, path: str, *, download: bool) -> EvalContent:
         return self._read_observation(path, content=True, headers={"Accept": "*/*", "Accept-Encoding": "identity"},
                                       max_bytes=DOWNLOAD_BYTES if download else PREVIEW_BYTES)
+
+    def archive_chunks(self, evaluation_id: int, record: str, *, aid: str | None = None,
+                       item: str | int | None = None) -> Iterator[bytes]:
+        """Stream original response bodies only for the local raw log archive.
+
+        No caller-supplied URLs, redirects, request headers, or HTTP error bodies.
+        Ordinary previews and individual downloads still use _public_content.
+        """
+        path = f"/api/runs/{_evaluation_id(evaluation_id)}"
+        if aid is None and item is None and record in ("run", "log", "events", "attempts"):
+            path += {"run": "", "log": "/log", "events": f"/events?limit={ARCHIVE_EVENTS_LIMIT}",
+                     "attempts": "/attempts"}[record]
+        elif aid is not None and record in ("artifacts", "model-io", "rounds", "tests"):
+            path = self._attempt_path(evaluation_id, aid) + "/" + record
+            if item is not None:
+                if record not in ("artifacts", "model-io"):
+                    raise EvalPlatformError("该记录没有子文件。", status=400)
+                path += "/" + observation_segment(item, "文件编号")
+        else:
+            raise EvalPlatformError("无法导出这类记录。", status=400)
+        request = Request(self.base_url + path, headers={**self._headers, "Accept": "*/*", "Accept-Encoding": "identity"})
+        try:
+            with self._opener.open(request, timeout=self.timeout_s) as response:
+                expected = response.headers.get("Content-Length", "")
+                received = 0
+                while block := response.read(256 * 1024):
+                    received += len(block)
+                    yield block
+                if response.status == 206 or (re.fullmatch(r"[0-9]{1,19}", expected) and received != int(expected)):
+                    raise EvalPlatformError("原始记录未取全。", status=502)
+        except HTTPError as exc:
+            exc.close()
+            raise EvalPlatformError("原始记录不可用。", status=502, http_status=exc.code) from None
+        except (OSError, HTTPException) as exc:
+            raise EvalPlatformError("读取原始记录时连接中断。", status=502) from exc
 
     def artifacts(self, evaluation_id: int, attempt_id: object) -> list[dict]:
         return [row for row in self._observability_rows(self._attempt_path(evaluation_id, attempt_id) + "/artifacts",

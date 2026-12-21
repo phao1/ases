@@ -806,9 +806,11 @@ def launch(glossary: dict) -> str:
           <div class="eval-head-actions">
             <button type="button" id="eval-job-stop" hidden>停止</button>
             <a id="eval-job-report" class="button-link" download="eval-results.json" hidden>下载结果</a>
+            <a id="eval-job-logs" class="button-link" download aria-describedby="eval-job-logs-note" hidden>下载原始日志 ZIP</a>
           </div>
         </div>
         <p id="eval-job-meta" class="eval-meta"></p>
+        <p id="eval-job-logs-note" class="eval-meta" hidden></p>
         <p id="eval-job-error" class="launch-error" role="alert" hidden></p>
         <ol id="eval-job-progress" class="eval-steps" aria-label="评测进度" hidden></ol>
         <div id="eval-job-tiles" class="eval-tiles"></div>

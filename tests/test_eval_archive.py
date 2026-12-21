@@ -1,0 +1,75 @@
+import json
+from io import BytesIO
+from unittest.mock import Mock
+from zipfile import ZipFile
+
+from ases import eval_archive
+from ases.eval_platform import EvalPlatformError
+
+
+def test_paired_archive_keeps_partial_files_and_continues_with_other_groups():
+    calls = []
+
+    def stream(eid, record, *, aid, item):
+        calls.append((eid, record, aid, item))
+        if record == "attempts":
+            yield b'{"items":[{"id":1,"historical":true},{"id":2}]}'
+        elif record == "artifacts" and item is None:
+            yield json.dumps([{"id": 3, "name": "../../bad", "kind": "agent_log"},
+                              {"id": 4, "kind": "patch", "historical": True},
+                              {"id": 5, "kind": "binary"}, {"id": 6, "name": ".env"}]).encode()
+        elif record == "artifacts":
+            yield b"\xff\x00\n"
+            if eid == 111:
+                raise EvalPlatformError("interrupted")
+            yield b"end"
+        elif record == "model-io" and item is None:
+            yield b'["../../bad", ".env.local", "turns.json", "turns.json"]'
+        elif record == "tests" and eid == 111:
+            raise EvalPlatformError("not found", http_status=404)
+        else:
+            yield b"[]"
+
+    client, tasks = Mock(), Mock()
+    client.archive_chunks.side_effect = stream
+    tasks.get.side_effect = lambda ident: {
+        "id": ident, "experiment_arm": {"opencode": "scout" if ident == "a" else "native"},
+        "rounds": [{"rep": 1, "evaluation_id": 111 if ident == "a" else 222}]}
+    tasks.round_connection.side_effect = lambda ident, rep: (client, 111 if ident == "a" else 222)
+    target = BytesIO()
+    eval_archive.write_archive(target, tasks, {"id": "pair", "arms": [{"id": "a"}, {"id": "b"}]})
+    with ZipFile(target) as archive:
+        assert archive.testzip() is None
+        manifest = json.loads(archive.read("manifest.json"))
+        first, second = [row["attempts"][0]["path"] for row in manifest["runs"]]
+        assert first == "group-01-ases/round-1-run-111/attempt-2/"
+        assert second == "group-02-opencode/round-1-run-222/attempt-2/"
+        assert archive.read(first + "001-agent_log.log") == b"\xff\x00\n"
+        assert archive.read(second + "001-agent_log.log") == b"\xff\x00\nend"
+        assert first + "tests.json" not in archive.namelist()
+        assert archive.read(second + "tests.json") == b"[]"
+        assert {i["reason"] for i in manifest["issues"]} == {"partial", "unavailable", "invalid_or_duplicate_filename"}
+        assert any(i["http_status"] == 404 for i in manifest["issues"])
+        assert not any(".." in p for p in archive.namelist())
+    assert [item for _, _, _, item in calls if item is not None] == [3, "turns.json"] * 2
+
+
+def test_archive_without_platform_still_contains_local_evidence():
+    tasks = Mock()
+    tasks.round_connection.side_effect = EvalPlatformError("disconnected")
+    job = {"id": "a", "rounds": [{"rep": 1, "evaluation_id": 123}, {"rep": 2, "evaluation_id": None}]}
+    target = BytesIO()
+    eval_archive.write_archive(target, tasks, job)
+    with ZipFile(target) as archive:
+        assert json.loads(archive.read("report.json")) == job
+        manifest = json.loads(archive.read("manifest.json"))
+        assert [i["reason"] for i in manifest["issues"]] == ["platform_unavailable", "not_submitted"]
+        assert not manifest["files"]
+
+
+def test_raw_logs_not_offered_for_formal_experiments_or_holdout():
+    job = {"spec": {"eval_set": "perf-acceptance"}}
+    assert eval_archive.allowed(job)
+    assert not eval_archive.allowed({**job, "formal": True})
+    assert not eval_archive.allowed({**job, "experiment": {"formal": True}})
+    assert not eval_archive.allowed({"spec": {"eval_set": "swe-bench-verified"}})

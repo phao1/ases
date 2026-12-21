@@ -234,6 +234,8 @@ function mountEvalProgress(request, reload, detail) {
 
 function mountEvalJob(request, choose, reload) {
   const report = byId('eval-job-report');
+  const logs = byId('eval-job-logs');
+  const logsNote = byId('eval-job-logs-note');
   const stop = byId('eval-job-stop');
   const parent = byId('eval-job-parent');
   const status = byId('eval-job-status');
@@ -249,6 +251,7 @@ function mountEvalJob(request, choose, reload) {
     byId('eval-job-meta').textContent = '正在读取任务';
     status.textContent = '';
     status.hidden = report.hidden = stop.hidden = parent.hidden = byId('eval-job-progress').hidden = true;
+    logs.hidden = logsNote.hidden = true;
     body.replaceChildren();
     evalTiles([]);
     showLaunchError('eval-job-error');
@@ -290,6 +293,14 @@ function mountEvalJob(request, choose, reload) {
     status.hidden = false;
     report.hidden = job.experiment?.formal === true;
     report.href = `/api/jobs/${job.id}/report`;
+    logs.hidden = logsNote.hidden = !job.can_download_logs;
+    if (job.can_download_logs) {
+      logs.href = `/api/eval/jobs/${job.id}/logs.zip`;
+      logs.download = `ases-logs-${job.id}.zip`;
+      logsNote.textContent = '原始日志未脱敏，可能含模型请求、响应、代码和凭据，仅供内网分析。' +
+        (!job.can_sync ? '未连接原平台，当前只能导出本机快照。' :
+          !job.finished_at ? '任务进行中，仅打包当前可读取的记录。' : '缺失或未取全的文件见包内 manifest.json。');
+    }
     stop.hidden = Boolean(job.finished_at);
     parent.hidden = !job.group;
     const tasks = job.spec.tasks?.length;

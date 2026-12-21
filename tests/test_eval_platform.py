@@ -155,7 +155,10 @@ def test_portal_routes_share_holdout_confirmation_and_leave_history_readable(eva
         status, error = request("POST", route, {**experiment, "holdout": unlock}, authorized=True)
         assert status == 409 and previous["commit"] in error["error"] and previous["reason"] in error["error"]
         unlock["confirm_previous"] = previous["id"]
-        assert request("POST", "/api/batches", {**custom, "holdout": unlock}, authorized=True)[0] == 202
+        code, held = request("POST", "/api/batches", {**custom, "holdout": unlock}, authorized=True)
+        assert code == 202
+        assert not request("GET", f"/api/jobs/{held['id']}")[1]["can_download_logs"]
+        assert request("GET", f"/api/eval/jobs/{held['id']}/logs.zip")[0] == 403
 
 
 def test_gateway_models_are_suggested_without_history(eval_endpoint, serve_portal, portal_config_root):
@@ -435,6 +438,29 @@ def test_client_does_not_follow_platform_redirects_or_expose_credentials(eval_en
         assert _CREDENTIAL not in str(error.value)
         with pytest.raises(EvalPlatformError, match="单个标识符"):
             client.tasks("../../versions")
+        with pytest.raises(EvalPlatformError) as blocked:
+            list(client.archive_chunks(123, "log"))
+        assert blocked.value.http_status == 302 and _CREDENTIAL not in str(blocked.value)
+
+
+def test_raw_archive_flags_short_reads_without_discarding_downloaded_bytes(loopback_http):
+    class ShortLog(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            self.wfile.write(b"partial log\x00\xff")
+
+    with loopback_http(ShortLog) as port:
+        client = EvalPlatform(f"http://127.0.0.1:{port}/eval")
+        stream = client.archive_chunks(123, "log")
+        assert next(stream) == b"partial log\x00\xff"
+        with pytest.raises(EvalPlatformError, match="未取全"):
+            next(stream)
+        with pytest.raises(EvalPlatformError):
+            list(client.archive_chunks(123, "model-io", aid="1", item="../other"))
+        with pytest.raises(EvalPlatformError):
+            list(client.archive_chunks(123, "settings"))
 
 
 @pytest.mark.parametrize("direct", [False, True])
@@ -1029,6 +1055,45 @@ def test_content_limits_path_segments_and_literal_and_pattern_redaction(monkeypa
         with pytest.raises(EvalPlatformError):
             client.model_io_file(1, 2, value)
     assert len(calls) == 4
+
+
+def test_portal_raw_logs_archive_is_local_read_only_and_unclipped(eval_endpoint, serve_portal, monkeypatch):
+    monkeypatch.setattr(eval_tasks, "_POLL", .02)
+    with eval_endpoint(speed=200, auth_token=_CREDENTIAL) as (url, mock), \
+            serve_portal(eval_platform=EvalPlatform(url, token=_CREDENTIAL)) as request:
+        code, received = request("POST", "/api/batches", _portal_spec(tasks=["pro-21-01"]), authorized=True)
+        assert code == 202
+        job = received["id"]
+        path = f"/api/eval/jobs/{job}/logs.zip"
+        _wait_for(lambda: request("GET", f"/api/jobs/{job}")[1]["finished_at"])
+        snapshot = request("GET", f"/api/jobs/{job}")[1]
+        assert snapshot["can_download_logs"]
+        assert request("GET", path, headers={"Sec-Fetch-Site": "cross-site"})[0] == 403
+        assert request("GET", path + "?run=999")[0] == 400
+        assert request("GET", f"/api/eval/jobs/{'0' * 32}/logs.zip")[0] == 404
+        before = mock.upload_posts, mock.run_posts
+        monkeypatch.setattr(eval_platform, "DOWNLOAD_BYTES", 32)
+        code, raw, headers = request("GET", path, include_headers=True, headers={"Sec-Fetch-Site": "same-origin"})
+        assert code == 200 and headers["Content-Type"] == "application/zip"
+        assert headers["Content-Disposition"] == f'attachment; filename="ases-logs-{job}.zip"'
+        assert headers["Cache-Control"] == "no-store" and headers["Cross-Origin-Resource-Policy"] == "same-origin"
+        assert before == (mock.upload_posts, mock.run_posts)
+        with zipfile.ZipFile(BytesIO(raw)) as archive:
+            assert archive.testzip() is None
+            manifest = json.loads(archive.read("manifest.json"))
+            assert not manifest["issues"]
+            assert json.loads(archive.read("report.json"))["id"] == job
+            run = manifest["runs"][0]
+            assert run["evaluation_id"] == snapshot["rounds"][0]["evaluation_id"]
+            assert "判题完成" in archive.read(run["path"] + "run.log").decode()
+            folder = run["attempts"][0]["path"]
+            assert json.loads(archive.read(folder + "tests.json"))
+            for name in ("rounds.json", "model-io/turns.json", "model-io/turns-incremental.json"):
+                body = archive.read(folder + name)
+                assert b"synthetic-log-fixture" in body and len(body) > 32
+            for name in ("agent_log.log", "patch.diff", "grade.json", "test_stdout.log"):
+                assert any(p.startswith(folder) and p.endswith(name) for p in archive.namelist())
+            assert all(_CREDENTIAL.encode() not in archive.read(p) for p in archive.namelist())
 
 
 def test_portal_attempt_log_metadata_previews_download_and_partial_failure(eval_endpoint, serve_portal, monkeypatch):

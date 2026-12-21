@@ -1374,6 +1374,8 @@ class EvalTasks:
             result["group"] = job["group_id"]
             if plan:
                 result["experiment_arm"] = plan["arms"][job["arm_index"]]
+                if plan.get("formal"):
+                    result["formal"] = True
         if job["group_id"] is not None or job["package_sha256"] is not None:
             result["spec"]["abilities"] = json.loads(job["abilities"]) if job["abilities"] is not None else None
         result["can_sync"] = self.client_for(job["endpoint"]) is not None
