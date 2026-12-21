@@ -199,12 +199,13 @@ class EvalToolClient(ProxyClient):
         if run_id != self.exchange.run_id:
             return self._expert_chat(messages, run_id=run_id, window=window,
                                      json_mode=json_mode, temperature=temperature)
-        body = {"model": self.model, "messages": [*messages, *self.exchange.previous], "tools": list(self.exchange.tools.values()),
-                "parallel_tool_calls": False, "max_tokens": MAX_OUTPUT, "temperature": temperature, "stream": False}
         recovery = self.exchange.recovery
+        tools = [self.exchange.tools["done"]] if recovery.done_only else list(self.exchange.tools.values())
+        body = {"model": self.model, "messages": [*messages, *self.exchange.previous], "tools": tools,
+                "parallel_tool_calls": False, "max_tokens": MAX_OUTPUT, "temperature": temperature, "stream": False}
         # The next ordinary main turn consumes the retry. Never exceed the
         # provider's declared output limit or the remaining context window.
-        if (not recovery.extended_output and recovery.remaining is None and recovery.streak[-1:] == ["reasoning_limit"]
+        if (not recovery.extended_output and not recovery.closing and recovery.streak[-1:] == ["reasoning_limit"]
                 and self.recovery_output > MAX_OUTPUT):
             room = self.context_window - estimate_prompt(body) - _CONTEXT_MARGIN
             if room > MAX_OUTPUT:
@@ -241,12 +242,16 @@ class EvalToolClient(ProxyClient):
             return _invalid("Invalid chat completion message")
         calls = message.get("tool_calls")
         if calls is None or calls == []:
+            if recovery.done_only:
+                return _invalid("Call done with an honest summary of changes and outstanding issues")
             return result
         if not isinstance(calls, list):
             return _invalid("Expected a list of tool calls")
         skipped = len(calls) - 1
         try:
-            ident, name, args = _first_call(calls[0], self.actions)
+            ident, name, args = _first_call(calls[0], {"done": "done"} if recovery.done_only else self.actions)
+            if recovery.done_only and (not isinstance(args.get("summary"), str) or not args["summary"].strip()):
+                raise ValueError("Provide a nonempty summary for done")
             if (name == "board" and self.exchange.tools["board"] is not TOOLS["board"]
                     and args.get("op") in ("verify", "refute")):
                 raise ValueError("Board review is disabled for this run")

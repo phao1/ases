@@ -61,6 +61,11 @@ class EditRecovery:
     remaining: int | None = None
     edited: bool = False
     closing_turns: int = 0
+    step_limit: int = 0
+    steps_left: int = 0
+    step_closing_turns: int = 0
+    last_change_step: int = 0
+    repeated_read: bool = False
     extended_output: int = 0
     streak: list[str] = field(default_factory=list)
     cutoffs: int = 0
@@ -71,22 +76,46 @@ class EditRecovery:
     multiple_files: bool = False
     recent_reads: list[str] = field(default_factory=list)
 
-    def prepare(self, now: float, edited: bool) -> None:
-        """Keep a soft hand-in target distinct from hard process and step limits."""
+    def prepare(self, now: float, edited: bool, *, used: int, limit: int) -> None:
+        """The current turn and the final done call both count toward the step cap."""
         self.edited = edited
+        self.step_limit = limit
+        self.steps_left = limit - used
+        if self.step_closing:
+            self.step_closing_turns += 1
         if self.finish_by is not None and self.finish_by - now <= 900:
             self.remaining = max(0, int(self.finish_by - now))
             self.closing_turns += 1
         if self.focused:
             self.focused_turns += 1
 
+    @property
+    def step_closing(self) -> bool:
+        return self.finish_by is not None and 0 < self.steps_left <= 40
+
+    @property
+    def closing(self) -> bool:
+        return self.step_closing or self.remaining is not None
+
+    @property
+    def done_only(self) -> bool:
+        # Leave a retry for a malformed final answer. Never synthesize a result.
+        return self.step_closing and self.edited and self.steps_left <= 2
+
+    def changed(self, step: int) -> None:
+        self.last_change_step = step
+        self.recent_reads.clear()
+        self.repeated_read = False
+
     def read(self, path: str, address: str) -> None:
         if self.last_file and self.last_file != path:
             self.multiple_files = True
         self.last_file = path
+        self.repeated_read = self.finish_by is not None and len(address) <= 160 and address in self.recent_reads
         self.recent_reads = [*self.recent_reads[-5:], address[:160]]
 
     def record(self, action: Action) -> None:
+        self.repeated_read = False
         if self.length_stop:
             self.total_cutoffs += 1
             self.cutoffs += 1
@@ -118,15 +147,28 @@ class EditRecovery:
         return self.focused or self.cutoffs >= 2 or "reasoning_limit" in self.streak
 
     def instruction(self) -> str:
-        if self.remaining is not None and self.remaining <= 180 and self.edited:
-            return ("Close out the current patch now. Call done with what changed, tests actually run, "
+        budget = (f"{self.steps_left} of {self.step_limit} steps left including this turn and done. "
+                  if self.step_closing else "")
+        if self.done_only or self.remaining is not None and self.remaining <= 180 and self.edited:
+            return (budget + "Close out the current patch now. Call done with what changed, tests actually run, "
                     "and any remaining failures or uncertainty. Do not start another investigation.")
         hints = []
-        if self.remaining is not None:
-            hints.append(f"Soft completion target in {self.remaining}s. Avoid expanding the scope. " +
-                         ("Review the current diff, run only a short targeted check, then call done. "
-                          "Report incomplete work honestly." if self.edited else
-                          "No edit recorded. Use the evidence already gathered to make the smallest correct change."))
+        if self.repeated_read:
+            hints.append("This source address was read recently without a recorded change. Use the evidence to "
+                         "make a small edit, run a focused check or finish. Re-read only to resolve a specific gap.")
+        if self.closing:
+            if self.remaining is not None:
+                budget += f"Soft completion target in {self.remaining}s. "
+            if not self.edited:
+                guidance = ("No edit recorded. Use the evidence already gathered to make the smallest correct change. "
+                            "Reserve a turn for done. Do not repeat broad searches.")
+            elif self.step_closing and self.steps_left <= 10:
+                guidance = ("Finish now. Fix only known blocking issues. Use a short targeted check if needed. "
+                            "Reserve the last two turns for done. Report any unchecked work honestly.")
+            else:
+                guidance = ("Avoid expanding the scope. Complete the current patch, review the diff, run a short "
+                            "targeted check, then call done. Report incomplete work honestly.")
+            hints.append(budget + guidance)
         if self.focused and not self.cutoffs:
             hints.append("Repeated reasoning limits. Keep working from the latest checkpoint. "
                          "Call one function for the next local change or focused check. Update scratchpad briefly. "
@@ -165,6 +207,9 @@ class EditRecovery:
 
     def telemetry(self) -> dict:
         result = {}
+        if self.step_limit and self.finish_by is not None:
+            result.update(step_limit=self.step_limit, step_closing_turns=self.step_closing_turns,
+                          last_change_step=self.last_change_step)
         if self.total_cutoffs:
             result.update(output_cutoffs=self.total_cutoffs, resumed_after_cutoff=self.recovered,
                           recovery_expert=int(self.expert_requested))

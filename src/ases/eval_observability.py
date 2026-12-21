@@ -241,7 +241,9 @@ def trace(client: EvalPlatform, evaluation_id: int, aid: str, *, full: bool = Fa
         if verify_patch:
             exc.details["patch"] = _patch_status(client, evaluation_id, aid, rows)
         raise
-    if verify_patch:
+    # A step-limit stop can leave a partial patch. Use the same attempt's
+    # listing on first collection, without downloading or saving the diff.
+    if verify_patch or (full and stats.get("stop_code") == "step_limit"):
         stats["patch"] = _patch_status(client, evaluation_id, aid, rows)
     details["code"] = "parsed" if stats["ases"] else "no_ases"
     return {**parsed, "clipped": parsed["clipped"] or content.clipped, "source": "agent_log", "readback": details}

@@ -72,8 +72,8 @@ _REPLY_CAUSES = {
     "gateway": ("模型网关返回 HTTP 错误", "按请求时间核对代理状态码、重试结果与限流记录。"),
 }
 _STOPS = {
-    "step_limit": ("解题步数达到上限", "程序报告 Step limit reached，解题循环用完了允许的步数。",
-                   "检查主控末几轮是否重复读取或修改相同内容，核对是否已经生成补丁。"),
+    "step_limit": ("解题步数达到上限", "主控用完了解题步数，未在上限内完成交卷。",
+                   "查看末尾的工具记录和补丁。若已有改动，核对最后一次验证及 done 调用。若没有改动，检查重复读取和编辑失败。"),
     "call_limit": ("模型调用次数达到上限", "程序报告 Model call limit reached，本轮调用额度已用完。",
                    "核对主控、专家、会商和探查各自的调用次数，找出重复调用。"),
     "unusable": ("主控连续 8 轮未取得可执行动作", "ASES 触发了连续 8 轮无可用动作的停止条件。",
@@ -133,7 +133,7 @@ _RULES = {
 
 
 def trace_markers(trace: dict) -> dict:
-    """Persist up to three event pointers, without tool arguments or results."""
+    """Only carry allowlisted tool names, counts and event numbers into diagnostics."""
     errors = []
     for event in trace.get("events", []):
         if event["kind"] != "tool" or not event["error"]:
@@ -142,7 +142,48 @@ def trace_markers(trace: dict) -> dict:
         errors.append({"n": event["n"], "tool": name if name in _TOOL_NAMES else "其他工具"})
         if len(errors) == 3:
             break
-    return {"tool_errors": errors} if errors else {}
+    markers = {"tool_errors": errors} if errors else {}
+    if trace.get("summary", {}).get("stop_code") == "step_limit":
+        tail = [e for e in trace.get("events", []) if e["kind"] == "tool"
+                and not e["tool"].startswith("opencode_")][-10:]
+        markers["step_tail"] = [e["tool"] if e["tool"] in _TOOL_NAMES else "其他工具" for e in tail]
+        seen = set()
+        repeated = 0
+        for event in tail:
+            if (event["tool"] not in {"Read", "read", "read_symbol", "Grep", "LS", "Bash"}
+                    or event.get("clipped") or not event.get("input")):
+                continue
+            args = {k: v for k, v in event["input"].items() if k != "scratchpad"}
+            key = event["tool"], json.dumps(args, sort_keys=True)
+            repeated += int(key in seen)
+            seen.add(key)
+        markers["step_repeats"] = repeated
+    return markers
+
+
+def _step_facts(trace: dict) -> list[str]:
+    ases = trace.get("ases") or {}
+    facts = []
+    turns, limit = trace.get("turns"), ases.get("step_limit")
+    if type(turns) is int and turns > 0:
+        budget = f"{turns}/{limit}" if type(limit) is int and limit >= turns else str(turns)
+        facts.append(f"解题循环记录 {budget} 步。")
+    if cost := _reasoning_cost(ases):
+        facts.append(cost)
+    if type(count := ases.get("closing_turns")) is int and count > 0:
+        facts.append(f"按用时提醒收尾 {count} 轮。")
+    if type(count := ases.get("step_closing_turns")) is int and count > 0:
+        facts.append(f"按剩余步数提醒收尾 {count} 轮。")
+    if type(step := ases.get("last_change_step")) is int and type(turns) is int and 0 <= step <= turns:
+        facts.append(f"最近一次检测到工作区改动在第 {step} 步。" if step else "主控未记录到工作区改动。")
+    if label := _PATCH_LABELS.get(trace.get("patch")):
+        facts.append(f"当前补丁{label}。")
+    if (isinstance(tail := trace.get("step_tail"), list) and 0 < len(tail) <= 10
+            and all(isinstance(t, str) and (t in _TOOL_NAMES or t == "其他工具") for t in tail)):
+        facts.append(f"最后 {len(tail)} 次已记录工具调用依次为" + " → ".join(tail) + "。")
+        if type(n := trace.get("step_repeats")) is int and 0 < n < len(tail):
+            facts.append(f"其中 {n} 次读取、搜索或命令与前面的同类调用参数一致。")
+    return facts
 
 
 def _winners(metrics: dict) -> dict:
@@ -299,7 +340,7 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
         if ases.get("recovery_expert") == 1:
             facts.append("ASES 在截断后自动发起了一次只读区域专家请求。")
     if type(closing := ases.get("closing_turns")) is int and closing > 0:
-        facts.append(f"主控有 {closing} 轮收到限时收尾提示。")
+        facts.append(f"按用时提醒收尾 {closing} 轮。")
     for key, label in (("total_input_tokens", "输入（含缓存）"), ("output_tokens", "输出")):
         if type(value := trace.get(key)) in (int, float):
             facts.append(f"{label} {value} Token。")
@@ -460,6 +501,10 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     evidence.update(id=ident, facts=facts, status=attempt.get("status"), passed=passed, execution_failed=error)
     if issue == "timeout_sigterm" and (cost := _reasoning_cost(summary.get("ases") or {})):
         evidence["reasoning_cost"] = cost
+    if issue == "step_limit":
+        steps = _step_facts(summary)
+        facts.extend(item for item in steps if item not in facts)
+        evidence["step_detail"] = "".join(steps)
     if case["smoke"] and not summary and error:
         evidence["no_trace"] = True
     if checks:
@@ -596,6 +641,8 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
                      or issue in ("scout_timeout", "sigterm", "timeout_sigterm", "exit_mismatch"))
         if issue == "timeout_sigterm" and len(ids) == 1:
             hypothesis += next(row.get("reasoning_cost", "") for row in evidence if row["id"] == ids[0])
+        if issue == "step_limit" and len(ids) == 1:
+            hypothesis += next(row.get("step_detail", "") for row in evidence if row["id"] == ids[0])
         findings.append({"title": title, "hypothesis": hypothesis, "suggestion": suggestion, "evidence_ids": ids,
                          "confirmed": confirmed})
     summary = (f"ASES 各组共 {total} 次未通过或执行出错，选取 {len(cases)} 次，另有 {total - len(cases)} 次未展开。"

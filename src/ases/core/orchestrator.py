@@ -421,7 +421,7 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
     board_budget = min(window // 6, b.obs_max)
     board = context.board.render(board_budget) if context is not None else None
     instruction = "Call exactly one function." if tool_mode else "Reply with one JSON object."
-    if recovery is not None and (recovery.cutoffs or recovery.focused or recovery.remaining is not None):
+    if recovery is not None and (recovery.cutoffs or recovery.focused or recovery.closing or recovery.repeated_read):
         instruction = recovery.instruction()
         if recovery.compact:
             # Keep a contiguous suffix so handoff evidence still matches what
@@ -1167,7 +1167,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
 
     while st.steps < max_steps:
         if options.recovery is not None:
-            options.recovery.prepare(time.monotonic(), edited)
+            options.recovery.prepare(time.monotonic(), edited, used=st.steps, limit=max_steps)
         try:
             action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
                                       stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
@@ -1194,7 +1194,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             recovery.record(action)
             # Spend at most one read-only expert request, with no recursive
             # fan-out, and leave a main turn to use its advice.
-            if (recovery.cutoffs == 2 and recovery.remaining is None and multi_agent
+            if (recovery.cutoffs == 2 and not recovery.closing and multi_agent
                     and (tool_names is None or "ask_region" in tool_names)
                     and not dirty_paths and st.steps + 1 < max_steps
                     and isinstance(llm, CallBudget) and llm.split and llm.remaining(1)):
@@ -1252,6 +1252,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             if shell.changed:
                 git_patch.include_created(workdir, initial_paths, shell.changed, from_shell=True)
                 edited = True
+                if recovery is not None:
+                    recovery.changed(st.steps + 1)
                 refresh_changed(set(shell.changed))
         elif action.action == "replace":
             file = str(a.get("file", ""))
@@ -1274,6 +1276,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                     out = f"Edit failed: {exc}"
                 changed = out.startswith("replace applied")
                 edited = edited or changed
+                if recovery is not None and changed and old != new:
+                    recovery.changed(st.steps + 1)
                 if changed or (edited and idx.knowledge is None):
                     refresh_changed(paths if changed and old != new else set())
         elif action.action == "create_file" and user_task:
@@ -1304,6 +1308,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                     out = f"Created {name}."
                 if created:
                     edited = True
+                    if recovery is not None:
+                        recovery.changed(st.steps + 1)
                     refresh_changed({name})
         elif action.action == "delegate" and multi_agent:
             workers += 1

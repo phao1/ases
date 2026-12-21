@@ -632,6 +632,58 @@ def test_evaluation_step_and_call_limits(mock_attempt, monkeypatch):
     assert events[-1]["subtype"] == "error_max_turns" and events[-1]["num_turns"] == 2
 
 
+def _standard_scout(monkeypatch, steps):
+    _lock_window(monkeypatch, 200_000, opencode="scout")
+    monkeypatch.setattr(eval_agent, "MAX_STEPS", steps)
+    monkeypatch.setattr(eval_bundle, "extract_opencode", lambda state: state / "opencode")
+    monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", lambda *a, **kw: "Investigate value.py")
+
+
+def test_reserve_two_turns_for_explicit_finish_after_edit(mock_attempt, monkeypatch, tmp_path):
+    _standard_scout(monkeypatch, 43)
+    read = _function("Read", file="value.py")
+    requests, events, _ = mock_attempt([_edit(), *([read] * 40),
+                                       _function("Write", file="wrong.py", content="blocked"), _done("Edited, unchecked")])
+    assert "steps left" not in _user(requests[2])
+    assert "40 of 43 steps left" in _user(requests[3])
+    assert "source address was read recently" in _user(requests[3])
+    assert "Reserve the last two turns" in _user(requests[-10])
+    assert len(requests[-3]["tools"]) > 1
+    for body in requests[-2:]:
+        assert [tool["function"]["name"] for tool in body["tools"]] == ["done"]
+        assert "Close out the current patch" in _user(body)
+    assert not (tmp_path / "wrong.py").exists()
+    assert events[-1]["result"] == "Edited, unchecked" and events[-1]["num_turns"] == 43
+    stats = eval_trace.parse_records(events)["summary"]["ases"]
+    assert stats["step_limit"] == 43 and stats["step_closing_turns"] == 40
+    assert stats["last_change_step"] == 1 and "closing_turns" not in stats
+
+
+def test_rereading_same_range_after_an_edit_does_not_trigger_repeat_warning(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 200)
+    read = _function("Read", file="value.py")
+    requests, _, _ = mock_attempt([read, read, _edit(), read, _done()])
+    assert "source address was read recently" in _user(requests[2])
+    assert "source address was read recently" not in _user(requests[4])
+
+
+def test_last_turn_cannot_execute_prose_actions_or_mask_failure(mock_attempt, monkeypatch, tmp_path):
+    _standard_scout(monkeypatch, 3)
+    disguised = _reply(text=json.dumps({"action": "create_file", "args": {"file": "wrong.py", "content": "bad"}}))
+    requests, events, _ = mock_attempt([_edit(), disguised, _done(" ")], status=1)
+    assert not (tmp_path / "wrong.py").exists() and len(requests) == 3
+    assert events[-1]["result"] == "Step limit reached"
+    assert (tmp_path / "value.py").read_text() == "value = 2\n"
+
+
+def test_unchanged_worktree_keeps_edit_available_and_cutoff_is_charged(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 4)
+    requests, events, _ = mock_attempt([_function("Read", file="value.py"), _reasoning_limit(), _edit(), _done()])
+    assert all("Edit" in [t["function"]["name"] for t in r["tools"]] for r in requests[:3])
+    assert requests[2]["max_tokens"] == 16_384 and len(requests[-1]["tools"]) == 1
+    assert events[-1]["num_turns"] == 4 and events[-1]["ases"]["last_change_step"] == 3
+
+
 def test_evaluation_has_no_dollar_cap(mock_attempt, monkeypatch):
     read_model = eval_agent._model
 

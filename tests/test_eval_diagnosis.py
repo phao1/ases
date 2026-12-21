@@ -490,6 +490,31 @@ def test_solver_limit_needs_evidence_from_a_failed_end_event(message, code):
     assert "stop_code" not in eval_trace.parse_records([{"type": "result", "is_error": True, "result": "quote " + message}])["summary"]
 
 
+def test_step_limit_summary_reports_tail_without_paths_commands_or_guessed_actions():
+    plan, arms, _ = _smoke()
+    arms[1]["rounds"][0]["attempts"][0].update(status="done", resolved=True, agent_exit=0)
+    items = ["opencode_read", "Edit", "Read", "Bash", "private-name", "Read", "Bash"]
+    events = [{"type": "tool_use", "id": str(i), "name": item,
+               "input": {"command" if item == "Bash" else "file": "private-data", "scratchpad": str(i)}}
+              for i, item in enumerate(items)]
+    events.append({"type": "result", "is_error": True, "result": "Step limit reached", "num_turns": 200,
+                   "ases": {"closing_turns": 60, "output_cutoffs": 14, "reasoning_cutoffs": 12,
+                            "resumed_after_cutoff": 14, "reasoning_wait_ms": 1163986, "calls": {"main": 200}}})
+    parsed = eval_trace.parse_records(events)
+    markers = eval_diagnosis.trace_markers(parsed)
+    assert "private" not in str(markers) and markers["step_repeats"] == 2
+    summary = {**parsed["summary"], **markers, "patch": "nonempty"}
+    finding, = _run(plan, arms, {"full": {(1, "200"): summary}})["findings"]
+    text = finding["hypothesis"]
+    assert "200 步" in text and "提醒收尾 60 轮" in text and "当前补丁非空" in text
+    assert "12 次仅产生推理" in text and "1164.0 秒" in text
+    assert "Edit → Read → Bash → 其他工具 → Read → Bash" in text and "其中 2 次" in text
+    assert "private" not in text and "opencode_read" not in text and "最近一次检测到" not in text
+    summary["ases"].update(step_limit=200, last_change_step=174, step_closing_turns=40)
+    finding, = _run(plan, arms, {"full": {(1, "200"): summary}})["findings"]
+    assert "200/200" in finding["hypothesis"] and "第 174 步" in finding["hypothesis"]
+
+
 def test_scout_success_does_not_identify_solver_error_or_prove_platform_success():
     plan, arms, _ = _smoke()
     event = {"type": "result", "is_error": True, "result": "private unknown error",

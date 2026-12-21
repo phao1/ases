@@ -45,6 +45,16 @@ def test_parse_current_log_only_and_keep_telemetry(envelope, event):
     assert result["readback"].get("envelope") == envelope
 
 
+@pytest.mark.parametrize("message,check", [("Step limit reached", True), ("Other error", False)])
+def test_automatic_step_limit_readback_checks_only_current_patch_preview(message, check):
+    client = _client(json.dumps({"type": "result", "is_error": True, "result": message}).encode())
+    client.artifacts.return_value.append({"id": 4, "kind": "patch", "historical": True})
+    result = trace(client, 7, "9", full=True)
+    assert client.artifact.call_args_list == [call(7, "9", "2", download=True)] + ([call(7, "9", 3)] if check else [])
+    assert result["summary"].get("patch") == ("nonempty" if check else None)
+    assert "diff --git" not in json.dumps(result)
+
+
 @pytest.mark.parametrize("data,code", [
     (b"", "empty_log"), (b"  (no log)\n", "empty_log"), (b"private unsupported text", "unrecognized"),
     (b'{"stdout":"(no log)"}', "empty_log"),
