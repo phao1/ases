@@ -152,6 +152,13 @@ def _path(r: dict) -> str:
     if r["passed"] and r["failed"]:
         parts.append('<p class="warn">平台判题通过，但程序异常退出。已有产物可判分，不能据此认定程序正常完成交卷。</p>')
     if not r["native"]:
+        if r.get("focus_after") in (1, 2):
+            parts.append(f"<p>第 {r['focus_after']} 次近期纯推理截断后保持精简。恢复动作后、"
+                         f"距上次截断不足 8 个有效动作时再次截断 {fmt(r.get('reasoning_relapses'))} 次。</p>")
+        if any(r.get(k) is not None for k in ("stale_claims", "conflicting_claims", "expert_claims")):
+            parts.append(f"<p>最终上下文保留的专家声明 {fmt(r.get('retained_claims'))}/{fmt(r.get('expert_claims'))}，"
+                         f"黑板过期 {fmt(r.get('stale_claims'))} 条，冲突 {fmt(r.get('conflicting_claims'))} 条。"
+                         "过期记录不能证明使用了过期结论。</p>")
         abilities = []
         for entry in r["abilities"]:
             value = "未启用" if not entry["enabled"] else (
@@ -198,10 +205,30 @@ def _action(a: dict, row: dict) -> str:
     model = (f"<p><b>本机模型假设</b>　{_e(a['hypothesis'])}</p><p>建议实验　{_e(a['experiment'])}</p>"
              if "hypothesis" in a else "")
     ref = row.get("evidence", "本组记录")
+    if a.get("countercheck"):
+        model += f"<p><b>反证检查</b>　{_e(a['countercheck'])}</p>"
+    axis = f"<p>{_e(a['axis'])}</p>" if "axis" in a else ""
+    risk = f"<p><b>风险</b>　{_e(a['risk'])}。</p>" if "risk" in a else ""
     return (f'<article><small>{_e(row["name"])} · {_e(ref)} · {_e(a["id"])}</small>'
             f'<h3><span class="tag">{_e(a["priority"])}</span>{_e(a["title"])}</h3>'
-            f"<p><b>{_e(a['tech'])}</b>　<code>{_e(a['code'])}</code></p><p>{_e(a['observed'])}</p>"
-            f"<p><b>单变量实验</b>　{_e(a['change'])}</p><p><b>验收</b>　{_e(a['verify'])}。</p>{model}</article>")
+            f"{axis}<p><b>{_e(a['tech'])}</b>　<code>{_e(a['code'])}</code></p><p>{_e(a['observed'])}</p>"
+            f"<p><b>单变量实验</b>　{_e(a['change'])}</p><p><b>验收</b>　{_e(a['verify'])}。</p>{risk}{model}</article>")
+
+
+def _iteration(plan: dict) -> str:
+    rows = "".join(f"<tr><td>{_e(axis['name'])}</td><td>{axis['questions']}</td>"
+                   f"<td>{_e(axis['check'])}</td></tr>" for axis in plan["coverage"])
+    top = ""
+    if plan["proposals"]:
+        first = plan["proposals"][0]
+        a = first["action"]
+        top = (f'<p><span class="tag">{_e(first["stage"])}</span><b>{_e(a["axis"])} · {_e(a["title"])}</b></p>'
+               f'<p>{_e(a["change"])}</p>')
+    return ('<h2 id="iteration">下一轮优先复核什么</h2><div class="box">' + top +
+            f'<p>{_e(plan["scope"])}{_e(plan["policy"])}</p><p>{_e(plan["gate"])}</p></div>'
+            '<div class="box scroll"><table><thead><tr><th>核心竞争力与支撑</th><th>出现信号的题数</th>'
+            f'<th>核对依据</th></tr></thead><tbody>{rows}</tbody></table>'
+            '<small>同题多轮只计一次。0 表示没有观察到对应信号，不能证明能力有效或无效。</small></div>')
 
 
 def render(diagnosis: dict) -> bytes:
@@ -233,6 +260,9 @@ def render(diagnosis: dict) -> bytes:
         if not panel["actions"]:
             body.append("<p>没有足够的证据推荐调整 ASES 机制。</p>")
         body.extend([f'<h2 id="sources-{i}">证据与记录范围</h2>', *map(_source, rows)])
+    if plan := report.get("iteration"):
+        nav.append('<a href="#iteration">下一轮迭代</a>')
+        body.append(_iteration(plan))
     if diagnosis.get("findings"):
         body.append("<h2>判题与执行问题复查</h2>")
     for item in diagnosis.get("findings", []):

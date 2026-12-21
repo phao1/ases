@@ -425,6 +425,19 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       download.href = view.href + '?download=1';
       download.download = `ases-analysis-${job.id}.html`;
       actions.prepend(view, download);
+      const iteration = diagnosis.performance.iteration;
+      if (iteration) {
+        const handoff = element('a', '下载优化迭代单', 'button-link');
+        handoff.href = `/api/eval/jobs/${job.id}/iteration.md`;
+        handoff.download = `ases-iteration-${job.id}.md`;
+        download.after(handoff);
+        const next = iteration.proposals[0];
+        if (next) {
+          section.append(element('p', `优先复核 · ${next.action.axis} · ${next.action.title}（${next.count} 题）`));
+          section.append(element('p', next.action.change));
+        }
+        section.append(element('p', iteration.scope + '迭代单可交给仓库 Agent 核查，不会自动改代码或重新评测。', 'note'));
+      }
       const panel = diagnosis.performance.panels[0];
       if (panel.notes.length) section.append(element('p', panel.notes[0]));
       if (panel.actions.length) {

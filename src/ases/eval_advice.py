@@ -1,5 +1,7 @@
 """Evidence gates and testable changes for the ASES edit loop and its abilities."""
 
+from ases.eval_iteration import route
+
 
 def fmt(value: int | float | str | None, suffix: str = "") -> str:
     if value is None:
@@ -17,18 +19,33 @@ def advise(r: dict, ratios: dict) -> list[dict]:
     actions = []
 
     def add(priority, key, tech, title, code, observed, change, verify):
+        axis, risk = route(key)
         actions.append(dict(priority=priority, id=key, index=r["index"], tech=tech, title=title,
+                            axis=axis, risk=risk,
                             code="src/ases/" + code, observed=observed, change=change, verify=verify))
 
+    if r["grades_conflict"] or r["verdict_conflict"]:
+        return []
+    if r["rejected"] or r["unmetered"]:
+        add("P0", "meter", "上下文窗口 · 请求计量", "先核实窗口与拒绝路径",
+            "eval_metrics.py · _window_issues",
+            f"窗口拒绝 {fmt(r['rejected'])} 次，未计量 {fmt(r['unmetered'])} 次。",
+            "逐次核对网关的实际窗口、输入预算与响应 usage。先补计量再用同一模型、同一题复测。",
+            "unmetered 和 rejected 均为 0，window_ok 为真")
+        return actions
     if r["reasoning_cutoffs"]:
+        trigger = r.get("focus_after")
+        policy = {1: "首次纯推理截断即持续精简", 2: "近期再次截断才持续精简"}.get(trigger, "历史记录未标明精简策略")
+        compare = ("保留首次触发作为实验组，以近期再次触发作为对照组。" if trigger == 1 else
+                   "仅对比首次触发和近期再次触发两种持续精简策略。")
         add("P0", "reasoning", "主控编排 · 输出预算与截断恢复", "让推理及时转为可执行动作",
             "core/edit_recovery.py · EditRecovery.record / instruction",
             f"{r['reasoning_cutoffs']} 次只有推理而没有动作。消耗 {fmt(r['reasoning_output_tokens'])} 输出 Token"
             f"（占输出 {fmt(r['cutoff_output_share'], '%')}），累计等待 {fmt(r.get('reasoning_s'), ' 秒')}"
-            f"（与程序用时之比 {fmt(r['cutoff_time_share'], '%')}）。",
-            "当前代码在近期再次发生纯推理截断时才持续精简历史。只将触发时点提前到首次纯推理截断，"
-            "保持模型、工具及输出上限不变，核对恢复后是否再次截断。",
-            "对比 reasoning_cutoffs、reasoning_output_tokens、reasoning_wait_ms 和恢复动作所需轮数")
+            f"（与程序用时之比 {fmt(r['cutoff_time_share'], '%')}）。{policy}。"
+            f"恢复后短期再次截断 {fmt(r.get('reasoning_relapses'))} 次。",
+            compare + "固定工具、专家并发和输出上限，核对恢复后是否再次截断。",
+            "比较 reasoning_relapses、reasoning_cutoffs、reasoning_output_tokens 与 reasoning_wait_ms")
     if r["exhausted"]:
         add("P0", "finish", "主控编排 · 步数预算与交卷", "将验证结果接入结束条件",
             "core/edit_recovery.py · EditRecovery.done_only / core/orchestrator.py · _solve_edit",
@@ -37,12 +54,8 @@ def advise(r: dict, ratios: dict) -> list[dict]:
             "用当前补丁版本绑定测试结果。仅在目标测试通过且之后无新修改时，将只允许 done 的预留从 2 步提至 10 步。"
             "验证失败或缺失时不提前关闭修复机会，耗尽时如实报告。",
             "step_limit 不再触发，agent_exit 为 0，核对收尾轮数和 f2p、p2p 通过数")
-    if r["rejected"] or r["unmetered"]:
-        add("P0", "meter", "上下文窗口 · 请求计量", "先核实窗口与拒绝路径",
-            "eval_metrics.py · _window_issues",
-            f"窗口拒绝 {fmt(r['rejected'])} 次，未计量 {fmt(r['unmetered'])} 次。",
-            "逐次核对网关的实际窗口、输入预算与响应 usage。先补计量再用同一模型、同一题复测。",
-            "unmetered 和 rejected 均为 0，window_ok 为真")
+    if r["failed"] and not r["exhausted"]:
+        return actions
     if (ratios.get("requests") or 0) > 1 and r["calls"]["main"]:
         add("P1", "steps", "主控编排 · 上下文复用", "减少重复投递和探索轮次",
             "core/orchestrator.py · _solve_edit / _take_turn",
@@ -60,6 +73,24 @@ def advise(r: dict, ratios: dict) -> list[dict]:
             "引用依赖最终核验，不能把未登记直接算作无用读取。",
             "按文件版本与行区间复用已读内容，文件变化后失效。分别记录取回、修改时采用及最终引用，保留异常退出前的记录。",
             "比较 repeat_retrievals、retrieval_tokens 和完成核验后的 retrieval_hit_rate")
+    if r["unused_expansions"] and r["expansions"] and r["unused_expansions"] <= r["expansions"] and not r["failed"]:
+        add("P1", "navigation", "全局视图 · 区域选择", "核对导航是否反复进入无关区域",
+            "core/source_trace.py · SourceTrace.observe / finish",
+            f"{r['expansions']} 次展开中有 {r['unused_expansions']} 次未登记使用，尚不能断定选区错误。",
+            "在相同索引上只切换多级树与一层地图，回放首次定位有效证据的位置。",
+            "unused_expansions 和 location_cost 降低，证据找全率不降低")
+    if r["expert_claims"] and r["retained_claims"] is not None and r["retained_claims"] < r["expert_claims"]:
+        add("P1", "handoff", "专家交接 · 信息保留", "定位专家结论在哪一跳消失",
+            "core/protocol_run.py · ProtocolRun.delivered",
+            f"最终上下文保留 {r['retained_claims']}/{r['expert_claims']} 条专家声明。去重和失效也会降低这个数。",
+            "对照交接记录，区分主动筛掉和意外丢失。只为仍有效且已采用的声明保留证据地址。",
+            "核查交接保真率、关键事实遗漏数和新增输入量")
+    if r["conflicting_claims"]:
+        add("P1", "state", "黑板 · 冲突处理", "定位冲突是否传到最终决策",
+            "core/blackboard.py · Blackboard._reconcile / invalidate",
+            f"结束时冲突 {r['conflicting_claims']} 条，过期 {fmt(r['stale_claims'])} 条。过期记录说明失效机制已触发。",
+            "回放冲突声明的来源版本，只对实际采用且尚有冲突的声明追加一次原文核验。",
+            "被采用的过期或冲突声明为零，比较额外核验耗时")
     if r["board_claims"] and r["reviewed_claims"] is not None and r["reviewed_claims"] < r["board_claims"]:
         add("P1", "verify", "通信协议与共享黑板 · 黑板证据核验", "在依赖专家结论前核验原文",
             "core/blackboard.py · Blackboard.can_review",
@@ -76,4 +107,10 @@ def advise(r: dict, ratios: dict) -> list[dict]:
             f"占总量 {fmt(r['opening_share'], '%')}。",
             "固定题目、模型和交接规则，只将开局选区上限从全区域改为相关性最高的两个区域，检查跨区域证据是否丢失。",
             "比较 opening_ms、opening_tokens、有效证据数与漏掉的跨文件依赖")
+    if r["calls"]["consult"] and r["passed"] is False and not r["failed"]:
+        add("P2", "consult", "会商 · 跨区前提", "验证下一轮是否收到关键前提",
+            "core/consult.py · _Session.ask_round",
+            f"会商模型请求 {r['calls']['consult']} 次，判题未通过。请求数不能证明有跨区推理错误。",
+            "先核对失败用例是否需要跨区前提。仅对确有依赖的题比较单轮问答与多轮会商。",
+            "比较跨区前提遗漏数、同题通过率、会商请求数和耗时")
     return actions

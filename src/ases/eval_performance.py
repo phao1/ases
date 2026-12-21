@@ -14,6 +14,8 @@ from ases.eval_platform import EvalPlatform
 # Fixed vocabulary and counters only. Addresses, tool arguments and reasoning never enter the model prompt.
 _COUNTERS = ("output_cutoffs", "reasoning_cutoffs", "reasoning_output_tokens", "reasoning_wait_ms",
              "extended_output", "resumed_after_cutoff", "focused_turns", "closing_turns", "step_closing_turns",
+             "focus_after", "reasoning_relapses", "expansions", "unused_expansions", "expert_claims",
+             "retained_claims", "stale_claims", "conflicting_claims",
              "step_limit", "last_change_step", "retrievals", "retrieval_hits", "repeat_retrievals",
              "retrieval_tokens", "board_claims", "reviewed_claims", "regions", "splits", "opencode_steps",
              "opening_regions", "opening_calls", "opening_peak", "opening_replies", "opening_evidence",
@@ -106,6 +108,8 @@ def _compare(rows: list[dict]) -> tuple[dict, list[str]]:
     for row in rows:
         if row["verdict_conflict"] or row["grades_conflict"]:
             return {}, ["判题记录的来源互相矛盾，先核对答题编号和 grade 产物。暂停计算倍数。"]
+        if row["unmetered"] or row["rejected"]:
+            return {}, ["存在窗口拒绝或未计量请求。先检查计量，暂不据此比较用量或归因性能差异。"]
         if row["passed"] is None or (row["failed"] and not row["graded_after_stop"]):
             return {}, ["存在未判分或中断的运行。保留单组观测，不计算耗时或用量倍数。"]
     if left["simulated"] != right["simulated"]:
@@ -157,7 +161,8 @@ def build(plan: dict, arms: list[dict], traces: dict, evidence: list[dict], clie
     """One panel per task/repeat. Never join unrelated attempts or pool unpaired data."""
     matched = [metrics.matching_attempts(plan, arm) for arm in arms]
     observations = [metrics._observations(plan, i, arm, traces.get(arm["id"], {})) for i, arm in enumerate(arms)]
-    keys = sorted({key for group in matched for key in group})
+    selected = {(case["task"], case["rep"]) for case in evidence}
+    keys = sorted({key for group in matched for key in group}, key=lambda k: (k not in selected, k))
     panels = []
     for task, rep in keys[:_MAX_CASES]:
         rows = []
@@ -199,7 +204,9 @@ def build(plan: dict, arms: list[dict], traces: dict, evidence: list[dict], clie
                     facts.extend(inputs.proposal_facts(detail))
                 for action in actions:
                     if row["index"] == action["index"]:
-                        facts.append(f"优化候选 {action['id']} · {action['tech']}。{action['observed']} 验证指标为 {action['verify']}。")
+                        facts.append(f"优化候选 {action['id']} · {action['axis']} · {action['tech']}。"
+                                     f"{action['observed']} 待验证方案　{action['change']}"
+                                     f"验证指标为 {action['verify']}。风险为{action['risk']}。")
         panels.append({"task": task, "rep": rep, "rows": rows, "ratios": ratios, "notes": notes, "actions": actions})
     return {"created_at": datetime.now(timezone.utc).isoformat(), "panels": panels, "available": len(keys),
             "title": plan.get("title", "评测任务"), "model": plan.get("model"), "suite": plan.get("eval_set")}

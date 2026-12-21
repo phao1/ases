@@ -127,9 +127,10 @@ def _telemetry(value: dict) -> dict:
                 *OPENING_COUNTERS,
                 "output_cutoffs", "reasoning_cutoffs", "extended_output", "resumed_after_cutoff", "recovery_expert",
                 "reasoning_wait_ms", "reasoning_output_tokens", "focused_turns", "closing_turns",
+                "focus_after", "reasoning_relapses",
                 "step_limit", "step_closing_turns", "last_change_step",
                 "unmetered", "rejected", "opencode_steps", "new_files", "expert_claims", "retained_claims",
-                "board_claims", "reviewed_claims")
+                "board_claims", "reviewed_claims", "stale_claims", "conflicting_claims")
     result = {key: value[key] for key in counters if key in value and
               (type(value[key]) is int and _number(value[key]) is not None or key == "regions" and value[key] is None)}
     tail = value.get("unusable_tail")

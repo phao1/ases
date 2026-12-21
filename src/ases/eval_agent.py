@@ -188,7 +188,9 @@ def _handoff_counts(state_dir: Path, run_id: str) -> dict[str, int]:
     if board.is_file():
         entries = json.loads(board.read_text(encoding="utf-8"))["entries"]
         reviewed = sum(entry["status"] in ("verified", "refuted") for entry in entries)
-        counts.update(board_claims=len(entries), reviewed_claims=reviewed)
+        counts.update(board_claims=len(entries), reviewed_claims=reviewed,
+                      stale_claims=sum(entry["status"] == "stale" for entry in entries),
+                      conflicting_claims=sum(entry["status"] == "conflict" for entry in entries))
     path = state_dir / "handoffs" / f"{run_id}.jsonl"
     if not path.is_file():
         return counts

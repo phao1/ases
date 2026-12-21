@@ -7,7 +7,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from ases import eval_archive, eval_diagnosis, eval_metrics, eval_profile_inputs, eval_report, eval_trace
+from ases import eval_archive, eval_diagnosis, eval_iteration, eval_metrics, eval_profile_inputs, eval_report, eval_trace
 
 
 class Platform:
@@ -106,6 +106,10 @@ def test_passing_step_stop_has_attributable_costs_technical_actions_and_portable
     eval_archive.write_archive(buf, Mock(), {"id": "a", "rounds": [], "diagnosis": {**d, "status": "ready"}})
     with ZipFile(buf) as archive:
         assert archive.read("analysis.html").decode() == page
+        document = archive.read("iteration.md").decode()
+        assert all(part in document for part in ("核心竞争力", "工程 · 主控编排", "单变量方案", "复测基线",
+                                                    "17572768", "2611360", "风险", "core/edit_recovery.py"))
+        assert "private-" not in document and "下一轮优先复核什么" in page
 
 
 def test_no_inferred_cost_for_missing_peer_or_partial_stop():
@@ -133,12 +137,17 @@ def test_client_404_preserves_report_and_agent_gets_fixed_facts_with_technology(
     assert d["source"] == "rules" and "404" in d["note"] and d["performance"]["panels"][0]["actions"]
     ident = next(e["id"] for e in d["evidence"] if e["arm"] == 0)
     suggestion = {"optimization_id": "reasoning", "title": "生成", "hypothesis": "模型假设",
+                  "countercheck": "检查是否增加了重复读取",
                   "suggestion": "固定补丁复测", "evidence_ids": [ident]}
     monkeypatch.setattr(eval_diagnosis, "_completion", lambda *a: ("chat", json.dumps({"findings": [suggestion]})))
     d = review(*pair(), **args)
     assert d["source"] == "inferhub"
     assert d["performance"]["panels"][0]["actions"][0]["experiment"] == "固定补丁复测"
     assert d["performance"]["panels"][0]["rows"][0]["passed"]
+    assert "检查是否增加了重复读取" in eval_iteration.handoff(d).decode()
+    suggestion.update(optimization_id="invented", hypothesis="无关联建议")
+    retry = review(*pair(), **args)
+    assert "无关联建议" not in eval_iteration.handoff(retry).decode()
 
 
 def test_grade_and_proxy_require_explicit_current_evidence():
@@ -168,6 +177,64 @@ def test_conflicting_grade_does_not_overwrite_platform_or_make_ratios():
     assert left["passed"] and left["verdict_conflict"] and not right["verdict_conflict"]
     assert left["scores"]["f2p"] == [73, 79]
     assert not panel["ratios"] and "与答题记录冲突" in eval_report.render(diagnosis).decode()
+    assert not diagnosis["performance"]["iteration"]["proposals"]
+
+
+def test_iteration_uses_documented_strengths_and_never_counts_repeats_as_three_tasks():
+    plan, arms, traces = pair()
+    plan["eval_set"] = "perf-acceptance"
+    d = review(plan, arms, traces)
+    report = d["performance"]
+    brief = report["iteration"]
+    assert "演示" in brief["scope"] and len(brief["coverage"]) == 9
+    axes = {p["action"]["id"]: p["action"]["axis"] for p in brief["proposals"]}
+    assert axes["experts"] == "2 按结构切分" and axes["verify"] == "6 可验证的合并"
+    assert axes["reasoning"] == axes["finish"] == "工程 · 主控编排"
+    assert axes["steps"] == axes["knowledge"] == "1 虚拟上下文地址空间"
+    assert brief["coverage"][1]["questions"] == 1
+    report["suite"] = "swe-bench-pro-21"
+    base = report["panels"][0]
+    report["panels"] = [dict(base, rep=i) for i in (1, 2, 3)]
+    same = eval_iteration.summarize(report)
+    assert all(p["count"] == 1 and p["stage"] != "复核主因" for p in same["proposals"])
+    report["panels"] = [dict(base, task=f"task{i}") for i in (1, 2, 3)]
+    distinct = eval_iteration.summarize(report)
+    assert distinct["coverage"][1]["questions"] == 3
+    assert any(p["stage"] == "复核主因" for p in distinct["proposals"])
+    assert all(p["stage"] != "复核主因" for p in eval_iteration.summarize(
+        {**report, "suite": "perf-acceptance"})["proposals"])
+
+
+def test_iteration_distinguishes_stale_claims_from_conflicts_and_blocks_unmetered_runs():
+    plan, arms, traces = pair()
+    row = traces["full"][1, "20"]
+    row.update(failed=False, stop_code=None)
+    arms[0]["rounds"][0]["attempts"][0].update(agent_exit=0, resolved=False)
+    telemetry = row["ases"]
+    telemetry.update(expert_claims=8, retained_claims=3, stale_claims=1, conflicting_claims=0,
+                     expansions=5, unused_expansions=2, focus_after=1, reasoning_relapses=2)
+    telemetry["calls"]["consult"] = 2
+    def actions():
+        return {a["id"]: a for a in review(plan, arms, traces)["performance"]["panels"][0]["actions"]}
+    candidates = actions()
+    assert "state" not in candidates and "首次纯推理截断" in candidates["reasoning"]["observed"]
+    assert candidates["navigation"]["axis"].startswith("3 ")
+    assert candidates["handoff"]["axis"].startswith("4 ")
+    assert candidates["consult"]["axis"].startswith("7 ")
+    telemetry["conflicting_claims"] = 1
+    assert actions()["state"]["axis"].startswith("5 ")
+    telemetry["unmetered"] = 1
+    assert list(actions()) == ["meter"]
+    assert not review(plan, arms, traces)["performance"]["panels"][0]["ratios"]
+
+
+def test_legacy_report_still_opens_without_iteration_data():
+    d = review(*pair())
+    d["performance"].pop("iteration")
+    for a in d["performance"]["panels"][0]["actions"]:
+        a.pop("risk")
+        a.pop("axis")
+    assert "3.85×" in eval_report.render(d).decode()
 
 
 def test_recording_without_finish_reasons_does_not_claim_observed_finish():

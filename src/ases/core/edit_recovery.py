@@ -55,6 +55,8 @@ class EditRecovery:
     reasoning_output: int = 0
     metered_cutoffs: int = 0
     recent_limit: int = 0
+    focus_on_first: bool = False
+    reasoning_relapses: int = 0
     focused: bool = False
     focused_turns: int = 0
     finish_by: float | None = None
@@ -123,7 +125,9 @@ class EditRecovery:
                 self.reasoning_cutoffs += 1
                 # One usable action clears the failure streak, but does not
                 # necessarily mean it is safe to restore the full history.
-                self.focused = self.recent_limit > 0
+                if self.recent_limit and self.cutoffs == 1:
+                    self.reasoning_relapses += 1
+                self.focused = self.focus_on_first or self.recent_limit > 0
                 self.recent_limit = 8
             self.streak.append(self.length_stop)
             self.length_stop = ""
@@ -170,7 +174,8 @@ class EditRecovery:
                             "targeted check, then call done. Report incomplete work honestly.")
             hints.append(budget + guidance)
         if self.focused and not self.cutoffs:
-            hints.append("Repeated reasoning limits. Keep working from the latest checkpoint. "
+            reason = "Reasoning limit." if self.reasoning_cutoffs == 1 else "Repeated reasoning limits."
+            hints.append(f"{reason} Keep working from the latest checkpoint. "
                          "Call one function for the next local change or focused check. Update scratchpad briefly. "
                          "Older observations are temporarily hidden. When verified, call done.")
         if not self.cutoffs:
@@ -215,6 +220,7 @@ class EditRecovery:
                           recovery_expert=int(self.expert_requested))
         if self.reasoning_cutoffs:
             result.update(reasoning_cutoffs=self.reasoning_cutoffs, extended_output=self.extended_output,
+                          focus_after=1 if self.focus_on_first else 2, reasoning_relapses=self.reasoning_relapses,
                           reasoning_wait_ms=self.reasoning_wait_ms, focused_turns=self.focused_turns)
             if self.metered_cutoffs == self.reasoning_cutoffs:
                 result["reasoning_output_tokens"] = self.reasoning_output

@@ -7,7 +7,7 @@ import re
 from collections import defaultdict
 from http.client import HTTPConnection, HTTPException
 
-from ases import eval_experiments, eval_observability, eval_performance, eval_profile_inputs
+from ases import eval_experiments, eval_iteration, eval_observability, eval_performance, eval_profile_inputs
 from ases.eval_metrics import (_resources, attempt_readback, execution_evidence, execution_failed, graded_result,
                                matching_attempts, trace_tool_calls)
 from ases.eval_platform import EvalPlatform, EvalPlatformError
@@ -586,9 +586,13 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
         '同题同轮要结合两组证据，分别解释调用次数、平均用量、非缓存输入、输出、并行开销与截止条件。'
         '不要把缓存量当成账单，不能将并发 API 累计时长当作程序时长。即使通过也要分析高成本路径。'
         '逐条按影响排序，指出支持数字、反证或缺失信息。先解释可执行动作在哪里中断，再提单变量实验、验收指标和回退条件。'
-        '如有优化候选，optimization_id 只可选对应证据列出的候选编号。不要编造技术名或代码路径。'
+        '工程故障、窗口计量与七项核心竞争力分开判断。功能没有调用不能当作失效。单题不推断整体能力。'
+        '如有优化候选，优先为影响最大的候选给出方案。optimization_id 只可选对应证据列出的候选编号。'
+        '沿用输入中的竞争力和代码归属，明确只改哪个机制、对照组、预期方向、质量风险和何时回退。'
+        '若现有证据不能支持改动，则优先说明要补的观测。不要编造技术名、代码路径、测量值或节省比例。'
         '只输出 JSON 对象 {"findings":[{"title":"环节","optimization_id":"候选编号或空字符串","hypothesis":"待验证假设",'
-        '"suggestion":"下一轮只改一个因素的实验与观测指标","evidence_ids":["E1"]}]}，最多 4 项。'
+        '"suggestion":"下一轮只改一个因素的实验与观测指标","countercheck":"能推翻该归因的证据或缺失测量",'
+        '"evidence_ids":["E1"]}]}，最多 4 项。'
         '每项引用输入中直接支持该假设的证据编号。轨迹计数不代表通信内容或成功率，相关性不能证明原因。'
         '仅基于给定事实，证据不足时写明缺少什么。不得猜测代码、题意、具体模型或失败用例内容。'
         '提出可在独立开发题上验证的通用改进，避免针对判题答案调参。')
@@ -609,6 +613,9 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
         if isinstance(candidate, str) and candidate and any(
                 fact.startswith(f"优化候选 {candidate} · ") for i in ids for fact in observations[i]):
             finding["optimization_id"] = candidate
+            check = row.get("countercheck")
+            if isinstance(check, str) and 0 < len(check.strip()) <= 500:
+                finding["countercheck"] = _REDACT.text(check.strip().encode("utf-8", errors="replace").decode())
         for field in ("title", "hypothesis", "suggestion"):
             value = row[field]
             if not isinstance(value, str) or not value.strip() or len(value) > 500:
@@ -731,6 +738,8 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
                     if match:
                         action["hypothesis"] = match["hypothesis"]
                         action["experiment"] = match["suggestion"]
+                        if "countercheck" in match:
+                            action["countercheck"] = match["countercheck"]
             confirmed = [item for item in findings if item["confirmed"]]
             known = {key for item in confirmed for key in item["evidence_ids"]}
             suggestions = [item for item in generated if known.isdisjoint(item["evidence_ids"])]
@@ -739,4 +748,6 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
             result.update(source="inferhub", model=selected, route=route,
                           findings=confirmed + suggestions + (missing if plan.get("key") == "smoke" else []),
                           note="已确认的错误来自执行日志，模型提出的假设需另行验证。" if confirmed else "模型提出的假设需另行验证。")
+    if profile := result.get("performance"):
+        profile["iteration"] = eval_iteration.summarize(profile)
     return result
