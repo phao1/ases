@@ -1,4 +1,6 @@
 import json
+from http.client import HTTPResponse
+from io import BufferedReader, BytesIO
 from unittest.mock import Mock
 
 import pytest
@@ -195,6 +197,111 @@ def test_failed_model_reply_does_not_get_mistaken_for_a_success(monkeypatch, bod
     assert http.call_count == 1
 
 
+def _stream_reply(*events, content_type="text/event-stream; charset=utf-8"):
+    # Real chunked HTTP parsing, including a split inside a multibyte UTF-8 character.
+    frames = [e if isinstance(e, str) else json.dumps(e, ensure_ascii=False) for e in events]
+    data = (": keep-alive\r\n\r\n" + "".join(f"data: {frame}\r\n\r\n" for frame in frames)).encode()
+    cut = next((i + 1 for i, byte in enumerate(data) if byte >= 128), 12)
+    body = b"".join(b"%x\r\n" % len(chunk) + chunk + b"\r\n" for chunk in (data[:cut], data[cut:]))
+    wire = (f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n".encode()
+            + body + b"0\r\n\r\n")
+    sock = Mock()
+    sock.makefile.return_value = BufferedReader(BytesIO(wire))
+    response = HTTPResponse(sock)
+    response.begin()
+    return response
+
+
+def test_inferhub_stream_only_chat_reassembles_answer_without_reasoning(monkeypatch):
+    model = "maas-deepseek-v4.1-flash-1214-volcengine"
+    finding = {"title": "调用恢复", "hypothesis": "核对失败原因", "suggestion": "验证重试", "evidence_ids": ["E1"]}
+    text = json.dumps({"findings": [finding]}, ensure_ascii=False)
+    response = _stream_reply(
+        {"choices": [{"delta": {"role": "assistant", "reasoning_content": "private"}}]},
+        {"choices": [{"delta": {"content": text[:33]}}]},
+        {"choices": [{"delta": {"content": text[33:]}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"completion_tokens": 55}}, "[DONE]")
+    http = Mock()
+    http.return_value.getresponse.return_value = response
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    plan, arms = _experiment(["only"])
+    report = _run(plan, arms, inferhub=True, model=model)
+    assert report["source"] == "inferhub" and report["route"] == "/v1/chat/completions"
+    assert report["model"] == model and report["findings"] == [finding] and "private" not in str(report)
+    post = http.return_value.request.call_args
+    assert post.args == ("POST", "/v1/chat/completions")
+    assert post.kwargs["headers"]["Accept"] == "text/event-stream"
+    request = json.loads(post.kwargs["body"])
+    assert request["stream"] is True and request["model"] == model
+    assert http.call_count == 1 and http.return_value.close.call_count == 1
+
+
+def test_messages_stream_after_chat_route_error_uses_only_text(monkeypatch):
+    response = _stream_reply(
+        {"type": "message_start", "message": {}},
+        {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "private"}},
+        {"type": "content_block_start", "content_block": {"type": "text", "text": "核"}},
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "对"}},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        {"type": "message_stop"})
+    http = Mock()
+    http.return_value.getresponse.side_effect = [Mock(status=405), response]
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    assert eval_diagnosis._completion("analyst", "analyze", "{}") == ("/v1/messages", "核对")
+    assert http.call_count == 2
+
+
+@pytest.mark.parametrize(("events", "error"), [
+    ([{"choices": [{"delta": {"content": "partial"}}]}], "中断"),
+    ([{"choices": [{"delta": {}, "finish_reason": "length"}]}, "[DONE]"], "截断"),
+    ([{"error": {"message": "private"}}], "流式响应中返回错误"),
+    (["bad data", "[DONE]"], "格式"),
+    ([{"choices": [{"delta": {"reasoning_content": "private"}}]}, "[DONE]"], "未返回分析正文"),
+])
+def test_invalid_stream_never_retries_or_claims_success(monkeypatch, events, error):
+    http = Mock()
+    http.return_value.getresponse.return_value = _stream_reply(*events)
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    plan, arms = _experiment(["only"])
+    result = _run(plan, arms, inferhub=True, model="chosen-model")
+    assert result["source"] == "rules" and error in result["model_error"]
+    assert "private" not in str(result) and http.call_count == 1
+    http.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500])
+def test_inferhub_does_not_switch_apis_for_auth_throttling_or_server_errors(monkeypatch, status):
+    http = Mock()
+    http.return_value.getresponse.return_value = Mock(status=status)
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    plan, arms = _experiment(["only"])
+    result = _run(plan, arms, inferhub=True, model="chosen-model")
+    assert f"HTTP {status}" in result["model_error"] and http.call_count == 1
+
+
+def test_inferhub_reports_structured_model_not_found_without_echoing_body(monkeypatch):
+    http = Mock()
+    missing = Mock(status=404)
+    missing.getheader.return_value = "application/json; charset=utf-8"
+    missing.read.return_value = b'{"error":{"code":"model_not_found","message":"private details"}}'
+    http.return_value.getresponse.side_effect = [missing, Mock(status=404)]
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    plan, arms = _experiment(["only"])
+    result = _run(plan, arms, inferhub=True, model="chosen-model")
+    assert "model_not_found" in result["model_error"] and "private details" not in str(result)
+    assert result["model_error"].count("HTTP 404") == 2 and http.call_count == 2
+
+
+def test_inferhub_rejects_oversized_stream_even_for_keepalives(monkeypatch):
+    monkeypatch.setattr("ases.eval_inferhub._STREAM_LIMIT", 10)
+    http = Mock()
+    http.return_value.getresponse.return_value = _stream_reply("[DONE]")
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    with pytest.raises(ValueError, match="读取上限"):
+        eval_diagnosis._completion("analyst", "analyze", "{}")
+    assert http.call_count == 1
+
+
 def test_inferhub_uses_loopback_and_fixed_vocabulary_facts_only(monkeypatch):
     plan, arms = _experiment(["private-task-name"])
     client = Mock()
@@ -216,7 +323,7 @@ def test_inferhub_uses_loopback_and_fixed_vocabulary_facts_only(monkeypatch):
     assert get.args == ("GET", "/v1/models") and post.args == ("POST", "/v1/chat/completions")
     assert "Authorization" not in post.kwargs["headers"]
     sent = json.loads(post.kwargs["body"])
-    assert sent["model"] == "company/test-chat" and sent["stream"] is False
+    assert sent["model"] == "company/test-chat" and sent["stream"] is True
     assert "private" not in str(sent)
     assert json.loads(sent["messages"][1]["content"])["E1"] == report["evidence"][0]["facts"]
     assert http.return_value.close.call_count == 2
@@ -307,7 +414,8 @@ def test_smoke_only_group_matching_terminal_errors_and_keep_them_when_analysis_f
     assert report["source"] == "rules" and "同一启动错误" in report["summary"]
     assert "事后分析" in report["note"] and "404" in report["note"]
     assert report["attempted_model"] == "analyst"
-    for path in ("/v1/chat/completions", "/v1/responses"):
+    assert "model_not_found" not in report["model_error"]
+    for path in ("/v1/chat/completions", "/v1/messages"):
         assert path + " 返回 HTTP 404" in report["model_error"]
     assert len(report["findings"]) == 1 and report["findings"][0]["evidence_ids"] == ["E1", "E2"]
     assert http.call_count == 2
@@ -324,23 +432,25 @@ def test_only_exact_terminal_startup_errors_are_recognized(extra):
     assert "startup_code" not in eval_trace.parse(json.dumps(assistant))["summary"]
 
 
-def test_smoke_responses_fallback_preserves_confirmed_facts_and_keeps_raw_text_local(monkeypatch):
+def test_smoke_messages_fallback_preserves_confirmed_facts_and_keeps_raw_text_local(monkeypatch):
     plan, arms, traces = _smoke()
     finding = {"title": "unsupported", "hypothesis": "inference", "suggestion": "test", "evidence_ids": ["E1"]}
     second = Mock(status=200)
-    second.read.return_value = json.dumps({"output": [{"type": "message", "content": [
-        {"type": "output_text", "text": json.dumps({"findings": [finding]})}]}]}).encode()
+    second.read.return_value = json.dumps({"content": [
+        {"type": "text", "text": json.dumps({"findings": [finding]})}], "stop_reason": "end_turn"}).encode()
     http = Mock()
     http.return_value.getresponse.side_effect = [Mock(status=404), second]
     monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
     report = _run(plan, arms, traces, inferhub=True, model="analyst")
-    chat, responses = http.return_value.request.call_args_list
-    assert chat.args[1] == "/v1/chat/completions" and responses.args[1] == "/v1/responses"
-    one, two = [json.loads(call.kwargs["body"]) for call in (chat, responses)]
-    assert two["input"] == one["messages"][1]["content"] and two["store"] is False
-    assert json.loads(two["input"]) == {row["id"]: row["facts"] for row in report["evidence"]}
-    assert "private" not in str(two) and "同因" in two["instructions"]
-    assert report["source"] == "inferhub" and report["route"] == "/v1/responses"
+    chat, messages = http.return_value.request.call_args_list
+    assert chat.args[1] == "/v1/chat/completions" and messages.args[1] == "/v1/messages"
+    assert messages.kwargs["headers"]["anthropic-version"] == "2023-06-01"
+    one, two = [json.loads(call.kwargs["body"]) for call in (chat, messages)]
+    assert two["stream"] is one["stream"] is True and two["model"] == one["model"] == "analyst"
+    assert two["messages"] == one["messages"][1:] and two["system"] == one["messages"][0]["content"]
+    assert json.loads(two["messages"][0]["content"]) == {row["id"]: row["facts"] for row in report["evidence"]}
+    assert "private" not in str(two) and "同因" in two["system"]
+    assert report["source"] == "inferhub" and report["route"] == "/v1/messages"
     assert report["findings"][0]["confirmed"] and "unsupported" not in str(report)
 
 

@@ -126,7 +126,8 @@ def test_no_inferred_cost_for_missing_peer_or_partial_stop():
 
 def test_client_404_preserves_report_and_agent_gets_fixed_facts_with_technology(monkeypatch):
     def infer(path, payload):
-        sent = payload.get("input") or payload["messages"][1]["content"]
+        assert path in ("/v1/chat/completions", "/v1/messages") and payload["stream"]
+        sent = payload["messages"][-1]["content"]
         assert "优化候选 reasoning" in sent and "2.78×" in sent and "7.72×" in sent
         assert "private-" not in sent
         raise eval_diagnosis._RouteError("HTTP 404")

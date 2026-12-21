@@ -8,6 +8,7 @@ from collections import defaultdict
 from http.client import HTTPConnection, HTTPException
 
 from ases import eval_experiments, eval_iteration, eval_observability, eval_performance, eval_profile_inputs
+from ases.eval_inferhub import AnalysisError as _AnalysisError, RouteError as _RouteError, read_response
 from ases.eval_metrics import (_resources, attempt_readback, execution_evidence, execution_failed, graded_result,
                                matching_attempts, trace_tool_calls)
 from ases.eval_platform import EvalPlatform, EvalPlatformError
@@ -18,7 +19,6 @@ from ases.privacy import SecretRedactor
 
 _SAMPLE = 8
 _DETAILS = 3
-_RESPONSE_BYTES = 256 * 1024
 _MODEL = re.compile(r"\w[\w./@+:-]{0,255}")
 _REDACT = SecretRedactor(None, credential_fields=True)
 _TOOL_NAMES = {*ACTIONS, "list_regions", "opencode_read", "opencode_glob", "opencode_grep"}
@@ -515,61 +515,52 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     return evidence, issue
 
 
-class _AnalysisError(ValueError):
-    """Only fixed diagnostic messages may be surfaced to the user."""
-
-
-class _RouteError(_AnalysisError):
-    """A local model or route was unavailable at the selected API."""
-
-
 def _inferhub(path: str, payload: dict | None = None) -> dict:
     # Use only the local proxy. Ignore environment proxy settings and HTTP redirects.
     conn = HTTPConnection("127.0.0.1", 8787, timeout=45 if payload else 5)
+    headers = {"Content-Type": "application/json"}
+    if payload:
+        headers["Accept"] = "text/event-stream"
+    if path == "/v1/messages":
+        headers["anthropic-version"] = "2023-06-01"
     try:
         conn.request("POST" if payload else "GET", path, body=encode_request(payload) if payload else None,
-                     headers={"Content-Type": "application/json"})
-        response = conn.getresponse()
-        if response.status != 200:
-            error = _RouteError if response.status in (404, 405) else _AnalysisError
-            raise error(f"InferHub {path} 返回 HTTP {response.status}。")
-        body = response.read(_RESPONSE_BYTES + 1)
-        if len(body) > _RESPONSE_BYTES:
-            raise _AnalysisError("InferHub 响应超过读取上限。")
-        response_body = json_object(body)
-        if response_body.get("error"):
-            raise _AnalysisError(f"InferHub {path} 返回错误对象（HTTP 200），请核对模型是否可用。")
-        return response_body
+                     headers=headers)
+        return read_response(conn.getresponse(), path)
+    except TimeoutError:
+        raise _AnalysisError(f"InferHub {path} 请求超时。") from None
+    except (OSError, HTTPException):
+        raise _AnalysisError(f"无法连接本机 InferHub {path} 或连接中断，请检查代理是否已启动。") from None
     finally:
         conn.close()
 
 
 def _completion(model: str, instructions: str, data: str) -> tuple[str, str]:
     chat = "/v1/chat/completions"
+    common = {"model": model, "temperature": 0, "max_tokens": 1800, "stream": True}
+    user = {"role": "user", "content": data}
     try:
-        response = _inferhub(chat, {"model": model, "temperature": 0, "max_tokens": 1800, "stream": False,
-                                     "messages": [{"role": "system", "content": instructions},
-                                                  {"role": "user", "content": data}]})
+        response = _inferhub(chat, {**common, "messages": [{"role": "system", "content": instructions}, user]})
     except _RouteError as first:
         # Only a definite 404/405, never a timeout or an ambiguous response.
-        route = "/v1/responses"
+        route = "/v1/messages"
         try:
-            response = _inferhub(route, {"model": model, "instructions": instructions, "input": data,
-                                         "max_output_tokens": 1800, "stream": False, "store": False})
+            response = _inferhub(route, {**common, "system": instructions, "messages": [user]})
         except _AnalysisError as second:
-            raise _AnalysisError(f"{first}{second}请核对本机代理的接口路径和分析模型。") from None
-        if response.get("status") == "incomplete":
-            raise _AnalysisError("InferHub /v1/responses 标记分析输出不完整，请更换模型后重试。")
-        if isinstance(response.get("output_text"), str):
-            return route, response["output_text"]
-        parts = [part["text"] for msg in response.get("output", []) if isinstance(msg, dict)
-                 and msg.get("type") == "message" for part in msg.get("content", [])
-                 if isinstance(part, dict) and part.get("type") == "output_text"]
-        return route, "".join(parts)
-    choice = response["choices"][0]
-    if isinstance(choice, dict) and choice.get("finish_reason") == "length":
-        raise _AnalysisError("InferHub 分析输出达到长度上限，结果被截断。请更换分析模型。")
-    return chat, choice["message"]["content"]
+            raise _AnalysisError(f"{first}{second}请在本机代理核对所选模型和请求转发记录。") from None
+        reason = response.get("stop_reason")
+        text = "".join(block["text"] for block in response.get("content", [])
+                       if isinstance(block, dict) and block.get("type") == "text")
+    else:
+        route = chat
+        choice = response["choices"][0]
+        reason = choice.get("finish_reason")
+        text = (choice.get("message") or {}).get("content")
+    if reason in ("length", "max_tokens"):
+        raise _AnalysisError(f"InferHub {route} 分析输出达到长度上限，结果被截断。请更换分析模型。")
+    if not text:
+        raise _AnalysisError(f"InferHub {route} 未返回分析正文，请核对模型输出格式。")
+    return route, text
 
 
 def valid_analysis_model(name: object) -> bool:
@@ -759,7 +750,7 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
             result["model_error"] = "本机 InferHub 分析请求超时，请检查服务负载或更换模型。"
         except (OSError, HTTPException):
             result["model_error"] = "无法连接本机 InferHub 或连接中断，请检查代理是否已启动。"
-        except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
             result["model_error"] = "InferHub 返回的分析内容格式不符合要求，请选择支持 JSON 输出的对话模型。"
         else:
             # A model hypothesis must never overwrite a confirmed execution error.
