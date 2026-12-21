@@ -6,8 +6,8 @@ from io import BytesIO
 from ases.gateway.chat import json_object
 
 _JSON_LIMIT = 256 * 1024
-# Per-token envelopes can dwarf the final text, especially on reasoning models.
-_STREAM_LIMIT = 4 * 1024 * 1024
+# Leave room for per-token envelopes on a 16K retry. The answer itself is still bounded.
+_STREAM_LIMIT = 16 * 1024 * 1024
 
 
 class AnalysisError(ValueError):
@@ -36,6 +36,7 @@ def _stream(source: HTTPResponse | BytesIO, path: str) -> dict:
     remaining = _STREAM_LIMIT
     text = []
     reason = None
+    saw_reasoning = False
     while True:
         line = source.readline(remaining + 1)
         if not line:
@@ -67,6 +68,10 @@ def _stream(source: HTTPResponse | BytesIO, path: str) -> dict:
                 block = event.get("content_block") or {}
                 if block.get("type") == "text":
                     text.append(block.get("text", ""))
+                elif block.get("type") == "thinking" and block.get("thinking"):
+                    saw_reasoning = True
+            elif kind == "content_block_delta" and delta.get("type") == "thinking_delta":
+                saw_reasoning |= bool(delta.get("thinking"))
             elif kind == "content_block_delta" and delta.get("type") == "text_delta":
                 text.append(delta["text"])
         else:
@@ -74,15 +79,19 @@ def _stream(source: HTTPResponse | BytesIO, path: str) -> dict:
                 if choice.get("index", 0) != 0:
                     continue
                 reason = choice.get("finish_reason") or reason
-                content = (choice.get("delta") or {}).get("content")
+                delta = choice.get("delta") or {}
+                saw_reasoning |= bool(delta.get("reasoning_content") or delta.get("reasoning"))
+                content = delta.get("content")
                 if content is not None:
                     text.append(content)
     answer = "".join(text)
     if len(answer.encode()) > _JSON_LIMIT:
         raise AnalysisError("InferHub 分析正文超过读取上限。")
     if path == "/v1/messages":
-        return {"content": [{"type": "text", "text": answer}], "stop_reason": reason}
-    return {"choices": [{"message": {"content": answer}, "finish_reason": reason}]}
+        return {"content": [{"type": "text", "text": answer}], "stop_reason": reason,
+                "saw_reasoning": saw_reasoning}
+    return {"choices": [{"message": {"content": answer}, "finish_reason": reason}],
+            "saw_reasoning": saw_reasoning}
 
 
 def read_response(response: HTTPResponse, path: str) -> dict:
@@ -100,11 +109,11 @@ def read_response(response: HTTPResponse, path: str) -> dict:
     if path != "/v1/models" and mime.startswith("text/event-stream"):
         return _stream(response, path)
     # Some local proxies return a single JSON object or omit the SSE content type.
-    body = response.read(_JSON_LIMIT + 1)
-    if len(body) > _JSON_LIMIT:
-        raise AnalysisError("InferHub 响应超过读取上限。")
+    body = response.read((_JSON_LIMIT if path == "/v1/models" else _STREAM_LIMIT) + 1)
     if path != "/v1/models" and body.lstrip().startswith((b"data:", b"event:", b":")):
         return _stream(BytesIO(body), path)
+    if len(body) > _JSON_LIMIT:
+        raise AnalysisError("InferHub 响应超过读取上限。")
     result = json_object(body)
     if result.get("error"):
         raise AnalysisError(f"InferHub {path} 返回错误对象（HTTP 200）。{_hint(result)}")

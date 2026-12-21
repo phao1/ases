@@ -194,7 +194,7 @@ def test_failed_model_reply_does_not_get_mistaken_for_a_success(monkeypatch, bod
     report = _run(plan, arms, inferhub=True, model="office/chat")
     assert report["source"] == "rules" and cause in report["model_error"]
     assert report["attempted_model"] == "office/chat" and "private details" not in str(report)
-    assert http.call_count == 1
+    assert http.call_count == (2 if cause == "截断" else 1)
 
 
 def _stream_reply(*events, content_type="text/event-stream; charset=utf-8"):
@@ -251,9 +251,64 @@ def test_messages_stream_after_chat_route_error_uses_only_text(monkeypatch):
     assert http.call_count == 2
 
 
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/messages"])
+def test_review_after_length_stop_retries_only_the_successful_route_with_more_room(monkeypatch, route):
+    model = "maas-deepseek-v4.1-flash-1214-volcengine"
+    finding = {"title": "工具调用", "hypothesis": "一次失败", "suggestion": "复核记录", "evidence_ids": ["E1"]}
+    answer = json.dumps({"findings": [finding]}, ensure_ascii=False)
+    if route == "/v1/messages":
+        responses = [Mock(status=404), _stream_reply(
+            {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "private"}},
+            {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}, {"type": "message_stop"}),
+            _stream_reply({"type": "content_block_delta", "delta": {"type": "text_delta", "text": answer}},
+                          {"type": "message_stop"})]
+    else:
+        responses = [_stream_reply({"choices": [{"delta": {"reasoning_content": "private"},
+                                                  "finish_reason": "length"}]}, "[DONE]"),
+                     _stream_reply({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]}, "[DONE]")]
+    http = Mock()
+    http.return_value.getresponse.side_effect = responses
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    plan, arms = _experiment(["only"])
+    report = _run(plan, arms, inferhub=True, model=model)
+    requests = http.return_value.request.call_args_list
+    assert len(requests) == len(responses) == http.return_value.close.call_count
+    assert [call.args[1] for call in requests[-2:]] == [route, route]
+    first, retry = [json.loads(call.kwargs["body"]) for call in requests[-2:]]
+    assert first["model"] == retry["model"] == report["model"] == model
+    assert first["stream"] is retry["stream"] is True
+    assert first["max_tokens"] == 8192 and retry["max_tokens"] == 16384
+    assert first["messages"][-1] == retry["messages"][-1]
+    assert "1 至 2 项" in str(retry) and "private" not in str(retry)
+    assert report["source"] == "inferhub" and report["findings"] == [finding] and report["route"] == route
+    assert "只收到推理片段" in report["note"] and "重试成功" in report["note"]
+    assert "private" not in str(report) and "model_error" not in report
+
+
+@pytest.mark.parametrize("second", ["length", "404", "bad_evidence"])
+def test_analysis_recovery_is_bounded_and_does_not_accept_partial_or_unverified_output(monkeypatch, second):
+    partial = {"choices": [{"delta": {"content": "private partial"}, "finish_reason": "length"}]}
+    bad = json.dumps({"findings": [{"evidence_ids": ["E999"]}]})
+    last = {"length": _stream_reply(partial, "[DONE]"), "404": Mock(status=404),
+            "bad_evidence": _stream_reply({"choices": [{"delta": {"content": bad}}]}, "[DONE]")}[second]
+    http = Mock()
+    http.return_value.getresponse.side_effect = [_stream_reply(partial, "[DONE]"), last]
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    plan, arms = _experiment(["only"])
+    report = _run(plan, arms, inferhub=True, model="analyst")
+    assert report["source"] == "rules" and report["findings"] and http.call_count == 2
+    assert "private partial" not in str(report) and "private partial" not in str(http.return_value.request.call_args)
+    error = report["model_error"]
+    assert "正文已丢弃" in error and "8,192" in error and "16,384" in error
+    assert "重试一次" in error and "重试成功" not in error
+    if second == "length":
+        assert error.count("截断标记") == 2
+    else:
+        assert ("HTTP 404" if second == "404" else "证据编号") in error
+
+
 @pytest.mark.parametrize(("events", "error"), [
     ([{"choices": [{"delta": {"content": "partial"}}]}], "中断"),
-    ([{"choices": [{"delta": {}, "finish_reason": "length"}]}, "[DONE]"], "截断"),
     ([{"error": {"message": "private"}}], "流式响应中返回错误"),
     (["bad data", "[DONE]"], "格式"),
     ([{"choices": [{"delta": {"reasoning_content": "private"}}]}, "[DONE]"], "未返回分析正文"),

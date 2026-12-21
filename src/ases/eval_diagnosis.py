@@ -19,6 +19,8 @@ from ases.privacy import SecretRedactor
 
 _SAMPLE = 8
 _DETAILS = 3
+_REVIEW_OUTPUT = 8192
+_REVIEW_RETRY_OUTPUT = 16384
 _MODEL = re.compile(r"\w[\w./@+:-]{0,255}")
 _REDACT = SecretRedactor(None, credential_fields=True)
 _TOOL_NAMES = {*ACTIONS, "list_regions", "opencode_read", "opencode_glob", "opencode_grep"}
@@ -535,29 +537,56 @@ def _inferhub(path: str, payload: dict | None = None) -> dict:
         conn.close()
 
 
-def _completion(model: str, instructions: str, data: str) -> tuple[str, str]:
+class _OutputLimit(_AnalysisError):
+    def __init__(self, route: str, limit: int, text: str | None, reasoning: bool):
+        self.route = route
+        if text and strip_thinking(text).strip():
+            detail = "收到的正文已丢弃"
+        elif reasoning or (text and text.lstrip().lower().startswith("<think>")):
+            detail = "只收到推理片段，未收到正文"
+        else:
+            detail = "未收到正文"
+        super().__init__(f"InferHub {route} 返回输出截断标记（请求上限 {limit:,} Token），{detail}。")
+
+
+def _completion(model: str, instructions: str, data: str, retry_route: str = "") -> tuple[str, str]:
     chat = "/v1/chat/completions"
-    common = {"model": model, "temperature": 0, "max_tokens": 1800, "stream": True}
+    messages = "/v1/messages"
+    limit = _REVIEW_RETRY_OUTPUT if retry_route else _REVIEW_OUTPUT
+    common = {"model": model, "temperature": 0, "max_tokens": limit, "stream": True}
     user = {"role": "user", "content": data}
+
+    def request(route: str) -> dict:
+        if route == messages:
+            return _inferhub(route, {**common, "system": instructions, "messages": [user]})
+        return _inferhub(route, {**common, "messages": [{"role": "system", "content": instructions}, user]})
+
+    # After a length stop, retry only the route that actually produced the response.
+    route = retry_route or chat
     try:
-        response = _inferhub(chat, {**common, "messages": [{"role": "system", "content": instructions}, user]})
+        response = request(route)
     except _RouteError as first:
-        # Only a definite 404/405, never a timeout or an ambiguous response.
-        route = "/v1/messages"
+        if retry_route:
+            raise
+        route = messages
         try:
-            response = _inferhub(route, {**common, "system": instructions, "messages": [user]})
+            response = request(route)
         except _AnalysisError as second:
             raise _AnalysisError(f"{first}{second}请在本机代理核对所选模型和请求转发记录。") from None
+    reasoning = response.get("saw_reasoning") is True
+    if route == messages:
         reason = response.get("stop_reason")
-        text = "".join(block["text"] for block in response.get("content", [])
-                       if isinstance(block, dict) and block.get("type") == "text")
+        blocks = [b for b in response.get("content") or [] if isinstance(b, dict)]
+        reasoning |= any(b.get("type") == "thinking" and b.get("thinking") for b in blocks)
+        text = "".join(b["text"] for b in blocks if b.get("type") == "text")
     else:
-        route = chat
         choice = response["choices"][0]
         reason = choice.get("finish_reason")
-        text = (choice.get("message") or {}).get("content")
+        message = choice.get("message") or {}
+        reasoning |= bool(message.get("reasoning_content") or message.get("reasoning"))
+        text = message.get("content")
     if reason in ("length", "max_tokens"):
-        raise _AnalysisError(f"InferHub {route} 分析输出达到长度上限，结果被截断。请更换分析模型。")
+        raise _OutputLimit(route, limit, text, reasoning)
     if not text:
         raise _AnalysisError(f"InferHub {route} 未返回分析正文，请核对模型输出格式。")
     return route, text
@@ -589,7 +618,7 @@ def analysis_models() -> list[str]:
     return models
 
 
-def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
+def _infer(evidence: list[dict], model: str, retry_route: str = "") -> tuple[str, str, list[dict]]:
     if not valid_analysis_model(model):
         raise _AnalysisError("InferHub 分析模型 ID 无效，请选择对话模型。")
     # Only the fixed vocabulary and numeric counters above enter the prompt. Keep task
@@ -615,7 +644,11 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
         '每项引用输入中直接支持该假设的证据编号。轨迹计数不代表通信内容或成功率，相关性不能证明原因。'
         '仅基于给定事实，证据不足时写明缺少什么。不得猜测代码、题意、具体模型或失败用例内容。'
         '提出可在独立开发题上验证的通用改进，避免针对判题答案调参。')
-    route, content = _completion(model, instructions, json.dumps(observations, ensure_ascii=False))
+    if retry_route:
+        instructions += (
+            '上次输出达到上限。请从给定证据重新生成完整 JSON，只保留影响最大的 1 至 2 项，每项最多 200 个汉字。'
+            '保留证据编号、关键数字、对应优化候选、验证指标和回退条件。不要复述输入，不写前言或代码块。')
+    route, content = _completion(model, instructions, json.dumps(observations, ensure_ascii=False), retry_route)
     if not isinstance(content, str):
         raise ValueError
     text = strip_thinking(content).strip().removeprefix("```json").removesuffix("```").strip()
@@ -739,11 +772,16 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
         if profile["panels"]:
             result["performance"] = profile
     if inferhub and evidence:
+        retry_note = ""
         try:
             model = model or analysis_models()[0]
             if valid_analysis_model(model):
                 result["attempted_model"] = model
-            selected, route, generated = _infer(evidence, model)
+            try:
+                selected, route, generated = _infer(evidence, model)
+            except _OutputLimit as first:
+                retry_note = f"{first}已按 {_REVIEW_RETRY_OUTPUT:,} Token 上限用同一模型精简重试一次。"
+                selected, route, generated = _infer(evidence, model, first.route)
         except _AnalysisError as exc:
             result["model_error"] = str(exc)
         except TimeoutError:
@@ -773,7 +811,10 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
                           findings=confirmed + suggestions + (missing if plan.get("key") == "smoke" else []),
                           note="已确认的错误来自执行日志，模型提出的假设需另行验证。" if confirmed else "模型提出的假设需另行验证。")
         if result.get("model_error"):
+            result["model_error"] = retry_note + result["model_error"]
             result["note"] = f"事后分析未完成。{result['model_error']}已采用本机规则。此错误不影响做题或判题。"
+        elif retry_note:
+            result["note"] = retry_note + "重试成功。" + result["note"]
     elif inferhub:
         result["note"] = "本次没有可供模型分析的证据，请先核对答题记录和判题结果。"
     if profile := result.get("performance"):
