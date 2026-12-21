@@ -102,6 +102,9 @@ _RULES = {
     "timeout": ("联调时间已用完", "本次在限定时间内未完成。", "核对最后一次模型请求和工具调用耗时，再决定是否用标准时限复测。"),
     "scout_timeout": ("OpenCode 只读探查超时", "探查达到单独的时限，未能把计划交给 ASES 主控。",
                       "检查探查步数和最后一次模型请求。更新程序后新建单题联调，确认探查成功且主控至少调用一次模型。"),
+    "timeout_sigterm": ("平台标记超时 · 程序收到 SIGTERM",
+                        "平台记录了 meta.failure=timeout，程序结束事件记录了 SIGTERM。实际限时和信号来源以执行器记录为准。",
+                        "对照执行器限时、最后一次修改和测试结果。若反复出现纯推理截断，核对这些请求的总耗时、恢复后的动作和剩余交卷时间。"),
     "sigterm": ("执行被中止 · 收到 SIGTERM", "程序结束事件确认收到终止信号。信号来源仍需核对。",
                 "对照 Worker 的限时命令、停止操作和容器事件，检查中止前最后一条模型请求。"),
     **_STOPS,
@@ -209,6 +212,21 @@ def _detail(client: EvalPlatform, case: dict, facts: list[str]) -> str | None:
     return None
 
 
+def _reasoning_cost(ases: dict) -> str:
+    """Use measured counters only. Never multiply a nominal cap by a cutoff count."""
+    calls = ases.get("calls")
+    main = calls.get("main") if isinstance(calls, dict) else None
+    stops = ases.get("reasoning_cutoffs")
+    if not (type(main) is int and type(stops) is int and 0 < stops <= main):
+        return ""
+    fact = f"主控 {main} 次请求中，{stops} 次仅产生推理就被截断（{stops / main:.1%}）。"
+    if type(ms := ases.get("reasoning_wait_ms")) is int and ms >= 0:
+        fact += f"这些请求共等待 {ms / 1000:.1f} 秒。"
+    if type(tokens := ases.get("reasoning_output_tokens")) is int and tokens > 0:
+        fact += f"这些请求合计消耗 {tokens} 输出 Token。"
+    return fact
+
+
 def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
     if not trace:
         facts.append("轨迹摘要暂缺。")
@@ -270,12 +288,18 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
         facts.append(f"主控共有 {total} 轮输出被截断。")
         if type(n := ases.get("reasoning_cutoffs")) is int and 0 < n <= total:
             facts.append(f"其中 {n} 轮只有推理，没有生成正文或工具调用。")
+            if cost := _reasoning_cost(ases):
+                facts.append(cost)
+        if type(focused := ases.get("focused_turns")) is int and focused > 0:
+            facts.append(f"反复截断后有 {focused} 轮延续精简历史。")
         if type(limit := ases.get("extended_output")) is int and limit > 0:
             facts.append(f"曾申请将一次主控请求的输出上限提高到 {limit} Token。")
         if type(count := ases.get("resumed_after_cutoff")) is int and 0 <= count <= total:
             facts.append(f"截断后恢复到可执行动作 {count} 次。")
         if ases.get("recovery_expert") == 1:
             facts.append("ASES 在截断后自动发起了一次只读区域专家请求。")
+    if type(closing := ases.get("closing_turns")) is int and closing > 0:
+        facts.append(f"主控有 {closing} 轮收到限时收尾提示。")
     for key, label in (("total_input_tokens", "输入（含缓存）"), ("output_tokens", "输出")):
         if type(value := trace.get(key)) in (int, float):
             facts.append(f"{label} {value} Token。")
@@ -413,6 +437,11 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
             issues.add("exit_mismatch")
         if type(code) is int and code == 124:
             issues.add("exit_124")
+        if trace == "sigterm" and "platform_timeout" in issues:
+            issues.add("timeout_sigterm")
+            if client and case["smoke"] and case["single"] and case["evaluation_id"]:
+                checks.append(runner_fact(client, case["evaluation_id"]))
+                facts.extend(checks)
         if case["smoke"] and not summary:
             read = case["read"]
             if message := _LOG_FACTS.get(read.get("code")):
@@ -429,6 +458,8 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     issue = next((key for key in _RULES if key in issues), "review")
     evidence = {key: case[key] for key in ("arm", "task", "rep", "evaluation_id", "attempt_id")}
     evidence.update(id=ident, facts=facts, status=attempt.get("status"), passed=passed, execution_failed=error)
+    if issue == "timeout_sigterm" and (cost := _reasoning_cost(summary.get("ases") or {})):
+        evidence["reasoning_cost"] = cost
     if case["smoke"] and not summary and error:
         evidence["no_trace"] = True
     if checks:
@@ -562,7 +593,9 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
     for issue, ids in groups.items():
         title, hypothesis, suggestion = _RULES[issue]
         confirmed = (issue in _STARTUP or issue in _STOPS or issue in _PLATFORM_STOPS
-                     or issue in ("scout_timeout", "sigterm", "exit_mismatch"))
+                     or issue in ("scout_timeout", "sigterm", "timeout_sigterm", "exit_mismatch"))
+        if issue == "timeout_sigterm" and len(ids) == 1:
+            hypothesis += next(row.get("reasoning_cost", "") for row in evidence if row["id"] == ids[0])
         findings.append({"title": title, "hypothesis": hypothesis, "suggestion": suggestion, "evidence_ids": ids,
                          "confirmed": confirmed})
     summary = (f"ASES 各组共 {total} 次未通过或执行出错，选取 {len(cases)} 次，另有 {total - len(cases)} 次未展开。"

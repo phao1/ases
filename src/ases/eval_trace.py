@@ -126,6 +126,7 @@ def _telemetry(value: dict) -> dict:
     counters = ("splits", "regions", "window", "requested_window", "max_delivered_tokens", "time_limit_s",
                 *OPENING_COUNTERS,
                 "output_cutoffs", "reasoning_cutoffs", "extended_output", "resumed_after_cutoff", "recovery_expert",
+                "reasoning_wait_ms", "reasoning_output_tokens", "focused_turns", "closing_turns",
                 "unmetered", "rejected", "opencode_steps", "new_files", "expert_claims", "retained_claims",
                 "board_claims", "reviewed_claims")
     result = {key: value[key] for key in counters if key in value and

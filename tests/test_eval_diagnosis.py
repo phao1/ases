@@ -409,6 +409,32 @@ def test_scout_timeout_requires_exact_terminal_evidence():
     assert eval_trace.parse(json.dumps(row))["summary"]["ases"]["scout_timeout_s"] == 300
 
 
+def test_timeout_with_sigterm_and_repeated_reasoning_loss_checks_worker_and_measured_cost():
+    plan, arms, _ = _smoke()
+    arms[0]["rounds"][0]["attempts"][0].update(agent_exit=124, meta={"failure": "timeout"})
+    arms[1]["rounds"][0]["attempts"][0].update(status="done", resolved=True, agent_exit=0)
+    event = {"type": "result", "is_error": True, "result": "Attempt stopped by SIGTERM",
+             "duration_ms": 4797162, "duration_api_ms": 5188547,
+             "ases": {"opencode": "scout", "opencode_status": "succeeded", "calls": {"main": 125},
+                      "output_cutoffs": 29, "reasoning_cutoffs": 29, "resumed_after_cutoff": 29}}
+    trace = eval_trace.parse_records([event])["summary"]
+    traces = {"full": {(1, "200"): trace}}
+    client = Mock()
+    client.run_log.return_value = EvalContent(b"sh -c timeout -s TERM -k 30 4800 /usr/local/bin/opencode run private", None, False)
+    report = _run(plan, arms, traces, client=client)
+    client.run_log.assert_called_once_with(91)
+    client.rounds.assert_not_called()
+    finding, = report["findings"]
+    assert "超时" in finding["title"] and "SIGTERM" in finding["title"] and finding["confirmed"]
+    assert "23.2%" in finding["hypothesis"] and "共等待" not in finding["hypothesis"]
+    assert "4800 秒限时" in str(report["evidence"]) and "private" not in str(report["evidence"][0]["facts"])
+    row = experiment_metrics(plan, arms, traces)["comparisons"][0]["single_task"]["arms"][0]
+    assert row["platform_timeout"] and row["sigterm"] and row["exit_124"]
+    trace["ases"].update(reasoning_wait_ms=100100, reasoning_output_tokens=123456)
+    finding, = _run(plan, arms, traces)["findings"]
+    assert "100.1 秒" in finding["hypothesis"] and "123456 输出 Token" in finding["hypothesis"]
+
+
 def test_terminal_sigterm_is_different_from_scout_timeout_or_quoted_output():
     plan, arms, _ = _smoke()
     arms[0]["rounds"][0]["attempts"][0]["agent_exit"] = 124

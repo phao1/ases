@@ -31,16 +31,18 @@ class LLMError(RuntimeError):
 class ReplyTruncated(LLMError):
     """The completion used its output allowance before producing an answer."""
 
-    def __init__(self, *, reasoning_only: bool = False, has_tool_call: bool = False) -> None:
+    def __init__(self, *, reasoning_only: bool = False, has_tool_call: bool = False, output_tokens: int = 0) -> None:
         super().__init__(REPLY_TRUNCATED_HINT)
         self.reasoning_only = reasoning_only
         self.has_tool_call = has_tool_call
+        self.output_tokens = output_tokens
 
     @classmethod
     def from_choice(cls, choice: dict, usage: object) -> "ReplyTruncated":
         message = choice.get("message") or choice.get("delta") or {}
         tool = isinstance(message, dict) and bool(message.get("tool_calls") or message.get("function_call"))
-        return cls(reasoning_only=_reasoning_only(choice, usage), has_tool_call=tool)
+        count = (token_count(usage, "completion_tokens") or token_count(usage, "output_tokens")) if isinstance(usage, dict) else 0
+        return cls(reasoning_only=_reasoning_only(choice, usage), has_tool_call=tool, output_tokens=count)
 
 
 def _reasoning_only(choice: dict, usage: object) -> bool:

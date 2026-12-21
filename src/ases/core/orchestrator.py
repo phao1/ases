@@ -421,7 +421,7 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
     board_budget = min(window // 6, b.obs_max)
     board = context.board.render(board_budget) if context is not None else None
     instruction = "Call exactly one function." if tool_mode else "Reply with one JSON object."
-    if recovery is not None and recovery.cutoffs:
+    if recovery is not None and (recovery.cutoffs or recovery.focused or recovery.remaining is not None):
         instruction = recovery.instruction()
         if recovery.compact:
             # Keep a contiguous suffix so handoff evidence still matches what
@@ -1166,6 +1166,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 context.invalidate(paths, graph, step=st.steps)
 
     while st.steps < max_steps:
+        if options.recovery is not None:
+            options.recovery.prepare(time.monotonic(), edited)
         try:
             action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
                                       stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
@@ -1192,7 +1194,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             recovery.record(action)
             # Spend at most one read-only expert request, with no recursive
             # fan-out, and leave a main turn to use its advice.
-            if (recovery.cutoffs == 2 and multi_agent and (tool_names is None or "ask_region" in tool_names)
+            if (recovery.cutoffs == 2 and recovery.remaining is None and multi_agent
+                    and (tool_names is None or "ask_region" in tool_names)
                     and not dirty_paths and st.steps + 1 < max_steps
                     and isinstance(llm, CallBudget) and llm.split and llm.remaining(1)):
                 advisory = recovery.advisory(idx.regions, task.prompt)

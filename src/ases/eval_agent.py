@@ -40,6 +40,9 @@ from ases.privacy import SecretRedactor
 
 MAX_STEPS = 200
 MAX_CALLS = 800
+# Aim to finish five minutes before the Eval runner's usual 4,800s limit.
+# This only affects prompts. Neither cancel nor declare success on a timer.
+_SOFT_FINISH_S = 4_500
 _PLACEHOLDERS = {"empty", "none", "null", "dummy", "placeholder", "no-key", "not-needed", "not-required",
                  "dummy-api-key", "test-api-key", "not-a-real-key", "no-api-key-required",
                  "your-api-key", "your-api-key-here", "your-api-key-goes-here", "your-openai-api-key", "<api-key>",
@@ -305,6 +308,7 @@ def _stdio() -> None:
 
 
 def _run(args: argparse.Namespace) -> int:
+    started = time.monotonic()
     _stdio()
     run_id = f"C-eval-{uuid4().hex}-r0"
     exchange = ToolExchange(run_id)
@@ -373,8 +377,10 @@ def _run(args: argparse.Namespace) -> int:
         bash = partial(run_bash, private_values=tuple(value for value in (key, profile.base_url) if value),
                        redact=redact.text)
         names = {action: name for name, action in exchange.actions.items()} if selected != abilities.ALL else None
-        parallel = (settings.opencode == "scout" and settings.window == 200_000
-                    and settings.time_limit_s is None and "experts" in selected)
+        standard = settings.opencode == "scout" and settings.window == 200_000 and settings.time_limit_s is None
+        if standard:
+            exchange.recovery.finish_by = started + _SOFT_FINISH_S
+        parallel = standard and "experts" in selected
         edit = EditOptions(tool_mode=True, bash=bash, defer_index=True, show_map="map" in selected,
                            tool_names=names, on_split=split, recovery=exchange.recovery,
                            on_opening=opening if parallel else None)

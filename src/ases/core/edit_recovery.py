@@ -51,6 +51,16 @@ class EditRecovery:
 
     length_stop: str = ""
     reasoning_cutoffs: int = 0
+    reasoning_wait_ms: int = 0
+    reasoning_output: int = 0
+    metered_cutoffs: int = 0
+    recent_limit: int = 0
+    focused: bool = False
+    focused_turns: int = 0
+    finish_by: float | None = None
+    remaining: int | None = None
+    edited: bool = False
+    closing_turns: int = 0
     extended_output: int = 0
     streak: list[str] = field(default_factory=list)
     cutoffs: int = 0
@@ -60,6 +70,15 @@ class EditRecovery:
     last_file: str = ""
     multiple_files: bool = False
     recent_reads: list[str] = field(default_factory=list)
+
+    def prepare(self, now: float, edited: bool) -> None:
+        """Keep a soft hand-in target distinct from hard process and step limits."""
+        self.edited = edited
+        if self.finish_by is not None and self.finish_by - now <= 900:
+            self.remaining = max(0, int(self.finish_by - now))
+            self.closing_turns += 1
+        if self.focused:
+            self.focused_turns += 1
 
     def read(self, path: str, address: str) -> None:
         if self.last_file and self.last_file != path:
@@ -73,6 +92,10 @@ class EditRecovery:
             self.cutoffs += 1
             if self.length_stop == "reasoning_limit":
                 self.reasoning_cutoffs += 1
+                # One usable action clears the failure streak, but does not
+                # necessarily mean it is safe to restore the full history.
+                self.focused = self.recent_limit > 0
+                self.recent_limit = 8
             self.streak.append(self.length_stop)
             self.length_stop = ""
         elif action.action == "invalid":
@@ -85,12 +108,31 @@ class EditRecovery:
                 self.recovered += 1
             self.cutoffs = 0
             self.streak.clear()
+            if self.recent_limit:
+                self.recent_limit -= 1
+                if not self.recent_limit:
+                    self.focused = False
 
     @property
     def compact(self) -> bool:
-        return self.cutoffs >= 2 or "reasoning_limit" in self.streak
+        return self.focused or self.cutoffs >= 2 or "reasoning_limit" in self.streak
 
     def instruction(self) -> str:
+        if self.remaining is not None and self.remaining <= 180 and self.edited:
+            return ("Close out the current patch now. Call done with what changed, tests actually run, "
+                    "and any remaining failures or uncertainty. Do not start another investigation.")
+        hints = []
+        if self.remaining is not None:
+            hints.append(f"Soft completion target in {self.remaining}s. Avoid expanding the scope. " +
+                         ("Review the current diff, run only a short targeted check, then call done. "
+                          "Report incomplete work honestly." if self.edited else
+                          "No edit recorded. Use the evidence already gathered to make the smallest correct change."))
+        if self.focused and not self.cutoffs:
+            hints.append("Repeated reasoning limits. Keep working from the latest checkpoint. "
+                         "Call one function for the next local change or focused check. Update scratchpad briefly. "
+                         "Older observations are temporarily hidden. When verified, call done.")
+        if not self.cutoffs:
+            return " ".join(hints)
         if "reasoning_limit" in self.streak:
             hint = ("The output limit was reached before any tool call. Do not redesign the entire solution. "
                     "Choose one local subgoal. Call a single tool now, and put a short checkpoint in its "
@@ -105,7 +147,7 @@ class EditRecovery:
         if self.compact:
             hint += (" Older observations are temporarily hidden. Use the task and recent evidence. "
                      "If an exact edit is uncertain, use Read for at most 30 relevant lines.")
-        return hint
+        return " ".join([*hints, hint])
 
     def advisory(self, regions: list[Region], task: str) -> Action | None:
         # Use only a real indexed region of an already retrieved file. No inferred paths.
@@ -127,7 +169,12 @@ class EditRecovery:
             result.update(output_cutoffs=self.total_cutoffs, resumed_after_cutoff=self.recovered,
                           recovery_expert=int(self.expert_requested))
         if self.reasoning_cutoffs:
-            result.update(reasoning_cutoffs=self.reasoning_cutoffs, extended_output=self.extended_output)
+            result.update(reasoning_cutoffs=self.reasoning_cutoffs, extended_output=self.extended_output,
+                          reasoning_wait_ms=self.reasoning_wait_ms, focused_turns=self.focused_turns)
+            if self.metered_cutoffs == self.reasoning_cutoffs:
+                result["reasoning_output_tokens"] = self.reasoning_output
+        if self.closing_turns:
+            result["closing_turns"] = self.closing_turns
         if self.streak:
             result["unusable_tail"] = self.streak[-8:]
         return result

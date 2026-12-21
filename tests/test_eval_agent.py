@@ -1174,6 +1174,43 @@ def test_reasoning_only_shortens_prompt_and_raises_one_request_within_caps(mock_
     assert (tmp_path / "value.py").read_text() == "value = 2\n"
 
 
+def test_repeated_reasoning_stops_keep_focus_across_usable_actions_and_measure_cost(mock_attempt, monkeypatch, tmp_path):
+    _lock_window(monkeypatch, 200_000)
+    (tmp_path / "past.py").write_text("old_observation = 42\n")
+    clock = iter(range(100))
+    monkeypatch.setattr(eval_tools, "monotonic", lambda: next(clock))
+    read = _function("Read", file="value.py", scratchpad="keep my checkpoint")
+    requests, events, stderr = mock_attempt([
+        _function("Read", file="past.py"), _reasoning_limit(), read, _reasoning_limit(), read,
+        *([read] * 6), _edit(), _done(),
+    ])
+    assert "old_observation = 42" in _user(requests[3])
+    assert "old_observation = 42" not in _user(requests[5])
+    assert "Repeated reasoning limits" in _user(requests[5]) and "keep my checkpoint" in _user(requests[5])
+    assert "Repeated reasoning limits" not in _user(requests[-1])
+    assert [body["max_tokens"] for body in requests].count(32_768) == 1
+    assert "private-reasoning-marker" not in str(requests) + str(events) + stderr
+    stats = eval_trace.parse_records(events)["summary"]["ases"]
+    assert stats["reasoning_cutoffs"] == stats["resumed_after_cutoff"] == 2
+    assert stats["reasoning_wait_ms"] == 2000 and stats["reasoning_output_tokens"] == 32_768
+    assert stats["focused_turns"] == 8 and "closing_turns" not in stats
+
+
+def test_standard_scout_soft_finish_preserves_actual_edit_and_done(mock_attempt, monkeypatch, tmp_path):
+    _lock_window(monkeypatch, 200_000, opencode="scout")
+    monkeypatch.setattr(eval_agent, "_SOFT_FINISH_S", 90)
+    monkeypatch.setattr(eval_bundle, "extract_opencode", lambda state: state / "opencode")
+    monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", lambda *a, **kw: "Investigate value.py")
+    requests, events, _ = mock_attempt([_reasoning_limit(), _edit(), _done("Edited, tests not run")])
+    assert "Soft completion target" in _user(requests[0])
+    assert "No edit recorded" in _user(requests[1])
+    assert "Close out the current patch" in _user(requests[2])
+    assert all(req["max_tokens"] == 16_384 for req in requests)
+    assert (tmp_path / "value.py").read_text() == "value = 2\n"
+    assert events[-1]["result"] == "Edited, tests not run"
+    assert events[-1]["ases"]["closing_turns"] == 3
+
+
 def test_eight_reasoning_only_replies_keep_stop_and_do_not_replay_or_repeat_raise(mock_attempt, monkeypatch):
     _lock_window(monkeypatch, 200_000)
     requests, events, _ = mock_attempt([_reasoning_limit()] * 8, status=1)

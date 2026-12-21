@@ -219,6 +219,9 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
             cell["execution_failed"] = execution_failed(attempt, trace)
             code = attempt.get("agent_exit")
             cell["exit_124"] = type(code) is int and code == 124
+            meta = attempt.get("meta")
+            cell["platform_timeout"] = cell["execution_failed"] and isinstance(meta, dict) and meta.get("failure") == "timeout"
+            cell["sigterm"] = trace.get("sigterm") is True and trace.get("failed") is True
             cell["missing_log"] = not trace and attempt_readback(row, ident).get("code") == "missing_log"
             if cell["execution_failed"] and not trace and platform_tools == 0:
                 # The platform can return an unverified zero when no log was collected.
@@ -253,7 +256,7 @@ def _single_task(plan: dict, observations: list[dict], paired: bool) -> dict:
                "tool_calls": cell["tool_calls"], "tool_calls_source": cell["tool_calls_source"],
                "scout_timeout_s": cell["scout_timeout_s"], "usd": cell["usd"],
                "platform_tokens": cell["tokens"] or None, "trace_tokens": cell["trace_tokens"] or None,
-               **{k: cell[k] for k in ("execution_failed", "exit_124", "missing_log", "startup_code",
+               **{k: cell[k] for k in ("execution_failed", "exit_124", "platform_timeout", "sigterm", "missing_log", "startup_code",
                                        "duration_ms", "duration_api_ms")}}
         for metric in ("tokens", "seconds"):
             # Prefer the same source for both values, as in _ratio.

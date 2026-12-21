@@ -1,6 +1,7 @@
 """Expose ASES edit actions as functions and keep one tool exchange for the next turn."""
 
 import json
+from time import monotonic
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -203,11 +204,12 @@ class EvalToolClient(ProxyClient):
         recovery = self.exchange.recovery
         # The next ordinary main turn consumes the retry. Never exceed the
         # provider's declared output limit or the remaining context window.
-        if (not recovery.extended_output and recovery.streak[-1:] == ["reasoning_limit"]
+        if (not recovery.extended_output and recovery.remaining is None and recovery.streak[-1:] == ["reasoning_limit"]
                 and self.recovery_output > MAX_OUTPUT):
             room = self.context_window - estimate_prompt(body) - _CONTEXT_MARGIN
             if room > MAX_OUTPUT:
                 body["max_tokens"] = recovery.extended_output = min(self.recovery_output, room)
+        started = monotonic()
         try:
             result = self.complete(body, run_id=run_id, window=window)
             # ProxyClient catches length stops with no visible text. A partial
@@ -218,6 +220,11 @@ class EvalToolClient(ProxyClient):
         except LLMError as exc:
             self.exchange.previous = []
             if isinstance(exc, ReplyTruncated):
+                if exc.reasoning_only:
+                    recovery.reasoning_wait_ms += round((monotonic() - started) * 1000)
+                    if exc.output_tokens > 0:
+                        recovery.reasoning_output += exc.output_tokens
+                        recovery.metered_cutoffs += 1
                 reason = REASONING_LIMIT if exc.reasoning_only else TOOL_LIMIT if exc.has_tool_call else OUTPUT_LIMIT
                 recovery.length_stop = reply_category(reason)
                 return _invalid(reason)
