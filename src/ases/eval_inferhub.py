@@ -6,7 +6,7 @@ from io import BytesIO
 from ases.gateway.chat import json_object
 
 _JSON_LIMIT = 256 * 1024
-# Leave room for per-token envelopes on a 16K retry. The answer itself is still bounded.
+# Limit local response bytes separately from the model service’s output settings.
 _STREAM_LIMIT = 16 * 1024 * 1024
 
 

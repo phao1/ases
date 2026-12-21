@@ -194,7 +194,7 @@ def test_failed_model_reply_does_not_get_mistaken_for_a_success(monkeypatch, bod
     report = _run(plan, arms, inferhub=True, model="office/chat")
     assert report["source"] == "rules" and cause in report["model_error"]
     assert report["attempted_model"] == "office/chat" and "private details" not in str(report)
-    assert http.call_count == (2 if cause == "截断" else 1)
+    assert http.call_count == 1
 
 
 def _stream_reply(*events, content_type="text/event-stream; charset=utf-8"):
@@ -252,20 +252,18 @@ def test_messages_stream_after_chat_route_error_uses_only_text(monkeypatch):
 
 
 @pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/messages"])
-def test_review_after_length_stop_retries_only_the_successful_route_with_more_room(monkeypatch, route):
+@pytest.mark.parametrize("reasoning_only", [True, False])
+def test_review_uses_service_defaults_and_reports_truncation_without_retry(monkeypatch, route, reasoning_only):
     model = "maas-deepseek-v4.1-flash-1214-volcengine"
-    finding = {"title": "工具调用", "hypothesis": "一次失败", "suggestion": "复核记录", "evidence_ids": ["E1"]}
-    answer = json.dumps({"findings": [finding]}, ensure_ascii=False)
     if route == "/v1/messages":
+        delta = ({"type": "thinking_delta", "thinking": "private"} if reasoning_only else
+                 {"type": "text_delta", "text": "private partial"})
         responses = [Mock(status=404), _stream_reply(
-            {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "private"}},
-            {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}, {"type": "message_stop"}),
-            _stream_reply({"type": "content_block_delta", "delta": {"type": "text_delta", "text": answer}},
-                          {"type": "message_stop"})]
+            {"type": "content_block_delta", "delta": delta},
+            {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}, {"type": "message_stop"})]
     else:
-        responses = [_stream_reply({"choices": [{"delta": {"reasoning_content": "private"},
-                                                  "finish_reason": "length"}]}, "[DONE]"),
-                     _stream_reply({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]}, "[DONE]")]
+        delta = {"reasoning_content": "private"} if reasoning_only else {"content": "private partial"}
+        responses = [_stream_reply({"choices": [{"delta": delta, "finish_reason": "length"}]}, "[DONE]")]
     http = Mock()
     http.return_value.getresponse.side_effect = responses
     monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
@@ -273,38 +271,15 @@ def test_review_after_length_stop_retries_only_the_successful_route_with_more_ro
     report = _run(plan, arms, inferhub=True, model=model)
     requests = http.return_value.request.call_args_list
     assert len(requests) == len(responses) == http.return_value.close.call_count
-    assert [call.args[1] for call in requests[-2:]] == [route, route]
-    first, retry = [json.loads(call.kwargs["body"]) for call in requests[-2:]]
-    assert first["model"] == retry["model"] == report["model"] == model
-    assert first["stream"] is retry["stream"] is True
-    assert first["max_tokens"] == 8192 and retry["max_tokens"] == 16384
-    assert first["messages"][-1] == retry["messages"][-1]
-    assert "1 至 2 项" in str(retry) and "private" not in str(retry)
-    assert report["source"] == "inferhub" and report["findings"] == [finding] and report["route"] == route
-    assert "只收到推理片段" in report["note"] and "重试成功" in report["note"]
-    assert "private" not in str(report) and "model_error" not in report
-
-
-@pytest.mark.parametrize("second", ["length", "404", "bad_evidence"])
-def test_analysis_recovery_is_bounded_and_does_not_accept_partial_or_unverified_output(monkeypatch, second):
-    partial = {"choices": [{"delta": {"content": "private partial"}, "finish_reason": "length"}]}
-    bad = json.dumps({"findings": [{"evidence_ids": ["E999"]}]})
-    last = {"length": _stream_reply(partial, "[DONE]"), "404": Mock(status=404),
-            "bad_evidence": _stream_reply({"choices": [{"delta": {"content": bad}}]}, "[DONE]")}[second]
-    http = Mock()
-    http.return_value.getresponse.side_effect = [_stream_reply(partial, "[DONE]"), last]
-    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
-    plan, arms = _experiment(["only"])
-    report = _run(plan, arms, inferhub=True, model="analyst")
-    assert report["source"] == "rules" and report["findings"] and http.call_count == 2
-    assert "private partial" not in str(report) and "private partial" not in str(http.return_value.request.call_args)
+    assert requests[-1].args[1] == route
+    for call in requests:
+        body = json.loads(call.kwargs["body"])
+        assert body["model"] == model and body["stream"] is True
+        assert not {"max_tokens", "max_completion_tokens", "max_output_tokens"}.intersection(body)
+    assert report["source"] == "rules" and report["findings"] and "private" not in str(report)
     error = report["model_error"]
-    assert "正文已丢弃" in error and "8,192" in error and "16,384" in error
-    assert "重试一次" in error and "重试成功" not in error
-    if second == "length":
-        assert error.count("截断标记") == 2
-    else:
-        assert ("HTTP 404" if second == "404" else "证据编号") in error
+    assert route in error and "未指定输出 Token 上限" in error and "截断标记" in error
+    assert ("只收到推理片段" if reasoning_only else "正文已丢弃") in error
 
 
 @pytest.mark.parametrize(("events", "error"), [
@@ -379,6 +354,7 @@ def test_inferhub_uses_loopback_and_fixed_vocabulary_facts_only(monkeypatch):
     assert "Authorization" not in post.kwargs["headers"]
     sent = json.loads(post.kwargs["body"])
     assert sent["model"] == "company/test-chat" and sent["stream"] is True
+    assert set(sent) == {"model", "messages", "temperature", "stream"}
     assert "private" not in str(sent)
     assert json.loads(sent["messages"][1]["content"])["E1"] == report["evidence"][0]["facts"]
     assert http.return_value.close.call_count == 2
@@ -502,6 +478,8 @@ def test_smoke_messages_fallback_preserves_confirmed_facts_and_keeps_raw_text_lo
     assert messages.kwargs["headers"]["anthropic-version"] == "2023-06-01"
     one, two = [json.loads(call.kwargs["body"]) for call in (chat, messages)]
     assert two["stream"] is one["stream"] is True and two["model"] == one["model"] == "analyst"
+    assert set(one) == {"model", "messages", "temperature", "stream"}
+    assert set(two) == set(one) | {"system"}
     assert two["messages"] == one["messages"][1:] and two["system"] == one["messages"][0]["content"]
     assert json.loads(two["messages"][0]["content"]) == {row["id"]: row["facts"] for row in report["evidence"]}
     assert "private" not in str(two) and "同因" in two["system"]
