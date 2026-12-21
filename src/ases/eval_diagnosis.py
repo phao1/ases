@@ -536,7 +536,10 @@ def _inferhub(path: str, payload: dict | None = None) -> dict:
         body = response.read(_RESPONSE_BYTES + 1)
         if len(body) > _RESPONSE_BYTES:
             raise _AnalysisError("InferHub 响应超过读取上限。")
-        return json_object(body)
+        response_body = json_object(body)
+        if response_body.get("error"):
+            raise _AnalysisError(f"InferHub {path} 返回错误对象（HTTP 200），请核对模型是否可用。")
+        return response_body
     finally:
         conn.close()
 
@@ -555,24 +558,49 @@ def _completion(model: str, instructions: str, data: str) -> tuple[str, str]:
                                          "max_output_tokens": 1800, "stream": False, "store": False})
         except _AnalysisError as second:
             raise _AnalysisError(f"{first}{second}请核对本机代理的接口路径和分析模型。") from None
+        if response.get("status") == "incomplete":
+            raise _AnalysisError("InferHub /v1/responses 标记分析输出不完整，请更换模型后重试。")
         if isinstance(response.get("output_text"), str):
             return route, response["output_text"]
         parts = [part["text"] for msg in response.get("output", []) if isinstance(msg, dict)
                  and msg.get("type") == "message" for part in msg.get("content", [])
                  if isinstance(part, dict) and part.get("type") == "output_text"]
         return route, "".join(parts)
-    return chat, response["choices"][0]["message"]["content"]
+    choice = response["choices"][0]
+    if isinstance(choice, dict) and choice.get("finish_reason") == "length":
+        raise _AnalysisError("InferHub 分析输出达到长度上限，结果被截断。请更换分析模型。")
+    return chat, choice["message"]["content"]
+
+
+def valid_analysis_model(name: object) -> bool:
+    return (isinstance(name, str) and bool(_MODEL.fullmatch(name)) and "://" not in name
+            and not re.search(r"embed|rerank", name, re.I))
+
+
+def analysis_models() -> list[str]:
+    """Use the same local model catalog for explicit selection and automatic review."""
+    try:
+        raw = _inferhub("/v1/models")
+    except _AnalysisError:
+        raise
+    except TimeoutError:
+        raise _AnalysisError("InferHub /v1/models 请求超时。") from None
+    except (OSError, HTTPException):
+        raise _AnalysisError("无法连接本机 InferHub（127.0.0.1:8787），请检查代理是否已启动。") from None
+    except (ValueError, RecursionError):
+        raise _AnalysisError("InferHub /v1/models 没有返回有效的 JSON。") from None
+    if not isinstance(raw, dict) or not isinstance(raw.get("data"), list):
+        raise _AnalysisError("InferHub /v1/models 返回的模型列表格式有误。")
+    models = list(dict.fromkeys(row["id"] for row in raw["data"]
+                               if isinstance(row, dict) and valid_analysis_model(row.get("id"))))
+    if not models:
+        raise _AnalysisError("InferHub 没有可用的分析模型。")
+    return models
 
 
 def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
-    if not model:
-        rows = _inferhub("/v1/models").get("data")
-        if not isinstance(rows, list):
-            raise ValueError
-        model = next((name for row in rows if isinstance(row, dict) and isinstance(name := row.get("id"), str)
-                      and _MODEL.fullmatch(name) and not re.search(r"embed|rerank", name, re.I)), "")
-    if not isinstance(model, str) or not _MODEL.fullmatch(model):
-        raise _AnalysisError("InferHub 没有可用的分析模型。")
+    if not valid_analysis_model(model):
+        raise _AnalysisError("InferHub 分析模型 ID 无效，请选择对话模型。")
     # Only the fixed vocabulary and numeric counters above enter the prompt. Keep task
     # names, endpoint/attempt identifiers, tests, tool arguments, and source on this host.
     observations = {row["id"]: row["facts"] for row in evidence}
@@ -721,13 +749,18 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
             result["performance"] = profile
     if inferhub and evidence:
         try:
+            model = model or analysis_models()[0]
+            if valid_analysis_model(model):
+                result["attempted_model"] = model
             selected, route, generated = _infer(evidence, model)
         except _AnalysisError as exc:
-            result["note"] = f"事后分析未完成。{exc}已采用本机规则。此错误不影响做题或判题。"
+            result["model_error"] = str(exc)
+        except TimeoutError:
+            result["model_error"] = "本机 InferHub 分析请求超时，请检查服务负载或更换模型。"
         except (OSError, HTTPException):
-            result["note"] = "无法连接本机 InferHub 或读取超时。已采用本机规则。"
+            result["model_error"] = "无法连接本机 InferHub 或连接中断，请检查代理是否已启动。"
         except (ValueError, KeyError, IndexError, TypeError, RecursionError):
-            result["note"] = "InferHub 返回的分析内容格式不符合要求。已采用本机规则。"
+            result["model_error"] = "InferHub 返回的分析内容格式不符合要求，请选择支持 JSON 输出的对话模型。"
         else:
             # A model hypothesis must never overwrite a confirmed execution error.
             for panel in result.get("performance", {}).get("panels", []):
@@ -748,6 +781,10 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
             result.update(source="inferhub", model=selected, route=route,
                           findings=confirmed + suggestions + (missing if plan.get("key") == "smoke" else []),
                           note="已确认的错误来自执行日志，模型提出的假设需另行验证。" if confirmed else "模型提出的假设需另行验证。")
+        if result.get("model_error"):
+            result["note"] = f"事后分析未完成。{result['model_error']}已采用本机规则。此错误不影响做题或判题。"
+    elif inferhub:
+        result["note"] = "本次没有可供模型分析的证据，请先核对答题记录和判题结果。"
     if profile := result.get("performance"):
         profile["iteration"] = eval_iteration.summarize(profile)
     return result

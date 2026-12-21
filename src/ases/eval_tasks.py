@@ -241,7 +241,8 @@ class EvalTasks:
                 );
                 CREATE INDEX IF NOT EXISTS eval_trace_due ON traces(due);
                 CREATE TABLE IF NOT EXISTS experiment_reviews (
-                    group_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'waiting', ticket TEXT, report TEXT
+                    group_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'waiting', ticket TEXT, report TEXT,
+                    analysis_model TEXT
                 );
                 CREATE TABLE IF NOT EXISTS confirmed_uploads (
                     endpoint TEXT NOT NULL, sha256 TEXT NOT NULL, version_ref TEXT NOT NULL,
@@ -249,6 +250,9 @@ class EvalTasks:
                 );
             """)
             db.execute("BEGIN IMMEDIATE")
+            if "analysis_model" not in {col[1] for col in db.execute("PRAGMA table_info(experiment_reviews)")}:
+                # NULL keeps the frozen plan, an empty string asks InferHub to select automatically.
+                db.execute("ALTER TABLE experiment_reviews ADD COLUMN analysis_model TEXT")
             if "synced" not in {col[1] for col in db.execute("PRAGMA table_info(confirmed_uploads)")}:
                 db.execute("ALTER TABLE confirmed_uploads ADD COLUMN synced INTEGER DEFAULT 0")
             if "readback" not in {col[1] for col in db.execute("PRAGMA table_info(traces)")}:
@@ -1243,9 +1247,12 @@ class EvalTasks:
             if (result["needs_backend_repair"] or result["can_retry_delivery"]) and eval_controller.configured(group["endpoint"]):
                 result["auto_repair"] = True
             result["experiment"] = plan
-            review = db.execute("SELECT state,report FROM experiment_reviews WHERE group_id=?", (group["id"],)).fetchone()
+            review = db.execute("SELECT state,report,analysis_model FROM experiment_reviews WHERE group_id=?",
+                                (group["id"],)).fetchone()
             if review:
                 result["diagnosis"] = {**json.loads(review["report"] or "{}"), "status": review["state"]}
+                if review["analysis_model"] is not None:
+                    result["diagnosis"]["requested_model"] = review["analysis_model"]
                 # Older saved rule reports attributed a platform grade to the program
                 # even when the corresponding trace had never been read.
                 for case in result["diagnosis"].get("evidence", []):
@@ -1268,7 +1275,8 @@ class EvalTasks:
         ticket = uuid4().hex
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            group = db.execute("""SELECT g.* FROM ablation_groups g JOIN experiment_reviews r ON g.id=r.group_id
+            group = db.execute("""SELECT g.*,r.analysis_model AS review_model FROM ablation_groups g
+                                  JOIN experiment_reviews r ON g.id=r.group_id
                                   WHERE r.state='waiting' AND (? IS NULL OR g.id=?) AND NOT EXISTS (
                                       SELECT 1 FROM jobs j JOIN rounds a ON a.job=j.id
                                       WHERE j.group_id=g.id AND a.due IS NOT NULL)
@@ -1285,8 +1293,10 @@ class EvalTasks:
                 result, traces = self._collect_group(db, group)
             plan, arms = result["experiment"], result["arms"]
             metrics = eval_metrics.experiment_metrics(plan, arms, traces)
+            override = group["review_model"]
             report = eval_diagnosis.diagnose(plan, arms, traces, metrics=metrics, client=self.client_for(group["endpoint"]),
-                                             inferhub=plan["inferhub"], model=plan["analysis_model"])
+                                             inferhub=override is not None or plan["inferhub"],
+                                             model=plan["analysis_model"] if override is None else override)
             state = "ready"
         except Exception:
             _LOG.exception("Could not analyze experiment %s", group["id"])
@@ -1296,16 +1306,18 @@ class EvalTasks:
                           WHERE group_id=? AND ticket=?""", (state, _encode(report), group["id"], ticket))
         return True
 
-    def retry_review(self, job_id: str) -> None:
+    def retry_review(self, job_id: str, *, analysis_model: str | None = None) -> None:
+        if analysis_model not in (None, "") and not eval_diagnosis.valid_analysis_model(analysis_model):
+            raise EvalPlatformError("分析模型 ID 无效，请选择对话模型。", status=400)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             group = db.execute("SELECT spec,endpoint FROM ablation_groups WHERE id=?", (job_id,)).fetchone()
             plan = json.loads(group["spec"]).get("experiment", {}) if group else {}
             smoke = plan.get("key") == "smoke" and not plan.get("formal")
-            if not smoke and not plan.get("inferhub"):
+            if not plan or plan.get("formal") or (analysis_model is None and not smoke and not plan.get("inferhub")):
                 raise EvalPlatformError("本次实验未启用 InferHub 分析。")
-            if not db.execute("""UPDATE experiment_reviews SET state='waiting' WHERE group_id=?
-                                 AND state IN ('ready','failed')""", (job_id,)).rowcount:
+            if not db.execute("""UPDATE experiment_reviews SET state='waiting',analysis_model=?,report=NULL
+                                 WHERE group_id=? AND state IN ('ready','failed')""", (analysis_model, job_id)).rowcount:
                 raise EvalPlatformError("分析尚未结束或实验已停止。", status=409)
             if smoke and self.client_for(group["endpoint"]):
                 # Legacy summaries lost the terminal error. Refresh both logs once,
@@ -1332,7 +1344,8 @@ class EvalTasks:
                 diagnosis = result.get("diagnosis", {})
                 eligible = not check["runner_fault"] and not check["preflight_blocked"]
                 check["analysis_ok"] = eligible and diagnosis.get("status") == "ready" and (
-                    not plan.get("inferhub") or diagnosis.get("source") == "inferhub")
+                    (not plan.get("inferhub") and "requested_model" not in diagnosis)
+                    or diagnosis.get("source") == "inferhub")
                 check["loop_verified"] = check["verified"] and check["analysis_ok"]
         for arm in result["arms"]:
             fields = ("rep", "status", "evaluation_id", "synced_at", "progress_at", "runner_fault", "delivery",

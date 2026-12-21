@@ -31,8 +31,20 @@
 .experiment-goals td:last-child { color: var(--secondary-ink); }
 .experiment-diagnosis { overflow-wrap: anywhere; font-size: .91rem; }
 .experiment-source button { font-size: .85rem; min-height: 2.1rem; }
-.experiment-source > span { margin-right: auto; }
+.experiment-source > span { margin-right: auto; overflow-wrap: anywhere; }
 .experiment-source .launch-error { flex-basis: 100%; order: 1; }
+.analysis-failure, .analysis-picker {
+  margin: .75rem 0; padding: .8rem 1rem; border: 1px solid var(--band-border); border-radius: .55rem;
+}
+.analysis-failure { color: var(--critical); border-left: 4px solid; overflow-wrap: anywhere; background: color-mix(in srgb, currentColor 6%, transparent); }
+.analysis-failure p, .analysis-picker p { margin: .35rem 0 0; }
+.analysis-model-row { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+.analysis-model-row :is(select, input) { min-width: 0; max-width: 100%; flex: 1 1 16rem; }
+.analysis-model-row input { padding: .5rem; border-radius: .4rem; border: 1px solid var(--band-border); background: var(--surface); color: inherit; }
+.analysis-model-row #experiment-analysis-start { background: var(--electric); color: var(--surface); }
+@media (max-width: 600px) {
+  .analysis-model-row :is(label, select, input) { flex-basis: 100%; width: 100%; }
+}
 .experiment-finding { padding: .85rem 0; border-top: 1px solid var(--grid); }
 .experiment-finding p { margin: .35rem 0; }
 .experiment-finding p span { margin-inline-end: .6rem; font-size: .84rem; color: var(--secondary-ink); }

@@ -149,7 +149,8 @@ function mountLaunch() {
   const platformView = mountEvalPlatform(request, choose);
   const experiments = mountExperiments(request, choose);
   const evalView = mountEvalJob(request, (kind, id) => choose(kind, id, true), () => {
-    evalFinished = undefined;
+    // A fast retry can finish with exactly the same result before the next poll.
+    evalKey = evalFinished = undefined;
     return refresh();
   });
   byId('launch-back').addEventListener('click', () => {

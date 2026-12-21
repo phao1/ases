@@ -722,6 +722,8 @@ def test_formal_keeps_full_holdout_and_never_schedules_analysis(tmp_path, platfo
     assert not tasks.review_once()
     with pytest.raises(EvalPlatformError, match="InferHub"):
         tasks.retry_review(job)
+    with pytest.raises(EvalPlatformError, match="InferHub"):
+        tasks.retry_review(job, analysis_model="analyst")
     platform.diagnose.assert_not_called()
 
 
@@ -844,6 +846,36 @@ def test_smoke_exit_124_checks_rounds_only_until_the_current_log_arrives(tmp_pat
     platform.rounds.assert_called_once_with(1, "1")
     platform.run_log.assert_called_once_with(1)
     assert len(platform.payloads) == len(platform.builds) == 2
+
+
+def test_retry_selects_an_analysis_model_across_restart_without_changing_the_pair(tmp_path, platform):
+    db = tmp_path / "db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("""CREATE TABLE experiment_reviews (
+            group_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'waiting', ticket TEXT, report TEXT)""")
+    tasks = EvalTasks(db, platform)
+    job = _submit(tasks, {**PILOT, "key": "smoke", "inferhub": False})
+    _sync(tasks)
+    assert tasks.review_once() and not platform.diagnose.call_args.kwargs["inferhub"]
+    original = tasks.get(job)["experiment"]
+    # The local analyst may be reachable even when the original Eval platform is offline.
+    tasks = EvalTasks(db, None)
+    for invalid in ("bad id", "https://example.org", "#manual", "rerank", "x" * 257):
+        with pytest.raises(EvalPlatformError, match="分析模型"):
+            tasks.retry_review(job, analysis_model=invalid)
+    tasks.retry_review(job, analysis_model="team/review-v2")
+    assert tasks.get(job)["diagnosis"] == {"status": "waiting", "requested_model": "team/review-v2"}
+    with pytest.raises(EvalPlatformError, match="尚未结束"):
+        tasks.retry_review(job, analysis_model="duplicate")
+    resumed = EvalTasks(db, None)
+    assert resumed.review_once() and not resumed.review_once()
+    options = platform.diagnose.call_args.kwargs
+    assert options["inferhub"] and options["model"] == "team/review-v2"
+    assert resumed.get(job)["diagnosis"]["requested_model"] == "team/review-v2"
+    resumed.retry_review(job, analysis_model="")
+    assert resumed.review_once() and platform.diagnose.call_args.kwargs["inferhub"]
+    assert platform.diagnose.call_args.kwargs["model"] == ""
+    assert resumed.get(job)["experiment"] == original and len(platform.payloads) == 2
 
 
 def test_smoke_reanalysis_refreshes_both_legacy_logs_without_resubmission(tmp_path, platform, monkeypatch):

@@ -1260,8 +1260,20 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 .experiment-goals td:last-child { color: var(--secondary-ink); }
 .experiment-diagnosis { overflow-wrap: anywhere; font-size: .91rem; }
 .experiment-source button { font-size: .85rem; min-height: 2.1rem; }
-.experiment-source > span { margin-right: auto; }
+.experiment-source > span { margin-right: auto; overflow-wrap: anywhere; }
 .experiment-source .launch-error { flex-basis: 100%; order: 1; }
+.analysis-failure, .analysis-picker {
+  margin: .75rem 0; padding: .8rem 1rem; border: 1px solid var(--band-border); border-radius: .55rem;
+}
+.analysis-failure { color: var(--critical); border-left: 4px solid; overflow-wrap: anywhere; background: color-mix(in srgb, currentColor 6%, transparent); }
+.analysis-failure p, .analysis-picker p { margin: .35rem 0 0; }
+.analysis-model-row { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+.analysis-model-row :is(select, input) { min-width: 0; max-width: 100%; flex: 1 1 16rem; }
+.analysis-model-row input { padding: .5rem; border-radius: .4rem; border: 1px solid var(--band-border); background: var(--surface); color: inherit; }
+.analysis-model-row #experiment-analysis-start { background: var(--electric); color: var(--surface); }
+@media (max-width: 600px) {
+  .analysis-model-row :is(label, select, input) { flex-basis: 100%; width: 100%; }
+}
 .experiment-finding { padding: .85rem 0; border-top: 1px solid var(--grid); }
 .experiment-finding p { margin: .35rem 0; }
 .experiment-finding p span { margin-inline-end: .6rem; font-size: .84rem; color: var(--secondary-ink); }
@@ -5901,8 +5913,101 @@ function downloadEvalJson(filename, value) {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
+function analysisPicker(job, request, reload) {
+  const {experiment: plan, diagnosis} = job;
+  const rulesOption = !plan.inferhub && plan.key === 'smoke';
+  const previous = diagnosis.requested_model ?? (rulesOption ? '#rules' :
+    diagnosis.attempted_model || diagnosis.model || plan.analysis_model);
+  const panel = element('div', undefined, 'analysis-picker');
+  panel.id = 'experiment-analysis-picker';
+  panel.hidden = true;
+  const select = element('select');
+  select.id = 'experiment-analysis-model';
+  const label = element('label', '分析模型');
+  label.htmlFor = select.id;
+  const custom = element('input');
+  custom.type = 'text';
+  custom.maxLength = 256;
+  custom.autocomplete = 'off';
+  custom.placeholder = '输入 InferHub 模型 ID';
+  custom.setAttribute('aria-label', '手动输入分析模型 ID');
+  const message = element('p', undefined, 'note');
+  message.setAttribute('aria-live', 'polite');
+  const error = element('p', undefined, 'launch-error');
+  error.setAttribute('role', 'alert');
+  error.hidden = true;
+  const sync = () => {
+    custom.hidden = select.value !== '#manual';
+    submit.disabled = select.disabled || (!custom.hidden && !custom.value.trim());
+  };
+  const refresh = button('刷新列表', load);
+  const submit = button('开始分析', async () => {
+    const value = custom.hidden ? select.value : custom.value.trim();
+    const body = select.value === '#rules' ? {} : {analysis_model: value};
+    error.hidden = true;
+    submit.disabled = select.disabled = refresh.disabled = custom.disabled = true;
+    submit.textContent = '正在提交…';
+    try {
+      await request(`/api/eval/experiments/${job.id}/diagnose`, body);
+      submit.textContent = '已提交，等待更新…';
+      await reload();
+    } catch (exc) {
+      error.textContent = launchErrorText(exc);
+      error.hidden = false;
+      submit.disabled = select.disabled = refresh.disabled = custom.disabled = false;
+      submit.textContent = '开始分析';
+    }
+  });
+  submit.id = 'experiment-analysis-start';
+  async function load() {
+    if (refresh.disabled) return;
+    const selected = select.options.length ? select.value : previous || '';
+    refresh.disabled = select.disabled = submit.disabled = true;
+    message.textContent = '正在读取本机 InferHub 模型列表…';
+    error.hidden = true;
+    let models = [];
+    try {
+      const response = await request('/api/eval/analysis-models');
+      models = response.models;
+      message.textContent = '只分析已有记录，不会更改答题模型、重新下发或判题。';
+    } catch (exc) {
+      message.textContent = '可以手动输入模型 ID，或确认本机代理可用后刷新列表。';
+      error.textContent = '读取分析模型失败。' + exc.message;
+      error.hidden = false;
+    }
+    select.replaceChildren(new Option('自动选择（列表第一项）', ''));
+    for (const name of models) select.add(new Option(name, name));
+    if (selected && !selected.startsWith('#') && !models.includes(selected))
+      select.add(new Option(selected + '（未在列表中）', selected));
+    select.add(new Option('手动输入模型 ID…', '#manual'));
+    if (rulesOption) select.add(new Option('仅本机规则', '#rules'));
+    select.value = selected || (models.length ? '' : '#manual');
+    refresh.disabled = select.disabled = false;
+    sync();
+  }
+  select.addEventListener('change', () => {
+    sync();
+    if (!custom.hidden) custom.focus();
+  });
+  custom.addEventListener('input', sync);
+  const row = element('div', undefined, 'analysis-model-row');
+  row.append(label, select, custom, refresh, submit);
+  panel.append(row, error, message);
+  const toggle = button('重新分析', () => {
+    panel.hidden = !panel.hidden;
+    toggle.setAttribute('aria-expanded', String(!panel.hidden));
+    toggle.textContent = panel.hidden ? '重新分析' : '收起选择';
+    if (!panel.hidden && !select.options.length) load();
+  });
+  toggle.id = 'experiment-redo';
+  toggle.setAttribute('aria-controls', panel.id);
+  toggle.setAttribute('aria-expanded', 'false');
+  return {toggle, panel};
+}
+
 function renderExperimentReport(job, choose, detail, request, reload) {
   const {experiment: plan, experiment_metrics: results, diagnosis} = job;
+  const wantsModel = plan.inferhub || diagnosis?.requested_model != null;
   const name = index => plan.arms[index].name;
   const rate = value => value == null ? '—' : `${decimals(value * 100, 2)}%`;
   const points = value => value == null ? '—' : `${value > 0 ? '+' : ''}${decimals(value * 100, 2)}`;
@@ -6066,7 +6171,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       pending ? '正在检查评测流程' : check.verified ? '执行已核实，分析未完成' : '评测流程未核实';
     const notes = ['这里检查程序是否按计划运行。题目答得对不对，请看「平台判题」。'];
     if (check.simulated) notes.push('模拟结果仅用于验证门户，无法证明内网执行成功。');
-    if (verified) notes.push('已核实 200K 执行记录、非空补丁、判题和' + (plan.inferhub ? ' InferHub 分析。' : '本地规则分析。'));
+    if (verified) notes.push('已核实 200K 执行记录、非空补丁、判题和' + (wantsModel ? ' InferHub 分析。' : '本地规则分析。'));
     if (check.timed_out) notes.push('已达到作答时限，请查看最后一条工具或模型记录。');
     if (!pending && !verified && !check.simulated) {
       if (!check.submitted) notes.push('平台未返回运行编号，请查看提交记录。');
@@ -6075,7 +6180,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       else if (!check.agent_ok && !check.timed_out) notes.push('请核对退出码、结束事件和作答时限。');
       if (check.patch !== 'nonempty') notes.push('未核实非空补丁，请查看本次代码改动。');
       if (!check.graded) notes.push('缺少判题结果，零改动可能导致平台跳过判题。');
-      if (plan.inferhub && !check.analysis_ok) notes.push('尚未核实 InferHub 分析。确认本机代理可用后可点「重新分析」。');
+      if (wantsModel && !check.analysis_ok) notes.push('尚未核实 InferHub 分析。确认本机代理可用后可点「重新分析」。');
     }
     if (pending) notes.push('目标 10 分钟内完成，排队和判题时间取决于平台。');
     const section = evalSection(title, notes.join(''));
@@ -6235,7 +6340,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       const message = !job.finished_at ? '各组评测结束后在本机后台分析，关闭此页不影响生成报告。' :
         diagnosis?.status === 'running' ? '评测已结束，后台正在核对判题、请求和工具记录，生成性能报告…' :
           '评测已结束，后台正等待平台补齐做题记录。可稍后从任务历史查看报告。';
-      section.append(element('p', message, 'note'));
+      const model = diagnosis?.requested_model ?? plan.analysis_model;
+      section.append(element('p', message + (job.finished_at && wantsModel ? ' 分析模型 · ' + (model || '自动选择') : ''), 'note'));
       return section;
     }
     const save = button('下载反馈摘要', () => downloadExperimentFeedback(job));
@@ -6243,30 +6349,27 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     const actions = element('div', undefined, 'experiment-source');
     const source = diagnosis.source === 'inferhub' ? `InferHub · ${diagnosis.model}` : '本地规则';
     actions.append(element('span', diagnosis.status === 'failed' ? '分析未完成' : source));
-    if (job.finished_at && !plan.formal && (plan.inferhub || plan.key === 'smoke')) {
-      const retry = button('重新分析', async () => {
-        retry.disabled = true;
-        retry.textContent = '正在提交分析…';
-        failure.hidden = true;
-        try {
-          await request(`/api/eval/experiments/${job.id}/diagnose`, {});
-          await reload();
-        } catch (error) {
-          failure.textContent = launchErrorText(error);
-          failure.hidden = false;
-        } finally {
-          retry.disabled = false;
-          retry.textContent = '重新分析';
-        }
-      });
-      retry.id = 'experiment-redo';
-      const failure = element('p', undefined, 'launch-error');
-      failure.setAttribute('role', 'alert');
-      failure.hidden = true;
-      actions.append(retry, failure);
+    const legacyFailure = diagnosis.source === 'rules' && diagnosis.note?.includes('InferHub') &&
+      diagnosis.note.includes('已采用本机规则');
+    const modelFailure = diagnosis.model_error || legacyFailure;
+    const noEvidence = wantsModel && diagnosis.status === 'ready' && diagnosis.source === 'rules' &&
+      !modelFailure && !diagnosis.evidence?.length;
+    const showAlert = diagnosis.status === 'failed' || modelFailure || noEvidence;
+    if (showAlert) {
+      const model = diagnosis.attempted_model || (diagnosis.requested_model ?? plan.analysis_model) || '自动选择';
+      const alert = element('div', undefined, 'analysis-failure');
+      alert.setAttribute('role', 'alert');
+      const title = modelFailure ? '模型分析失败 · ' + model : noEvidence ? '未调用分析模型' : '分析失败';
+      alert.append(element('strong', title),
+        element('p', diagnosis.model_error || diagnosis.note || '请稍后重试。'));
+      if (diagnosis.model_error) alert.append(element('p', '以下为本机规则结果。可更换分析模型后重试。'));
+      section.append(alert);
     }
+    const picker = job.finished_at && !plan.formal ? analysisPicker(job, request, reload) : null;
+    if (picker) actions.append(picker.toggle);
     actions.append(save);
     section.append(actions);
+    if (picker) section.append(picker.panel);
     if (diagnosis.status === 'ready' && diagnosis.performance?.panels?.length && job.can_download_logs) {
       const view = element('a', '查看性能报告', 'button-link');
       view.href = `/api/eval/jobs/${job.id}/analysis.html`;
@@ -6298,7 +6401,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     }
     section.append(element('p', '反馈摘要以 T1、T2 代替题号，模型记为 myai/M。分享前请按公司规定复核分析文字。', 'note'));
     if (diagnosis.summary) section.append(element('p', diagnosis.summary));
-    if (diagnosis.note) section.append(element('p', diagnosis.note, 'note'));
+    if (diagnosis.note && !showAlert) section.append(element('p', diagnosis.note, 'note'));
     const cases = new Map((diagnosis.evidence ?? []).map(row => [row.id, row]));
     if (plan.key === 'smoke' && job.finished_at) {
       section.append(element('p', job.can_sync
@@ -6341,7 +6444,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       input.dataset.key = 'analysis-input';
       input.append(element('summary', '查看分析输入和数据范围'));
       const method = diagnosis.source === 'inferhub' ? 'InferHub 已返回分析。' + (diagnosis.route ?? '')
-        : plan.inferhub ? '本次使用本地规则，未取得有效的模型分析。' : '本次只使用本地规则。';
+        : wantsModel ? '本次使用本地规则，未取得有效的模型分析。' : '本次只使用本地规则。';
       input.append(element('p', method));
       input.append(element('p', '启用模型分析时，仅将下列证据编号和事实作为任务数据提供给模型。不发送题面、题号、平台编号、请求原文、完整日志、代码或补丁内容。'));
       const observations = Object.fromEntries([...cases.values()].map(row => [row.id, row.facts]));
@@ -6540,7 +6643,8 @@ function mountLaunch() {
   const platformView = mountEvalPlatform(request, choose);
   const experiments = mountExperiments(request, choose);
   const evalView = mountEvalJob(request, (kind, id) => choose(kind, id, true), () => {
-    evalFinished = undefined;
+    // A fast retry can finish with exactly the same result before the next poll.
+    evalKey = evalFinished = undefined;
     return refresh();
   });
   byId('launch-back').addEventListener('click', () => {

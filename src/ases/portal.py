@@ -20,7 +20,7 @@ from time import time
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
-from ases import abilities, config, eval_archive, eval_controller, eval_dispatch, eval_experiments
+from ases import abilities, config, eval_archive, eval_controller, eval_diagnosis, eval_dispatch, eval_experiments
 from ases import eval_holdout, eval_iteration, eval_observability, eval_report
 from ases import eval_platform as platform_api
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
@@ -543,6 +543,14 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
             if path == "/api/eval/settings" and not fields:
                 self._json(200, self._local_eval_settings().public())
                 return
+            if path == "/api/eval/analysis-models" and not fields:
+                self._local_eval_settings()
+                try:
+                    names = eval_diagnosis.analysis_models()
+                except ValueError as exc:
+                    raise _RequestError(502, str(exc)) from None
+                self._json(200, {"models": names})
+                return
             if match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/(analysis\.html|iteration\.md)", path):
                 if fields and fields != {"download": ["1"]}:
                     raise _RequestError(400, "报告参数有误。")
@@ -726,9 +734,10 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                 self._json(202, {"id": connection.retry_pair(match[1], after_repair=bool(body))})
             elif match := re.fullmatch(rf"/api/eval/experiments/({_JOB_ID})/diagnose", path):
                 connection = self._local_eval_settings()
-                if self._body(optional=True):
-                    raise _RequestError(400, "重新分析沿用本轮实验选项。")
-                connection.tasks.retry_review(match[1])
+                body = self._body(optional=True)
+                if body and (body.keys() != {"analysis_model"} or not isinstance(body["analysis_model"], str)):
+                    raise _RequestError(400, "重新分析只接受分析模型 ID。")
+                connection.tasks.retry_review(match[1], analysis_model=body.get("analysis_model"))
                 self._json(202, {"id": match[1]})
             elif path in {"/api/eval/settings", "/api/eval/settings/test"}:
                 connection = self._local_eval_settings()

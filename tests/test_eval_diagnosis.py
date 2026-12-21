@@ -130,6 +130,7 @@ def test_no_analysis_for_held_out_or_only_native_failures(monkeypatch, formal):
     monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
     result = _run(plan, arms, client=client, inferhub=True)
     assert not client.mock_calls and not result["evidence"] and not result["findings"]
+    assert "attempted_model" not in result and "model_error" not in result
     http.assert_not_called()
 
 
@@ -148,6 +149,50 @@ def test_quick_success_also_exercises_inferhub_without_inventing_failures(monkey
     facts = "".join(report["evidence"][0]["facts"])
     assert "平台判题通过" in facts and "不能归因于 ASES" in facts and "该次 ASES 已通过" not in facts
     assert "private-case" not in str(infer.call_args) and "平台标记执行错误" not in str(infer.call_args)
+
+
+def test_model_catalog_and_automatic_review_use_the_same_chat_models(monkeypatch):
+    listing = {"data": [{"id": name} for name in ("embedding", "company/a", "company/a", "rerank",
+                                                  "bad id", "https://example.org", None, "team/b:1")]}
+    proxy = Mock(side_effect=[listing, listing, TimeoutError("internal details")])
+    monkeypatch.setattr(eval_diagnosis, "_inferhub", proxy)
+    assert eval_diagnosis.analysis_models() == ["company/a", "team/b:1"]
+    plan, arms = _experiment(["only"])
+    report = _run(plan, arms, inferhub=True)
+    assert proxy.call_args.args[1]["model"] == report["attempted_model"] == "company/a"
+    assert report["source"] == "rules" and "超时" in report["model_error"]
+    assert "internal details" not in str(report)
+
+
+@pytest.mark.parametrize(("reply", "cause"), [
+    (TimeoutError(), "超时"), (ConnectionRefusedError(), "无法连接"),
+    ({"data": {}}, "格式"), ({"data": [{"id": "embedding"}]}, "没有可用"),
+])
+def test_model_catalog_names_the_failure_and_does_not_request_analysis(monkeypatch, reply, cause):
+    proxy = Mock(side_effect=[reply])
+    monkeypatch.setattr(eval_diagnosis, "_inferhub", proxy)
+    plan, arms = _experiment(["only"])
+    report = _run(plan, arms, inferhub=True)
+    proxy.assert_called_once_with("/v1/models")
+    assert report["source"] == "rules" and cause in report["model_error"]
+    assert "attempted_model" not in report and report["findings"]
+
+
+@pytest.mark.parametrize(("body", "cause"), [
+    ({"error": {"message": "private details"}}, "HTTP 200"),
+    ({"choices": [{"finish_reason": "length", "message": {"content": None}}]}, "截断"),
+])
+def test_failed_model_reply_does_not_get_mistaken_for_a_success(monkeypatch, body, cause):
+    http = Mock()
+    response = http.return_value.getresponse.return_value
+    response.status = 200
+    response.read.return_value = json.dumps(body).encode()
+    monkeypatch.setattr(eval_diagnosis, "HTTPConnection", http)
+    plan, arms = _experiment(["only"])
+    report = _run(plan, arms, inferhub=True, model="office/chat")
+    assert report["source"] == "rules" and cause in report["model_error"]
+    assert report["attempted_model"] == "office/chat" and "private details" not in str(report)
+    assert http.call_count == 1
 
 
 def test_inferhub_uses_loopback_and_fixed_vocabulary_facts_only(monkeypatch):
@@ -261,6 +306,9 @@ def test_smoke_only_group_matching_terminal_errors_and_keep_them_when_analysis_f
     report = _run(plan, arms, traces, inferhub=True, model="analyst")
     assert report["source"] == "rules" and "同一启动错误" in report["summary"]
     assert "事后分析" in report["note"] and "404" in report["note"]
+    assert report["attempted_model"] == "analyst"
+    for path in ("/v1/chat/completions", "/v1/responses"):
+        assert path + " 返回 HTTP 404" in report["model_error"]
     assert len(report["findings"]) == 1 and report["findings"][0]["evidence_ids"] == ["E1", "E2"]
     assert http.call_count == 2
 

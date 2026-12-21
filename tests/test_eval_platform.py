@@ -290,6 +290,27 @@ def test_portal_open_uses_the_bound_port_and_task_tab(monkeypatch):
     assert calls == ["http://127.0.0.1:9876/#launch", "serve"]
 
 
+def test_local_reanalysis_api_selects_only_the_review_model(monkeypatch, serve_portal):
+    catalog = Mock(side_effect=[{"data": [{"id": "office/chat"}, {"id": "embed-only"}]},
+                                ConnectionRefusedError("private details")])
+    monkeypatch.setattr(eval_tasks.eval_diagnosis, "_inferhub", catalog)
+    retry = Mock()
+    monkeypatch.setattr(eval_tasks.EvalTasks, "retry_review", retry)
+    job = "a" * 32
+    route = f"/api/eval/experiments/{job}/diagnose"
+    with serve_portal() as request:
+        assert request("GET", "/api/eval/analysis-models") == (200, {"models": ["office/chat"]})
+        code, response = request("GET", "/api/eval/analysis-models")
+        assert code == 502 and "无法连接" in response["error"] and "private details" not in str(response)
+        for invalid in ({"model": "other"}, {"analysis_model": None}, {"analysis_model": "a", "suite": "b"}):
+            assert request("POST", route, invalid, authorized=True)[0] == 400
+        retry.assert_not_called()
+        assert request("POST", route, {"analysis_model": "office/chat"}, authorized=True) == (202, {"id": job})
+        retry.assert_called_once_with(job, analysis_model="office/chat")
+        assert request("POST", route, {}, authorized=True)[0] == 202
+        retry.assert_called_with(job, analysis_model=None)
+
+
 def test_disabled_platform_does_not_affect_portal(serve_portal):
     with serve_portal() as request:
         assert request("GET", "/api/jobs")[0] == 200
