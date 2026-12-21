@@ -335,8 +335,8 @@ function mountEvalDetail(request) {
     open(job, round, row) {
       base = `/api/eval/jobs/${job.id}/${round.rep}/attempts/${encodeURIComponent(row.id)}`;
       files = undefined;
-      const failed = row.execution_failed || (Number.isInteger(row.agent_exit) && row.agent_exit !== 0);
-      const outcome = failed ? {tone: 'warn', mark: '!', text: '执行异常'} : evalOutcome(row);
+      const grade = evalOutcome(row);
+      const outcome = evalExitNote(row) && grade.tone !== 'good' ? {tone: 'warn', mark: '!', text: '执行异常'} : grade;
       show([job.spec.eval_set, job.rounds.length > 1 && `第 ${round.repeat_index ?? round.rep} 轮`].filter(Boolean).join(' · '), evalTaskName(row), outcome, true);
       select(row.no_trace ? 'files' : 'trace');
     },

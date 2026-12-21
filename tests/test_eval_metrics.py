@@ -66,6 +66,61 @@ def _north(*args):
     return experiment_metrics(*args)["comparisons"][0]
 
 
+def test_smoke_preserves_passing_patch_after_step_limit_and_separates_usage_sources():
+    plan, arms, traces = _experiment(1)
+    plan.update(key="smoke", formal=False)
+    for i, (key, total, cache, seconds) in enumerate((
+            ("full", 2611360, 14961408, 5145), ("native", 338448, 5987072, 1336))):
+        row = arms[i]["rounds"][0]
+        row.update(evaluation_id=100048 + i)
+        row["attempts"][0].update(status="done", resolved=i == 0, agent_exit=1 - i, error=None,
+                                  tokens_total=0, duration_ms=seconds * 1000)
+        row["run"].update(total_tokens=str(total))
+        traces[key][1, "1"].update(failed=i == 0, input_tokens=total - 100, output_tokens=100,
+                                   cached_tokens=cache - 64, cache_write_tokens=64)
+    traces["full"][1, "1"].update(stop_code="step_limit", patch="nonempty")
+    result = _north(plan, arms, traces)
+    assert result["pairs"] == 1 and result["left_rate"] == 1 and result["right_rate"] == 0
+    assert result["time_ratio"] == pytest.approx(5145 / 1336)
+    single = result["single_task"]
+    a, b = single["arms"]
+    assert a["passed"] and a["execution_failed"] and a["graded_after_stop"] and a["step_limit"] and a["agent_exit"] == 1
+    assert not b["passed"] and not b["execution_failed"]
+    assert result["token_ratio"] == single["platform_token_ratio"] == pytest.approx(2611360 / 338448)
+    assert single["trace_token_ratio"] == pytest.approx(17572768 / 6325520)
+    assert single["uncached_token_ratio"] == single["platform_token_ratio"]
+    assert "异常退出" in result["reason"] and "本次不比较" not in result["reason"]
+    # Legacy snapshots may have no platform total on one or both sides.
+    arms[1]["rounds"][0]["run"].pop("total_tokens")
+    result = _north(plan, arms, traces)
+    single = result["single_task"]
+    assert single["platform_token_ratio"] is None and single["arms"][1]["platform_tokens"] is None
+    assert single["uncached_token_ratio"] == pytest.approx(2611360 / 338448)
+    assert result["token_ratio"] == single["trace_token_ratio"] == pytest.approx(17572768 / 6325520)
+    traces["native"][1, "1"].pop("cached_tokens")
+    assert _north(plan, arms, traces)["single_task"]["uncached_token_ratio"] is None
+    arms[0]["rounds"][0]["attempts"][0]["meta"] = {"failure": "agent"}
+    assert _north(plan, arms, traces)["pairs"] == 1
+    arms[0]["rounds"][0]["runner_fault"] = "runner_fallback"
+    assert not _north(plan, arms, traces)["pairs"]
+
+
+@pytest.mark.parametrize("override", [
+    {"status": "failed"}, {"status": "error"}, {"resolved": False}, {"agent_exit": 124},
+    {"meta": {"failure": "timeout"}}, {"historical": True},
+])
+def test_smoke_does_not_restore_ungraded_or_interrupted_pairs(override):
+    plan, arms, traces = _experiment(1)
+    plan.update(key="smoke", formal=False)
+    attempt = arms[0]["rounds"][0]["attempts"][0]
+    attempt.update(resolved=True, agent_exit=1)
+    attempt.update(override)
+    traces["full"][1, "1"].update(failed=True, stop_code="step_limit")
+    result = _north(plan, arms, traces)
+    assert not result["pairs"] and result["time_ratio"] is result["token_ratio"] is None
+    assert result["single_task"]["platform_token_ratio"] is None
+
+
 def test_opening_costs_are_already_in_the_total_and_only_counts_are_exported():
     plan, arms, traces = _experiment(1)
     plan.update(key="smoke", formal=False)

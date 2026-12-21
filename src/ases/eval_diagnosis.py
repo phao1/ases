@@ -462,6 +462,8 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     code = attempt.get("agent_exit")
     if type(code) is int:
         facts.append(f"agent_exit 为 {code}。")
+    if case["smoke"] and passed and error:
+        facts.append("程序异常结束，平台仍将本次作答判为通过。请分别看待判题结果和程序退出状态。")
     trace = _trace_facts(case["trace"], facts)
     detail = _detail(client, case, facts) if client and not error and not passed else None
     checks = []
@@ -577,6 +579,7 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
         '请用中文逐组分析编程助手的做题记录。先定位最早有证据的失败环节（启动配置、模型请求、工具、补丁、判题），'
         '再区分已知原因和待验证假设。已确认的启动错误优先，未发起模型请求时不得归因于题目、提示词、窗口或模型能力。'
         '平台时长与程序及 API 耗时口径不同。没有记录不等于零。两组耗时接近或用量为零不能证明同因。'
+        '平台判题与程序退出分别报告。若平台判题通过但程序异常结束，保留通过结论并单列退出原因。'
         '退出码 124 只能提示可能有外层超时，不能推断具体限时或中止阶段。缺少做题日志时优先核查执行器与归档记录。'
         '仅在各组均有直接证据时合并原因。通过时说明已验证的环节与未覆盖项，不要推断有故障或性能提升。'
         '只输出 JSON 对象 {"findings":[{"title":"环节","hypothesis":"待验证假设",'
@@ -608,6 +611,29 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
 
 def legacy_fact(fact: str) -> str:
     return {"该次 ASES 已通过判题。": "平台判题通过。", "该次 ASES 未通过。": "平台判题未通过。"}.get(fact, fact)
+
+
+def reconcile_smoke_grades(report: dict, *, captured: int | None = None) -> None:
+    """Separate passed attempts with execution warnings, including in saved reports."""
+    evidence = report.get("evidence", [])
+    warnings = {row["id"] for row in evidence if row.get("passed") is True and row.get("execution_failed")}
+    failed = sum(row.get("passed") is not True for row in evidence)
+    if not warnings or report.get("total_failures") == failed:
+        return
+    coverage = f"、{captured}/2 组轨迹摘要" if captured is not None else ""
+    summary = (f"单题联调取得 {len(evidence)}/2 组平台记录{coverage}。"
+               f"平台判题通过 {len(evidence) - failed} 组，其中 {len(warnings)} 组程序异常结束。")
+    if failed:
+        summary += f"另有 {failed} 组未通过或未取得判分。"
+    report.update(total_failures=failed, summary=summary)
+    for finding in report.get("findings", []):
+        ids = finding.get("evidence_ids")
+        if not ids or not warnings.issuperset(ids) or not finding.get("confirmed"):
+            continue
+        if finding["title"] == _STOPS["step_limit"][0]:
+            finding["suggestion"] = "检查主控为何未在步数上限前调用 done。已通过的判题结果保留，无需重新判题。"
+        finding["title"] = "判题通过 · " + finding["title"]
+        finding["hypothesis"] = "平台已判本次作答通过。" + finding["hypothesis"]
 
 
 def delivery_issue() -> dict:
@@ -651,10 +677,6 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
         total = sum(map(len, groups.values()))
         captured = sum(bool(case["trace"]) for case in cases)
         summary = f"单题联调取得 {len(evidence)}/2 组平台记录、{captured}/2 组轨迹摘要。{total} 组未通过或执行出错。"
-        if any(len(ids) == 2 and code in _STARTUP for code, ids in groups.items()):
-            summary += "两组日志均确认同一启动错误，请先查共用的执行器配置。"
-        elif any(row["execution_failed"] for row in evidence):
-            summary += "请分别核对两组的执行记录，执行失败不能用来判断解题能力。"
     if check := metrics.get("check"):
         total = sum(row["passed"] is not True for row in evidence)
         summary = ("本题判题通过。" if check["passed"] else "本题判题未通过。" if check["graded"]
@@ -671,6 +693,12 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
                 facts.append("本次为模拟数据，不能据此判断真实平台能否运行。")
     result = {"source": "rules", "model": "", "summary": summary, "total_failures": total,
               "evidence": evidence, "findings": findings, "note": "根据执行记录在本机分析。"}
+    if plan.get("key") == "smoke":
+        reconcile_smoke_grades(result, captured=captured)
+        if any(len(ids) == 2 and code in _STARTUP for code, ids in groups.items()):
+            result["summary"] += "两组日志均确认同一启动错误，请先查共用的执行器配置。"
+        elif any(row["execution_failed"] and row["passed"] is not True for row in evidence):
+            result["summary"] += "请分别核对两组的执行记录，执行失败不能用来判断解题能力。"
     if inferhub and evidence:
         try:
             selected, route, generated = _infer(evidence, model)

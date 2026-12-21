@@ -1250,6 +1250,8 @@ class EvalTasks:
                 # even when the corresponding trace had never been read.
                 for case in result["diagnosis"].get("evidence", []):
                     case["facts"] = [eval_diagnosis.legacy_fact(fact) for fact in case["facts"]]
+                if plan["key"] == "smoke" and review["state"] == "ready":
+                    eval_diagnosis.reconcile_smoke_grades(result["diagnosis"])
         return result, traces
 
     def _review(self) -> None:

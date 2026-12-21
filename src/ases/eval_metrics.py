@@ -19,6 +19,7 @@ from ases.eval_trace import OPENING_COUNTERS, STARTUP_CODES
 _MIN_FORMAL_TASKS = 30
 _RESAMPLES = 2_000
 _SEED = 20261202
+_GRADED_STATUSES = ("done", "completed", "success", "passed", "graded")
 
 
 def graded_result(attempt: dict) -> bool | None:
@@ -26,7 +27,7 @@ def graded_result(attempt: dict) -> bool | None:
     status = attempt.get("status")
     if status == "failed":
         return False
-    if status not in (None, "done", "completed", "success", "passed", "graded"):
+    if status is not None and status not in _GRADED_STATUSES:
         return None
     value = attempt.get("resolved")
     if type(value) in (bool, int) and value in (0, 1):
@@ -36,6 +37,17 @@ def graded_result(attempt: dict) -> bool | None:
 
 def _first(row: dict, *keys: str) -> float | None:
     return next((value for key in keys if (value := _number(row.get(key))) is not None), None)
+
+
+def _token_total(row: dict) -> int | float | None:
+    """Some platform versions return decimal strings or a zero alongside the populated field."""
+    for key in ("tokens_total", "total_tokens", "tokens"):
+        value = row.get(key)
+        if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 19:
+            value = int(value)
+        if _number(value):
+            return value
+    return None
 
 
 def _resources(attempt: dict, trace: dict) -> dict:
@@ -206,8 +218,12 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
             cell = observations[key]
             if run.get("task_count", 1) != 1:
                 run = {}
-            if not cell["tokens"]:
-                cell["tokens"] = _first(run, "tokens_total", "total_tokens")
+            cell["tokens"] = _token_total(attempt) or _token_total(run)
+            # ASES records ordinary input separately from cache reads and writes.
+            # Never attribute the computed subtotal to the platform.
+            incoming, outgoing = _number(trace.get("input_tokens")), _number(trace.get("output_tokens"))
+            cell["uncached_tokens"] = (incoming + outgoing if incoming is not None and outgoing is not None
+                                       and _number(trace.get("cached_tokens")) is not None else None)
             tools = _first(attempt, "tool_calls", "tool_calls_total", "total_tool_calls")
             platform_tools = tools if tools is not None else _first(run, "tool_calls", "tool_calls_total")
             logged = trace_tool_calls(trace)
@@ -218,6 +234,8 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
             info = execution_evidence(trace)
             cell["execution_failed"] = execution_failed(attempt, trace)
             code = attempt.get("agent_exit")
+            cell["agent_exit"] = code if type(code) is int else None
+            cell["step_limit"] = trace.get("stop_code") == "step_limit"
             cell["exit_124"] = type(code) is int and code == 124
             meta = attempt.get("meta")
             cell["platform_timeout"] = cell["execution_failed"] and isinstance(meta, dict) and meta.get("failure") == "timeout"
@@ -231,6 +249,17 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
             cell["duration_api_ms"] = info.get("duration_api_ms")
             telemetry = info.get("ases", {})
             cell["scout_timeout_s"] = telemetry.get("scout_timeout_s")
+            # Eval can grade a saved patch after the agent stops. Keep the
+            # execution warning, but allow descriptive single-task comparisons
+            # for a confirmed pass. Never waive infrastructure/timeout failures.
+            cell["graded_after_stop"] = (
+                passed is True and attempt.get("status") in _GRADED_STATUSES
+                and cell["execution_failed"] and cell["agent_exit"] in (None, 0, 1)
+                and (cell["step_limit"] or cell["agent_exit"] == 1)
+                and not (cell["sigterm"] or cell["startup_code"] or telemetry.get("timed_out")
+                         or telemetry.get("opencode_status") == "failed" or attempt.get("error"))
+                and (not isinstance(meta, dict) or meta.get("failure") in (None, "", "agent"))
+            )
             cell["usage"] = {"input": _number(trace.get("total_input_tokens")),
                              "output": _number(trace.get("output_tokens")),
                              "peak": _number(telemetry.get("max_delivered_tokens")),
@@ -256,7 +285,8 @@ def _single_task(plan: dict, observations: list[dict], paired: bool) -> dict:
                "tool_calls": cell["tool_calls"], "tool_calls_source": cell["tool_calls_source"],
                "scout_timeout_s": cell["scout_timeout_s"], "usd": cell["usd"],
                "platform_tokens": cell["tokens"] or None, "trace_tokens": cell["trace_tokens"] or None,
-               **{k: cell[k] for k in ("execution_failed", "exit_124", "platform_timeout", "sigterm", "missing_log", "startup_code",
+               **{k: cell[k] for k in ("execution_failed", "graded_after_stop", "agent_exit", "step_limit", "uncached_tokens",
+                                       "exit_124", "platform_timeout", "sigterm", "missing_log", "startup_code",
                                        "duration_ms", "duration_api_ms")}}
         for metric in ("tokens", "seconds"):
             # Prefer the same source for both values, as in _ratio.
@@ -273,7 +303,10 @@ def _single_task(plan: dict, observations: list[dict], paired: bool) -> dict:
         a, b = cells
         overlap = max(0, (min(a["end"], b["end"]) - max(a["start"], b["start"])).total_seconds())
         span = (max(a["end"], b["end"]) - min(a["start"], b["start"])).total_seconds()
-    return {"arms": rows, "overlap_seconds": overlap, "span_seconds": span}
+    pair = [(cells[0], cells[1])] if paired else []
+    return {"arms": rows, "overlap_seconds": overlap, "span_seconds": span,
+            "platform_token_ratio": _ratio(pair, "tokens"), "trace_token_ratio": _ratio(pair, "trace_tokens"),
+            "uncached_token_ratio": _ratio(pair, "uncached_tokens")}
 
 
 def _ratio(cells: list[tuple[dict, dict]], *sources: str) -> float | None:
@@ -288,7 +321,7 @@ def _ratio(cells: list[tuple[dict, dict]], *sources: str) -> float | None:
                 break
         else:
             return None
-    return numerator / denominator
+    return numerator / denominator if denominator else None
 
 
 def _diagnostics(observations: dict, pairs: list[dict]) -> dict:
@@ -383,7 +416,10 @@ def _comparison(plan: dict, comparison: dict, observations: list[dict], arms: li
         for rep in repeats:
             a = observations[left].get((task, rep))
             b = observations[right].get((task, rep))
-            if not a or not b or a.get("execution_failed") or b.get("execution_failed"):
+            if not a or not b or any(c.get("execution_failed") and not c.get("graded_after_stop") for c in (a, b)):
+                continue
+            if any(c.get("graded_after_stop") for c in (a, b)) and any(
+                    c["evidence"]["status"] not in _GRADED_STATUSES for c in (a, b)):
                 continue
             evaluation = a["evidence"]["evaluation_id"]
             if evaluation is not None and evaluation == b["evidence"]["evaluation_id"]:
@@ -531,7 +567,9 @@ def experiment_metrics(plan: dict, arms: list[dict], traces: dict[str, dict[tupl
     if plan.get("key") == "smoke":
         comparison = comparisons[0]
         single = comparison["single_task"] = _single_task(plan, observations, bool(comparison["pairs"]))
-        if any(cell and cell["execution_failed"] for cell in single["arms"]):
+        if comparison["pairs"] and any(cell["graded_after_stop"] for cell in single["arms"]):
+            comparison["reason"] += " 平台判题和程序退出分别记录。倍数按本轮实际用量计算，包含异常退出前的消耗。"
+        elif any(cell and cell["execution_failed"] for cell in single["arms"]):
             comparison["reason"] = "有程序执行失败。本次不比较解题能力、Token、费用或耗时倍数。"
     return {"comparisons": comparisons, "metrics": _scorecard(plan, comparisons),
             "method": {"unit": "task", "resamples": _RESAMPLES, "seed": _SEED,

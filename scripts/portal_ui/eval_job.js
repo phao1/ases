@@ -12,12 +12,23 @@ function evalTone(value) {
 
 // What happened to one attempt at one task.
 function evalOutcome(row) {
-  if (row.resolved === true || row.resolved === 1) return {tone: 'good', mark: '✓', text: '通过'};
+  if ((row.resolved === true || row.resolved === 1) && !['failed', 'error', 'aborted'].includes(row.status)) {
+    const warning = evalExitNote(row);
+    return {tone: 'good', mark: '✓', text: warning ? '通过 · ' + warning : '通过'};
+  }
   if (row.resolved === false || row.resolved === 0) return {tone: 'bad', mark: '✗', text: '没通过'};
   if (row.status === 'failed') return {tone: 'bad', mark: '✗', text: '没做成'};
   if (row.status === 'error') return {tone: 'warn', mark: '!', text: '运行出错'};
   if (row.status === 'aborted') return {tone: 'idle', mark: '–', text: '已停止'};
   return {tone: evalTone(row.status) === 'good' ? 'idle' : evalTone(row.status), mark: '…', text: evalStatus(row.status)};
+}
+
+function evalExitNote(row) {
+  const code = Number.isInteger(row?.agent_exit) && row.agent_exit !== 0 ? '退出码 ' + row.agent_exit : '';
+  if (!row?.execution_failed && !code) return '';
+  const reason = row?.step_limit ? '主控步数耗尽' : row?.platform_timeout ? '平台标记超时' :
+    row?.sigterm ? '收到 SIGTERM' : row?.startup_code ? '启动失败' : '程序异常结束';
+  return [reason, code].filter(Boolean).join(' · ');
 }
 
 const evalTaskName = row => String(row.task?.short_id || row.short_id || row.task_short_id || row.task?.name || row.task?.id || row.task_id || row.id || '—');
@@ -891,6 +902,9 @@ function mountEvalJob(request, choose, reload) {
       for (const [index, {task, cells}] of job.tasks.entries()) {
         const title = job.experiment ? `T${index + 1} · ${task}` : task;
         evalRow(grid.body, title, cells.map((cell, i) => {
+          if (paired?.[i]?.execution_failed && paired[i].passed === true) {
+            return [evalPill('good', '✓ 通过'), element('small', evalExitNote(paired[i]))];
+          }
           if (paired?.[i]?.execution_failed) return evalPill('bad', paired[i].startup_code ? '启动失败' : '执行异常');
           if (!cell.graded) return element('span', cell.runs ? '…' : '—', 'note');
           const tone = cell.passed === cell.graded ? 'good' : cell.passed ? 'warn' : 'bad';

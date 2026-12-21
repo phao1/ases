@@ -490,6 +490,36 @@ def test_solver_limit_needs_evidence_from_a_failed_end_event(message, code):
     assert "stop_code" not in eval_trace.parse_records([{"type": "result", "is_error": True, "result": "quote " + message}])["summary"]
 
 
+def test_saved_smoke_summary_reconciles_only_passed_execution_warnings_once():
+    report = {"total_failures": 2, "summary": "2 组未通过或执行出错。",
+              "evidence": [{"id": "E1", "passed": True, "execution_failed": True},
+                           {"id": "E2", "passed": False, "execution_failed": False}],
+              "findings": [{"title": "解题步数达到上限", "hypothesis": "Step limit reached",
+                            "confirmed": True, "evidence_ids": ["E1"]}]}
+    eval_diagnosis.reconcile_smoke_grades(report)
+    eval_diagnosis.reconcile_smoke_grades(report)
+    assert report["total_failures"] == 1 and "平台判题通过 1 组" in report["summary"]
+    assert report["findings"][0]["title"] == "判题通过 · 解题步数达到上限"
+
+
+def test_step_limit_pass_reports_execution_warning_separately_from_failed_grades():
+    plan, arms, _ = _smoke()
+    arms[0]["rounds"][0]["attempts"][0].update(status="done", resolved=True, agent_exit=1)
+    arms[1]["rounds"][0]["attempts"][0].update(status="done", resolved=False, agent_exit=0)
+    trace = eval_trace.parse_records([{"type": "result", "is_error": True, "result": "Step limit reached",
+                                       "num_turns": 200}])["summary"]
+    client = Mock()
+    client.tests.return_value = [{"passed": i >= 6} for i in range(1079)]
+    result = _run(plan, arms, {"full": {(1, "200"): trace}}, client=client)
+    assert result["total_failures"] == 1 and "平台判题通过 1 组" in result["summary"]
+    assert "2 组未通过" not in result["summary"]
+    passed = next(row for row in result["evidence"] if row["arm"] == 0)
+    assert passed["passed"] and passed["execution_failed"] and "agent_exit 为 1" in "".join(passed["facts"])
+    assert any("判题通过 · 解题步数达到上限" in finding["title"] for finding in result["findings"])
+    assert any("判题用例未通过" in finding["title"] for finding in result["findings"])
+    client.tests.assert_called_once_with(90, "100")
+
+
 def test_step_limit_summary_reports_tail_without_paths_commands_or_guessed_actions():
     plan, arms, _ = _smoke()
     arms[1]["rounds"][0]["attempts"][0].update(status="done", resolved=True, agent_exit=0)

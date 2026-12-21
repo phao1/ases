@@ -75,7 +75,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     return [];
   }
   if (plan.key === 'smoke' && primary?.single_task) {
-    const {arms, overlap_seconds: overlap, span_seconds: span} = primary.single_task;
+    const {arms, overlap_seconds: overlap, span_seconds: span, platform_token_ratio: platformRatio,
+      trace_token_ratio: traceRatio, uncached_token_ratio: uncachedRatio} = primary.single_task;
     const failed = arms.some(cell => cell?.execution_failed);
     const ratio = value => value == null ? '—' : decimals(value, 2) + '×';
     const seconds = value => value == null ? '—' : decimals(value, 1) + ' 秒';
@@ -83,6 +84,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     const verdict = (cell, arm) => {
       if (arm.rounds.some(r => r.runner_fault)) return '已排除';
       if (arm.rounds.some(r => r.delivery?.blocked)) return '未提交';
+      if (cell?.passed === true) return '通过';
       if (cell?.startup_code) return '启动失败';
       if (cell?.scout_timeout_s) return '探查超时';
       if (cell?.platform_timeout) return '平台标记超时';
@@ -92,20 +94,22 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       return cell ? (cell.passed ? '通过' : '未通过') : job.finished_at ? '未核实' : evalStatus(arm.status);
     };
     const basis = primary.simulated ? '模拟数据' : primary.pairs ? 'ASES ÷ OpenCode' : failed ? '本轮不可比' : '等待有效配对';
+    const metricBasis = (value, source) => value == null ? (primary.pairs ? '缺少同口径数据' : basis) : basis + ' · ' + source;
     const showingProgress = !job.finished_at && job.arms.some(arm => arm.rounds.some(r => r.live));
     evalTiles(showingProgress ? [] : [
       ...job.arms.map(arm => [name(arm.index), verdict(arms[arm.index], arm),
-        primary.simulated ? '模拟数据' : arms[arm.index]?.startup_code ? '未进入模型请求' :
+        primary.simulated ? '模拟数据' : arms[arm.index]?.passed && arms[arm.index].execution_failed ? evalExitNote(arms[arm.index]) :
+          arms[arm.index]?.startup_code ? '未进入模型请求' :
           arms[arm.index]?.scout_timeout_s ? '探查限时 ' + arms[arm.index].scout_timeout_s + ' 秒' :
           arms[arm.index]?.sigterm ? (arms[arm.index]?.exit_124 ? '收到 SIGTERM · 退出码 124' : '程序收到终止信号') :
           arms[arm.index]?.platform_timeout ? (arms[arm.index]?.exit_124 ? '退出码 124' : '平台记录执行超时') :
           arms[arm.index]?.missing_log ? '平台未列出做题日志' :
           arms[arm.index]?.exit_124 ? '疑似外层超时' :
           arms[arm.index]?.window_ok ? '执行窗口已核实' : '执行窗口待核实']),
-      ['Token 用量比', ratio(primary.token_ratio), basis],
-      ['耗时比', ratio(primary.time_ratio), basis],
+      ['Token 用量比', ratio(primary.token_ratio), metricBasis(primary.token_ratio, platformRatio != null ? '平台' : '日志含缓存')],
+      ['耗时比', ratio(primary.time_ratio), metricBasis(primary.time_ratio, arms[0]?.seconds_source === 'platform' ? '平台计时' : '程序计时')],
     ]);
-    const table = evalTable(['方案', '结果', '总 Token', '耗时', '工具调用', '费用（美元）'], 'eval-plans');
+    const table = evalTable(['方案', '判题与执行', 'Token 用量', '耗时', '工具调用', '费用（美元）'], 'eval-plans');
     const timing = cell => {
       if (!cell) return '—';
       const values = [];
@@ -120,8 +124,9 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       if (!cell?.platform_tokens && !cell?.trace_tokens) return measured(count(cell?.tokens), cell?.tokens_source);
       const platform = cell.platform_tokens && '平台 ' + count(cell.platform_tokens);
       const trace = cell.trace_tokens && '日志（含缓存）' + count(cell.trace_tokens);
-      if (!platform || !trace || cell.platform_tokens === cell.trace_tokens) return platform || trace;
-      return cell.tokens_source === 'trace' ? [trace, element('small', platform)] : [platform, element('small', trace)];
+      const uncached = cell.uncached_tokens != null && '日志（不含缓存）' + count(cell.uncached_tokens);
+      const lines = (cell.tokens_source === 'trace' ? [trace, uncached, platform] : [platform, trace, uncached]).filter(Boolean);
+      return [lines[0], ...lines.slice(1).map(v => element('small', v))];
     };
     for (const arm of job.arms) {
       const cell = arms[arm.index];
@@ -140,14 +145,20 @@ function renderExperimentReport(job, choose, detail, request, reload) {
           round.phase === 'rejected' ? '平台已拒绝' : round.phase === 'confirm' ? '正在核对提交结果' :
           round.phase === 'queued' ? '等待平台核对程序' : '未返回同步状态') : '';
       evalRow(table.body, [link, element('small', [evalStatus(arm.status), receipt, sync].filter(Boolean).join(' · '))], [
-        verdict(cell, arm), tokens(cell),
+        cell?.passed && cell.execution_failed ? [verdict(cell, arm), element('small', evalExitNote(cell))] : verdict(cell, arm), tokens(cell),
         timing(cell), measured(count(cell?.tool_calls), cell?.tool_calls_source),
         cell?.usd == null ? '—' : decimals(cell.usd, 4),
       ]);
     }
-    const note = failed ? '平台计时范围比程序更广。程序和模型 API 耗时取自做题日志。' : overlap == null ? '缺少两组完整的作答起止时间，暂时无法判断是否并行。'
+    const note = failed && !primary.pairs ? '平台计时范围比程序更广。程序和模型 API 耗时取自做题日志。' : overlap == null ? '缺少两组完整的作答起止时间，暂时无法判断是否并行。'
       : `从最早开始到最后结束共 ${seconds(span)}，两组作答时间重叠 ${seconds(overlap)}。`;
     const section = evalSection('单题对比 · ' + plan.tasks[0], note, table.wrap);
+    const rates = [['平台', platformRatio], ['日志含缓存', traceRatio], ['日志不含缓存', uncachedRatio]]
+      .filter(([, value]) => value != null).map(([label, value]) => label + ' ' + ratio(value));
+    if (rates.length > 1) {
+      section.append(element('p', 'Token 用量比（ASES ÷ OpenCode）　' + rates.join('　') +
+        '。日志不含缓存时只计算普通输入和输出。各口径不能相加。', 'note'));
+    }
     section.append(element('p', primary.reason + ' 点击方案名查看日志。缺失的用量显示为「—」。', 'note'));
     const usage = element('details');
     usage.dataset.key = 'paired-usage';
@@ -170,7 +181,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     if (!plan.baseline_verified || primary.pairs && primary.window_checked < 2) {
       section.append(element('p', '尚未核实模型的 1M 容量或两组实际执行窗口。', 'experiment-warning'));
     }
-    if (failed) return [section, diagnoses()];
+    if (failed && !primary.pairs) return [section, diagnoses()];
     const details = element('details');
     details.dataset.key = 'paired-statistics';
     details.append(element('summary', '查看配对统计和实验目标'), comparisons(), goals());
@@ -465,7 +476,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       const label = row.no_trace ? '查看全部文件' : '查看做题日志';
       const title = row.attempt_id ? `${label} · ${row.attempt_id}` : '查看方案详情';
       box.append(attemptLink(row.arm, row.task, row.rep, row.attempt_id, title,
-        {status: row.status, resolved: row.passed, execution_failed: row.execution_failed, no_trace: row.no_trace}));
+        {status: row.status, resolved: row.passed, execution_failed: row.execution_failed, no_trace: row.no_trace,
+          agent_exit: primary?.single_task?.arms[row.arm]?.agent_exit, step_limit: primary?.single_task?.arms[row.arm]?.step_limit}));
       section.append(box);
     }
     return section;
