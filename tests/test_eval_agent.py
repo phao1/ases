@@ -1910,6 +1910,88 @@ def test_reasoning_stop_after_recovery_is_outside_the_short_relapse_window(mock_
     assert stats["archived_reads"] == stats["archive_references"] == 0
 
 
+def test_repeated_reasoning_limits_change_requests_across_history_restoration(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 200)
+    read = _function("Read", file="value.py")
+    # The second cutoff is outside the short relapse counter. Keep the first
+    # recovery unchanged, then cover both compact and restored history.
+    requests, events, _ = mock_attempt([
+        _reasoning_limit(), *[read] * 8, _reasoning_limit(),
+        _edit(), *[read] * 15, _suite(), _done(),
+    ])
+    assert [i for i, req in enumerate(requests, 1) if "thinking" in req] == list(range(11, 27))
+    assert all(req["thinking"] == {"type": "disabled"} for req in requests[10:26])
+    assert [req["max_tokens"] for req in requests] == [16_384, 32_768] + [16_384] * 26
+    assert all(estimate_prompt(req) + req["max_tokens"] <= 200_000 for req in requests)
+    assert "private-reasoning-marker" not in str(requests) + str(events)
+    stats = events[-1]["ases"]
+    assert stats["reasoning_cutoffs"] == 2 and stats["reasoning_relapses"] == 0
+    assert stats["last_change_step"] == 11 and stats["verified_test_step"] == 27
+    assert stats["done_step"] == stats["calls"]["main"] == 28
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_unsupported_thinking_retries_once_without_changing_route_or_step(mock_attempt, monkeypatch, status):
+    _standard_scout(monkeypatch, 200)
+    requests, events, _ = mock_attempt([
+        _reasoning_limit(), _reasoning_limit(32_768),
+        (status, {"error": {"message": "This model does not support thinking"}}),
+        _edit(), _suite(), _done(),
+    ])
+    assert requests[2] == {**requests[3], "thinking": {"type": "disabled"}}
+    assert [i for i, request in enumerate(requests) if "thinking" in request] == [2]
+    assert {r["model"] for r in requests} == {"model"}
+    stats = events[-1]["ases"]
+    assert stats["calls"]["main"] == len(requests) == 6
+    assert stats["last_change_step"] == 3 and stats["verified_test_step"] == 4 and stats["done_step"] == 5
+
+
+@pytest.mark.parametrize("status, total", [(403, 3), (422, 4)])
+def test_thinking_fallback_neither_retries_auth_nor_loops(mock_attempt, monkeypatch, status, total):
+    _standard_scout(monkeypatch, 200)
+    denied = (status, {"error": {"message": "denied"}})
+    requests, events, _ = mock_attempt([
+        _reasoning_limit(), _reasoning_limit(32_768), denied, denied, _edit(),
+    ], status=1)
+    assert len(requests) == events[-1]["ases"]["calls"]["main"] == total
+    assert [i for i, req in enumerate(requests) if "thinking" in req] == [2]
+
+
+def test_ignored_thinking_option_stops_probing_and_preserves_cutoffs(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 200)
+    requests, events, _ = mock_attempt([
+        _reasoning_limit(), _reasoning_limit(32_768), _reasoning_limit(), _edit(), _done(), _suite(), _done(),
+    ])
+    assert [i for i, req in enumerate(requests) if "thinking" in req] == [2]
+    assert "Cannot finish yet" in _user(requests[5])
+    stats = events[-1]["ases"]
+    assert stats["reasoning_cutoffs"] == 3 and stats["reasoning_output_tokens"] == 65_536
+    assert stats["verified_test_step"] == 6 and stats["done_step"] == stats["calls"]["main"] == 7
+
+
+def test_malformed_success_drops_thinking_without_replaying_the_turn(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 200)
+    requests, events, _ = mock_attempt([
+        _reasoning_limit(), _reasoning_limit(32_768), {"error": {"message": "unsupported option"}},
+        _edit(), _suite(), _done(),
+    ])
+    assert [i for i, req in enumerate(requests) if "thinking" in req] == [2]
+    stats = events[-1]["ases"]
+    assert stats["turns_no_action"] == 3 and stats["last_change_step"] == 4
+    assert stats["calls"]["main"] == stats["done_step"] == 6
+
+
+def test_thinking_recovery_keeps_checkpoint_and_done_requests_unchanged(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 50)
+    read = _function("Read", file="value.py")
+    requests, events, _ = mock_attempt([
+        *[read] * 37, _reasoning_limit(), _reasoning_limit(), _edit(), _suite(), _done(),
+    ])
+    assert [i for i, req in enumerate(requests, 1) if "thinking" in req] == [40]
+    assert [[t["function"]["name"] for t in req["tools"]] for req in requests[-2:]] == [["Bash"], ["done"]]
+    assert events[-1]["ases"]["verified_test_step"] == 41 and events[-1]["ases"]["done_step"] == 42
+
+
 def test_sample_only_aligned_main_turns_and_ignore_unmetered_calls():
     rows = [{"run_id": "main", "status": 200, "prompt_tokens": n, "cache_hit": 3} for n in (10, 20, 30)]
     rows.insert(0, {"run_id": "main.expert", "status": 200, "prompt_tokens": 999})
@@ -1941,6 +2023,7 @@ def test_standard_scout_soft_finish_preserves_actual_edit_and_done(mock_attempt,
 def test_eight_reasoning_only_replies_keep_stop_and_do_not_replay_or_repeat_raise(mock_attempt, monkeypatch):
     _lock_window(monkeypatch, 200_000)
     requests, events, _ = mock_attempt([_reasoning_limit()] * 8, status=1)
+    assert all("thinking" not in r for r in requests)
     assert [req["max_tokens"] for req in requests] == [16_384, 32_768] + [16_384] * 6
     stats = eval_trace.parse_records(events)["summary"]
     assert stats["last_reply"] == "reasoning_limit" and stats["turns"] == 8
@@ -2055,6 +2138,8 @@ def test_opening_survives_compaction_and_recovery_is_separate(mock_attempt, tmp_
         _function("Edit", file="part0.py", old="value0 = 0", new="value0 = 7"), _suite(), _done(),
     ])
     assert requests[5]["max_tokens"] == 32_768 and "[ASES automatic recovery]" in _user(requests[6])
+    assert all("thinking" not in r for r in requests[:7])
+    assert requests[7]["thinking"] == {"type": "disabled"}
     for i in (2, 5, 7):
         assert "lead from part0" in _user(requests[i]) and "lead from part1" in _user(requests[i])
     assert "Stale: 1" in _user(requests[8]) and "lead from part0" not in _user(requests[8])

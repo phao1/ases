@@ -435,6 +435,7 @@ def _run(args: argparse.Namespace) -> int:
                                                                     original_model=selection.route, max_calls=MAX_CALLS),
                                          client_factory=partial(EvalToolClient, exchange=exchange,
                                                                 context_window=profile.context_window,
+                                                                adaptive_thinking=standard and not selection.anthropic,
                                                                 recovery_output=profile.max_output or MAX_OUTPUT),
                                          on_action=on_action, edit_options=edit, opencode=opencode,
                                          on_region_count=regions if "map" in selected else None,
