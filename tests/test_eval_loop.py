@@ -44,9 +44,15 @@ def test_probe_verifies_zip_and_never_promotes_old_job(job, tmp_path, capsys):
     assert len(expected.pop("nonce")) == 24
     assert expected == {"scores": {"f2p": [79, 79], "p2p": [1000, 1000]}, "program_s": 4435.209,
                         "uncached": 2611360}
-    files = [p for p in tmp_path.rglob("*") if p.is_file()]
-    assert files == [tmp_path / "probe" / A / eval_loop.ZIP]
-    with ZipFile(files[0]) as z:
+    folder = tmp_path / "probe" / A
+    assert {p.name for p in folder.iterdir()} == {eval_loop.ZIP, eval_loop.TEXT}
+    text = (folder / eval_loop.TEXT).read_bytes()
+    assert result["text_bytes"] == len(text) <= 2048
+    assert result["zip_bytes"] == (folder / eval_loop.ZIP).stat().st_size
+    assert text == eval_share.brief(job["diagnosis"])
+    assert "使用本机规则" in text.decode() and "4435.209 秒" in text.decode()
+    assert b"private" not in text and A.encode() not in text
+    with ZipFile(folder / eval_loop.ZIP) as z:
         assert all(b"private-" not in z.read(k) and A.encode() not in z.read(k) for k in z.namelist())
     assert "private" not in capsys.readouterr().out
     with pytest.raises(eval_loop.Blocked, match="model_analysis"):
@@ -99,6 +105,7 @@ def test_compare_same_ases_role_and_settings(job, seconds, tokens, state):
     rows[1].update(program_s=seconds, uncached=tokens)
     result = eval_loop.collect(B, plan=PLAN, baseline=A)
     assert result["state"] == state
+    assert 0 < result["text_bytes"] <= 2048
     assert result["program_ratio"] == seconds / 100 and result["uncached_ratio"] == tokens / 100
 
 

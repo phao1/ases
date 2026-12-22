@@ -124,6 +124,8 @@ def test_builds_without_runs(portal_status):
     data = json.loads(payload(document))
     assert "ASES 技术门户" in document and "2026-12-02 12:30:45+08:00" in document
     assert "experiment-diagnostics-zip" in document and "下载脱敏诊断 ZIP" in document
+    assert "experiment-diagnostics-txt" in document and "下载脱敏简报 TXT" in document
+    assert "/diagnostics.txt" in document and "ases-diagnostics.txt" in document
     assert "data-analysis-status" in document and "data-analysis-source" in document
     assert "data-request-id" in document and "data-plan-digest" in document and "data-job-id" in document
     assert "/diagnostics.zip" in document and "ases-diagnostics.zip" in document

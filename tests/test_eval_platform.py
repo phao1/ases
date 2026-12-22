@@ -1081,10 +1081,12 @@ def test_content_limits_path_segments_and_literal_and_pattern_redaction(monkeypa
 def test_share_archive_is_local_only_ready_only_and_does_not_fetch_raw_data(serve_portal, monkeypatch):
     job_id = "b" * 32
     route = f"/api/eval/jobs/{job_id}/diagnostics.zip"
+    text_route = route.replace(".zip", ".txt")
     job = {"spec": {"eval_set": "perf-acceptance"}, "diagnosis": {"status": "running"}}
     monkeypatch.setattr(eval_tasks.EvalTasks, "get", lambda self, ident: job)
     with serve_portal() as request:
         assert request("GET", route)[0] == 404
+        assert request("GET", text_route)[0] == 404
         job["diagnosis"] = {"status": "ready", "performance": {"panels": [{"rows": [{"native": True}]}]}}
         code, data, headers = request("GET", route, include_headers=True)
         assert code == 200 and headers["Content-Type"] == "application/zip"
@@ -1092,10 +1094,18 @@ def test_share_archive_is_local_only_ready_only_and_does_not_fetch_raw_data(serv
         assert headers["Cache-Control"] == "no-store" and headers["Cross-Origin-Resource-Policy"] == "same-origin"
         with zipfile.ZipFile(BytesIO(data)) as z:
             assert z.testzip() is None and "metrics.json" in z.namelist()
+        code, text, headers = request("GET", text_route, include_headers=True)
+        assert code == 200 and headers["Content-Type"] == "text/plain; charset=utf-8"
+        assert headers["Content-Disposition"] == 'attachment; filename="ases-diagnostics.txt"'
+        assert headers["Cache-Control"] == "no-store" and headers["Cross-Origin-Resource-Policy"] == "same-origin"
+        assert "OpenCode" in text and len(text.encode()) <= 2048 and job_id not in text
+        assert request("GET", text_route + "?raw=1")[0] == 400
+        assert request("GET", text_route, headers={"Sec-Fetch-Site": "cross-site"})[0] == 403
         assert request("GET", route + "?raw=1")[0] == 400
         assert request("GET", route, headers={"Sec-Fetch-Site": "cross-site"})[0] == 403
         job["experiment"] = {"formal": True}
         assert request("GET", route)[0] == 403
+        assert request("GET", text_route)[0] == 403
 
 
 def test_portal_raw_logs_archive_is_local_read_only_and_unclipped(eval_endpoint, serve_portal, monkeypatch):

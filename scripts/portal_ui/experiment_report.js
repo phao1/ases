@@ -525,8 +525,18 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       share.href = `/api/eval/jobs/${job.id}/diagnostics.zip`;
       share.download = 'ases-diagnostics.zip';
       actions.prepend(share, view, download);
-      section.append(element('p', '交给仓库 Agent 时请使用脱敏诊断 ZIP。包含匿名指标、问题依据、优化方向和复测条件。' +
-        '不含题目、内部编号、源码、日志原文或模型自由文本。其他下载仅供本机复查。', 'note'));
+      const panels = diagnosis.performance.panels;
+      if (panels.length === 1 && panels[0].rows?.length > 0 && panels[0].rows.length <= 2) {
+        const brief = element('a', '下载脱敏简报 TXT', 'button-link');
+        brief.id = 'experiment-diagnostics-txt';
+        brief.href = '/api/eval/jobs/' + job.id + '/diagnostics.txt';
+        brief.download = 'ases-diagnostics.txt';
+        actions.prepend(brief);
+        section.append(element('p', '给 ChatGPT 直接粘贴 TXT 内容即可。最多 2 KiB，保留成绩、用量和一项优先建议。' +
+          '可能含 ASES 文件名和函数名，不含源码、补丁或原始日志。ZIP 留在本机用于复测对比。', 'note'));
+      } else {
+        section.append(element('p', '脱敏诊断 ZIP 包含匿名指标、优化方向和复测条件。其他下载仅供本机复查。', 'note'));
+      }
       const iteration = diagnosis.performance.iteration;
       if (iteration) {
         const handoff = element('a', '下载优化迭代单', 'button-link');

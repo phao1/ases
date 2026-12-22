@@ -4,7 +4,7 @@ Desktop 是本机的 Coding Agent。它用 Browser Use 操作 Portal 和用户�
 
 ## 先复制这一段给 Desktop
 
-> 在 ASES 仓库按 docs/20-Desktop单轮优化.md 执行「试通」。只用我指定的历史单题联调和当前 ChatGPT 会话。允许上传本步骤核验通过的脱敏诊断 ZIP。不要新建评测、重新分析、改代码或部署。请报告文件传递、数值核对、仓库读权限三项结果，然后停下。
+> 在 ASES 仓库按 docs/20-Desktop单轮优化.md 执行「试通」。只用我指定的历史单题联调和当前 ChatGPT 会话。只允许粘贴本步骤生成的脱敏简报正文，不上传附件。不要新建评测、重新分析、改代码或部署。请报告文字传递、数值核对、仓库读权限三项结果，然后停下。
 
 ## 试通
 
@@ -17,16 +17,16 @@ $env:PYTHONUTF8 = "1"
 py -3.12 -m ases.eval_loop <ID> --probe
 ```
 
-3. 只有 `PROBE_OK` 才能继续。脚本会向固定的本机端口发送 GET，用门户的白名单逻辑重建 ZIP 并做逐字节核对。只上传 `runs/desktop-loop/probe/<ID>/ases-diagnostics.zip`。只把 `expected.nonce` 填进下面的消息，其余期望值留在本机。禁止上传整个目录、local.json、原始日志 ZIP、截图、网页全文、题面、代码、补丁、凭据、内部地址和运行编号。所有外发都限用户指定会话。
+3. 只有 `PROBE_OK` 才能继续。脚本会向固定的本机端口发送 GET，用门户的白名单逻辑重建 ZIP 并做逐字节核对。结果的 `zip_bytes` 和 `text_bytes` 分别为本机 ZIP 和简报的实际字节数。用 UTF-8 读取 `runs/desktop-loop/probe/<ID>/ases-diagnostics.txt`，只把纯文字正文粘贴到下一条消息末尾。简报不得超过 2048 字节。保留 ZIP 在本机，不上传附件。把 `expected.nonce` 填进消息，其余期望值留在本机。禁止上传整个目录、local.json、原始日志 ZIP、截图、网页全文、题面、代码、补丁、凭据、内部地址和运行编号。所有外发都限用户指定会话。
 4. 发出一次请求，等待这条消息之后的完整回复。重复打开、超时或连接丢失时先查看这次请求是否已存在，避免重复发送。
 
-> 本次为只读连通性检查。读取附件 metrics.json，选 native 为 false 的 ASES 行。只回复一行 JSON，字段为 nonce、scores、program_s、uncached、eval_head。nonce 原样填写 <nonce>，三个指标直接取原值，缺失写 null。能实际读取已连接的 ASES 仓库时，eval_head 填远端 eval 当前完整提交号，否则填 null。不要猜测、改代码、提交或触发评测。
+> 本次为只读连通性检查。请读取下方纯文字简报中的 ASES 一组。只回复一行 JSON，字段为 nonce、scores、program_s、uncached、eval_head。nonce 原样填写 <nonce>，scores 按 f2p 和 p2p 分组，值为 [通过数, 总数]，未列出的组省略。program_s 取程序秒数，uncached 取非缓存 Token，两者去掉千位分隔符，缺失写 null。能实际读取已连接的 ASES 仓库时，eval_head 填远端 eval 当前完整提交号，否则填 null。不要猜测、改代码、提交或触发评测。
 
-5. 把前四个字段与本机 `expected` 逐项比较，不按页面中的行顺序判定方案。核对 `eval_head` 与本机 `git ls-remote --heads origin refs/heads/eval`。数值或随机串不符就停。无仓库访问能力时记录「只可提建议」，后续可选本地改码。能读分支仍需用实际提交验证写入能力。`source=fallback` 说明端侧模型失败，文件传递可以验证，实际实验需先恢复本机分析。到此停止，试通不启动付费任务。
+5. 把前四个字段与本机 `expected` 逐项比较，不按页面中的行顺序判定方案。核对 `eval_head` 与本机 `git ls-remote --heads origin refs/heads/eval`。数值或随机串不符就停。无仓库访问能力时记录「只可提建议」，后续可选本地改码。能读分支仍需用实际提交验证写入能力。`source=fallback` 说明端侧模型失败，文字传递可以验证，实际实验需先恢复本机分析。到此停止，试通不启动付费任务。
 
 ## 用户明确要求「单轮」时复制这段
 
-> 按 docs/20-Desktop单轮优化.md 执行一次「单轮」，只用刚才试通的会话。目标是在新基线上让 ASES 程序时间下降至少 15%，非缓存 Token 不增加，保持新行为与回归全过。优先检查主控纯推理截断和恢复后的重复读取。最多启动两次单题联调，合计四次作答。允许发送这两份已核验的脱敏 ZIP。由能操作仓库的 ChatGPT 在 eval 上只提交一次主控优化，你核对后拉取、重启和复测。任何条件不符就停，完成后报告，不继续下一轮。
+> 按 docs/20-Desktop单轮优化.md 执行一次「单轮」，只用刚才试通的会话。目标是在新基线上让 ASES 程序时间下降至少 15%，非缓存 Token 不增加，保持新行为与回归全过。优先检查主控纯推理截断和恢复后的重复读取。最多启动两次单题联调，合计四次作答。只允许粘贴两次脱敏简报的纯文字，不上传附件。由能操作仓库的 ChatGPT 在 eval 上只提交一次主控优化，你核对后拉取、重启和复测。任何条件不符就停，完成后报告，不继续下一轮。
 
 如果 ChatGPT 只能给建议，用户可指定「本地改码」代替上段的远端提交和拉取。用本地独立分支做一笔改动、测试和复测，不推送。不要让两边同时改代码。
 
@@ -47,13 +47,13 @@ py -3.12 -m ases.eval_loop <A> --plan <D> --wait 9000
 ```
 
 - 最多等 150 分钟。`WAIT` 每 30 秒报告一次阶段，Desktop 每 5 分钟向用户汇报阶段、已等待时间及两组 live 中可用的模型请求数、工具次数与日志字节数。计数缺失或不变时说明尚未看到新数据，不能断言程序卡死。首次提交尚未落库或短暂断线时，命令最多连续重查三次。命令超时、断线或进程重启时只查原 ID，保留原截止时间。确认 Portal 中 `#experiment-diagnosis` 的 `data-job-id` 与 A 一致，状态 `data-analysis-status=ready` 且来源 `data-analysis-source=inferhub`。终态未就绪、来源不符或返回 `BLOCKED` 就报告原因并停下。
-- 只有 `READY` 进入下一步。确认 ASES 通过原定全部用例。本机固定路径为 `runs/desktop-loop/runs/<A>/ases-diagnostics.zip`。此时允许上传这一个文件。历史报告仅用来发现问题，不能混充 B 上新跑的基线。
+- 只有 `READY` 进入下一步。确认 ASES 通过原定全部用例。本机固定路径为 `runs/desktop-loop/runs/<A>/ases-diagnostics.txt`。只粘贴该文件的 UTF-8 正文。历史报告仅用来发现问题，不能混充 B 上新跑的基线。
 
 ### 3. 让 ChatGPT 改一处
 
-生成新随机串 N，先保存，再将基线 ZIP 与下文发给已试通会话。B 和 N 是仅需填入的两个值。等待本次最终答复，最长 45 分钟。
+生成新随机串 N，先保存，再将下文和基线简报正文一起发给已试通会话。B 和 N 是仅需填入的两个值。等待本次最终答复，最长 45 分钟。
 
-> 单轮优化，编号 <N>，ASES eval 基线 <B>。读附件 metrics.json 和 iteration.md，核对主要耗时与可复现原因。目标是 ASES 程序耗时降至少 15%，非缓存 Token 不增，保持判题、正常退出和窗口核验。只改一处可泛化的主控机制，优先核查截断恢复和重复读取。固定做题模型、窗口、专家并发、输出和步数预算。不得按题目硬编码，不改评测、导出、计量、部署、安全检查或 OpenCode 基线。补测试并运行。若远端 eval 仍为 B 且有权限，只推一个直接以 B 为父的提交到 eval。不要合并 master。给出证据、单一改动和测试结论。末行单独给出 JSON，包含 nonce、state、base、commit。推送并读回验证成功时 state 为 READY_FOR_RETEST，commit 为完整提交号。无权限、证据不足或失败时 state 为 BLOCKED，commit 为 null。
+> 单轮优化，编号 <N>，ASES eval 基线 <B>。根据下方的脱敏简报，核对主要耗时与可复现原因。目标是 ASES 程序耗时降至少 15%，非缓存 Token 不增，保持判题、正常退出和窗口核验。只改一处可泛化的主控机制，优先核查截断恢复和重复读取。固定做题模型、窗口、专家并发、输出和步数预算。不得按题目硬编码，不改评测、导出、计量、部署、安全检查或 OpenCode 基线。补测试并运行。若远端 eval 仍为 B 且有权限，只推一个直接以 B 为父的提交到 eval。不要合并 master。给出证据、单一改动和测试结论。末行单独给出 JSON，包含 nonce、state、base、commit。推送并读回验证成功时 state 为 READY_FOR_RETEST，commit 为完整提交号。无权限、证据不足或失败时 state 为 BLOCKED，commit 为 null。
 
 本地改码模式下改发仅要求分析与建议的请求，不授权远端修改。由 Desktop 本地核对建议与源码，按上述范围改一处并测试。
 
@@ -72,4 +72,4 @@ py -3.12 -m ases.eval_loop <R> --plan <D> --baseline <A> --wait 9000
 
 `TARGET_MET` 表示 ASES 复测的程序时间不超过新基线的 85%，非缓存 Token 没有增加。`TARGET_MISSED` 表示至少一个目标没达到。两者都要求两组执行正常、窗口核实、无计量缺口、ASES 两套同规模测试全过。`BLOCKED` 表示证据、质量或运行条件不足，不能宣布达标。单题信号只用于调试。
 
-仅在前两种状态下把 `runs/desktop-loop/runs/<R>/ases-diagnostics.zip` 发到同一会话，请其对照上份 ZIP 复盘，明确「只分析，禁止修改、推送或再次启动任务」。本机汇报两次版本、程序耗时、非缓存 Token、截断次数与等待、f2p/p2p 及可疑点。无论结果如何都停止。保留两份结果，不自动回滚共享分支、合并主干或开启下一轮。
+仅在前两种状态下把 `runs/desktop-loop/runs/<R>/ases-diagnostics.txt` 的纯文字正文粘贴到同一会话，请其对照上份简报复盘，明确「只分析，禁止修改、推送或再次启动任务」。本机汇报两次版本、程序耗时、非缓存 Token、截断次数与等待、f2p/p2p 及可疑点。无论结果如何都停止。保留两份结果，不自动回滚共享分支、合并主干或开启下一轮。

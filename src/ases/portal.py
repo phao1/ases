@@ -357,7 +357,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                              else f"{mime}; charset=utf-8")
             if filename is not None:
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-            if mime == "application/zip":
+            if mime == "application/zip" or filename == "ases-diagnostics.txt":
                 self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             if clipped_at is not None:
                 self.send_header("X-ASES-Clipped-At-Bytes", str(clipped_at))
@@ -553,9 +553,10 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     raise _RequestError(502, str(exc)) from None
                 self._json(200, {"models": names})
                 return
-            if match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/(analysis\.html|iteration\.md|diagnostics\.zip)", path):
-                if match[2] == "diagnostics.zip" and self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
-                    raise _RequestError(403, "请从本机门户下载脱敏诊断包。")
+            if match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/(analysis\.html|iteration\.md|diagnostics\.(?:zip|txt))", path):
+                shared = match[2].startswith("diagnostics.")
+                if shared and self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                    raise _RequestError(403, "请从本机门户下载脱敏诊断。")
                 if fields and fields != {"download": ["1"]}:
                     raise _RequestError(400, "报告参数有误。")
                 job = self._local_eval_settings().tasks.get(match[1])
@@ -564,10 +565,17 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     raise _RequestError(403, "正式验收不提供逐题诊断。")
                 if review.get("status") != "ready" or not review.get("performance"):
                     raise _RequestError(404, "暂无性能报告，请在任务页面查看分析状态。")
-                if match[2] == "diagnostics.zip":
+                if shared:
                     if not review["performance"].get("panels"):
                         raise _RequestError(404, "暂无可分享的诊断数据。")
-                    self._send(200, eval_share.archive(review), "application/zip", filename="ases-diagnostics.zip")
+                    if match[2] == "diagnostics.txt":
+                        try:
+                            data = eval_share.brief(review)
+                        except ValueError:
+                            raise _RequestError(404, "纯文字简报仅支持单题单轮，最多两组。") from None
+                        self._send(200, data, "text/plain", filename="ases-diagnostics.txt")
+                    else:
+                        self._send(200, eval_share.archive(review), "application/zip", filename="ases-diagnostics.zip")
                     return
                 if match[2] == "iteration.md":
                     if not review["performance"].get("iteration"):

@@ -177,6 +177,13 @@ def test_share_rebuilds_anonymous_metrics_and_model_selections_without_free_text
                evidence=secret, tail=[secret], progress=[secret], subtype=secret,
                reasoning_samples=[{"step": 6, "at": [987, 654], "before": [secret, 1], "code": secret}])
     panel["actions"][0].update(change=secret, hypothesis=secret, experiment=secret, title=secret, code=secret)
+    brief = eval_share.brief(d)
+    assert len(brief) <= 2048 and brief == eval_share.brief(d)
+    body = brief.decode()
+    assert "79/79" in body and "73/79" in body and "步数耗尽" in body
+    assert "edit_recovery.py" in body and "EditRecovery.record" in body and body.count("建议试验") == 1
+    assert not any(s in body for s in ("private-", "99182731234", "10.22.33.44", "Authorization",
+                                       "source.go", "src/ases", "Bearer", "http://", "https://", "{", "#"))
     payload = eval_share.archive(d)
     assert payload == eval_share.archive(d)
     with ZipFile(BytesIO(payload)) as archive:
@@ -192,6 +199,23 @@ def test_share_rebuilds_anonymous_metrics_and_model_selections_without_free_text
         assert case["rows"][0]["reasoning_samples"] == [{"step": 6, "at": [987, 654]}]
         assert "79/79" in archive.read("report.md").decode()
         assert "端侧模型匹配" in archive.read("iteration.md").decode()
+
+
+def test_plain_brief_orders_roles_and_does_not_compare_conflicting_scores():
+    d = review(*pair(), client=Platform())
+    panels = d["performance"]["panels"]
+    rows = panels[0]["rows"]
+    rows[0].update(exit=0, failed=False, exhausted=False)
+    rows.reverse()
+    text = eval_share.brief(d).decode()
+    assert text.index("ASES") < text.index("OpenCode")
+    assert "程序耗时 4.29×" in text and "非缓存 Token 7.72×" in text
+    rows[0]["grades_conflict"] = True
+    text = eval_share.brief(d).decode()
+    assert "暂不比较" in text and "×" not in text and "建议试验" not in text
+    panels.append(panels[0])
+    with pytest.raises(ValueError):
+        eval_share.brief(d)
 
 
 def test_share_preserves_missing_information_and_rules_after_model_failure():

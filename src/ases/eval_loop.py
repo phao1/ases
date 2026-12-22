@@ -16,6 +16,7 @@ from ases import eval_share
 
 ROOT = Path("runs/desktop-loop")
 ZIP = "ases-diagnostics.zip"
+TEXT = "ases-diagnostics.txt"
 _LIMIT = 16 * 1024 * 1024
 
 
@@ -170,9 +171,12 @@ def collect(job_id: str, *, plan: str | None = None, baseline: str | None = None
     if data != eval_share.archive(job["diagnosis"]):
         raise Blocked("archive_mismatch")
     metrics = _metrics(data)
+    brief = eval_share.brief(job["diagnosis"])
+    sizes = {"zip_bytes": len(data), "text_bytes": len(brief)}
     folder = ROOT / ("probe" if probe else "runs") / job_id
     folder.mkdir(parents=True, exist_ok=True)
     _write(folder / ZIP, data)
+    _write(folder / TEXT, brief)
     if probe:
         arms = [r for r in metrics["cases"][0]["rows"] if r["native"] is False]
         if len(arms) != 1:
@@ -180,13 +184,13 @@ def collect(job_id: str, *, plan: str | None = None, baseline: str | None = None
         arm = arms[0]
         expected = {k: arm[k] for k in ("scores", "program_s", "uncached")}
         expected["nonce"] = secrets.token_hex(12)
-        return {"state": "PROBE_OK", "source": metrics["source"], "expected": expected}
+        return {"state": "PROBE_OK", "source": metrics["source"], "expected": expected, **sizes}
     if job["status"] != "done":
         raise Blocked("incomplete_job")
     current = _measure(metrics)
     _write(folder / "local.json", _record(job_id, digest, data))
     if not baseline:
-        return {"state": "READY", "ases": current}
+        return {"state": "READY", "ases": current, **sizes}
     previous = ROOT / "runs" / baseline
     saved = (previous / ZIP).read_bytes()
     if (previous / "local.json").read_bytes() != _record(baseline, digest, saved):
@@ -198,7 +202,7 @@ def collect(job_id: str, *, plan: str | None = None, baseline: str | None = None
     tokens = current["uncached"] / before["uncached"]
     met = speed <= .85 and tokens <= 1
     return {"state": "TARGET_MET" if met else "TARGET_MISSED", "before": before, "after": current,
-            "program_ratio": round(speed, 4), "uncached_ratio": round(tokens, 4)}
+            "program_ratio": round(speed, 4), "uncached_ratio": round(tokens, 4), **sizes}
 
 
 def main() -> int:

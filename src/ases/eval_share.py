@@ -66,12 +66,81 @@ def _summary(row: dict) -> list[str]:
     return [*lines, ""]
 
 
+def _source(review: dict) -> tuple[str, str]:
+    if review.get("source") == "inferhub":
+        return "model", "端侧模型已参与分析"
+    if review.get("model_error"):
+        return "fallback", "端侧模型分析失败，使用本机规则"
+    return "rules", "本机规则分析"
+
+
+def _candidates(panel: dict, rows: list[dict], ratios: dict, model: bool) -> list[dict]:
+    actions = []
+    for raw, row in zip(panel["rows"], rows, strict=True):
+        if row["native"] is not False:
+            continue
+        for item in eval_advice.advise(row, ratios):
+            # Only the selection bit comes from the model. Locations and advice are local constants.
+            selected = model and any(a.get("id") == item["id"] and a.get("index") == raw.get("index")
+                                     and bool(a.get("hypothesis")) for a in panel.get("actions", []))
+            actions.append({**item, "model_selected": selected})
+    return sorted(actions, key=lambda a: (a["priority"], not a["model_selected"]))
+
+
+def brief(review: dict) -> bytes:
+    """One short, pasteable comparison. Never interpolate report prose or task-specific filenames."""
+    panel, = review["performance"]["panels"]
+    rows = [_row(raw, i) for i, raw in enumerate(panel["rows"])]
+    if not 1 <= len(rows) <= 2 or any(r["native"] is None for r in rows):
+        raise ValueError("expected a single task with known roles")
+    rows_by_role = sorted(rows, key=lambda r: r["native"])
+    source, label = _source(review)
+    lines = [f"单题联调 · {label} · 缺失值记为 —"]
+    fmt = eval_advice.fmt
+    for row in rows_by_role:
+        name = "OpenCode" if row["native"] else "ASES"
+        scores = "，".join(f"{k} {v[0]}/{v[1]}" for k, v in row["scores"].items())
+        verdict = eval_performance.grade(row["passed"])
+        if row["verdict_conflict"] or row["grades_conflict"]:
+            verdict = "记录冲突，待复核"
+        if row["simulated"]:
+            name += "（模拟）"
+        if row["exhausted"]:
+            verdict += "，步数耗尽"
+        elif row["failed"]:
+            verdict += "，执行异常"
+        lines.append(f"{name} · 窗口 {fmt(row['window'])} · 判题{verdict} · 退出码 {fmt(row['exit'])}"
+                     + (f" · {scores}" if scores else ""))
+        seconds = row["program_s"] if row["program_s"] is not None else "—"
+        lines.append(f"程序 {seconds} 秒，含缓存 {fmt(row['total'])} Token，非缓存 {fmt(row['uncached'])} Token，"
+                     f"请求 {fmt(row['requests'])} 次。")
+    ratios, _ = eval_performance._compare(rows_by_role)
+    if (ratios.get("uncached") is not None and ratios.get("program_s") is not None
+            and all(r["verified"] and not r["failed"] and not r["simulated"] for r in rows)):
+        lines.append(f"ASES 相对 OpenCode · 程序耗时 {fmt(ratios['program_s'], '×')}，"
+                     f"非缓存 Token {fmt(ratios['uncached'], '×')}。")
+    actions = _candidates(panel, rows, ratios, source == "model")
+    if any(r["verdict_conflict"] or r["grades_conflict"] for r in rows):
+        lines.append("先核对判题记录，暂不比较。")
+    elif actions:
+        item = actions[0]
+        location = item["code"].removeprefix("src/ases/").replace("core/", "")
+        lines.extend(["", f"优先复核 · {item['tech']}", item["observed"], f"检查位置 · {location}",
+                      f"建议试验 · {item['change']}", f"复测 · {item['verify']}。"])
+    else:
+        lines.append("暂无足够证据指定优化项。")
+    text = b""
+    for line in lines:
+        addition = (line + "\n").encode("utf-8")
+        if len(text) + len(addition) > 2048:
+            break
+        text += addition
+    return text
+
+
 def archive(review: dict) -> bytes:
     """No platform I/O. No raw strings from the job, prompts, paths or model completions."""
-    model = review.get("source") == "inferhub"
-    source = "model" if model else "fallback" if review.get("model_error") else "rules"
-    label = {"model": "端侧模型已参与分析", "fallback": "端侧模型分析失败，使用本机规则",
-             "rules": "本机规则分析"}[source]
+    source, label = _source(review)
     data = {"schema": 1, "source": source, "cases": []}
     report = ["# 执行诊断与优化建议", "", label + "。分享包只保留可核对的指标和固定类别。",
               "题目与轮次按本包顺序编号。缺失值显示为 —。单题结果不能作为总体能力结论。", ""]
@@ -85,19 +154,12 @@ def archive(review: dict) -> bytes:
         rows = [_row(raw, i) for i, raw in enumerate(panel["rows"])]
         ratios, notes = eval_performance._compare(rows)
         report.extend([f"## {alias}", "", *notes, ""])
-        actions = []
-        for raw, row in zip(panel["rows"], rows, strict=True):
+        for row in rows:
             report.extend(_summary(row))
-            if row["native"]:
-                continue
-            for item in eval_advice.advise(row, ratios):
-                # Use the local, fixed catalog. Model output may only mark a matching candidate.
-                selected = model and any(a.get("id") == item["id"] and a.get("index") == raw.get("index")
-                                         and bool(a.get("hypothesis")) for a in panel.get("actions", []))
-                candidate = {key: item[key] for key in ("id", "index", "priority", "axis", "tech", "title",
-                                                         "observed", "change", "verify", "risk")}
-                actions.append({**candidate, "model_selected": selected})
-        actions.sort(key=lambda a: (a["priority"], not a["model_selected"]))
+        fields = ("id", "index", "priority", "axis", "tech", "title", "observed", "change", "verify", "risk",
+                  "model_selected")
+        actions = [{key: item[key] for key in fields}
+                   for item in _candidates(panel, rows, ratios, source == "model")]
         data["cases"].append({"case": alias, "rows": rows, "ratios": ratios, "actions": actions})
         plan.extend([f"## {alias}", ""])
         if not actions:
