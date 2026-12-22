@@ -421,7 +421,8 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
     board_budget = min(window // 6, b.obs_max)
     board = context.board.render(board_budget) if context is not None else None
     instruction = "Call exactly one function." if tool_mode else "Reply with one JSON object."
-    if recovery is not None and (recovery.cutoffs or recovery.focused or recovery.closing or recovery.repeated_read):
+    if recovery is not None and (recovery.verify_now or recovery.cutoffs or recovery.focused
+                                 or recovery.closing or recovery.repeated_read):
         instruction = recovery.instruction()
         if recovery.compact:
             # Keep a contiguous suffix so handoff evidence still matches what

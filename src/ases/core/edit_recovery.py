@@ -48,6 +48,7 @@ SUITE_GUIDANCE = ("After the last edit run the full local suite directly from th
                   "(go test ./..., python -m pytest -q, cargo test or npm test as applicable). "
                   "No pipes, filters or partial targets. Fix failures and retest. "
                   "Only call done after a verified pass on the current patch.")
+_CLOSING_STEPS = 40
 
 
 def _test_command(command: str) -> bool:
@@ -140,6 +141,8 @@ class EditRecovery:
     last_test_result: str = ""
     last_passed_test_step: int = 0
     verified_test_step: int = 0
+    last_verification_phase: int = 0
+    verify_now: bool = False
     early_finish_step: int = 0
     done_step: int = 0
     repeated_read: bool = False
@@ -158,6 +161,10 @@ class EditRecovery:
         self.edited = edited
         self.step_limit = limit
         self.steps_left = limit - used
+        phase = self._verification_phase(used)
+        self.verify_now = phase > self.last_verification_phase
+        if self.verify_now:
+            self.last_verification_phase = phase
         if self.step_closing:
             self.step_closing_turns += 1
             if self.done_only and self.steps_left > 2 and not self.early_finish_step:
@@ -170,7 +177,25 @@ class EditRecovery:
 
     @property
     def step_closing(self) -> bool:
-        return self.finish_by is not None and 0 < self.steps_left <= 40
+        return self.finish_by is not None and 0 < self.steps_left <= _CLOSING_STEPS
+
+    def _verification_phase(self, used: int) -> int:
+        """Spend at most one ordinary model turn per checkpoint, never a hidden shell call."""
+        if (self.finish_by is None or self.step_limit <= _CLOSING_STEPS or self.steps_left < 2
+                or not self.edited or not self.last_change_step or self.verified):
+            return 0
+        if self.last_test_step > self.last_change_step:
+            # Leave the model free to fix a known failure. A zero-status partial
+            # check is different: it gives us no evidence about the full suite.
+            if self.last_test_result not in {"passed", "unsupported"}:
+                return 0
+            if self.last_test_result == "unsupported" and self.steps_left <= 10 and self.last_test_step == used:
+                return 3
+        # At 50% and 80% of the step budget, skip missed phases rather than
+        # spending several turns in a row when the first edit arrives late.
+        if used * 5 >= self.step_limit * 4:
+            return 2
+        return 1 if used * 2 >= self.step_limit else 0
 
     @property
     def closing(self) -> bool:
@@ -283,6 +308,15 @@ class EditRecovery:
     def instruction(self) -> str:
         budget = (f"{self.steps_left} of {self.step_limit} steps left including this turn and done. "
                   if self.step_closing else "")
+        if self.verify_now:
+            partial = (self.last_test_step > self.last_change_step and self.last_test_result == "unsupported")
+            reason = ("The last command did not verify the full suite, even with exit code 0. "
+                      if partial else "The current patch has no verified test pass. ")
+            return (budget + "Verification checkpoint. " + reason
+                    + "Call Bash now to run the full local suite directly from the checkout root. "
+                    "Choose the listed command for this project without adding a prefix, pipes or filters. "
+                    "Use failures to guide repairs. "
+                    "A passing suite alone does not prove the requested behavior is complete.")
         if self.done_only or (self.remaining is not None and self.remaining <= 180 and self.edited and self.verified):
             budget += (f"Local tests passed at step {self.verified_test_step} with no subsequent recorded edit. "
                        "This does not establish the external grade. ")

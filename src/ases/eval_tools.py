@@ -68,6 +68,12 @@ TOOLS = {
                   ["summary"], summary="string"),
 }
 ACTIONS = {schema["function"]["name"]: action for action, schema in TOOLS.items()}
+# Offer only direct, repository-wide commands on the scheduled turn. The
+# usual Bash handler and post-run verification remain authoritative.
+_SUITE_COMMANDS = ("go test ./...", "go test -count=1 ./...", "python -m pytest -q", "python3 -m pytest -q",
+                   "pytest -q", "cargo test", "cargo test --workspace", "npm test")
+_SUITE_BASH = _tool("Bash", "Run the project's full local test suite in the checkout root.",
+                    ["command"], command={"type": "string", "enum": list(_SUITE_COMMANDS)}, timeout="number")
 _LIST_REGIONS = _tool("list_regions", "List the files and region IDs on one page of the repository directory.",
                       [], page="integer")
 _TOOL_ABILITIES = {"ask_region": "experts", "consult": "consult", "board": "board", "expand": "overview",
@@ -200,7 +206,15 @@ class EvalToolClient(ProxyClient):
             return self._expert_chat(messages, run_id=run_id, window=window,
                                      json_mode=json_mode, temperature=temperature)
         recovery = self.exchange.recovery
-        tools = [self.exchange.tools["done"]] if recovery.done_only else list(self.exchange.tools.values())
+        verify_now = recovery.verify_now and "bash" in self.exchange.tools
+        # Narrow a single model turn, keeping the normal tool exchange, limits
+        # and execution path. Failure or truncation cannot pin the model here.
+        if recovery.done_only:
+            tools, actions = [self.exchange.tools["done"]], {"done": "done"}
+        elif verify_now:
+            tools, actions = [_SUITE_BASH], {"Bash": "bash"}
+        else:
+            tools, actions = list(self.exchange.tools.values()), self.actions
         body = {"model": self.model, "messages": [*messages, *self.exchange.previous], "tools": tools,
                 "parallel_tool_calls": False, "max_tokens": MAX_OUTPUT, "temperature": temperature, "stream": False}
         # The next ordinary main turn consumes the retry. Never exceed the
@@ -244,12 +258,16 @@ class EvalToolClient(ProxyClient):
         if calls is None or calls == []:
             if recovery.done_only:
                 return _invalid("Call done with an honest summary of changes and outstanding issues")
+            if verify_now:
+                return _invalid("Use Bash to run the full local suite")
             return result
         if not isinstance(calls, list):
             return _invalid("Expected a list of tool calls")
         skipped = len(calls) - 1
         try:
-            ident, name, args = _first_call(calls[0], {"done": "done"} if recovery.done_only else self.actions)
+            ident, name, args = _first_call(calls[0], actions)
+            if verify_now and args.get("command") not in _SUITE_COMMANDS:
+                raise ValueError("Verification requires a listed full-suite command. No shell command ran")
             if recovery.done_only and (not isinstance(args.get("summary"), str) or not args["summary"].strip()):
                 raise ValueError("Provide a nonempty summary for done")
             if (name == "board" and self.exchange.tools["board"] is not TOOLS["board"]
