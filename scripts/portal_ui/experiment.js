@@ -31,6 +31,8 @@ function mountExperiments(request, choose) {
   function invalidate() {
     clearTimeout(timer);
     pending = null;
+    start.removeAttribute('data-request-id');
+    start.removeAttribute('data-plan-digest');
     start.disabled = preview.hidden = true;
     el('total').textContent = '';
     el('dispatch').hidden = true;
@@ -164,6 +166,9 @@ function mountExperiments(request, choose) {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const request_id = Array.from(bytes, v => v.toString(16).padStart(2, '0')).join('');
       pending = {selection, digest: plan.digest, request_id};
+      // The server uses this ID for the job too. Record it before clicking, even if the POST response is lost.
+      start.setAttribute('data-request-id', request_id);
+      start.setAttribute('data-plan-digest', plan.digest);
       display(plan);
     } catch (error) {
       if (generation === gen) message(error.message, true);

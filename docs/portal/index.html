@@ -5643,6 +5643,8 @@ function mountExperiments(request, choose) {
   function invalidate() {
     clearTimeout(timer);
     pending = null;
+    start.removeAttribute('data-request-id');
+    start.removeAttribute('data-plan-digest');
     start.disabled = preview.hidden = true;
     el('total').textContent = '';
     el('dispatch').hidden = true;
@@ -5776,6 +5778,9 @@ function mountExperiments(request, choose) {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const request_id = Array.from(bytes, v => v.toString(16).padStart(2, '0')).join('');
       pending = {selection, digest: plan.digest, request_id};
+      // The server uses this ID for the job too. Record it before clicking, even if the POST response is lost.
+      start.setAttribute('data-request-id', request_id);
+      start.setAttribute('data-plan-digest', plan.digest);
       display(plan);
     } catch (error) {
       if (generation === gen) message(error.message, true);
@@ -6333,6 +6338,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     const section = evalSection('执行诊断与优化建议', '');
     section.classList.add('experiment-diagnosis');
     section.id = 'experiment-diagnosis';
+    section.setAttribute('data-job-id', job.id);
     section.setAttribute('data-analysis-status', diagnosis?.status || 'waiting');
     section.setAttribute('data-analysis-source', diagnosis?.source === 'inferhub' ? 'inferhub' :
       diagnosis?.model_error ? 'fallback' : diagnosis?.source === 'rules' ? 'rules' : 'pending');
@@ -6958,6 +6964,7 @@ function mountLaunch() {
     }
     list.replaceChildren(...jobs.map(job => {
       const item = button(undefined, () => choose(job.kind, job.id, true), 'launch-history-item');
+      item.setAttribute('data-job-id', job.id);
       item.setAttribute('aria-current', String((selected?.group ?? selected?.id) === job.id));
       const date = new Date(job.created_at * 1000).toLocaleString('zh-CN');
       const kind = job.experiment_key ? '平台预设实验' : job.kind === 'ablation' ? '平台自选评测 · 方案对比'

@@ -470,6 +470,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     const section = evalSection('执行诊断与优化建议', '');
     section.classList.add('experiment-diagnosis');
     section.id = 'experiment-diagnosis';
+    section.setAttribute('data-job-id', job.id);
     section.setAttribute('data-analysis-status', diagnosis?.status || 'waiting');
     section.setAttribute('data-analysis-source', diagnosis?.source === 'inferhub' ? 'inferhub' :
       diagnosis?.model_error ? 'fallback' : diagnosis?.source === 'rules' ? 'rules' : 'pending');

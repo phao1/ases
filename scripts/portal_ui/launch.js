@@ -447,6 +447,7 @@ function mountLaunch() {
     }
     list.replaceChildren(...jobs.map(job => {
       const item = button(undefined, () => choose(job.kind, job.id, true), 'launch-history-item');
+      item.setAttribute('data-job-id', job.id);
       item.setAttribute('aria-current', String((selected?.group ?? selected?.id) === job.id));
       const date = new Date(job.created_at * 1000).toLocaleString('zh-CN');
       const kind = job.experiment_key ? '平台预设实验' : job.kind === 'ablation' ? '平台自选评测 · 方案对比'
