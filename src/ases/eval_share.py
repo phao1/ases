@@ -1,11 +1,12 @@
 """Portable diagnostics. Rebuild from typed measurements, never from report prose or raw logs."""
 
+import hashlib
 import json
 import math
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from ases import eval_advice, eval_iteration, eval_performance, eval_trace
+from ases import eval_advice, eval_diagnosis, eval_handoff, eval_iteration, eval_performance, eval_review, eval_trace
 from ases.core.edit_recovery import TEST_RESULTS
 
 _NUMBERS = (*eval_performance._COUNTERS, "platform_s", "program_s", "api_s", "platform_tokens",
@@ -66,7 +67,7 @@ def _summary(row: dict) -> list[str]:
     return [*lines, ""]
 
 
-def _source(review: dict) -> tuple[str, str]:
+def source(review: dict) -> tuple[str, str]:
     if review.get("source") == "inferhub":
         return "model", "端侧模型已参与分析"
     if review.get("model_error"):
@@ -80,68 +81,90 @@ def _candidates(panel: dict, rows: list[dict], ratios: dict, model: bool) -> lis
         if row["native"] is not False:
             continue
         for item in eval_advice.advise(row, ratios):
-            # Only the selection bit comes from the model. Locations and advice are local constants.
-            selected = model and any(a.get("id") == item["id"] and a.get("index") == raw.get("index")
-                                     and bool(a.get("hypothesis")) for a in panel.get("actions", []))
-            actions.append({**item, "model_selected": selected})
-    return sorted(actions, key=lambda a: (a["priority"], not a["model_selected"]))
+            # Revalidate even persisted decisions. Never export the completion.
+            match = next((a for a in panel.get("actions", []) if model and a.get("id") == item["id"]
+                          and a.get("index") == raw.get("index") and a.get("hypothesis")), {})
+            rank = match.get("review_rank")
+            if type(rank) is int and 1 <= rank <= 4:
+                item["review_rank"] = rank
+            actions.append({**item, "model_selected": bool(match), **eval_review.selection(match)})
+    return sorted(actions, key=lambda a: (a["priority"], not a["model_selected"], a.get("review_rank", 5)))
+
+
+def _detail(raw: dict, row: dict) -> None:
+    """Keep event positions, never event text, arguments or model-supplied source locations."""
+    patch = raw.get("patch_status")
+    row["patch"] = eval_diagnosis._PATCH_LABELS.get(patch, "待核实") if isinstance(patch, str) else "待核实"
+    issue = raw.get("issue")
+    row["problem"] = ""
+    if isinstance(issue, str) and issue in eval_diagnosis._RULES and (row["failed"] or row["passed"] is False):
+        title, _, check = eval_diagnosis._RULES[issue]
+        row["problem"] = f"{title}。{check}"
+    marks = raw.get("milestones") or {}
+    row["events"] = [f"{label} {value}" for key, label in (
+        ("edit", "修改"), ("test", "测试命令"), ("commit", "提交命令"))
+        if type(value := marks.get(key)) is int and 0 < value <= 10**9]
+    row["tail"] = [name if isinstance(name, str) and name in eval_diagnosis._TOOL_NAMES else "其他工具"
+                   for name in (raw.get("tail") or [])[-10:]]
+    row["tail_repeats"] = _number(raw.get("tail_repeats"))
+    row["recording"] = ""
+    record = (raw.get("sources") or {}).get("recording") or {}
+    if record:
+        numbers = [_number(record.get(k)) for k in ("rows", "metered", "reasoning_only")]
+        if all(type(n) is int for n in numbers):
+            row["recording"] = (f"独立实录 {numbers[0]} 条，其中带计量 {numbers[1]} 条，"
+                                f"识别出纯推理截断 {numbers[2]} 条。实录可能混合多个角色，不与终态计数相加。")
+        for key, label in (("edit", "编辑"), ("test", "测试"), ("commit", "提交")):
+            mark = (record.get("proposals") or {}).get(key) or {}
+            pos, later = _number(mark.get("position")), _number(mark.get("later_requests"))
+            if pos and later is not None:
+                row["recording"] += f"最后提出{label}在实录第 {pos} 条，之后还有 {later} 条请求。"
+        if record.get("proposals"):
+            row["recording"] += "模型提出操作不证明实际执行。"
+
+
+def single_rows(review: dict) -> list[dict]:
+    panel, = review["performance"]["panels"]
+    return [_row(raw, i) for i, raw in enumerate(panel["rows"])]
 
 
 def brief(review: dict) -> bytes:
-    """One short, pasteable comparison. Never interpolate report prose or task-specific filenames."""
-    panel, = review["performance"]["panels"]
-    rows = [_row(raw, i) for i, raw in enumerate(panel["rows"])]
-    if not 1 <= len(rows) <= 2 or any(r["native"] is None for r in rows):
-        raise ValueError("expected a single task with known roles")
-    rows_by_role = sorted(rows, key=lambda r: r["native"])
-    source, label = _source(review)
-    lines = [f"单题联调 · {label} · 缺失值记为 —"]
-    fmt = eval_advice.fmt
-    for row in rows_by_role:
-        name = "OpenCode" if row["native"] else "ASES"
-        scores = "，".join(f"{k} {v[0]}/{v[1]}" for k, v in row["scores"].items())
-        verdict = eval_performance.grade(row["passed"])
-        if row["verdict_conflict"] or row["grades_conflict"]:
-            verdict = "记录冲突，待复核"
-        if row["simulated"]:
-            name += "（模拟）"
-        if row["exhausted"]:
-            verdict += "，步数耗尽"
-        elif row["failed"]:
-            verdict += "，执行异常"
-        lines.append(f"{name} · 窗口 {fmt(row['window'])} · 判题{verdict} · 退出码 {fmt(row['exit'])}"
-                     + (f" · {scores}" if scores else ""))
-        seconds = row["program_s"] if row["program_s"] is not None else "—"
-        lines.append(f"程序 {seconds} 秒，含缓存 {fmt(row['total'])} Token，非缓存 {fmt(row['uncached'])} Token，"
-                     f"请求 {fmt(row['requests'])} 次。")
-    ratios, _ = eval_performance._compare(rows_by_role)
-    if (ratios.get("uncached") is not None and ratios.get("program_s") is not None
-            and all(r["verified"] and not r["failed"] and not r["simulated"] for r in rows)):
-        lines.append(f"ASES 相对 OpenCode · 程序耗时 {fmt(ratios['program_s'], '×')}，"
-                     f"非缓存 Token {fmt(ratios['uncached'], '×')}。")
-    actions = _candidates(panel, rows, ratios, source == "model")
-    if any(r["verdict_conflict"] or r["grades_conflict"] for r in rows):
-        lines.append("先核对判题记录，暂不比较。")
-    elif actions:
-        item = actions[0]
-        location = item["code"].removeprefix("src/ases/").replace("core/", "")
-        lines.extend(["", f"优先复核 · {item['tech']}", item["observed"], f"检查位置 · {location}",
-                      f"建议试验 · {item['change']}", f"复测 · {item['verify']}。"])
-    else:
-        lines.append("暂无足够证据指定优化项。")
-    text = b""
-    for line in lines:
-        addition = (line + "\n").encode("utf-8")
-        if len(text) + len(addition) > 2048:
-            break
-        text += addition
-    return text
+    """Render the evidence for each task separately without copying free text from the job."""
+    origin, label = source(review)
+    panels = review["performance"]["panels"]
+    available = _number(review["performance"].get("available"))
+    lines = [f"ASES 系统优化诊断 · {label}", f"已展开 {len(panels)}/{eval_advice.fmt(available)} 个题目与轮次组合。"
+             "缺失值记为 —，不按零计算。单题结果只用于定位问题。"]
+    for n, panel in enumerate(panels, 1):
+        rows = [_row(raw, i) for i, raw in enumerate(panel["rows"])]
+        if not rows or any(r["native"] is None for r in rows):
+            raise ValueError("unknown arm role")
+        for raw, row in zip(panel["rows"], rows, strict=True):
+            _detail(raw, row)
+        ordered = sorted(rows, key=lambda r: r["native"])
+        verified = all(r["verified"] and r["has_trace"] and not r["failed"] and r["exit"] == 0
+                       and not r["simulated"] and r["unmetered"] == r["rejected"] == 0 for r in ordered)
+        ratios, notes = eval_performance._compare(ordered) if verified else ({}, [])
+        actions = _candidates(panel, rows, ratios, origin == "model")
+        if len(panels) > 1:
+            lines.extend(["", f"样本 {n}"])
+        lines.extend(eval_handoff.panel_lines(ordered, ratios, notes, actions))
+    lines.extend(["", "【下一轮如何验证】", "先用仓库现有测试复现首要问题，再选一项单变量改动。固定题目、模型、窗口、工具、"
+                  "预算和未涉及的专家设置。比较改动前后的 ASES，保留 OpenCode 对照。",
+                  "分别核对 f2p、p2p、正常交卷、窗口计量、程序时间与非缓存 Token。若质量下降、出现超窗或计量缺失，"
+                  "暂停采用该方案。收益需在独立诊断题上复核。"])
+    return "\n".join(lines).encode("utf-8")
+
+
+def optimization_report(review: dict) -> dict:
+    text = brief(review)
+    return {"id": hashlib.sha256(text).hexdigest()[:16], "text": text.decode("utf-8")}
 
 
 def archive(review: dict) -> bytes:
     """No platform I/O. No raw strings from the job, prompts, paths or model completions."""
-    source, label = _source(review)
-    data = {"schema": 1, "source": source, "cases": []}
+    origin, label = source(review)
+    data = {"schema": 1, "source": origin, "cases": []}
     report = ["# 执行诊断与优化建议", "", label + "。分享包只保留可核对的指标和固定类别。",
               "题目与轮次按本包顺序编号。缺失值显示为 —。单题结果不能作为总体能力结论。", ""]
     plan = ["# 优化迭代单", "", "依据实测指标生成候选方案。端侧模型匹配的候选单独标记，"
@@ -159,7 +182,7 @@ def archive(review: dict) -> bytes:
         fields = ("id", "index", "priority", "axis", "tech", "title", "observed", "change", "verify", "risk",
                   "model_selected")
         actions = [{key: item[key] for key in fields}
-                   for item in _candidates(panel, rows, ratios, source == "model")]
+                   for item in _candidates(panel, rows, ratios, origin == "model")]
         data["cases"].append({"case": alias, "rows": rows, "ratios": ratios, "actions": actions})
         plan.extend([f"## {alias}", ""])
         if not actions:

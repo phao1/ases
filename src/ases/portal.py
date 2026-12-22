@@ -479,6 +479,15 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                         pass
                     else:
                         snapshot["can_download_logs"] = local and eval_archive.allowed(snapshot)
+                        snapshot.pop("optimization_report", None)
+                        review = snapshot.get("diagnosis") or {}
+                        if (snapshot["can_download_logs"] and snapshot.get("finished_at")
+                                and review.get("status") == "ready" and (review.get("performance") or {}).get("panels")):
+                            try:
+                                snapshot["optimization_report"] = eval_share.optimization_report(review)
+                            except (AttributeError, KeyError, TypeError, ValueError):
+                                # A legacy or incomplete diagnosis must not hide the underlying job.
+                                pass
                         self._json(200, snapshot)
                         return
                 if path.startswith("/api/batches/"):
@@ -572,7 +581,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                         try:
                             data = eval_share.brief(review)
                         except ValueError:
-                            raise _RequestError(404, "纯文字简报仅支持单题单轮，最多两组。") from None
+                            raise _RequestError(404, "当前记录缺少可核实的诊断数据。") from None
                         self._send(200, data, "text/plain", filename="ases-diagnostics.txt")
                     else:
                         self._send(200, eval_share.archive(review), "application/zip", filename="ases-diagnostics.zip")

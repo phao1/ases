@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from ases import eval_experiments, eval_iteration, eval_trace
+from ases import eval_experiments, eval_iteration, eval_review, eval_trace
 from ases import eval_metrics as metrics
 from ases import eval_observability as obs
 from ases import eval_profile_inputs as inputs
@@ -161,7 +161,28 @@ def _compare(rows: list[dict]) -> tuple[dict, list[str]]:
             notes.append(f"只扣除已记录的纯推理截断输出，保留所有输入和其他调用，含缓存比值为 "
                          f"{fmt(ratios['minus_total'], '×')}，不含缓存为 {fmt(ratios.get('minus_uncached'), '×')}。"
                          "这是静态演算，无法预测恢复动作、后续轮数或实际节省。")
+    if all(r["verified"] and not r["failed"] and not r["simulated"] and r["exit"] == 0
+           and r["unmetered"] == r["rejected"] == 0 for r in rows):
+        notes.extend(_diff(left, right))
     return ratios, notes
+
+
+def _diff(a: dict, b: dict) -> list[str]:
+    rows = (a, b)
+    lines = []
+    if all(r["program_s"] and r["program_s"] > 0 for r in rows) and a["program_s"] > b["program_s"]:
+        gap = a["program_s"] - b["program_s"]
+        wait = a.get("reasoning_s")
+        if wait is not None and 0 < wait <= a["program_s"]:
+            lines.append(f"ASES 程序多用 {fmt(gap)} 秒。仅做静态扣减，若其余步骤耗时不变，去掉全部纯推理截断等待后"
+                         f"仍需 {fmt(a['program_s'] - wait)} 秒，为对照的 {fmt((a['program_s'] - wait) / b['program_s'], '×')}。"
+                         "据此检查剩余开销，不能承诺节省这些时间。")
+    if all(r["uncached"] and None not in (r["fresh"], r["output"]) and
+           r["uncached"] == r["fresh"] + r["output"] for r in rows):
+        delta = a["uncached"] - b["uncached"]
+        lines.append(f"非缓存 Token 差额（ASES 减 OpenCode）为 {delta:+,}，普通输入贡献 {a['fresh'] - b['fresh']:+,}，"
+                     f"输出贡献 {a['output'] - b['output']:+,}。")
+    return lines
 
 
 def build(plan: dict, arms: list[dict], traces: dict, evidence: list[dict], client: EvalPlatform | None) -> dict:
@@ -195,9 +216,16 @@ def build(plan: dict, arms: list[dict], traces: dict, evidence: list[dict], clie
                            e["rep"] == rep and e["attempt_id"] == row["aid"]), None)
             if source is not None:
                 row["evidence"] = source["id"]
+                if "issue" in source:
+                    row["issue"] = source["issue"]
                 facts = source["facts"]
                 if not row["native"]:
                     facts.extend(notes)
+                    if saving := eval_review.savings(row):
+                        facts.append(saving)
+                facts.append(f"普通输入 {fmt(row['fresh'])}，缓存读 {fmt(row['read'])}，缓存写 {fmt(row['write'])}，"
+                             f"非缓存输入加输出 {fmt(row['uncached'])} Token。"
+                             + ("执行窗口已核实。" if row["verified"] else "执行窗口待核实。"))
                 if row["verdict_conflict"] or row["grades_conflict"]:
                     facts.append("当前答题的判题来源互相矛盾，不基于该记录推断能力优劣。")
                 for group, (passed, total) in row["scores"].items():
@@ -211,9 +239,7 @@ def build(plan: dict, arms: list[dict], traces: dict, evidence: list[dict], clie
                     facts.extend(inputs.proposal_facts(detail))
                 for action in actions:
                     if row["index"] == action["index"]:
-                        facts.append(f"优化候选 {action['id']} · {action['axis']} · {action['tech']}。"
-                                     f"{action['observed']} 待验证方案　{action['change']}"
-                                     f"验证指标为 {action['verify']}。风险为{action['risk']}。")
+                        facts.append(eval_review.candidate_fact(action))
         panels.append({"task": task, "rep": rep, "rows": rows, "ratios": ratios, "notes": notes, "actions": actions})
     return {"created_at": datetime.now(timezone.utc).isoformat(), "panels": panels, "available": len(keys),
             "title": plan.get("title", "评测任务"), "model": plan.get("model"), "suite": plan.get("eval_set")}

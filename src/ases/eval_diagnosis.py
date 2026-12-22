@@ -7,7 +7,7 @@ import re
 from collections import defaultdict
 from http.client import HTTPConnection, HTTPException
 
-from ases import eval_experiments, eval_iteration, eval_observability, eval_performance, eval_profile_inputs
+from ases import eval_experiments, eval_iteration, eval_observability, eval_performance, eval_profile_inputs, eval_review
 from ases.eval_inferhub import AnalysisError as _AnalysisError, RouteError as _RouteError, read_response
 from ases.eval_metrics import (_resources, attempt_readback, execution_evidence, execution_failed, graded_result,
                                matching_attempts, trace_tool_calls)
@@ -610,27 +610,7 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
     # Only the fixed vocabulary and numeric counters above enter the prompt. Keep task
     # names, endpoint/attempt identifiers, tests, tool arguments, and source on this host.
     observations = {row["id"]: row["facts"] for row in evidence}
-    instructions = (
-        '请用中文逐组分析编程助手的做题记录。先定位最早有证据的失败环节（启动配置、模型请求、工具、补丁、判题），'
-        '再区分已知原因和待验证假设。已确认的启动错误优先，未发起模型请求时不得归因于题目、提示词、窗口或模型能力。'
-        '平台时长与程序及 API 耗时口径不同。没有记录不等于零。两组耗时接近或用量为零不能证明同因。'
-        '平台判题与程序退出分别报告。若平台判题通过但程序异常结束，保留通过结论并单列退出原因。'
-        '退出码 124 只能提示可能有外层超时，不能推断具体限时或中止阶段。缺少做题日志时优先核查执行器与归档记录。'
-        '仅在各组均有直接证据时合并原因。通过时说明已验证的环节与未覆盖项，不要推断有故障或性能提升。'
-        '同题同轮要结合两组证据，分别解释调用次数、平均用量、非缓存输入、输出、并行开销与截止条件。'
-        '不要把缓存量当成账单，不能将并发 API 累计时长当作程序时长。即使通过也要分析高成本路径。'
-        '逐条按影响排序，指出支持数字、反证或缺失信息。先解释可执行动作在哪里中断，再提单变量实验、验收指标和回退条件。'
-        '工程故障、窗口计量与七项核心竞争力分开判断。功能没有调用不能当作失效。单题不推断整体能力。'
-        '如有优化候选，优先为影响最大的候选给出方案。optimization_id 只可选对应证据列出的候选编号。'
-        '沿用输入中的竞争力和代码归属，明确只改哪个机制、对照组、预期方向、质量风险和何时回退。'
-        '若现有证据不能支持改动，则优先说明要补的观测。不要编造技术名、代码路径、测量值或节省比例。'
-        '只输出 JSON 对象 {"findings":[{"title":"环节","optimization_id":"候选编号或空字符串","hypothesis":"待验证假设",'
-        '"suggestion":"下一轮只改一个因素的实验与观测指标","countercheck":"能推翻该归因的证据或缺失测量",'
-        '"evidence_ids":["E1"]}]}，最多 4 项。'
-        '每项引用输入中直接支持该假设的证据编号。轨迹计数不代表通信内容或成功率，相关性不能证明原因。'
-        '仅基于给定事实，证据不足时写明缺少什么。不得猜测代码、题意、具体模型或失败用例内容。'
-        '提出可在独立开发题上验证的通用改进，避免针对判题答案调参。')
-    route, content = _completion(model, instructions, json.dumps(observations, ensure_ascii=False))
+    route, content = _completion(model, eval_review.INSTRUCTIONS, json.dumps(observations, ensure_ascii=False))
     if not isinstance(content, str):
         raise ValueError
     text = strip_thinking(content).strip().removeprefix("```json").removesuffix("```").strip()
@@ -647,6 +627,7 @@ def _infer(evidence: list[dict], model: str) -> tuple[str, str, list[dict]]:
         if isinstance(candidate, str) and candidate and any(
                 fact.startswith(f"优化候选 {candidate} · ") for i in ids for fact in observations[i]):
             finding["optimization_id"] = candidate
+            finding.update(eval_review.selection(row))
             check = row.get("countercheck")
             if isinstance(check, str) and 0 < len(check.strip()) <= 500:
                 finding["countercheck"] = _REDACT.text(check.strip().encode("utf-8", errors="replace").decode())
@@ -709,6 +690,7 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
         row, issue = _evidence(case, plan["arms"], f"E{index + 1}", client if index < _DETAILS else None)
         evidence.append(row)
         if row["passed"] is not True or row["execution_failed"]:
+            row["issue"] = issue
             groups[issue].append(row["id"])
     findings = []
     for issue, ids in groups.items():
@@ -758,6 +740,7 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
             model = model or analysis_models()[0]
             if valid_analysis_model(model):
                 result["attempted_model"] = model
+                result["analysis_prompt"] = eval_review.INSTRUCTIONS
             selected, route, generated = _infer(evidence, model)
         except _AnalysisError as exc:
             result["model_error"] = str(exc)
@@ -777,6 +760,8 @@ def diagnose(plan: dict, arms: list[dict], traces: dict, *, metrics: dict, clien
                     if match:
                         action["hypothesis"] = match["hypothesis"]
                         action["experiment"] = match["suggestion"]
+                        action["review_rank"] = generated.index(match) + 1
+                        action.update(eval_review.selection(match))
                         if "countercheck" in match:
                             action["countercheck"] = match["countercheck"]
             confirmed = [item for item in findings if item["confirmed"]]

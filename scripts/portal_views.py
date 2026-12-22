@@ -702,6 +702,7 @@ def launch(glossary: dict) -> str:
         <div id="experiment-analysis">
           <label class="experiment-check"><input type="checkbox" id="experiment-inferhub" checked>
             用本机 InferHub 分析做题记录</label>
+          <p class="note">交给 DSH 分析时请取消勾选。完成后在「执行诊断与优化建议」下载本地分析包。</p>
           <details id="experiment-model-settings"><summary>分析模型</summary>
             <label>模型 ID<input id="experiment-analyst" type="text" maxlength="256" placeholder="留空使用本机模型列表第一项"></label>
             <p>门户将记录摘要发送到本机 127.0.0.1:8787。如果连接失败，仍会按本机规则生成分析。</p>

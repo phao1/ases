@@ -41,6 +41,9 @@ def test_paired_archive_keeps_partial_files_and_continues_with_other_groups():
     with ZipFile(target) as archive:
         assert archive.testzip() is None
         manifest = json.loads(archive.read("manifest.json"))
+        assert "大文件" in archive.read("DSH-ANALYSIS.md").decode()
+        assert "反证" in archive.read("DSH-RETURN.md").decode()
+        assert "DSH-EVIDENCE.txt" not in archive.namelist()
         first, second = [row["attempts"][0]["path"] for row in manifest["runs"]]
         assert first == "group-01-ases/round-1-run-111/attempt-2/"
         assert second == "group-02-opencode/round-1-run-222/attempt-2/"

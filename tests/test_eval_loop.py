@@ -3,7 +3,6 @@
 import json
 import sys
 from unittest.mock import Mock
-from zipfile import ZipFile
 
 import pytest
 
@@ -26,17 +25,22 @@ def job(tmp_path, monkeypatch):
     plan.update(formal=False, attempts=2, digest=PLAN)
     job = dict(id=A, can_download_logs=True, status="done", finished_at=1, diagnosis=report, experiment=plan)
 
+    snapshots = {}
+
     def fetch(path):
-        if path.startswith("/api/jobs/"):
-            return json.dumps(job).encode()
-        assert path == f'/api/eval/jobs/{job["id"]}/diagnostics.zip'
-        return eval_share.archive(report)
+        assert path in ("/api/jobs/" + A, "/api/jobs/" + B)
+        key = path.rsplit("/", 1)[1]
+        if key != job["id"] and key in snapshots:
+            return snapshots[key]
+        snapshots[key] = json.dumps({**job, "optimization_report": eval_share.optimization_report(report)}).encode()
+        return snapshots[key]
 
     monkeypatch.setattr(eval_loop, "_get", fetch)
+    monkeypatch.setattr(eval_share, "archive", Mock(side_effect=AssertionError("no ZIP needed")))
     return job
 
 
-def test_probe_verifies_zip_and_never_promotes_old_job(job, tmp_path, capsys):
+def test_probe_checks_page_text_without_download_or_disk(job, tmp_path, capsys):
     job["diagnosis"].update(source="rules", model_error="private-failure")
     result = eval_loop.collect(A, probe=True)
     assert result["state"] == "PROBE_OK" and result["source"] == "fallback"
@@ -44,19 +48,28 @@ def test_probe_verifies_zip_and_never_promotes_old_job(job, tmp_path, capsys):
     assert len(expected.pop("nonce")) == 24
     assert expected == {"scores": {"f2p": [79, 79], "p2p": [1000, 1000]}, "program_s": 4435.209,
                         "uncached": 2611360}
-    folder = tmp_path / "probe" / A
-    assert {p.name for p in folder.iterdir()} == {eval_loop.ZIP, eval_loop.TEXT}
-    text = (folder / eval_loop.TEXT).read_bytes()
-    assert result["text_bytes"] == len(text) <= 2048
-    assert result["zip_bytes"] == (folder / eval_loop.ZIP).stat().st_size
-    assert text == eval_share.brief(job["diagnosis"])
-    assert "使用本机规则" in text.decode() and "4435.209 秒" in text.decode()
-    assert b"private" not in text and A.encode() not in text
-    with ZipFile(folder / eval_loop.ZIP) as z:
-        assert all(b"private-" not in z.read(k) and A.encode() not in z.read(k) for k in z.namelist())
+    assert not list(tmp_path.iterdir())
+    report = eval_share.optimization_report(job["diagnosis"])
+    assert result["report_id"] == report["id"] and "zip_bytes" not in result
+    assert result["text_bytes"] == len(report["text"].encode()) > 2048
+    assert "使用本机规则" in report["text"] and "4435.209 秒" in report["text"]
+    assert "private" not in report["text"] and A not in report["text"]
     assert "private" not in capsys.readouterr().out
     with pytest.raises(eval_loop.Blocked, match="model_analysis"):
         eval_loop.collect(A, plan=PLAN)
+
+
+def test_dsh_checks_rule_based_evidence_without_inferhub_or_waiving_quality(job):
+    with pytest.raises(eval_loop.Blocked, match="requires_rules"):
+        eval_loop.collect(A, plan=PLAN, dsh=True)
+    job["experiment"]["inferhub"] = False
+    job["diagnosis"].update(source="rules", model="")
+    assert eval_loop.collect(A, plan=PLAN, dsh=True)["state"] == "READY"
+    job["id"] = B
+    assert eval_loop.collect(B, plan=PLAN, baseline=A, dsh=True)["state"] == "TARGET_MISSED"
+    job["diagnosis"]["performance"]["panels"][0]["rows"][0]["passed"] = False
+    with pytest.raises(eval_loop.Blocked, match="quality_gate"):
+        eval_loop.collect(B, plan=PLAN, baseline=A, dsh=True)
 
 
 def test_desktop_wait_for_review_after_grading(job, monkeypatch, capsys):
@@ -105,11 +118,11 @@ def test_compare_same_ases_role_and_settings(job, seconds, tokens, state):
     rows[1].update(program_s=seconds, uncached=tokens)
     result = eval_loop.collect(B, plan=PLAN, baseline=A)
     assert result["state"] == state
-    assert 0 < result["text_bytes"] <= 2048
+    assert result["text_bytes"] > 2048 and "zip_bytes" not in result
     assert result["program_ratio"] == seconds / 100 and result["uncached_ratio"] == tokens / 100
 
 
-def test_refuse_wrong_job_or_plan_and_stale_zip(job, monkeypatch, tmp_path):
+def test_refuse_wrong_job_or_plan_and_stale_text(job, monkeypatch, tmp_path):
     for key, plan, baseline in ((A, None, None), ("../" + A, PLAN, None), (B, PLAN, None), (A, PLAN, A),
                                 (A, "b" * 64, None)):
         with pytest.raises(eval_loop.Blocked):
@@ -117,17 +130,18 @@ def test_refuse_wrong_job_or_plan_and_stale_zip(job, monkeypatch, tmp_path):
     eval_loop.collect(A, plan=PLAN)
     job["id"] = B
     job["experiment"]["digest"] = "c" * 64
-    with pytest.raises(eval_loop.Blocked, match="plan_changed"):
+    with pytest.raises(eval_loop.Blocked, match="plan_mismatch"):
         eval_loop.collect(B, plan="c" * 64, baseline=A)
     job["experiment"]["digest"] = PLAN
-    (tmp_path / "runs" / A / eval_loop.ZIP).write_bytes(b"replaced")
+    assert [p.name for p in tmp_path.iterdir()] == [A + ".check"]
+    (tmp_path / (A + ".check")).write_bytes(b"replaced")
     with pytest.raises(eval_loop.Blocked, match="plan_changed"):
         eval_loop.collect(B, plan=PLAN, baseline=A)
-    original = eval_loop._get
-    monkeypatch.setattr(eval_loop, "_get", lambda p: b"raw" if p.endswith(".zip") else original(p))
-    with pytest.raises(eval_loop.Blocked, match="archive_mismatch"):
+    snapshot = json.loads(eval_loop._get("/api/jobs/" + B))
+    snapshot["optimization_report"]["text"] = "untrusted replacement"
+    monkeypatch.setattr(eval_loop, "_get", lambda _: json.dumps(snapshot))
+    with pytest.raises(eval_loop.Blocked, match="report_mismatch"):
         eval_loop.collect(B, probe=True)
-    assert not (tmp_path / "probe").exists()
 
 
 @pytest.mark.parametrize("override", [dict(verified=False), dict(failed=True), dict(simulated=True),

@@ -7,16 +7,12 @@ import re
 import secrets
 import time
 from http.client import HTTPConnection, HTTPException
-from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from zipfile import BadZipFile, ZipFile
 
 from ases import eval_share
 
 ROOT = Path("runs/desktop-loop")
-ZIP = "ases-diagnostics.zip"
-TEXT = "ases-diagnostics.txt"
 _LIMIT = 16 * 1024 * 1024
 
 
@@ -115,27 +111,23 @@ def _write(path: Path, data: bytes) -> None:
         temp.unlink(missing_ok=True)
 
 
-def _record(job_id: str, plan: str, data: bytes) -> bytes:
-    return json.dumps({"job": job_id, "plan": plan, "sha256": hashlib.sha256(data).hexdigest()}).encode()
+def _record(job_id: str, plan: str, measured: dict) -> bytes:
+    # Only a local fingerprint. The measurements remain in the original Portal job.
+    data = json.dumps([job_id, plan, measured], sort_keys=True, allow_nan=False).encode()
+    return hashlib.sha256(data).hexdigest().encode()
 
 
-def _metrics(data: bytes) -> dict:
-    with ZipFile(BytesIO(data)) as archive:
-        if archive.namelist() != ["report.md", "iteration.md", "metrics.json"]:
-            raise Blocked("unexpected_archive")
-        if archive.getinfo("metrics.json").file_size > _LIMIT:
-            raise Blocked("oversize_metrics")
-        metrics = json.loads(archive.read("metrics.json"))
-    if metrics.get("schema") != 1 or len(metrics["cases"]) != 1:
-        raise Blocked("unexpected_metrics")
-    return metrics
-
-
-def _measure(metrics: dict) -> dict:
-    """Treat a successful platform grade and a clean execution as separate checks."""
-    if metrics["source"] != "model":
+def _measure(job: dict, *, dsh: bool = False) -> dict:
+    if job["status"] != "done":
+        raise Blocked("incomplete_job")
+    if dsh:
+        review = job["diagnosis"]
+        if (job["experiment"].get("inferhub") is not False or review.get("source") != "rules"
+                or review.get("model_error") or "requested_model" in review):
+            raise Blocked("dsh_requires_rules_only")
+    elif job["diagnosis"].get("source") != "inferhub":
         raise Blocked("local_model_analysis_required")
-    rows = metrics["cases"][0]["rows"]
+    rows = eval_share.single_rows(job["diagnosis"])
     if len(rows) != 2 or {r["native"] for r in rows} != {False, True}:
         raise Blocked("incomplete_pair")
     for row in rows:
@@ -157,7 +149,7 @@ def _measure(metrics: dict) -> dict:
 
 
 def collect(job_id: str, *, plan: str | None = None, baseline: str | None = None,
-            wait: int = 0, probe: bool = False) -> dict:
+            wait: int = 0, probe: bool = False, dsh: bool = False) -> dict:
     if any(not re.fullmatch("[a-f0-9]{32}", key) for key in (job_id, baseline) if key is not None):
         raise Blocked("invalid_job_id")
     if baseline == job_id:
@@ -166,43 +158,34 @@ def collect(job_id: str, *, plan: str | None = None, baseline: str | None = None
         raise Blocked("launch_digest_required")
     job = _poll(job_id, plan, wait)
     digest = job["experiment"]["digest"]
-    data = _get(f"/api/eval/jobs/{job_id}/diagnostics.zip")
-    # Reject stale, substituted or raw downloads. Rebuild solely from the local allowlist.
-    if data != eval_share.archive(job["diagnosis"]):
-        raise Blocked("archive_mismatch")
-    metrics = _metrics(data)
-    brief = eval_share.brief(job["diagnosis"])
-    sizes = {"zip_bytes": len(data), "text_bytes": len(brief)}
-    folder = ROOT / ("probe" if probe else "runs") / job_id
-    folder.mkdir(parents=True, exist_ok=True)
-    _write(folder / ZIP, data)
-    _write(folder / TEXT, brief)
+    review = job["diagnosis"]
+    report = eval_share.optimization_report(review)
+    if job.get("optimization_report") != report:
+        raise Blocked("portal_report_mismatch")
+    ref = {"report_id": report["id"], "text_bytes": len(report["text"].encode("utf-8"))}
     if probe:
-        arms = [r for r in metrics["cases"][0]["rows"] if r["native"] is False]
+        arms = [r for r in eval_share.single_rows(review) if r["native"] is False]
         if len(arms) != 1:
             raise Blocked("missing_ases_row")
-        arm = arms[0]
-        expected = {k: arm[k] for k in ("scores", "program_s", "uncached")}
+        expected = {k: arms[0][k] for k in ("scores", "program_s", "uncached")}
         expected["nonce"] = secrets.token_hex(12)
-        return {"state": "PROBE_OK", "source": metrics["source"], "expected": expected, **sizes}
-    if job["status"] != "done":
-        raise Blocked("incomplete_job")
-    current = _measure(metrics)
-    _write(folder / "local.json", _record(job_id, digest, data))
+        return {"state": "PROBE_OK", "source": eval_share.source(review)[0], "expected": expected, **ref}
+    current = _measure(job, dsh=dsh)
     if not baseline:
-        return {"state": "READY", "ases": current, **sizes}
-    previous = ROOT / "runs" / baseline
-    saved = (previous / ZIP).read_bytes()
-    if (previous / "local.json").read_bytes() != _record(baseline, digest, saved):
+        ROOT.mkdir(parents=True, exist_ok=True)
+        _write(ROOT / (job_id + ".check"), _record(job_id, digest, current))
+        return {"state": "READY", "ases": current, **ref}
+    before = _measure(_poll(baseline, digest, 0), dsh=dsh)
+    marker = ROOT / (baseline + ".check")
+    if not marker.is_file() or marker.read_bytes() != _record(baseline, digest, before):
         raise Blocked("baseline_or_plan_changed")
-    before = _measure(_metrics(saved))
     if before["scores"] != current["scores"]:
         raise Blocked("test_counts_changed")
     speed = current["program_s"] / before["program_s"]
     tokens = current["uncached"] / before["uncached"]
     met = speed <= .85 and tokens <= 1
     return {"state": "TARGET_MET" if met else "TARGET_MISSED", "before": before, "after": current,
-            "program_ratio": round(speed, 4), "uncached_ratio": round(tokens, 4), **sizes}
+            "program_ratio": round(speed, 4), "uncached_ratio": round(tokens, 4), **ref}
 
 
 def main() -> int:
@@ -212,15 +195,16 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--baseline", help="previously collected local job ID")
     mode.add_argument("--probe", action="store_true", help="test sharing with a historical report only")
+    parser.add_argument("--dsh", action="store_true", help="check rules-only jobs for separate DSH analysis")
     parser.add_argument("--wait", type=int, default=0, help="seconds to poll the same job (0 to 10800)")
     args = parser.parse_args()
     try:
         if not 0 <= args.wait <= 10800:
             raise Blocked("invalid_wait")
-        result = collect(args.job, plan=args.plan, baseline=args.baseline, wait=args.wait, probe=args.probe)
+        result = collect(args.job, plan=args.plan, baseline=args.baseline, wait=args.wait, probe=args.probe, dsh=args.dsh)
     except Blocked as exc:
         result = {"state": "BLOCKED", "reason": str(exc)}
-    except (OSError, HTTPException, BadZipFile, ValueError, KeyError, TypeError, AttributeError, IndexError):
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, IndexError):
         result = {"state": "BLOCKED", "reason": "check_local_portal_or_snapshot"}
     print(json.dumps(result, allow_nan=False))
     return 2 if result["state"] == "BLOCKED" else 0

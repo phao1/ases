@@ -1098,7 +1098,12 @@ def test_share_archive_is_local_only_ready_only_and_does_not_fetch_raw_data(serv
         assert code == 200 and headers["Content-Type"] == "text/plain; charset=utf-8"
         assert headers["Content-Disposition"] == 'attachment; filename="ases-diagnostics.txt"'
         assert headers["Cache-Control"] == "no-store" and headers["Cross-Origin-Resource-Policy"] == "same-origin"
-        assert "OpenCode" in text and len(text.encode()) <= 2048 and job_id not in text
+        assert "OpenCode" in text and job_id not in text
+        endpoint = "/api/jobs/" + job_id
+        assert "optimization_report" not in request("GET", endpoint)[1]
+        job["finished_at"] = 1
+        public = request("GET", endpoint)[1]["optimization_report"]
+        assert public["text"] == text and public["id"] == sha256(text.encode()).hexdigest()[:16]
         assert request("GET", text_route + "?raw=1")[0] == 400
         assert request("GET", text_route, headers={"Sec-Fetch-Site": "cross-site"})[0] == 403
         assert request("GET", route + "?raw=1")[0] == 400
@@ -1106,6 +1111,40 @@ def test_share_archive_is_local_only_ready_only_and_does_not_fetch_raw_data(serv
         job["experiment"] = {"formal": True}
         assert request("GET", route)[0] == 403
         assert request("GET", text_route)[0] == 403
+        assert "optimization_report" not in request("GET", endpoint)[1]
+
+
+def test_dsh_package_matches_read_only_desktop_check(serve_portal, monkeypatch, tmp_path):
+    from ases import eval_loop
+    from test_eval_performance import Platform, pair, review
+
+    plan, arms, traces = pair()
+    arms[0]["rounds"][0]["attempts"][0]["agent_exit"] = 0
+    trace = traces["full"][(1, "20")]
+    trace.update(failed=False, subtype="success")
+    trace.pop("stop_code", None)
+    plan.update(formal=False, attempts=2, digest="a" * 64, inferhub=False)
+    diagnosis = review(plan, arms, traces, client=Platform())
+    job = dict(id="b" * 32, spec={"eval_set": "perf-acceptance"}, experiment=plan, status="done",
+               finished_at=1, diagnosis={**diagnosis, "status": "ready"}, arms=arms)
+    members = {a["id"]: a for a in arms}
+    monkeypatch.setattr(eval_tasks.EvalTasks, "get", lambda self, ident: members.get(ident, job.copy()))
+    monkeypatch.setattr(eval_tasks.EvalTasks, "round_connection", Mock(side_effect=EvalPlatformError("offline")))
+    monkeypatch.setattr(eval_loop, "ROOT", tmp_path / "desktop")
+    with serve_portal() as request:
+        monkeypatch.setattr(eval_loop, "_get", lambda path: json.dumps(request("GET", path)[1]).encode())
+        result = eval_loop.collect(job["id"], plan=plan["digest"], dsh=True)
+        assert result["state"] == "READY"
+        code, data = request("GET", f"/api/eval/jobs/{job['id']}/logs.zip")
+        assert code == 200
+        with zipfile.ZipFile(BytesIO(data)) as archive:
+            assert archive.testzip() is None
+            evidence = archive.read("DSH-EVIDENCE.txt")
+            assert sha256(evidence).hexdigest()[:16] == result["report_id"]
+            assert b"private-task" not in evidence and b"private-task" in archive.read("report.json")
+            manifest = json.loads(archive.read("manifest.json"))
+            assert manifest["job_id"] == job["id"]
+            assert {i["reason"] for i in manifest["issues"]} == {"platform_unavailable"}
 
 
 def test_portal_raw_logs_archive_is_local_read_only_and_unclipped(eval_endpoint, serve_portal, monkeypatch):

@@ -29,6 +29,14 @@
 .experiment-goals th { white-space: nowrap; }
 .experiment-goals td { min-width: 11rem; white-space: normal; }
 .experiment-goals td:last-child { color: var(--secondary-ink); }
+.optimization-preview { margin: .5rem 0 1rem; }
+.optimization-preview summary { cursor: pointer; color: var(--electric); }
+.optimization-preview textarea {
+  display: block; width: 100%; box-sizing: border-box; height: min(52vh, 32rem);
+  margin-top: .65rem; padding: .85rem 1rem; font: inherit; line-height: 1.65;
+  color: var(--ink); background: transparent; border: 1px solid var(--grid); border-radius: .5rem;
+  white-space: pre-wrap; resize: vertical;
+}
 .experiment-diagnosis { overflow-wrap: anywhere; font-size: .91rem; }
 .experiment-source button { font-size: .85rem; min-height: 2.1rem; }
 .experiment-source > span { margin-right: auto; overflow-wrap: anywhere; }

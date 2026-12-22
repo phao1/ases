@@ -123,12 +123,14 @@ def test_builds_without_runs(portal_status):
     document = path.read_text(encoding="utf-8")
     data = json.loads(payload(document))
     assert "ASES 技术门户" in document and "2026-12-02 12:30:45+08:00" in document
-    assert "experiment-diagnostics-zip" in document and "下载脱敏诊断 ZIP" in document
-    assert "experiment-diagnostics-txt" in document and "下载脱敏简报 TXT" in document
-    assert "/diagnostics.txt" in document and "ases-diagnostics.txt" in document
+    assert "experiment-copy-optimization" in document and "复制脱敏优化报告" in document
+    assert "experiment-download-dsh" in document and "下载 DSH 本地分析包" in document
+    assert "experiment-analysis-prompt" in document and "查看本次分析提示词" in document
+    assert "experiment-optimization-text" in document and "data-report-id" in document
+    assert "navigator.clipboard.writeText(report.text)" in document and "body.select()" in document
     assert "data-analysis-status" in document and "data-analysis-source" in document
     assert "data-request-id" in document and "data-plan-digest" in document and "data-job-id" in document
-    assert "/diagnostics.zip" in document and "ases-diagnostics.zip" in document
+    assert "/diagnostics.zip" not in document and "/diagnostics.txt" not in document
     assert EMPTY in document and "续跑监控" in document and "不同大小的仓库试跑" in document
     assert data["spend_usd"] is data["watcher"] is None
     assert all(not ratio["groups"] for ratio in data["ratios"])

@@ -1258,6 +1258,14 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
 .experiment-goals th { white-space: nowrap; }
 .experiment-goals td { min-width: 11rem; white-space: normal; }
 .experiment-goals td:last-child { color: var(--secondary-ink); }
+.optimization-preview { margin: .5rem 0 1rem; }
+.optimization-preview summary { cursor: pointer; color: var(--electric); }
+.optimization-preview textarea {
+  display: block; width: 100%; box-sizing: border-box; height: min(52vh, 32rem);
+  margin-top: .65rem; padding: .85rem 1rem; font: inherit; line-height: 1.65;
+  color: var(--ink); background: transparent; border: 1px solid var(--grid); border-radius: .5rem;
+  white-space: pre-wrap; resize: vertical;
+}
 .experiment-diagnosis { overflow-wrap: anywhere; font-size: .91rem; }
 .experiment-source button { font-size: .85rem; min-height: 2.1rem; }
 .experiment-source > span { margin-right: auto; overflow-wrap: anywhere; }
@@ -1366,6 +1374,7 @@ button.pill:hover { filter: brightness(.96); text-decoration: underline; text-un
         <div id="experiment-analysis">
           <label class="experiment-check"><input type="checkbox" id="experiment-inferhub" checked>
             用本机 InferHub 分析做题记录</label>
+          <p class="note">交给 DSH 分析时请取消勾选。完成后在「执行诊断与优化建议」下载本地分析包。</p>
           <details id="experiment-model-settings"><summary>分析模型</summary>
             <label>模型 ID<input id="experiment-analyst" type="text" maxlength="256" placeholder="留空使用本机模型列表第一项"></label>
             <p>门户将记录摘要发送到本机 127.0.0.1:8787。如果连接失败，仍会按本机规则生成分析。</p>
@@ -6357,7 +6366,7 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     const save = button('下载反馈摘要', () => downloadExperimentFeedback(job));
     save.id = 'experiment-feedback';
     const actions = element('div', undefined, 'experiment-source');
-    const source = diagnosis.source === 'inferhub' ? `InferHub · ${diagnosis.model}` : '本地规则';
+    const source = diagnosis.source === 'inferhub' ? `分析模型 · InferHub · ${diagnosis.model}` : '本地规则';
     actions.append(element('span', diagnosis.status === 'failed' ? '分析未完成' : source));
     const legacyFailure = diagnosis.source === 'rules' && diagnosis.note?.includes('InferHub') &&
       diagnosis.note.includes('已采用本机规则');
@@ -6379,6 +6388,15 @@ function renderExperimentReport(job, choose, detail, request, reload) {
     if (picker) actions.append(picker.toggle);
     actions.append(save);
     section.append(actions);
+    if (job.finished_at && job.can_download_logs && !plan.formal) {
+      const local = element('a', '下载 DSH 本地分析包', 'button-link');
+      local.id = 'experiment-download-dsh';
+      local.href = `/api/eval/jobs/${job.id}/logs.zip`;
+      local.download = `ases-logs-${job.id}.zip`;
+      actions.prepend(local);
+      const note = job.can_sync ? '点击后读取两组可用的原始记录。' : '当前仅导出本机快照，请检查缺失记录。';
+      section.append(element('p', note + '包内含分析提示词和回传模板。原始材料可能含代码或凭据，仅供 DSH 在本机读取，只回传脱敏结论。', 'note'));
+    }
     if (picker) section.append(picker.panel);
     if (diagnosis.status === 'ready' && diagnosis.performance?.panels?.length && job.can_download_logs) {
       const view = element('a', '查看性能报告', 'button-link');
@@ -6388,22 +6406,41 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       const download = element('a', '下载离线报告', 'button-link');
       download.href = view.href + '?download=1';
       download.download = `ases-analysis-${job.id}.html`;
-      const share = element('a', '下载脱敏诊断 ZIP', 'button-link');
-      share.id = 'experiment-diagnostics-zip';
-      share.href = `/api/eval/jobs/${job.id}/diagnostics.zip`;
-      share.download = 'ases-diagnostics.zip';
-      actions.prepend(share, view, download);
-      const panels = diagnosis.performance.panels;
-      if (panels.length === 1 && panels[0].rows?.length > 0 && panels[0].rows.length <= 2) {
-        const brief = element('a', '下载脱敏简报 TXT', 'button-link');
-        brief.id = 'experiment-diagnostics-txt';
-        brief.href = '/api/eval/jobs/' + job.id + '/diagnostics.txt';
-        brief.download = 'ases-diagnostics.txt';
-        actions.prepend(brief);
-        section.append(element('p', '给 ChatGPT 直接粘贴 TXT 内容即可。最多 2 KiB，保留成绩、用量和一项优先建议。' +
-          '可能含 ASES 文件名和函数名，不含源码、补丁或原始日志。ZIP 留在本机用于复测对比。', 'note'));
-      } else {
-        section.append(element('p', '脱敏诊断 ZIP 包含匿名指标、优化方向和复测条件。其他下载仅供本机复查。', 'note'));
+      actions.prepend(view, download);
+      const report = job.optimization_report;
+      if (report?.text && report.id && !plan.formal && job.finished_at) {
+        section.setAttribute('data-report-id', report.id);
+        const preview = element('details', undefined, 'optimization-preview');
+        const body = element('textarea', report.text);
+        body.id = 'experiment-optimization-text';
+        body.readOnly = true;
+        body.spellcheck = false;
+        body.setAttribute('aria-label', '脱敏优化报告正文');
+        const feedback = element('p', '报告包含匿名指标、模型选中的检查点、ASES 文件与函数名和复测方案。模型原文、题面、源码、补丁和日志留在本机。', 'note');
+        feedback.setAttribute('role', 'status');
+        const copy = button('复制脱敏优化报告', async () => {
+          copy.disabled = true;
+          copy.setAttribute('data-copy-status', 'copying');
+          try {
+            await navigator.clipboard.writeText(report.text);
+            copy.setAttribute('data-copy-status', 'copied');
+            feedback.textContent = '已复制完整优化报告，可以粘贴到指定会话。';
+          } catch {
+            copy.setAttribute('data-copy-status', 'manual');
+            preview.open = true;
+            body.focus();
+            body.select();
+            feedback.textContent = '浏览器未允许自动复制。请复制下方已选中的报告正文。';
+          } finally {
+            copy.disabled = false;
+          }
+        });
+        copy.id = 'experiment-copy-optimization';
+        copy.setAttribute('data-copy-status', 'idle');
+        copy.setAttribute('aria-controls', body.id);
+        actions.prepend(copy);
+        preview.append(element('summary', '查看将复制的内容 · ' + number.format(report.text.length) + ' 字符'), body);
+        section.append(feedback, preview);
       }
       const iteration = diagnosis.performance.iteration;
       if (iteration) {
@@ -6455,7 +6492,8 @@ function renderExperimentReport(job, choose, detail, request, reload) {
         block.append(evidence);
       }
       const labels = finding.confirmed ? ['已确认', '修复与验证'] : ['可能的原因', '验证建议'];
-      for (const [label, text] of [[labels[0], finding.hypothesis], [labels[1], finding.suggestion]]) {
+      for (const [label, text] of [[labels[0], finding.hypothesis], ['反证与缺口', finding.countercheck], [labels[1], finding.suggestion]]) {
+        if (!text) continue;
         const paragraph = element('p');
         paragraph.append(element('span', label), text);
         block.append(paragraph);
@@ -6479,6 +6517,12 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       const method = diagnosis.source === 'inferhub' ? 'InferHub 已返回分析。' + (diagnosis.route ?? '')
         : wantsModel ? '本次使用本地规则，未取得有效的模型分析。' : '本次只使用本地规则。';
       input.append(element('p', method));
+      if (diagnosis.analysis_prompt) {
+        const prompt = element('details');
+        prompt.id = 'experiment-analysis-prompt';
+        prompt.append(element('summary', '查看本次分析提示词'), element('pre', diagnosis.analysis_prompt));
+        input.append(prompt);
+      }
       input.append(element('p', '启用模型分析时，仅将下列证据编号和事实作为任务数据提供给模型。不发送题面、题号、平台编号、请求原文、完整日志、代码或补丁内容。'));
       const observations = Object.fromEntries([...cases.values()].map(row => [row.id, row.facts]));
       input.append(element('pre', JSON.stringify(observations, null, 2)));

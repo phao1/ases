@@ -107,6 +107,10 @@ def test_passing_step_stop_has_attributable_costs_technical_actions_and_portable
     with ZipFile(buf) as archive:
         assert archive.read("analysis.html").decode() == page
         document = archive.read("iteration.md").decode()
+        assert archive.read("DSH-EVIDENCE.txt") == eval_share.brief(d)
+        assert "private-" not in archive.read("DSH-EVIDENCE.txt").decode()
+        assert "前一轮/当轮/后一轮" in archive.read("DSH-ANALYSIS.md").decode()
+        assert "回退条件" in archive.read("DSH-RETURN.md").decode()
         assert all(part in document for part in ("核心竞争力", "工程 · 主控编排", "单变量方案", "复测基线",
                                                     "17572768", "2611360", "风险", "core/edit_recovery.py"))
         assert "private-" not in document and "下一轮优先复核什么" in page
@@ -145,6 +149,7 @@ def test_progress_includes_restored_turns_and_recognized_test_outcome_only():
     for signal in ("探索 88 轮", "第 186 步", "不满足整套测试识别条件", "累计发送地址 45 次",
                    "2 次读取", "共观察 22 轮，其中 3 轮再次发生纯推理截断"):
         assert signal in page and signal in handoff and signal in "".join(facts)
+        assert signal in eval_share.brief(d).decode()
     assert "保留首次触发作为实验组" not in handoff
     assert not eval_iteration.progress_facts({})
     assert not eval_iteration.progress_facts({"last_test_step": 2, "last_test_result": "sensitive-raw-log"})
@@ -176,12 +181,15 @@ def test_share_rebuilds_anonymous_metrics_and_model_selections_without_free_text
     row.update(name=secret, eid=99182731234, aid=secret, last_test_result=secret, step_limit=secret,
                evidence=secret, tail=[secret], progress=[secret], subtype=secret,
                reasoning_samples=[{"step": 6, "at": [987, 654], "before": [secret, 1], "code": secret}])
-    panel["actions"][0].update(change=secret, hypothesis=secret, experiment=secret, title=secret, code=secret)
+    row.update(milestones={"edit": secret}, patch_status=secret, issue=secret,
+               sources={"recording": {"rows": secret, "proposals": {"test": {"position": secret}}}})
+    panel["actions"][0].update(change=secret, hypothesis=secret, experiment=secret, title=secret, code=secret,
+                               focus=secret, review_rank=secret, next_step=secret)
     brief = eval_share.brief(d)
-    assert len(brief) <= 2048 and brief == eval_share.brief(d)
+    assert len(brief) > 2048 and brief == eval_share.brief(d)
     body = brief.decode()
     assert "79/79" in body and "73/79" in body and "步数耗尽" in body
-    assert "edit_recovery.py" in body and "EditRecovery.record" in body and body.count("建议试验") == 1
+    assert "edit_recovery.py" in body and "EditRecovery.record" in body and body.count("建议试验") >= 2
     assert not any(s in body for s in ("private-", "99182731234", "10.22.33.44", "Authorization",
                                        "source.go", "src/ases", "Bearer", "http://", "https://", "{", "#"))
     payload = eval_share.archive(d)
@@ -209,13 +217,18 @@ def test_plain_brief_orders_roles_and_does_not_compare_conflicting_scores():
     rows.reverse()
     text = eval_share.brief(d).decode()
     assert text.index("ASES") < text.index("OpenCode")
-    assert "程序耗时 4.29×" in text and "非缓存 Token 7.72×" in text
+    assert "程序耗时比 4.29×" in text and "不含缓存总量比 7.72×" in text
+    assert "3,271.223 秒" in text and "3.16×" in text and "+2,272,912" in text
+    assert "主控 200" in text and "调用 5 次" in text and "复测" in text
+    assert "ReadHistory.cutoff" in text and "Blackboard.can_review" in text and "select_regions" in text
+    assert text.count("建议试验") >= 4 and text.count("风险") >= 4
+    assert text.count("反证检查") == text.count("建议试验")
+    assert "降低 15%" in text and "需消除" in text
     rows[0]["grades_conflict"] = True
     text = eval_share.brief(d).decode()
     assert "暂不比较" in text and "×" not in text and "建议试验" not in text
     panels.append(panels[0])
-    with pytest.raises(ValueError):
-        eval_share.brief(d)
+    assert "样本 2" in eval_share.brief(d).decode()
 
 
 def test_share_preserves_missing_information_and_rules_after_model_failure():
@@ -235,6 +248,8 @@ def test_client_404_preserves_report_and_agent_gets_fixed_facts_with_technology(
         assert path in ("/v1/chat/completions", "/v1/messages") and payload["stream"]
         sent = payload["messages"][-1]["content"]
         assert "优化候选 reasoning" in sent and "2.78×" in sent and "7.72×" in sent
+        assert "EditRecovery.record" in sent and "检查点 A" in sent and "反证检查" in sent
+        assert "竞争解释" in (payload.get("system") or payload["messages"][0]["content"])
         assert "private-" not in sent
         raise eval_diagnosis._RouteError("HTTP 404")
 
@@ -244,11 +259,15 @@ def test_client_404_preserves_report_and_agent_gets_fixed_facts_with_technology(
     assert d["source"] == "rules" and "404" in d["note"] and d["performance"]["panels"][0]["actions"]
     ident = next(e["id"] for e in d["evidence"] if e["arm"] == 0)
     suggestion = {"optimization_id": "reasoning", "title": "生成", "hypothesis": "模型假设",
-                  "countercheck": "检查是否增加了重复读取",
+                  "countercheck": "检查是否增加了重复读取", "focus": "B", "next_step": "replay",
                   "suggestion": "固定补丁复测", "evidence_ids": [ident]}
     monkeypatch.setattr(eval_diagnosis, "_completion", lambda *a: ("chat", json.dumps({"findings": [suggestion]})))
     d = review(*pair(), **args)
     assert d["source"] == "inferhub"
+    assert "单变量复测" in d["analysis_prompt"]
+    text = eval_share.brief(d).decode()
+    assert "第 1 项" in text and "回放核对" in text and "重新投递长原文是否伴随截断复发" in text
+    assert "固定补丁复测" not in text and "模型假设" not in text
     assert d["performance"]["panels"][0]["actions"][0]["experiment"] == "固定补丁复测"
     assert d["performance"]["panels"][0]["rows"][0]["passed"]
     assert "检查是否增加了重复读取" in eval_iteration.handoff(d).decode()
