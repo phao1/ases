@@ -714,7 +714,9 @@ def test_verification_checkpoints_spend_normal_turns_and_reopen_repairs(mock_att
     ])
     checkpoints = [i for i, body in enumerate(requests, 1)
                    if [t["function"]["name"] for t in body["tools"]] == ["Bash"]]
-    assert checkpoints == [51, 81]
+    # The repair at 52 gets two offers of its own in phase 1. The scripted
+    # reads miss both, leaving the next phase's first attempt at 81.
+    assert checkpoints == [51, 59, 61, 81]
     for turn in checkpoints:
         params = requests[turn - 1]["tools"][0]["function"]["parameters"]
         assert _SUITE in params["properties"]["command"]["enum"]
@@ -722,11 +724,13 @@ def test_verification_checkpoints_spend_normal_turns_and_reopen_repairs(mock_att
     assert "enum" not in eval_tools.TOOLS["bash"]["function"]["parameters"]["properties"]["command"]
     assert "Verification checkpoint" in _user(requests[50]) and "steps left" not in _user(requests[50])
     assert "test failed in another package" in _user(requests[51])
+    assert "Retry:" not in _user(requests[58]) and "Retry:" in _user(requests[60])
     assert "Edit" in [t["function"]["name"] for t in requests[51]["tools"]]
     assert "Edit" in [t["function"]["name"] for t in requests[81]["tools"]]
     stats = events[-1]["ases"]
     assert stats["turns_test"] == 2 and stats["step_closing_turns"] == 22
-    assert [row["outcome"] for row in stats["verification_checkpoints"]] == ["nonzero", "passed"]
+    assert [row["outcome"] for row in stats["verification_checkpoints"]] == [
+        "nonzero", "unknown_tool", "unknown_tool", "passed"]
     assert stats["last_change_step"] == 52 and stats["verified_test_step"] == 81
     assert stats["done_step"] == stats["calls"]["main"] == len(requests) == 82
 
@@ -791,6 +795,56 @@ def test_checkpoint_retry_requires_the_shell_receipt(mock_attempt, monkeypatch, 
     assert stats["turns_test"] == 1 and stats["last_change_step"] == 47
     assert stats["verified_test_step"] == (0 if exit_code else 48)
     assert stats["done_step"] == (0 if exit_code else 49)
+
+
+@pytest.mark.skipif(platform.WINDOWS, reason="The Eval Bash runner uses POSIX process groups")
+@pytest.mark.parametrize("final_status", [0, 1])
+def test_recheck_runs_on_latest_edit_and_returns_receipt_before_done(mock_attempt, monkeypatch, tmp_path, final_status):
+    _standard_scout(monkeypatch, 200)
+    # The local runner reads the actual checkout. The scripted model never
+    # requests another test after step 161, even on the penultimate turn.
+    runner = tmp_path / "go"
+    runner.write_text("#!/bin/sh\n"
+                      "[ \"$*\" = 'test ./...' ] || exit 2\n"
+                      "read name op revision < value.py\n"
+                      "echo \"checked revision $revision\"\n"
+                      "echo 'ok example/pkg 0.01s'\n"
+                      f"case $revision in 3|5) exit 0;; 9) exit {final_status};; *) exit 1;; esac\n")
+    runner.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    edits = (152, 160, 163, 166, 173, 180, 187, 198)
+    seen = {}
+
+    def reply(body):
+        step = int(re.search(r"# Step (\d+)\.", _user(body))[1])
+        seen[step] = body
+        if step in edits:
+            old = edits.index(step) + 1
+            return _edit(old=f"value = {old}", new=f"value = {old + 1}")
+        if step == 153:
+            return _reply(_call("Bash", {"command": "go test ./..."}), finish="length")
+        if step in (155, 161):
+            return _function("Bash", command="go test ./...")
+        return _done() if step == 200 else _function("Read", file="value.py")
+
+    requests, events, _ = mock_attempt(repeat(reply, 200), status=final_status)
+    stats = events[-1]["ases"]
+    checks = stats["verification_checkpoints"]
+    assert [(c["step"], c["phase"], c["outcome"]) for c in checks] == [
+        (153, 1, "tool_limit"), (155, 1, "nonzero"), (161, 2, "passed"),
+        (169, 2, "passed"), (177, 2, "nonzero"), (185, 2, "nonzero"),
+        (193, 2, "nonzero"), (199, 2, "nonzero" if final_status else "passed"),
+    ]
+    for step, revision in [(169, 5), (177, 6), (185, 7), (193, 8), (199, 9)]:
+        assert step not in seen
+        assert f"checked revision {revision}" in _user(seen[step + 1])
+        assert seen[step + 1]["messages"][-1]["role"] == "user"
+    assert "Edit" in [t["function"]["name"] for t in seen[178]["tools"]]
+    assert stats["last_change_step"] == 198 and stats["last_test_step"] == 199
+    assert stats["verified_test_step"] == (0 if final_status else 199)
+    assert stats["done_step"] == (0 if final_status else 200)
+    assert stats["calls"]["main"] == len(requests) == 195
+    assert events[-1]["num_turns"] == 200
 
 
 def test_late_partial_check_after_checkpoint_truncation_can_still_finish(mock_attempt, monkeypatch):
@@ -889,6 +943,54 @@ def test_same_step_recomposition_does_not_consume_an_offer_or_hide_it():
     state.prepare(0, True, used=157, limit=200)
     assert not state.verify_now and not state.verified
     assert state.checkpoints[0].outcome == "nonzero"
+
+
+def test_two_missed_checks_only_exhaust_the_current_patch():
+    state = EditRecovery(finish_by=9999)
+    state.changed(160)
+    for step in range(161, 201):
+        state.prepare(0, True, used=step - 1, limit=200)
+        if step in (164, 165, 166, 167, 198):
+            assert not state.verify_now
+            state.changed(step)
+        if state.verify_now:
+            assert state.recheck() is None
+            state.record(Action("invalid", {"error": "Unknown tool name"}))
+    assert [c.step for c in state.checkpoints] == [161, 163, 171, 173, 199]
+    assert not state.check_completion()[0]
+
+
+def test_suite_writing_to_the_checkout_cannot_rearm_itself():
+    state = EditRecovery(finish_by=9999)
+    state.changed(160)
+    state.prepare(0, True, used=160, limit=200)
+    state.observe_bash(161, "go test ./...", _GO_PASS)
+    state.changed(162)
+    state.prepare(0, True, used=168, limit=200)
+    assert state.recheck() == Action("bash", {"command": "go test ./..."})
+    state.observe_bash(169, "go test ./...", replace(_GO_PASS, changed=frozenset({"generated"})))
+    state.changed(169)
+    for used in range(169, 198):
+        state.prepare(0, True, used=used, limit=200)
+        assert not state.verify_now and not state.check_completion()[0]
+    state.changed(198)
+    state.prepare(0, True, used=198, limit=200)
+    assert state.recheck() == Action("bash", {"command": "go test ./..."})
+
+
+def test_recheck_never_replays_custom_shell_text_or_only_a_failed_command():
+    state = EditRecovery(finish_by=9999)
+    state.changed(160)
+    state.observe_bash(161, "cd . && go test ./... 2>&1", _GO_PASS)
+    assert state.verified
+    state.changed(162)
+    state.prepare(0, True, used=162, limit=200)
+    assert state.verify_now and state.recheck() is None
+    state.observe_bash(163, "go test ./...", BashResult("FAIL", returncode=1))
+    state.changed(164)
+    state.prepare(0, True, used=198, limit=200)
+    assert state.verify_now and state.recheck() is None
+    assert not state.check_completion()[0]
 
 
 def test_missed_late_offer_never_takes_the_done_turn():

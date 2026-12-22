@@ -42,6 +42,8 @@ REPLY_CODES = frozenset(_REPLIES.values()) | {"gateway", "other"}
 
 TURN_KINDS = ("explore", "edit", "test", "no_action", "other")
 TEST_RESULTS = {"before_edit", "unknown", "nonzero", "changed", "unsupported", "no_summary", "passed"}
+SUITE_COMMANDS = ("go test ./...", "go test -count=1 ./...", "python -m pytest -q", "python3 -m pytest -q",
+                  "pytest -q", "cargo test", "cargo test --workspace", "npm test")
 _CD = re.compile(r"""cd[ \t]+(?:--[ \t]+)?(?P<path>'[^'\n]+'|"[^"\n]+"|[^'"&;|\s]+)[ \t]*(?P<op>&&|;|\n)\s*""")
 _TEST = re.compile(r"(?:go[ \t]+test|(?:python3?[ \t]+-m[ \t]+)?pytest|npm[ \t]+test|cargo[ \t]+test)\b")
 SUITE_GUIDANCE = ("After the last edit run the full local suite directly from the checkout root with Bash "
@@ -49,6 +51,7 @@ SUITE_GUIDANCE = ("After the last edit run the full local suite directly from th
                   "No pipes, filters or partial targets. Fix failures and retest. "
                   "Only call done after a verified pass on the current patch.")
 _CLOSING_STEPS = 40
+_RECHECK_INTERVAL = 8
 
 
 def _test_command(command: str) -> bool:
@@ -118,6 +121,10 @@ class VerificationAttempt:
     bash_only: bool = False
     outcome: str = "not_run"
 
+    @property
+    def settled(self) -> bool:
+        return self.outcome in TEST_RESULTS and self.outcome != "unsupported"
+
 
 @dataclass
 class EditRecovery:
@@ -151,6 +158,7 @@ class EditRecovery:
     last_test_result: str = ""
     last_passed_test_step: int = 0
     verified_test_step: int = 0
+    _passed_command: str = field(default="", init=False, repr=False)
     checkpoints: list[VerificationAttempt] = field(default_factory=list)
     early_finish_step: int = 0
     done_step: int = 0
@@ -189,6 +197,13 @@ class EditRecovery:
     def verify_now(self) -> bool:
         return bool(self.checkpoints and self.checkpoints[-1].step == self.step_limit - self.steps_left + 1)
 
+    def recheck(self) -> Action | None:
+        """Reuse only a known passing literal, never arbitrary shell arguments."""
+        if (self.verify_now and 0 < self.last_passed_test_step < self.last_change_step
+                and self._passed_command in SUITE_COMMANDS):
+            return Action("bash", {"command": self._passed_command})
+        return None
+
     def _schedule_verification(self, used: int) -> None:
         phase = self._verification_phase(used)
         if not phase or self.verify_now:
@@ -202,16 +217,26 @@ class EditRecovery:
             # in that phase, never return to an earlier phase.
             phase = max(phase, last.phase)
             if phase == last.phase:
-                if last.outcome in TEST_RESULTS and last.outcome != "unsupported":
-                    return
-                if len(self.checkpoints) >= 2 and self.checkpoints[-2].phase == phase:
+                previous = (self.checkpoints[-2].step if len(self.checkpoints) >= 2
+                            and self.checkpoints[-2].phase == phase else 0)
+                if last.step > self.last_change_step:
+                    # Only attempts on this revision can exhaust its retry.
+                    if last.settled or previous > self.last_change_step:
+                        return
+                elif (self.steps_left > 2 and (last.settled or previous)
+                      and used + 1 - last.step < _RECHECK_INTERVAL):
+                    # Coalesce adjacent edits. Anchor the delay to the check,
+                    # never the latest edit, and preserve the last test slot.
                     return
         self.checkpoints.append(VerificationAttempt(used + 1, phase))
 
     def _verification_phase(self, used: int) -> int:
-        """Offer only ordinary model turns and always leave room for done."""
+        """Use ordinary step slots and always leave room for done."""
         if (self.finish_by is None or self.step_limit <= _CLOSING_STEPS or self.steps_left < 2
                 or not self.edited or not self.last_change_step or self.verified):
+            return 0
+        if self.last_test_step == self.last_change_step:
+            # A suite writing to the checkout cannot trigger its own rerun.
             return 0
         if self.last_test_step > self.last_change_step:
             # Leave the model free to fix a known failure. A zero-status partial
@@ -268,6 +293,7 @@ class EditRecovery:
             if self.verify_now and self.checkpoints[-1].step == step:
                 self.checkpoints[-1].outcome = self.last_test_result
             if self.last_test_result == "passed":
+                self._passed_command = cmd if cmd in SUITE_COMMANDS else ""
                 self.last_passed_test_step = self.verified_test_step = step
                 return
         elif result.returncode == 0 and not result.changed and re.fullmatch(
@@ -348,7 +374,8 @@ class EditRecovery:
             partial = (self.last_test_step > self.last_change_step and self.last_test_result == "unsupported")
             reason = ("The last command did not verify the full suite, even with exit code 0. "
                       if partial else "The current patch has no verified test pass. ")
-            if len(self.checkpoints) > 1 and self.checkpoints[-2].phase == self.checkpoints[-1].phase:
+            if (len(self.checkpoints) > 1 and self.checkpoints[-2].phase == self.checkpoints[-1].phase
+                    and not self.checkpoints[-2].settled):
                 reason = ("Retry: no full-suite command ran at the last checkpoint. "
                           "Return only one Bash tool call with a literal command from the enum. No scratchpad. ")
             return (budget + "Verification checkpoint. " + reason

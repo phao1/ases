@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from ases import tokens
 from ases.abilities import ALL
 from ases.core.edit_recovery import OUTPUT_LIMIT, REASONING_LIMIT, TOOL_LIMIT, EditRecovery, reply_category
+from ases.core.edit_recovery import SUITE_COMMANDS as _SUITE_COMMANDS
 from ases.gateway.chat import estimate_prompt
 from ases.gateway.client import ChatResult, ContextOverflow, LLMError, ProxyClient, ReplyTruncated
 
@@ -70,8 +71,6 @@ TOOLS = {
 ACTIONS = {schema["function"]["name"]: action for action, schema in TOOLS.items()}
 # Offer only direct, repository-wide commands on the scheduled turn. The
 # usual Bash handler and post-run verification remain authoritative.
-_SUITE_COMMANDS = ("go test ./...", "go test -count=1 ./...", "python -m pytest -q", "python3 -m pytest -q",
-                   "pytest -q", "cargo test", "cargo test --workspace", "npm test")
 _SUITE_BASH = _tool("Bash", "Run the project's full local test suite in the checkout root.",
                     ["command"], command={"type": "string", "enum": list(_SUITE_COMMANDS)}, timeout="number")
 _LIST_REGIONS = _tool("list_regions", "List the files and region IDs on one page of the repository directory.",
@@ -143,6 +142,10 @@ class ToolExchange:
             self.call = {}
             self.assistant = {}
             self.skipped_calls = 0
+        elif self.recovery.verify_now:
+            # A scheduled rerun has no model call. Do not replay the preceding
+            # edit after the newer shell receipt in the observations.
+            self.previous = []
 
 
 def _invalid(reason: str) -> ChatResult:

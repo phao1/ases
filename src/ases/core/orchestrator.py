@@ -1183,14 +1183,22 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                     graph = replace(graph, symbols=symbols)
                 context.invalidate(paths, graph, step=st.steps)
 
+    recovery = options.recovery
     while st.steps < max_steps:
-        if options.recovery is not None:
-            options.recovery.prepare(time.monotonic(), edited, used=st.steps, limit=max_steps)
+        if recovery is not None:
+            recovery.prepare(time.monotonic(), edited, used=st.steps, limit=max_steps)
+        recheck = recovery.recheck() if manual_tests and recovery is not None else None
         try:
-            action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
-                                      stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
-                                      flat_map=flat_map, tool_mode=options.tool_mode, show_map=options.show_map,
-                                      recovery=options.recovery)
+            if recheck is not None:
+                # One normal tool step, with the same permissions, Bash runner
+                # and observation path. No model request or synthetic reply.
+                action, view = recheck, None
+                _action_event(on_event, action)
+            else:
+                action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
+                                          stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
+                                          flat_map=flat_map, tool_mode=options.tool_mode, show_map=options.show_map,
+                                          recovery=recovery)
         except BudgetExhausted:
             if not isinstance(llm, CallBudget) or not llm.split:
                 raise
@@ -1206,9 +1214,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         if prose and previous_prose and edited:
             action = Action("done", action.args)
         previous_prose = prose
-        recovery = options.recovery
         advisory = None
-        if recovery is not None:
+        if recovery is not None and recheck is None:
             recovery.record(action)
             # Spend at most one read-only expert request, with no recursive
             # fan-out, and leave a main turn to use its advice.
