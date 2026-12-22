@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from ases import tokens
@@ -110,6 +110,16 @@ def reply_category(reason: object) -> str:
 
 
 @dataclass
+class VerificationAttempt:
+    """A request for a test is not evidence that the test ran."""
+
+    step: int
+    phase: int
+    bash_only: bool = False
+    outcome: str = "not_run"
+
+
+@dataclass
 class EditRecovery:
     """One per attempt. Only an actual length stop can trigger a recovery expert."""
 
@@ -141,8 +151,7 @@ class EditRecovery:
     last_test_result: str = ""
     last_passed_test_step: int = 0
     verified_test_step: int = 0
-    last_verification_phase: int = 0
-    verify_now: bool = False
+    checkpoints: list[VerificationAttempt] = field(default_factory=list)
     early_finish_step: int = 0
     done_step: int = 0
     repeated_read: bool = False
@@ -161,10 +170,7 @@ class EditRecovery:
         self.edited = edited
         self.step_limit = limit
         self.steps_left = limit - used
-        phase = self._verification_phase(used)
-        self.verify_now = phase > self.last_verification_phase
-        if self.verify_now:
-            self.last_verification_phase = phase
+        self._schedule_verification(used)
         if self.step_closing:
             self.step_closing_turns += 1
             if self.done_only and self.steps_left > 2 and not self.early_finish_step:
@@ -179,8 +185,31 @@ class EditRecovery:
     def step_closing(self) -> bool:
         return self.finish_by is not None and 0 < self.steps_left <= _CLOSING_STEPS
 
+    @property
+    def verify_now(self) -> bool:
+        return bool(self.checkpoints and self.checkpoints[-1].step == self.step_limit - self.steps_left + 1)
+
+    def _schedule_verification(self, used: int) -> None:
+        phase = self._verification_phase(used)
+        if not phase or self.verify_now:
+            return
+        if self.checkpoints:
+            last = self.checkpoints[-1]
+            # Give repairs a normal turn between offers, unless only test + done remain.
+            if last.step == used and self.steps_left > 2:
+                return
+            # A late partial-check trigger lasts one turn. Keep its pending retry
+            # in that phase, never return to an earlier phase.
+            phase = max(phase, last.phase)
+            if phase == last.phase:
+                if last.outcome in TEST_RESULTS and last.outcome != "unsupported":
+                    return
+                if len(self.checkpoints) >= 2 and self.checkpoints[-2].phase == phase:
+                    return
+        self.checkpoints.append(VerificationAttempt(used + 1, phase))
+
     def _verification_phase(self, used: int) -> int:
-        """Spend at most one ordinary model turn per checkpoint, never a hidden shell call."""
+        """Offer only ordinary model turns and always leave room for done."""
         if (self.finish_by is None or self.step_limit <= _CLOSING_STEPS or self.steps_left < 2
                 or not self.edited or not self.last_change_step or self.verified):
             return 0
@@ -236,6 +265,9 @@ class EditRecovery:
                 self.last_test_result = "no_summary"
             else:
                 self.last_test_result = "passed"
+            if self.verify_now and self.checkpoints[-1].step == step:
+                self.checkpoints[-1].outcome = self.last_test_result
+            if self.last_test_result == "passed":
                 self.last_passed_test_step = self.verified_test_step = step
                 return
         elif result.returncode == 0 and not result.changed and re.fullmatch(
@@ -259,6 +291,10 @@ class EditRecovery:
 
     def record(self, action: Action) -> None:
         self.repeated_read = False
+        if self.verify_now and action.action == "invalid":
+            check = self.checkpoints[-1]
+            if check.outcome == "not_run":
+                check.outcome = self.length_stop or reply_category(action.args.get("error"))
         if self.finish_by is not None:
             self.turn_counts[_turn_kind(action)] += 1
         if self.after_focus_left:
@@ -312,6 +348,9 @@ class EditRecovery:
             partial = (self.last_test_step > self.last_change_step and self.last_test_result == "unsupported")
             reason = ("The last command did not verify the full suite, even with exit code 0. "
                       if partial else "The current patch has no verified test pass. ")
+            if len(self.checkpoints) > 1 and self.checkpoints[-2].phase == self.checkpoints[-1].phase:
+                reason = ("Retry: no full-suite command ran at the last checkpoint. "
+                          "Return only one Bash tool call with a literal command from the enum. No scratchpad. ")
             return (budget + "Verification checkpoint. " + reason
                     + "Call Bash now to run the full local suite directly from the checkout root. "
                     "Choose the listed command for this project without adding a prefix, pipes or filters. "
@@ -377,6 +416,7 @@ class EditRecovery:
     def telemetry(self) -> dict:
         result = {}
         if self.step_limit and self.finish_by is not None:
+            result["verification_checkpoints"] = [asdict(check) for check in self.checkpoints]
             result.update({f"turns_{kind}": self.turn_counts[kind] for kind in TURN_KINDS})
             if self.last_test_step:
                 result.update(last_test_step=self.last_test_step, last_test_result=self.last_test_result)

@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import re
 import signal
 import socket
@@ -677,6 +678,11 @@ def test_unverified_edit_keeps_bash_until_last_two_turns(mock_attempt, monkeypat
     replies[35] = _reply(text="Everything passed.")
     requests, events, _ = mock_attempt(replies)
     assert commands == [_SUITE]
+    checks = events[-1]["ases"]["verification_checkpoints"]
+    assert [(c["step"], c["outcome"]) for c in checks] == [
+        (23, "command_rejected"), (25, "unknown_tool"), (36, "no_tool_call"), (38, "unknown_tool"),
+    ]
+    assert all(c["bash_only"] for c in checks)
     assert "No shell command ran" in _user(requests[23])
     assert "Use Bash to run the full local suite" in _user(requests[36])
     assert "steps left" not in _user(requests[2])
@@ -720,8 +726,71 @@ def test_verification_checkpoints_spend_normal_turns_and_reopen_repairs(mock_att
     assert "Edit" in [t["function"]["name"] for t in requests[81]["tools"]]
     stats = events[-1]["ases"]
     assert stats["turns_test"] == 2 and stats["step_closing_turns"] == 22
+    assert [row["outcome"] for row in stats["verification_checkpoints"]] == ["nonzero", "passed"]
     assert stats["last_change_step"] == 52 and stats["verified_test_step"] == 81
     assert stats["done_step"] == stats["calls"]["main"] == len(requests) == 82
+
+
+@pytest.mark.parametrize("first_miss", ["unknown_tool", "reasoning_limit"])
+def test_late_edit_retries_only_missed_verifications_in_the_main_loop(mock_attempt, monkeypatch, first_miss):
+    _standard_scout(monkeypatch, 200)
+    read = _function("Read", file="value.py")
+    replies = [read] * 163
+    replies[154] = _edit()
+    if first_miss == "reasoning_limit":
+        replies[155] = _reasoning_limit()
+    # Reads on 156/158/161 are not valid calls. Keep 162 free for a repair.
+    replies[161] = _edit(old="value = 2", new="value = 3")
+    replies[162] = lambda body: _suite() if "Verification checkpoint" in body["messages"][-1]["content"] else read
+    requests, events, _ = mock_attempt([*replies, _done()])
+    checks = events[-1]["ases"]["verification_checkpoints"]
+    assert checks == [
+        {"phase": 1, "step": 156, "bash_only": True, "outcome": first_miss},
+        {"phase": 1, "step": 158, "bash_only": True, "outcome": "unknown_tool"},
+        {"phase": 2, "step": 161, "bash_only": True, "outcome": "unknown_tool"},
+        {"phase": 2, "step": 163, "bash_only": True, "outcome": "passed"},
+    ]
+    for row in checks:
+        body = requests[row["step"] - 1]
+        assert [m["role"] for m in body["messages"]] == ["system", "user"]
+        assert "Verification checkpoint" in _user(body)
+        assert [t["function"]["name"] for t in body["tools"]] == ["Bash"]
+    assert "replace applied" in _user(requests[155]) and "replace applied" in _user(requests[162])
+    assert requests[154]["messages"][-1]["role"] == "tool"
+    assert requests[163]["messages"][-1]["role"] == "tool"
+    assert "Retry:" in _user(requests[157]) and "Retry:" in _user(requests[162])
+    assert "Edit" in [t["function"]["name"] for t in requests[161]["tools"]]
+    stats = events[-1]["ases"]
+    assert stats["last_change_step"] == 162 and stats["verified_test_step"] == 163
+    assert stats["turns_test"] == 1 and stats["turns_no_action"] == 3
+    assert stats["turns_explore"] == 157
+    assert stats["calls"]["main"] == stats["done_step"] == len(requests) == 164
+
+
+@pytest.mark.skipif(platform.WINDOWS, reason="The Eval Bash runner uses POSIX process groups")
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_checkpoint_retry_requires_the_shell_receipt(mock_attempt, monkeypatch, tmp_path, exit_code):
+    _standard_scout(monkeypatch, 50)
+    # Exercise the actual shell tool with a local runner. Both cases print an
+    # identical passing line, and the nonzero process must still block done.
+    runner = tmp_path / "go"
+    runner.write_text("#!/bin/sh\n[ \"$*\" = 'test ./...' ] || exit 2\necho 'ok example/pkg 0.01s'\n"
+                      f"exit {exit_code}\n")
+    runner.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    read = _function("Read", file="value.py")
+    replies = [read] * 50
+    replies[44] = _edit()
+    replies[46] = _edit(old="value = 2", new="value = 3")
+    replies[47] = _function("Bash", command="go test ./...")
+    replies[48:] = [_done(), _done()]
+    _, events, _ = mock_attempt(replies, status=exit_code)
+    stats = events[-1]["ases"]
+    assert [(c["step"], c["outcome"]) for c in stats["verification_checkpoints"]] == [
+        (46, "unknown_tool"), (48, "nonzero" if exit_code else "passed")]
+    assert stats["turns_test"] == 1 and stats["last_change_step"] == 47
+    assert stats["verified_test_step"] == (0 if exit_code else 48)
+    assert stats["done_step"] == (0 if exit_code else 49)
 
 
 def test_late_partial_check_after_checkpoint_truncation_can_still_finish(mock_attempt, monkeypatch):
@@ -786,7 +855,7 @@ def test_checkpoint_never_converts_a_partial_or_truncated_reply_to_a_pass():
         if used >= 185:
             state.observe_bash(used + 1, "go test ./lib", _GO_PASS)
         assert not state.done_only and not state.check_completion()[0]
-    assert checkpoints == [101, 161, 191]
+    assert checkpoints == [101, 103, 161, 163, 191, 193]
     assert state.total_cutoffs == 1 and state.last_passed_test_step == 0
 
 
@@ -806,6 +875,32 @@ def test_checkpoint_waits_for_an_edit_and_never_repeats_a_known_failure():
     state.observe_bash(162, "go test ./...", _GO_PASS)
     state.prepare(0, True, used=190, limit=200)
     assert not state.verify_now and state.done_only
+
+
+def test_same_step_recomposition_does_not_consume_an_offer_or_hide_it():
+    state = EditRecovery(finish_by=9999)
+    state.changed(155)
+    for _ in range(2):
+        state.prepare(0, True, used=155, limit=200)
+        assert state.verify_now and "Verification checkpoint" in state.instruction()
+    assert len(state.checkpoints) == 1
+    state.observe_bash(156, "go test ./...", BashResult("FAIL", returncode=1))
+    state.changed(157)
+    state.prepare(0, True, used=157, limit=200)
+    assert not state.verify_now and not state.verified
+    assert state.checkpoints[0].outcome == "nonzero"
+
+
+def test_missed_late_offer_never_takes_the_done_turn():
+    state = EditRecovery(finish_by=9999)
+    state.changed(197)
+    state.observe_bash(198, "go test ./sub", _GO_PASS)
+    state.prepare(0, True, used=198, limit=200)
+    assert state.verify_now
+    state.record(Action("invalid", {"error": "Unknown tool name"}))
+    state.prepare(0, True, used=199, limit=200)
+    assert not state.verify_now and not state.check_completion()[0]
+    assert state.checkpoints[-1].outcome == "unknown_tool"
 
 
 @pytest.mark.parametrize("finish_by,limit,used", [(None, 200, 160), (9999, 10, 8), (9999, 200, 199)])

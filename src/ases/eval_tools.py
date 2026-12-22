@@ -213,9 +213,14 @@ class EvalToolClient(ProxyClient):
             tools, actions = [self.exchange.tools["done"]], {"done": "done"}
         elif verify_now:
             tools, actions = [_SUITE_BASH], {"Bash": "bash"}
+            recovery.checkpoints[-1].bash_only = True
         else:
             tools, actions = list(self.exchange.tools.values()), self.actions
-        body = {"model": self.model, "messages": [*messages, *self.exchange.previous], "tools": tools,
+        # _compose already includes the observation. During verification keep
+        # the checkpoint as the final message, not a replay of e.g. Read/Edit
+        # that is unavailable in this request's tool schema.
+        request_messages = list(messages) if verify_now else [*messages, *self.exchange.previous]
+        body = {"model": self.model, "messages": request_messages, "tools": tools,
                 "parallel_tool_calls": False, "max_tokens": MAX_OUTPUT, "temperature": temperature, "stream": False}
         # The next ordinary main turn consumes the retry. Never exceed the
         # provider's declared output limit or the remaining context window.
@@ -259,6 +264,7 @@ class EvalToolClient(ProxyClient):
             if recovery.done_only:
                 return _invalid("Call done with an honest summary of changes and outstanding issues")
             if verify_now:
+                recovery.checkpoints[-1].outcome = "no_tool_call"
                 return _invalid("Use Bash to run the full local suite")
             return result
         if not isinstance(calls, list):
@@ -267,6 +273,7 @@ class EvalToolClient(ProxyClient):
         try:
             ident, name, args = _first_call(calls[0], actions)
             if verify_now and args.get("command") not in _SUITE_COMMANDS:
+                recovery.checkpoints[-1].outcome = "command_rejected"
                 raise ValueError("Verification requires a listed full-suite command. No shell command ran")
             if recovery.done_only and (not isinstance(args.get("summary"), str) or not args["summary"].strip()):
                 raise ValueError("Provide a nonempty summary for done")
