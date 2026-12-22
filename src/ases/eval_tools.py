@@ -206,10 +206,9 @@ class EvalToolClient(ProxyClient):
 
     def _main_completion(self, body: dict, *, run_id: str, window: int) -> ChatResult:
         recovery = self.exchange.recovery
-        # A usable action clears the streak. Repeated reasoning-only stops can
-        # still occur when full history returns, so cover both existing windows.
-        if (self.adaptive_thinking and recovery.reasoning_cutoffs >= 2
-                and (recovery.recent_limit or recovery.after_focus_left)
+        # Let the compact retry reason first. Only intervene if it also
+        # exhausted its output on reasoning. Any usable action clears the streak.
+        if (self.adaptive_thinking and recovery.streak[-2:] == ["reasoning_limit", "reasoning_limit"]
                 and not recovery.verify_now and not recovery.done_only and body["max_tokens"] == MAX_OUTPUT):
             try:
                 return self.complete({**body, "thinking": {"type": "disabled"}}, run_id=run_id, window=window)

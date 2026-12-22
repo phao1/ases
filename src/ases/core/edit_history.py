@@ -1,4 +1,4 @@
-"""Keep addresses for long, already delivered source reads across reasoning recovery."""
+"""Reuse long, already delivered source reads by address in the edit loop."""
 
 import json
 from dataclasses import dataclass, field
@@ -16,6 +16,10 @@ class _Read:
     stale: bool = False
     references: int = 0
 
+    @property
+    def reusable(self) -> bool:
+        return self.deliveries >= 2 and not self.stale
+
     def reference(self) -> str:
         status = "file changed since this read" if self.stale else "previously shown"
         path = json.dumps(self.span.location, ensure_ascii=False)
@@ -28,6 +32,7 @@ class ReadHistory:
     # Positions are absolute observation indices. Never replace the trace, tool
     # exchange or original text used for source attribution.
     reads: dict[int, _Read] = field(default_factory=dict)
+    offset: int = 0
     end: int = 0
     rereads: int = 0
 
@@ -49,19 +54,31 @@ class ReadHistory:
     def cutoff(self) -> None:
         # Preserve the last two observations that also anchor the short retry.
         for pos, read in self.reads.items():
-            if pos < self.end - 2 and read.deliveries >= 2 and not read.stale:
+            if pos < self.end - 2 and read.reusable:
                 read.fold = True
 
     def project(self, observations: list[str], offset: int) -> list[str]:
-        return [r.reference() if (r := self.reads.get(i)) and r.fold else text
-                for i, text in enumerate(observations, offset)]
+        # Once the original suffix has to slide, its prefix is changing anyway.
+        # Batch eligible reads at that boundary, leaving stable prefixes alone.
+        sliding = offset > self.offset
+        recent = offset + len(observations) - 2
+        projected = []
+        for i, text in enumerate(observations, offset):
+            read = self.reads.get(i)
+            if read and (read.fold or (sliding and i < recent and read.reusable)):
+                text = read.reference()
+            projected.append(text)
+        return projected
 
     def delivered(self, observations: list[str], offset: int) -> None:
+        # A rejected or recomposed prompt must not commit a new projection.
+        self.offset = offset
         self.end = offset + len(observations)
         for i, text in enumerate(observations, offset):
             if not (r := self.reads.get(i)):
                 continue
-            if r.fold and text == r.reference():
+            if text == r.reference():
+                r.fold = True
                 r.references += 1
             elif len(text) == r.length:
                 r.deliveries += 1
