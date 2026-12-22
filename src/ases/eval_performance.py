@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from ases import eval_experiments
+from ases import eval_experiments, eval_iteration, eval_trace
 from ases import eval_metrics as metrics
 from ases import eval_observability as obs
 from ases import eval_profile_inputs as inputs
+from ases.core.edit_recovery import TURN_KINDS
 from ases.eval_advice import advise, fmt
 from ases.eval_platform import EvalPlatform
 
@@ -15,6 +16,8 @@ from ases.eval_platform import EvalPlatform
 _COUNTERS = ("output_cutoffs", "reasoning_cutoffs", "reasoning_output_tokens", "reasoning_wait_ms",
              "extended_output", "resumed_after_cutoff", "focused_turns", "closing_turns", "step_closing_turns",
              "focus_after", "reasoning_relapses", "expansions", "unused_expansions", "expert_claims",
+             "after_focus_turns", "after_focus_cutoffs", "archived_reads", "archive_references", "archive_rereads",
+             "last_test_step", *(f"turns_{kind}" for kind in TURN_KINDS),
              "retained_claims", "stale_claims", "conflicting_claims",
              "step_limit", "last_change_step", "retrievals", "retrieval_hits", "repeat_retrievals",
              "last_passed_test_step", "verified_test_step", "early_finish_step", "done_step",
@@ -56,6 +59,9 @@ def _measure(plan: dict, index: int, task: str, row: dict, attempt: dict, trace:
     elapsed = trace.get("duration_ms")
     seconds = elapsed / 1000 if elapsed is not None else trace.get("seconds")
     data = {k: a.get(k) for k in _COUNTERS}
+    data["last_test_result"] = a.get("last_test_result")
+    data["reasoning_samples"] = eval_trace.cutoff_samples(a.get("reasoning_samples"))
+    data["progress"] = eval_iteration.progress_facts(data)
     readback = metrics.attempt_readback(row, aid)
     data["finish_event"] = readback.get("format", {}).get("last_finish_event")
     uses = trace.get("abilities") or {}

@@ -333,7 +333,7 @@ def _trace_facts(trace: dict | None, facts: list[str]) -> str | None:
             if cost := _reasoning_cost(ases):
                 facts.append(cost)
         if type(focused := ases.get("focused_turns")) is int and focused > 0:
-            facts.append(f"反复截断后有 {focused} 轮延续精简历史。")
+            facts.append(f"截断后有 {focused} 轮延续精简历史。")
         if type(limit := ases.get("extended_output")) is int and limit > 0:
             facts.append(f"曾申请将一次主控请求的输出上限提高到 {limit} Token。")
         if type(count := ases.get("resumed_after_cutoff")) is int and 0 <= count <= total:
@@ -466,6 +466,7 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     if case["smoke"] and passed and error:
         facts.append("程序异常结束，平台仍将本次作答判为通过。请分别看待判题结果和程序退出状态。")
     trace = _trace_facts(case["trace"], facts)
+    facts.extend(eval_iteration.progress_facts(summary.get("ases") or {}))
     finish = eval_iteration.finish_fact(summary.get("ases") or {})
     if finish:
         facts.append(finish)

@@ -427,6 +427,7 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
             # Keep a contiguous suffix so handoff evidence still matches what
             # the model sees. Do not mutate history or drop the original task.
             obs = obs[-(len(recovery.streak) + 2):]
+    history = recovery.history if recovery is not None and not recovery.compact else None
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this
         # keeps the provider's prefix cache valid from one step to the next.
@@ -437,6 +438,14 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                 + f"# Step {st.steps + 1}. {instruction}")
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if _prompt_size(msgs, tool_mode=tool_mode) <= budget:
+            # Fit the original suffix first. Replacing a page must not bring
+            # even older, already evicted observations back into the prompt.
+            if history is not None:
+                projected = history.project(obs, len(st.observations) - len(obs))
+                history = None
+                if projected != obs:
+                    obs = projected
+                    continue
             if view is not None:
                 view.observations = obs
                 view.offset = len(st.observations) - len(obs)
@@ -516,10 +525,13 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
                handoff: OrchestratorHandoff | None, context: ProtocolRun | None = None,
                flat_map: str | None = None, tool_mode: bool = False,
                show_map: bool = True, recovery: EditRecovery | None = None) -> tuple[Action, PromptView | None]:
-    view = PromptView() if handoff is not None or context is not None else None
+    history = recovery.history if recovery is not None else None
+    view = PromptView() if handoff is not None or context is not None or history is not None else None
     delivered = None
     if view is not None:
         def delivered() -> None:
+            if history is not None:
+                history.delivered(view.observations, view.offset)
             if context is not None:
                 context.delivered(view, st.steps, started, graph=idx.graph)
             if handoff is not None:
@@ -1150,6 +1162,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     unusable_replies = 0
 
     def refresh_changed(paths: set[str]) -> None:
+        if options.recovery is not None and options.recovery.history is not None:
+            options.recovery.history.changed(paths)
         try:
             if options.defer_index:
                 if options.show_map:
@@ -1365,6 +1379,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             text = st.observations[-1].removeprefix(_observation_head(action))
             if retrieved := source_trace.retrieved(action, text, idx.graph):
                 recovery.read(retrieved[1][0].location, retrieved[0])
+                if recovery.history is not None and action.action != "read_symbol":
+                    recovery.history.observe(len(st.observations) - 1, retrieved[1], st.observations[-1])
         if on_action is not None and options.tool_mode:
             on_action(action, st.observations[-1].removeprefix(_observation_head(action)))
         st.steps += 1

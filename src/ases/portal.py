@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from ases import abilities, config, eval_archive, eval_controller, eval_diagnosis, eval_dispatch, eval_experiments
-from ases import eval_holdout, eval_iteration, eval_observability, eval_report
+from ases import eval_holdout, eval_iteration, eval_observability, eval_report, eval_share
 from ases import eval_platform as platform_api
 from ases.agents.isolation import Isolation, isolation_choice, resolve_isolation
 from ases.agents.kernels import KernelUnavailable
@@ -357,6 +357,8 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                              else f"{mime}; charset=utf-8")
             if filename is not None:
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            if mime == "application/zip":
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             if clipped_at is not None:
                 self.send_header("X-ASES-Clipped-At-Bytes", str(clipped_at))
             self.send_header("Content-Length", str(len(body)))
@@ -551,7 +553,9 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     raise _RequestError(502, str(exc)) from None
                 self._json(200, {"models": names})
                 return
-            if match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/(analysis\.html|iteration\.md)", path):
+            if match := re.fullmatch(rf"/api/eval/jobs/({_JOB_ID})/(analysis\.html|iteration\.md|diagnostics\.zip)", path):
+                if match[2] == "diagnostics.zip" and self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                    raise _RequestError(403, "请从本机门户下载脱敏诊断包。")
                 if fields and fields != {"download": ["1"]}:
                     raise _RequestError(400, "报告参数有误。")
                 job = self._local_eval_settings().tasks.get(match[1])
@@ -560,6 +564,11 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, *, jobs_dir: Path | N
                     raise _RequestError(403, "正式验收不提供逐题诊断。")
                 if review.get("status") != "ready" or not review.get("performance"):
                     raise _RequestError(404, "暂无性能报告，请在任务页面查看分析状态。")
+                if match[2] == "diagnostics.zip":
+                    if not review["performance"].get("panels"):
+                        raise _RequestError(404, "暂无可分享的诊断数据。")
+                    self._send(200, eval_share.archive(review), "application/zip", filename="ases-diagnostics.zip")
+                    return
                 if match[2] == "iteration.md":
                     if not review["performance"].get("iteration"):
                         raise _RequestError(404, "此报告缺少迭代单，请重新分析。")

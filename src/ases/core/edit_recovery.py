@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 from ases import tokens
 from ases.core.bash import BashResult
+from ases.core.edit_history import ReadHistory
 from ases.core.protocol import Action
 from ases.index.partition import Region
 
@@ -37,7 +39,25 @@ HTTP_ERROR = re.compile(r"The upstream model gateway returned HTTP ([45][0-9]{2}
 REPLY_CODES = frozenset(_REPLIES.values()) | {"gateway", "other"}
 
 
-def _passed_suite(command: str, output: str) -> bool:
+TURN_KINDS = ("explore", "edit", "test", "no_action", "other")
+TEST_RESULTS = {"before_edit", "unknown", "nonzero", "changed", "unsupported", "no_summary", "passed"}
+_TEST = re.compile(r"(?:go[ \t]+test|(?:python3?[ \t]+-m[ \t]+)?pytest|npm[ \t]+test|cargo[ \t]+test)\b")
+
+
+def _turn_kind(action: Action) -> str:
+    if action.action in {"invalid", "prose"}:
+        return "no_action"
+    if action.action in {"replace", "create_file", "delegate"}:
+        return "edit"
+    if action.action in {"read", "read_file", "read_symbol", "list_files", "grep", "expand", "callers",
+                         "impact", "list_regions", "ask_region", "consult"}:
+        return "explore"
+    if action.action == "bash" and isinstance(cmd := action.args.get("command"), str) and _TEST.match(cmd.strip()):
+        return "test"
+    return "other"
+
+
+def _passed_suite(command: str, output: str) -> bool | None:
     """Accept only direct, unfiltered runs with a positive runner summary."""
     # No shell operators, pipes, run filters or arbitrary target paths. The
     # process status alone doesn't distinguish a passing suite from zero tests.
@@ -47,7 +67,7 @@ def _passed_suite(command: str, output: str) -> bool:
     if re.fullmatch(r"(?:python3?[ \t]+-m[ \t]+)?pytest(?:[ \t]+(?:-[qvx]+|--disable-warnings))*", command):
         return bool(re.search(r"(?m)^[= ]*[1-9]\d* passed\b.*\bin [\d.]+s\b", output)
                     and not re.search(r"\b[1-9]\d* (?:failed|errors?|deselected)\b", output))
-    return False
+    return None
 
 
 def reply_category(reason: object) -> str:
@@ -65,6 +85,7 @@ class EditRecovery:
 
     length_stop: str = ""
     reasoning_cutoffs: int = 0
+    reasoning_steps: list[int] = field(default_factory=list)
     reasoning_wait_ms: int = 0
     reasoning_output: int = 0
     metered_cutoffs: int = 0
@@ -73,6 +94,10 @@ class EditRecovery:
     reasoning_relapses: int = 0
     focused: bool = False
     focused_turns: int = 0
+    history: ReadHistory | None = None
+    after_focus_left: int = 0
+    after_focus_turns: int = 0
+    after_focus_cutoffs: int = 0
     finish_by: float | None = None
     remaining: int | None = None
     edited: bool = False
@@ -81,6 +106,9 @@ class EditRecovery:
     steps_left: int = 0
     step_closing_turns: int = 0
     last_change_step: int = 0
+    turn_counts: Counter[str] = field(default_factory=Counter)
+    last_test_step: int = 0
+    last_test_result: str = ""
     last_passed_test_step: int = 0
     verified_test_step: int = 0
     early_finish_step: int = 0
@@ -126,16 +154,32 @@ class EditRecovery:
         return self.step_closing and self.edited and self.steps_left <= reserve
 
     def observe_bash(self, step: int, command: object, result: BashResult) -> None:
-        if self.finish_by is None or not self.last_change_step:
+        if self.finish_by is None:
             return
         cmd = command.strip() if isinstance(command, str) else ""
-        if result.returncode != 0 or result.changed:
-            self.verified_test_step = 0
-        elif _passed_suite(cmd, result.text):
-            self.last_passed_test_step = self.verified_test_step = step
-        elif not re.fullmatch(r"git (?:status(?: --short)?|diff(?: --check| --stat)?)", cmd):
-            # An unrecognised shell pipeline could mask a later failing test.
-            self.verified_test_step = 0
+        if _TEST.match(cmd):
+            self.last_test_step = step
+            if result.returncode is None:
+                self.last_test_result = "unknown"
+            elif result.returncode:
+                self.last_test_result = "nonzero"
+            elif result.changed:
+                self.last_test_result = "changed"
+            elif not self.last_change_step:
+                self.last_test_result = "before_edit"
+            elif (passed := _passed_suite(cmd, result.text)) is None:
+                self.last_test_result = "unsupported"
+            elif not passed:
+                self.last_test_result = "no_summary"
+            else:
+                self.last_test_result = "passed"
+                self.last_passed_test_step = self.verified_test_step = step
+                return
+        elif result.returncode == 0 and not result.changed and re.fullmatch(
+                r"git (?:status(?: --short)?|diff(?: --check| --stat)?)", cmd):
+            return
+        # An unrecognised shell pipeline could mask a later failing test.
+        self.verified_test_step = 0
 
     def changed(self, step: int) -> None:
         self.last_change_step = step
@@ -152,16 +196,28 @@ class EditRecovery:
 
     def record(self, action: Action) -> None:
         self.repeated_read = False
+        if self.finish_by is not None:
+            self.turn_counts[_turn_kind(action)] += 1
+        if self.after_focus_left:
+            self.after_focus_left -= 1
+            self.after_focus_turns += 1
+            if self.length_stop == "reasoning_limit":
+                self.after_focus_cutoffs += 1
+                self.after_focus_left = 0
         if self.length_stop:
             self.total_cutoffs += 1
             self.cutoffs += 1
             if self.length_stop == "reasoning_limit":
                 self.reasoning_cutoffs += 1
+                if self.history is not None and len(self.reasoning_steps) < 16:
+                    self.reasoning_steps.append(self.turn_counts.total())
                 # One usable action clears the failure streak, but does not
                 # necessarily mean it is safe to restore the full history.
                 if self.recent_limit and self.cutoffs == 1:
                     self.reasoning_relapses += 1
                 self.focused = self.focus_on_first or self.recent_limit > 0
+                if self.focused and self.history is not None:
+                    self.history.cutoff()
                 self.recent_limit = 8
             self.streak.append(self.length_stop)
             self.length_stop = ""
@@ -178,6 +234,8 @@ class EditRecovery:
             if self.recent_limit:
                 self.recent_limit -= 1
                 if not self.recent_limit:
+                    if self.focused:
+                        self.after_focus_left = 8
                     self.focused = False
 
     @property
@@ -250,6 +308,9 @@ class EditRecovery:
     def telemetry(self) -> dict:
         result = {}
         if self.step_limit and self.finish_by is not None:
+            result.update({f"turns_{kind}": self.turn_counts[kind] for kind in TURN_KINDS})
+            if self.last_test_step:
+                result.update(last_test_step=self.last_test_step, last_test_result=self.last_test_result)
             result.update(step_limit=self.step_limit, step_closing_turns=self.step_closing_turns,
                           last_change_step=self.last_change_step, last_passed_test_step=self.last_passed_test_step,
                           verified_test_step=self.verified_test_step,
@@ -258,6 +319,9 @@ class EditRecovery:
             result.update(output_cutoffs=self.total_cutoffs, resumed_after_cutoff=self.recovered,
                           recovery_expert=int(self.expert_requested))
         if self.reasoning_cutoffs:
+            if self.history is not None:
+                result.update(self.history.telemetry(), after_focus_turns=self.after_focus_turns,
+                              after_focus_cutoffs=self.after_focus_cutoffs)
             result.update(reasoning_cutoffs=self.reasoning_cutoffs, extended_output=self.extended_output,
                           focus_after=1 if self.focus_on_first else 2, reasoning_relapses=self.reasoning_relapses,
                           reasoning_wait_ms=self.reasoning_wait_ms, focused_turns=self.focused_turns)

@@ -23,6 +23,7 @@ from ases.agent_package import AgentSettings
 from ases.bench.schema import Task
 from ases.cli_solve import solve_workspace
 from ases.core.bash import run_bash
+from ases.core.edit_history import ReadHistory
 from ases.core.edit_opening import OpeningReport
 from ases.core.handoff import read_events
 from ases.core.handoff_context import FINAL_CONTEXT
@@ -153,6 +154,24 @@ def _model(route: str | None, *, opencode_alias: bool = False, window: int | Non
 def _attempt_secrets(*values: str | None) -> tuple[str, ...]:
     return tuple(value for value in values
                  if value and len(value) >= 12 and value.strip("/ ").casefold().replace("_", "-") not in _PLACEHOLDERS)
+
+
+def _cutoff_samples(steps: list[int], turns: int, entries: list[dict], run_id: str) -> list[dict]:
+    """Never shift billing rows onto the wrong turn after retries or failed calls."""
+    main = [row for row in entries if row.get("run_id") == run_id]
+    aligned = len(main) == turns and all(row.get("status") == 200 and not row.get("rejected") for row in main)
+    samples = []
+    for step in steps:
+        sample = {"step": step}
+        if aligned:
+            for name, pos in (("before", step - 2), ("at", step - 1), ("after", step)):
+                if not 0 <= pos < len(main):
+                    continue
+                row = main[pos]
+                if not row.get("unmetered") and not row.get("usage_estimated") and row.get("prompt_tokens"):
+                    sample[name] = [row["prompt_tokens"], row.get("cache_hit")]
+        samples.append(sample)
+    return samples
 
 
 def _opening_counts(report: OpeningReport, entries: list[dict]) -> dict[str, int]:
@@ -385,6 +404,7 @@ def _run(args: argparse.Namespace) -> int:
             # Keep the same short history after the first recovery action. No
             # change to the output allowance, retry limit or expert trigger.
             exchange.recovery.focus_on_first = True
+            exchange.recovery.history = ReadHistory()
         parallel = standard and "experts" in selected
         edit = EditOptions(tool_mode=True, bash=bash, defer_index=True, show_map="map" in selected,
                            tool_names=names, on_split=split, recovery=exchange.recovery,
@@ -431,6 +451,9 @@ def _run(args: argparse.Namespace) -> int:
                         telemetry["scout_handoff"] = opencode.handoff
                 try:
                     entries = ledger.entries(run_id, family=True)
+                    if steps := exchange.recovery.reasoning_steps:
+                        telemetry["reasoning_samples"] = _cutoff_samples(
+                            steps, exchange.recovery.turn_counts.total(), entries, run_id)
                     usage = summarize(entries)
                     if settings.window is not None:
                         telemetry.update({field: usage[field] for field in ("unmetered", "rejected", "max_delivered_tokens")})

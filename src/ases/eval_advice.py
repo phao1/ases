@@ -38,13 +38,17 @@ def advise(r: dict, ratios: dict) -> list[dict]:
         policy = {1: "首次纯推理截断即持续精简", 2: "近期再次截断才持续精简"}.get(trigger, "历史记录未标明精简策略")
         compare = ("保留首次触发作为实验组，以近期再次触发作为对照组。" if trigger == 1 else
                    "仅对比首次触发和近期再次触发两种持续精简策略。")
+        if trigger == 1 and r.get("reasoning_relapses") == 0:
+            compare = ("短期复发为 0。保持首次触发，核对精简结束后是否重新发送长原文，以及随后 8 轮的截断情况。"
+                       if r.get("after_focus_turns") is None else
+                       "保持首次触发，比较恢复时保留旧原文和改用地址两组的后续截断、输入用量及补读次数。")
         add("P0", "reasoning", "主控编排 · 输出预算与截断恢复", "让推理及时转为可执行动作",
             "core/edit_recovery.py · EditRecovery.record / instruction",
             f"{r['reasoning_cutoffs']} 次只有推理而没有动作。消耗 {fmt(r['reasoning_output_tokens'])} 输出 Token"
             f"（占输出 {fmt(r['cutoff_output_share'], '%')}），累计等待 {fmt(r.get('reasoning_s'), ' 秒')}"
             f"（与程序用时之比 {fmt(r['cutoff_time_share'], '%')}）。{policy}。"
             f"恢复后短期再次截断 {fmt(r.get('reasoning_relapses'))} 次。",
-            compare + "固定工具、专家并发和输出上限，核对恢复后是否再次截断。",
+            compare + "固定工具、专家并发和输出上限。",
             "比较 reasoning_relapses、reasoning_cutoffs、reasoning_output_tokens 与 reasoning_wait_ms")
     if r["exhausted"]:
         if r.get("early_finish_step"):
@@ -65,12 +69,16 @@ def advise(r: dict, ratios: dict) -> list[dict]:
     if r["failed"] and not r["exhausted"]:
         return actions
     if (ratios.get("requests") or 0) > 1 and r["calls"]["main"]:
+        change = ("按探索、修改、验证记录请求数。仅将同一版本重复投递的长输出替换为地址，保留新差异和错误摘要，"
+                  "观察是否引起额外的重复读取。")
+        if r.get("turns_explore") is not None:
+            change = ("按动作核对多出的轮次。对比旧长原文改用地址前后的输入用量、重叠补读和测试覆盖，"
+                      "无地址替代记录时不归因于该策略。")
         add("P1", "steps", "主控编排 · 上下文复用", "减少重复投递和探索轮次",
             "core/orchestrator.py · _solve_edit / _take_turn",
             f"总请求为基线的 {fmt(ratios['requests'], '×')}，平均每次用量为 {fmt(ratios.get('mean'), '×')}。"
             f"主控 {r['calls']['main']} 次，精简历史 {fmt(r['focused_turns'])} 轮。",
-            "按探索、修改、验证记录请求数。仅将同一版本重复投递的长输出替换为地址，保留新差异和错误摘要，"
-            "观察是否引起额外的重复读取。",
+            change,
             "主控请求数、平均单次用量、非缓存输入与总 Token 下降，测试覆盖不降")
     if r["retrievals"] and (r["repeat_retrievals"] or r["retrieval_hits"] == 0):
         hit = "程序中断，最终引用待核实" if r["failed"] else f"登记命中 {fmt(r['retrieval_hits'])} 次"

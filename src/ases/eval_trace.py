@@ -9,7 +9,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from math import isfinite
 
-from ases.core.edit_recovery import HTTP_ERROR, REPLY_CODES, reply_category
+from ases.core.edit_recovery import HTTP_ERROR, REPLY_CODES, TEST_RESULTS, TURN_KINDS, reply_category
 from ases.core.source_metrics import numeric_metrics
 from ases.privacy import SecretRedactor
 
@@ -122,18 +122,41 @@ OPENING_COUNTERS = ("opening_regions", "opening_replies", "opening_evidence", "o
                     "opening_peak", "opening_ms", "opening_tokens")
 
 
+def cutoff_samples(value: object) -> list[dict]:
+    samples = []
+    for row in value[:16] if isinstance(value, list) else ():
+        if not isinstance(row, dict) or type(step := row.get("step")) is not int or not 1 <= step <= 200:
+            continue
+        if samples and step <= samples[-1]["step"]:
+            continue
+        sample = {"step": step}
+        for name in ("before", "at", "after"):
+            pair = row.get(name)
+            if (isinstance(pair, list) and len(pair) == 2 and all(type(n) is int for n in pair)
+                    and 0 <= pair[1] <= pair[0] <= 200_000):
+                sample[name] = pair
+        samples.append(sample)
+    return samples
+
+
 def _telemetry(value: dict) -> dict:
     counters = ("splits", "regions", "window", "requested_window", "max_delivered_tokens", "time_limit_s",
                 *OPENING_COUNTERS,
                 "output_cutoffs", "reasoning_cutoffs", "extended_output", "resumed_after_cutoff", "recovery_expert",
                 "reasoning_wait_ms", "reasoning_output_tokens", "focused_turns", "closing_turns",
                 "focus_after", "reasoning_relapses",
+                "after_focus_turns", "after_focus_cutoffs", "archived_reads", "archive_references", "archive_rereads",
+                "last_test_step", *(f"turns_{kind}" for kind in TURN_KINDS),
                 "step_limit", "step_closing_turns", "last_change_step",
                 "last_passed_test_step", "verified_test_step", "early_finish_step", "done_step",
                 "unmetered", "rejected", "opencode_steps", "new_files", "expert_claims", "retained_claims",
                 "board_claims", "reviewed_claims", "stale_claims", "conflicting_claims")
     result = {key: value[key] for key in counters if key in value and
               (type(value[key]) is int and _number(value[key]) is not None or key == "regions" and value[key] is None)}
+    if isinstance(status := value.get("last_test_result"), str) and status in TEST_RESULTS:
+        result["last_test_result"] = status
+    if samples := cutoff_samples(value.get("reasoning_samples")):
+        result["reasoning_samples"] = samples
     tail = value.get("unusable_tail")
     if (isinstance(tail, list) and 1 <= len(tail) <= 8
             and all(isinstance(item, str) and item in REPLY_CODES for item in tail)):

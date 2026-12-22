@@ -17,6 +17,7 @@ from ases import eval_tools, eval_trace, eval_transport, platform
 from ases.bench.schema import Task
 from ases.core import git_patch, orchestrator
 from ases.core.bash import BashResult
+from ases.core.edit_history import ReadHistory
 from ases.core.edit_opening import select_regions
 from ases.core.edit_recovery import EditRecovery
 from ases.core.handoff import Address, Claim, HandoffRecorder
@@ -700,6 +701,18 @@ def test_passing_local_suite_does_not_mask_missing_done(mock_attempt, monkeypatc
     assert events[-1]["result"] == "Step limit reached"
     stats = events[-1]["ases"]
     assert stats["early_finish_step"] == 3 and stats["done_step"] == 0
+
+
+def test_command_tracking_does_not_qualify_a_pipeline(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 13)
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: _GO_PASS)
+    requests, events, _ = mock_attempt([_function("Read", file="value.py"), _edit(),
+                                       _function("Bash", command="go test ./... | tail"), _done()])
+    stats = eval_trace.parse_records(events)["summary"]["ases"]
+    assert len(requests[3]["tools"]) > 1
+    assert stats["last_test_step"] == 3 and stats["last_test_result"] == "unsupported"
+    assert stats["turns_explore"] == stats["turns_edit"] == stats["turns_test"] == stats["turns_other"] == 1
+    assert stats["turns_no_action"] == stats["verified_test_step"] == 0
 
 
 def test_shell_change_after_tests_invalidates_early_reserve(mock_attempt, monkeypatch):
@@ -1390,6 +1403,106 @@ def test_early_focus_sends_less_history_in_controlled_replay(mock_attempt, monke
     assert [r["max_tokens"] for r in current] == [r["max_tokens"] for r in control]
     assert after[-1]["ases"]["reasoning_relapses"] == before[-1]["ases"]["reasoning_relapses"] == 1
     assert sum(map(estimate_prompt, current)) < sum(map(estimate_prompt, control))
+
+
+def test_after_focus_reuses_addresses_preserving_tests_edits_and_new_reads(mock_attempt, monkeypatch, tmp_path):
+    _standard_scout(monkeypatch, 200)
+    old = "".join(f"old_evidence_{i} = 'a long line for the source history replay of the main loop'\n"
+                  for i in range(80))
+    (tmp_path / "past.py").write_text(old)
+    first = _function("Read", file="past.py")
+    read = _function("Read", file="value.py", scratchpad="keep the checkpoint")
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: BashResult("Bash exit code 1.\nfailure_marker", returncode=1))
+    replies = [first, _function("Bash", command="pytest"), read, read, _reasoning_limit(), *([read] * 8),
+               first, _edit(file="past.py", old="old_evidence_0", new="new_evidence_0"), first, _done()]
+    requests, events, _ = mock_attempt(replies)
+    assert "old_evidence_20" in _user(requests[4])
+    restored = _user(requests[13])
+    assert "old_evidence_20" not in restored
+    assert all(s in restored for s in ('file="past.py" start_line=1 end_line=80', "failure_marker",
+                                        "keep the checkpoint", "Fix value.py"))
+    assert "old_evidence_20" in _user(requests[14])
+    assert "file changed since this read" in _user(requests[15])
+    assert "new_evidence_0" in _user(requests[-1])
+    assert all(estimate_prompt(req) + req["max_tokens"] <= 200_000 for req in requests)
+    assert "old_evidence_20" in str(events) and "private-reasoning-marker" not in str(requests)
+    stats = eval_trace.parse_records(events)["summary"]["ases"]
+    assert stats["archived_reads"] == 1 and stats["archive_references"] == 4 and stats["archive_rereads"] == 1
+    assert stats["after_focus_turns"] == 4 and stats["after_focus_cutoffs"] == 0
+    assert stats["last_test_result"] == "nonzero" and stats["turns_no_action"] == 1
+    # Replay the same actions with only restoration changed.
+    final = (tmp_path / "past.py").read_text()
+    (tmp_path / "past.py").write_text(old)
+    monkeypatch.setattr(ReadHistory, "cutoff", lambda self: None)
+    control, _, _ = mock_attempt(replies)
+    assert final == (tmp_path / "past.py").read_text()
+    assert "old_evidence_20" in _user(control[13])
+    assert requests[:13] == control[:13]
+    assert sum(map(estimate_prompt, requests)) < sum(map(estimate_prompt, control))
+
+
+def test_history_preserves_recent_partial_and_changed_reads_and_absolute_indices():
+    history = ReadHistory()
+    raw = "evidence" * 800
+    for pos, path in enumerate(("unchanged", "changed", "partial", "recent1", "recent2"), start=3):
+        history.observe(pos, (Address(path, 4, 90),), raw)
+    history.delivered([raw, raw, raw[:500], raw, raw], 3)
+    history.delivered([raw] * 5, 3)
+    history.changed({"changed"})
+    history.cutoff()
+    original = [raw] * 5
+    refs = history.project(original, 3)
+    assert "unchanged" in refs[0] and refs[1:] == original[1:]
+    assert original == [raw] * 5 and history.project([raw], 7) == [raw]
+    assert history.telemetry()["archive_references"] == 0
+    history.delivered(refs, 3)
+    assert history.telemetry()["archive_references"] == 1
+
+
+def test_address_savings_do_not_resurrect_out_of_budget_history():
+    history = ReadHistory()
+    raw = "large_page " * 600
+    obs = ["leave_out " * 430, raw, "recent1", "recent2"]
+    history.observe(1, (Address("long.py", 3, 80),), raw)
+    for _ in range(2):
+        history.delivered(obs, 0)
+    history.cutoff()
+    st = orchestrator.LoopState(task_text="task", observations=obs)
+    window = orchestrator.MAX_OUTPUT + 3100
+    # Recomposition can shrink the available prompt while the index keeps
+    # the large-window history policy.
+    budgets = orchestrator.Budgets.for_window(200_000)
+    control = orchestrator._compose("solve", None, st, window, budgets, tool_mode=True)
+    recovery = EditRecovery(history=history, finish_by=10)
+    view = orchestrator.PromptView()
+    revised = orchestrator._compose("solve", None, st, window, budgets, tool_mode=True, recovery=recovery, view=view)
+    assert "leave_out" not in str(control) and "large_page" in str(control)
+    assert "leave_out" not in str(revised) and "large_page" not in str(revised)
+    assert view.offset == 1 and "long.py" in view.observations[0] and view.observations[-2:] == obs[-2:]
+    assert st.observations[1] == raw
+
+
+def test_reasoning_stop_after_recovery_is_outside_the_short_relapse_window(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 200)
+    read = _function("Read", file="value.py")
+    _, events, _ = mock_attempt([_reasoning_limit(), *[read] * 8, _reasoning_limit(), _edit(), _done()])
+    stats = eval_trace.parse_records(events)["summary"]["ases"]
+    assert stats["reasoning_relapses"] == 0 and stats["reasoning_cutoffs"] == 2
+    assert stats["after_focus_turns"] == stats["after_focus_cutoffs"] == 1
+    assert [row["step"] for row in stats["reasoning_samples"]] == [1, 10]
+    assert stats["archived_reads"] == stats["archive_references"] == 0
+
+
+def test_sample_only_aligned_main_turns_and_ignore_unmetered_calls():
+    rows = [{"run_id": "main", "status": 200, "prompt_tokens": n, "cache_hit": 3} for n in (10, 20, 30)]
+    rows.insert(0, {"run_id": "main.expert", "status": 200, "prompt_tokens": 999})
+    assert eval_agent._cutoff_samples([2], 3, rows, "main") == [
+        {"step": 2, "before": [10, 3], "at": [20, 3], "after": [30, 3]}]
+    assert eval_agent._cutoff_samples([2], 2, rows, "main") == [{"step": 2}]
+    rows[2]["unmetered"] = True
+    assert "at" not in eval_agent._cutoff_samples([2], 3, rows, "main")[0]
+    rows[2]["status"] = 502
+    assert eval_agent._cutoff_samples([2], 3, rows, "main") == [{"step": 2}]
 
 
 def test_standard_scout_soft_finish_preserves_actual_edit_and_done(mock_attempt, monkeypatch, tmp_path):

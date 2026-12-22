@@ -469,6 +469,10 @@ function renderExperimentReport(job, choose, detail, request, reload) {
   function diagnoses() {
     const section = evalSection('执行诊断与优化建议', '');
     section.classList.add('experiment-diagnosis');
+    section.id = 'experiment-diagnosis';
+    section.setAttribute('data-analysis-status', diagnosis?.status || 'waiting');
+    section.setAttribute('data-analysis-source', diagnosis?.source === 'inferhub' ? 'inferhub' :
+      diagnosis?.model_error ? 'fallback' : diagnosis?.source === 'rules' ? 'rules' : 'pending');
     if (diagnosis?.status === 'skipped') {
       section.append(element('p', '实验已停止，跳过自动分析。', 'note'));
       return section;
@@ -515,7 +519,13 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       const download = element('a', '下载离线报告', 'button-link');
       download.href = view.href + '?download=1';
       download.download = `ases-analysis-${job.id}.html`;
-      actions.prepend(view, download);
+      const share = element('a', '下载脱敏诊断 ZIP', 'button-link');
+      share.id = 'experiment-diagnostics-zip';
+      share.href = `/api/eval/jobs/${job.id}/diagnostics.zip`;
+      share.download = 'ases-diagnostics.zip';
+      actions.prepend(share, view, download);
+      section.append(element('p', '交给仓库 Agent 时请使用脱敏诊断 ZIP。包含匿名指标、问题依据、优化方向和复测条件。' +
+        '不含题目、内部编号、源码、日志原文或模型自由文本。其他下载仅供本机复查。', 'note'));
       const iteration = diagnosis.performance.iteration;
       if (iteration) {
         const handoff = element('a', '下载优化迭代单', 'button-link');
@@ -531,6 +541,13 @@ function renderExperimentReport(job, choose, detail, request, reload) {
       }
       const panel = diagnosis.performance.panels[0];
       if (panel.notes.length) section.append(element('p', panel.notes[0]));
+      for (const row of panel.rows || []) {
+        if (!row.progress?.length) continue;
+        const details = element('details');
+        details.append(element('summary', `${row.name} · 主控动作、截断前后用量与测试记录`));
+        for (const fact of row.progress) details.append(element('p', fact));
+        section.append(details);
+      }
       if (panel.actions.length) {
         const top = panel.actions[0];
         section.append(element('p', `${panel.task} · ${top.priority} · ${top.tech}　${top.observed}`));

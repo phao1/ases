@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections import defaultdict
 from html import escape
 
-from ases import eval_holdout
+from ases import eval_holdout, eval_trace
+from ases.core.edit_recovery import TURN_KINDS
 
 # docs/09 §2 and docs/19 §2. A solver switch can affect multiple capabilities.
 _AXES = (
@@ -86,6 +87,42 @@ def _line(value: object) -> str:
     return escape(" ".join(str(value).split())).replace("\\", "\\\\").replace("[", "\\[").replace("`", "\\`")
 
 
+def progress_facts(row: dict) -> list[str]:
+    facts = []
+    if samples := eval_trace.cutoff_samples(row.get("reasoning_samples")):
+        records = []
+        previous = None
+        for sample in samples:
+            step = sample["step"]
+            gap = f"（间隔 {step - previous}）" if previous is not None else ""
+            usage = " → ".join("/".join(map(str, sample[k])) if k in sample else "—"
+                               for k in ("before", "at", "after"))
+            records.append(f"第 {step} 步{gap} {usage}")
+            previous = step
+        facts.append("纯推理截断前一轮、当轮、后一轮的主控输入/缓存 Token（最多 16 次，缺失或无法对齐显示 —）　"
+                     + "。".join(records) + "。")
+    counts = [row.get(f"turns_{key}") for key in TURN_KINDS]
+    if all(type(n) is int and n >= 0 for n in counts):
+        explore, edit, test, missing, other = counts
+        facts.append(f"主控按返回动作统计，探索 {explore} 轮，编辑工具 {edit} 轮，测试命令 {test} 轮，"
+                     f"无有效动作 {missing} 轮，其他 {other} 轮。其他含未识别的 Bash 命令和交卷。")
+    labels = {"before_edit": "此前尚未记录文件改动", "unknown": "未取得退出码",
+              "nonzero": "命令退出码非零", "changed": "执行期间文件有改动",
+              "unsupported": "命令形式不满足整套测试识别条件", "no_summary": "未识别到非空通过摘要",
+              "passed": "当时通过本地验证"}
+    step, status = row.get("last_test_step"), row.get("last_test_result")
+    if type(step) is int and step > 0 and isinstance(status, str) and status in labels:
+        facts.append(f"最近识别到的测试命令在第 {step} 步，{labels[status]}。")
+    turns, stops = row.get("after_focus_turns"), row.get("after_focus_cutoffs")
+    if type(turns) is int and type(stops) is int and 0 <= stops <= turns:
+        facts.append(f"每次结束精简后观察最多 8 轮，共观察 {turns} 轮，其中 {stops} 轮再次发生纯推理截断。")
+    reads, refs, rereads = (row.get(key) for key in ("archived_reads", "archive_references", "archive_rereads"))
+    if all(type(n) is int and n >= 0 for n in (reads, refs, rereads)):
+        facts.append(f"以地址替代 {reads} 条旧长原文，累计发送地址 {refs} 次。此后有 {rereads} 次读取与"
+                     "未改动的替代区间重叠，无法据此断定补读原因。")
+    return facts
+
+
 def finish_fact(row: dict) -> str:
     """Describe local evidence separately from grading, including unrecorded older runs."""
     checked, early, done = (row.get(k) for k in ("verified_test_step", "early_finish_step", "done_step"))
@@ -119,8 +156,8 @@ def _baseline(panels: list[dict]) -> list[str]:
                       row["reasoning_cutoffs"], row["reasoning_relapses"])
             lines.append("| " + " | ".join(_line(x).replace("|", "&#124;") if x is not None else "—"
                                            for x in values) + " |")
-            if fact := finish_fact(row):
-                milestones.append(f"- T{alias} / 第 {panel['rep']} 轮 · {_line(row['name'])}　{fact}")
+            if detail := "".join([*progress_facts(row), finish_fact(row)]):
+                milestones.append(f"- T{alias} / 第 {panel['rep']} 轮 · {_line(row['name'])}　{detail}")
     return lines + (["", *milestones] if milestones else []) + [""]
 
 

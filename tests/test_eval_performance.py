@@ -7,7 +7,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from ases import eval_archive, eval_diagnosis, eval_iteration, eval_metrics, eval_profile_inputs, eval_report, eval_trace
+from ases import eval_archive, eval_diagnosis, eval_iteration, eval_metrics, eval_profile_inputs, eval_report, eval_share, eval_trace
 
 
 class Platform:
@@ -132,6 +132,27 @@ def test_early_finish_evidence_reaches_report_and_handoff_without_claiming_a_gra
     assert "第 188 步本地测试通过，但第 189 步又有修改" in eval_iteration.finish_fact(stale)
 
 
+def test_progress_includes_restored_turns_and_recognized_test_outcome_only():
+    plan, arms, traces = pair()
+    stats = traces["full"][1, "20"]["ases"]
+    stats.update(focus_after=1, reasoning_relapses=0, after_focus_turns=22, after_focus_cutoffs=3,
+                 archived_reads=6, archive_references=45, archive_rereads=2, last_test_step=186,
+                 last_test_result="unsupported", turns_explore=88, turns_edit=32, turns_test=10,
+                 turns_no_action=14, turns_other=56)
+    d = review(plan, arms, traces)
+    facts = next(e for e in d["evidence"] if e["arm"] == 0)["facts"]
+    page, handoff = eval_report.render(d).decode(), eval_iteration.handoff(d).decode()
+    for signal in ("探索 88 轮", "第 186 步", "不满足整套测试识别条件", "累计发送地址 45 次",
+                   "2 次读取", "共观察 22 轮，其中 3 轮再次发生纯推理截断"):
+        assert signal in page and signal in handoff and signal in "".join(facts)
+    assert "保留首次触发作为实验组" not in handoff
+    assert not eval_iteration.progress_facts({})
+    assert not eval_iteration.progress_facts({"last_test_step": 2, "last_test_result": "sensitive-raw-log"})
+    data = eval_trace.parse_records([{"type": "result", "ases": {
+        "after_focus_cutoffs": -2, "turns_other": True, "last_test_result": "sensitive-raw-log"}}])
+    assert not {"last_test_result", "after_focus_cutoffs", "turns_other"}.intersection(data["summary"]["ases"])
+
+
 def test_no_inferred_cost_for_missing_peer_or_partial_stop():
     plan, arms, traces = pair()
     attempt = arms[0]["rounds"][0]["attempts"][0]
@@ -142,6 +163,47 @@ def test_no_inferred_cost_for_missing_peer_or_partial_stop():
     panel = review(plan, arms, {})["performance"]["panels"][0]
     assert len(panel["rows"]) == 1 and panel["rows"][0]["total"] is None and not panel["actions"]
     assert "performance" not in eval_diagnosis.diagnose({**plan, "formal": True}, arms, traces, metrics={})
+
+
+def test_share_rebuilds_anonymous_metrics_and_model_selections_without_free_text():
+    d = review(*pair(), client=Platform())
+    secret = "private-agent-sentinel 10.22.33.44 /internal/source.go Authorization: Bearer fixture"
+    d.update(source="inferhub", model=secret, findings=[{"title": secret}], summary=secret, note=secret)
+    d["performance"].update(title=secret, model=secret)
+    panel = d["performance"]["panels"][0]
+    panel.update(task=secret, rep=secret, notes=[secret], ratios={"platform_s": secret})
+    row = panel["rows"][0]
+    row.update(name=secret, eid=99182731234, aid=secret, last_test_result=secret, step_limit=secret,
+               evidence=secret, tail=[secret], progress=[secret], subtype=secret,
+               reasoning_samples=[{"step": 6, "at": [987, 654], "before": [secret, 1], "code": secret}])
+    panel["actions"][0].update(change=secret, hypothesis=secret, experiment=secret, title=secret, code=secret)
+    payload = eval_share.archive(d)
+    assert payload == eval_share.archive(d)
+    with ZipFile(BytesIO(payload)) as archive:
+        assert archive.testzip() is None
+        assert archive.namelist() == ["report.md", "iteration.md", "metrics.json"]
+        for name in archive.namelist():
+            body = archive.read(name).decode()
+            assert not any(s in body for s in ("private-", "99182731234", "10.22.33.44", "Authorization",
+                                                "source.go", "src/ases", "Bearer", "http://", "https://"))
+        case = json.loads(archive.read("metrics.json"))["cases"][0]
+        assert case["case"] == "T1 / R1" and case["actions"][0]["model_selected"]
+        assert case["rows"][0]["total"] == 17572768 and case["ratios"]["total"] == pytest.approx(2.78, abs=.01)
+        assert case["rows"][0]["reasoning_samples"] == [{"step": 6, "at": [987, 654]}]
+        assert "79/79" in archive.read("report.md").decode()
+        assert "端侧模型匹配" in archive.read("iteration.md").decode()
+
+
+def test_share_preserves_missing_information_and_rules_after_model_failure():
+    plan, arms, traces = pair()
+    arms[1]["rounds"][0]["attempts"][0]["historical"] = True
+    d = review(plan, arms, traces)
+    d["model_error"] = "private-endpoint"
+    with ZipFile(BytesIO(eval_share.archive(d))) as z:
+        payload = json.loads(z.read("metrics.json"))
+        assert payload["source"] == "fallback" and payload["cases"][0]["ratios"] == {}
+        assert "private-endpoint" not in z.read("report.md").decode()
+        assert "使用本机规则" in z.read("report.md").decode()
 
 
 def test_client_404_preserves_report_and_agent_gets_fixed_facts_with_technology(monkeypatch):
