@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 
 from ases import tokens
+from ases.core.bash import BashResult
 from ases.core.protocol import Action
 from ases.index.partition import Region
 
@@ -34,6 +35,19 @@ _REPLIES = {
 
 HTTP_ERROR = re.compile(r"The upstream model gateway returned HTTP ([45][0-9]{2})\. Retry the previous action")
 REPLY_CODES = frozenset(_REPLIES.values()) | {"gateway", "other"}
+
+
+def _passed_suite(command: str, output: str) -> bool:
+    """Accept only direct, unfiltered runs with a positive runner summary."""
+    # No shell operators, pipes, run filters or arbitrary target paths. The
+    # process status alone doesn't distinguish a passing suite from zero tests.
+    go_flags = r"(?:[ \t]+(?:-count=1|-race|-v))*"
+    if re.fullmatch(r"go[ \t]+test" + go_flags + r"[ \t]+\./\.\.\." + go_flags, command):
+        return bool(re.search(r"(?m)^ok[ \t]+\S+[ \t]+(?:\d+(?:\.\d+)?s|\(cached\))[ \t]*$", output))
+    if re.fullmatch(r"(?:python3?[ \t]+-m[ \t]+)?pytest(?:[ \t]+(?:-[qvx]+|--disable-warnings))*", command):
+        return bool(re.search(r"(?m)^[= ]*[1-9]\d* passed\b.*\bin [\d.]+s\b", output)
+                    and not re.search(r"\b[1-9]\d* (?:failed|errors?|deselected)\b", output))
+    return False
 
 
 def reply_category(reason: object) -> str:
@@ -67,6 +81,10 @@ class EditRecovery:
     steps_left: int = 0
     step_closing_turns: int = 0
     last_change_step: int = 0
+    last_passed_test_step: int = 0
+    verified_test_step: int = 0
+    early_finish_step: int = 0
+    done_step: int = 0
     repeated_read: bool = False
     extended_output: int = 0
     streak: list[str] = field(default_factory=list)
@@ -85,6 +103,8 @@ class EditRecovery:
         self.steps_left = limit - used
         if self.step_closing:
             self.step_closing_turns += 1
+            if self.done_only and self.steps_left > 2 and not self.early_finish_step:
+                self.early_finish_step = used + 1
         if self.finish_by is not None and self.finish_by - now <= 900:
             self.remaining = max(0, int(self.finish_by - now))
             self.closing_turns += 1
@@ -101,11 +121,25 @@ class EditRecovery:
 
     @property
     def done_only(self) -> bool:
-        # Leave a retry for a malformed final answer. Never synthesize a result.
-        return self.step_closing and self.edited and self.steps_left <= 2
+        # Expand the two-turn reserve only for the currently tested revision.
+        reserve = 10 if self.verified_test_step > self.last_change_step > 0 else 2
+        return self.step_closing and self.edited and self.steps_left <= reserve
+
+    def observe_bash(self, step: int, command: object, result: BashResult) -> None:
+        if self.finish_by is None or not self.last_change_step:
+            return
+        cmd = command.strip() if isinstance(command, str) else ""
+        if result.returncode != 0 or result.changed:
+            self.verified_test_step = 0
+        elif _passed_suite(cmd, result.text):
+            self.last_passed_test_step = self.verified_test_step = step
+        elif not re.fullmatch(r"git (?:status(?: --short)?|diff(?: --check| --stat)?)", cmd):
+            # An unrecognised shell pipeline could mask a later failing test.
+            self.verified_test_step = 0
 
     def changed(self, step: int) -> None:
         self.last_change_step = step
+        self.verified_test_step = 0
         self.recent_reads.clear()
         self.repeated_read = False
 
@@ -154,6 +188,9 @@ class EditRecovery:
         budget = (f"{self.steps_left} of {self.step_limit} steps left including this turn and done. "
                   if self.step_closing else "")
         if self.done_only or self.remaining is not None and self.remaining <= 180 and self.edited:
+            if self.verified_test_step:
+                budget += (f"Local tests passed at step {self.verified_test_step} with no subsequent recorded edit. "
+                           "This does not establish the external grade. ")
             return (budget + "Close out the current patch now. Call done with what changed, tests actually run, "
                     "and any remaining failures or uncertainty. Do not start another investigation.")
         hints = []
@@ -214,7 +251,9 @@ class EditRecovery:
         result = {}
         if self.step_limit and self.finish_by is not None:
             result.update(step_limit=self.step_limit, step_closing_turns=self.step_closing_turns,
-                          last_change_step=self.last_change_step)
+                          last_change_step=self.last_change_step, last_passed_test_step=self.last_passed_test_step,
+                          verified_test_step=self.verified_test_step,
+                          early_finish_step=self.early_finish_step, done_step=self.done_step)
         if self.total_cutoffs:
             result.update(output_cutoffs=self.total_cutoffs, resumed_after_cutoff=self.recovered,
                           recovery_expert=int(self.expert_requested))

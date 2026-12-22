@@ -112,6 +112,26 @@ def test_passing_step_stop_has_attributable_costs_technical_actions_and_portable
         assert "private-" not in document and "下一轮优先复核什么" in page
 
 
+def test_early_finish_evidence_reaches_report_and_handoff_without_claiming_a_grade():
+    plan, arms, traces = pair()
+    stats = traces["full"][1, "20"]
+    stats["ases"].update(last_change_step=181, verified_test_step=190, early_finish_step=191, done_step=0)
+    d = review(plan, arms, traces)
+    row = d["performance"]["panels"][0]["rows"][0]
+    fact = eval_iteration.finish_fact(row)
+    assert "第 190 步通过" in fact and "第 191 步起只允许 done" in fact and "未记录到成功交卷" in fact
+    assert fact in eval_report.render(d).decode() and fact in eval_iteration.handoff(d).decode()
+    evidence = next(e for e in d["evidence"] if e["arm"] == 0)
+    assert fact in evidence["facts"] and fact in evidence["step_detail"]
+    assert evidence["passed"] and evidence["execution_failed"]
+    action = next(a for a in d["performance"]["panels"][0]["actions"] if a["id"] == "finish")
+    assert "第 191 步已开始只允许 done" in action["change"]
+    assert not eval_iteration.finish_fact({"last_change_step": 181})
+    assert "第 192 步完成交卷" in eval_iteration.finish_fact({**row, "done_step": 192})
+    stale = dict(last_change_step=189, last_passed_test_step=188, verified_test_step=0, early_finish_step=0, done_step=199)
+    assert "第 188 步本地测试通过，但第 189 步又有修改" in eval_iteration.finish_fact(stale)
+
+
 def test_no_inferred_cost_for_missing_peer_or_partial_stop():
     plan, arms, traces = pair()
     attempt = arms[0]["rounds"][0]["attempts"][0]

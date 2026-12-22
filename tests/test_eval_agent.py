@@ -18,6 +18,7 @@ from ases.bench.schema import Task
 from ases.core import git_patch, orchestrator
 from ases.core.bash import BashResult
 from ases.core.edit_opening import select_regions
+from ases.core.edit_recovery import EditRecovery
 from ases.core.handoff import Address, Claim, HandoffRecorder
 from ases.core.techniques import Techniques
 from ases.gateway.chat import estimate_prompt
@@ -657,6 +658,98 @@ def test_reserve_two_turns_for_explicit_finish_after_edit(mock_attempt, monkeypa
     stats = eval_trace.parse_records(events)["summary"]["ases"]
     assert stats["step_limit"] == 43 and stats["step_closing_turns"] == 40
     assert stats["last_change_step"] == 1 and "closing_turns" not in stats
+    assert stats["verified_test_step"] == stats["early_finish_step"] == 0 and stats["done_step"] == 43
+
+
+_GO_PASS = BashResult("Bash exit code 0.\n?  example/lib [no test files]\nok\texample/app\t0.12s\n", returncode=0)
+
+
+def test_current_passing_suite_reserves_ten_steps_but_still_requires_done(mock_attempt, monkeypatch, tmp_path):
+    _standard_scout(monkeypatch, 13)
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: _GO_PASS)
+    requests, events, _ = mock_attempt([_edit(), _function("Bash", command="go test -count=1 ./..."),
+                                       _function("Read", file="value.py"),
+                                       _function("Write", file="blocked.py", content="late"), _done("Checked")])
+    assert len(requests[2]["tools"]) > 1
+    for body in requests[3:]:
+        assert [tool["function"]["name"] for tool in body["tools"]] == ["done"]
+        assert "Local tests passed at step 2" in _user(body)
+    assert not (tmp_path / "blocked.py").exists()
+    assert events[-1]["result"] == "Checked"
+    stats = eval_trace.parse_records(events)["summary"]["ases"]
+    assert stats["last_change_step"] == 1 and stats["verified_test_step"] == 2
+    assert stats["last_passed_test_step"] == 2
+    assert stats["early_finish_step"] == 4 and stats["done_step"] == 5
+
+
+def test_new_edit_reopens_repair_until_retested(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 13)
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: _GO_PASS)
+    check = _function("Bash", command="go test ./...")
+    requests, events, _ = mock_attempt([_edit(), check, _edit(old="value = 2", new="value = 3"), check, _done()])
+    assert len(requests[3]["tools"]) > 1 and len(requests[4]["tools"]) == 1
+    stats = events[-1]["ases"]
+    assert stats["last_change_step"] == 3 and stats["verified_test_step"] == 4
+    assert stats["early_finish_step"] == stats["done_step"] == 5
+
+
+def test_passing_local_suite_does_not_mask_missing_done(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 5)
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: _GO_PASS)
+    _, events, _ = mock_attempt([_edit(), _function("Bash", command="go test ./..."), *[_done(" ")] * 3], status=1)
+    assert events[-1]["result"] == "Step limit reached"
+    stats = events[-1]["ases"]
+    assert stats["early_finish_step"] == 3 and stats["done_step"] == 0
+
+
+def test_shell_change_after_tests_invalidates_early_reserve(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 13)
+    results = iter([_GO_PASS, BashResult("updated", frozenset({"value.py"}), 0)])
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: next(results))
+    requests, events, _ = mock_attempt([_edit(), _function("Bash", command="go test ./..."),
+                                       _function("Bash", command="format value.py"), _done()])
+    assert len(requests[3]["tools"]) > 1
+    stats = eval_trace.parse_records(events)["summary"]["ases"]
+    assert stats["last_change_step"] == 3 and stats["last_passed_test_step"] == 2
+    assert stats["verified_test_step"] == stats["early_finish_step"] == 0
+
+
+@pytest.mark.parametrize("cmd,result", [
+    ("echo PASS", _GO_PASS), ("go test ./... | tail", _GO_PASS), ("go test ./... || true", _GO_PASS),
+    ("go test ./...\necho ok", _GO_PASS), ("go test -run TestSmall ./...", _GO_PASS),
+    ("go test ./...", BashResult("ok\tx\t1.0s\nFAIL", returncode=1)),
+    ("go test ./...", BashResult(_GO_PASS.text)), ("go test ./...", BashResult(_GO_PASS.text, frozenset({"x"}), 0)),
+    ("go test ./...", BashResult("?  x [no test files]\nok\tx\t0.11s [no tests to run]", returncode=0)),
+    ("pytest -q", BashResult("no tests ran", returncode=0)),
+    ("pytest -q", BashResult("1 passed, 2 deselected in 0.02s", returncode=0)),
+    ("pytest --collect-only", BashResult("1 passed in 0.02s", returncode=0)),
+])
+def test_ambiguous_or_failed_checks_cannot_cut_off_repairs(cmd, result):
+    state = EditRecovery(finish_by=9999)
+    state.changed(181)
+    state.observe_bash(189, "go test ./...", _GO_PASS)
+    assert state.verified_test_step == 189
+    state.observe_bash(190, cmd, result)
+    state.prepare(0, True, used=190, limit=200)
+    assert not state.done_only and not state.verified_test_step and not state.early_finish_step
+    assert state.last_passed_test_step == 189
+
+
+def test_unedited_or_nonstandard_runs_never_gain_early_reserve():
+    passed = BashResult("Bash exit code 0.\n=== 2 passed in 0.02s ===", returncode=0)
+    state = EditRecovery(finish_by=9999)
+    state.observe_bash(179, "pytest", passed)
+    assert not state.verified_test_step
+    state.changed(180)
+    state.observe_bash(181, "python3 -m pytest -q", passed)
+    state.observe_bash(182, "git diff --check", BashResult("", returncode=0))
+    state.prepare(0, True, used=190, limit=200)
+    assert state.done_only and state.verified_test_step == 181
+    other = EditRecovery()
+    other.changed(180)
+    other.observe_bash(181, "pytest", passed)
+    other.prepare(0, True, used=190, limit=200)
+    assert not other.done_only and "verified_test_step" not in other.telemetry()
 
 
 def test_rereading_same_range_after_an_edit_does_not_trigger_repeat_warning(mock_attempt, monkeypatch):

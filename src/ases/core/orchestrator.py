@@ -1235,6 +1235,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                     handoff.finish(view, st.steps, text_claims(summary))
                 if options.tool_mode and on_action is not None:
                     on_action(action, summary)
+                if recovery is not None:
+                    recovery.done_step = st.steps + 1
                 return SolveOutcome(summary,
                                     {"steps": st.steps + 1, "trace": st.trace}, scratchpad=st.scratchpad)
             out = ("Cannot finish: " + ("tests are failing.\n" + detail if not ok
@@ -1249,6 +1251,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             omit = context.omit if context is not None else idx.knowledge.omit if idx.knowledge else idx.omit
             shell = options.bash(workdir, a, limit, omit)
             out = shell.text
+            if recovery is not None and manual_tests:
+                recovery.observe_bash(st.steps + 1, a.get("command"), shell)
             if shell.changed:
                 git_patch.include_created(workdir, initial_paths, shell.changed, from_shell=True)
                 edited = True
@@ -1329,6 +1333,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                         paths = context.changed(watched)
                         refresh_changed(paths)
             edited = edited or bool(paths) or (changed if standalone else bool(_git(workdir, "diff", "--stat").strip()))
+            if recovery is not None and (changed or paths):
+                recovery.changed(st.steps + 1)
             if context is None:
                 refresh_index()
         elif options.tool_mode and action.action in {"invalid", "prose"}:

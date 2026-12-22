@@ -129,6 +129,7 @@ def _telemetry(value: dict) -> dict:
                 "reasoning_wait_ms", "reasoning_output_tokens", "focused_turns", "closing_turns",
                 "focus_after", "reasoning_relapses",
                 "step_limit", "step_closing_turns", "last_change_step",
+                "last_passed_test_step", "verified_test_step", "early_finish_step", "done_step",
                 "unmetered", "rejected", "opencode_steps", "new_files", "expert_claims", "retained_claims",
                 "board_claims", "reviewed_claims", "stale_claims", "conflicting_claims")
     result = {key: value[key] for key in counters if key in value and

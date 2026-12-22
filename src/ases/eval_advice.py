@@ -47,12 +47,20 @@ def advise(r: dict, ratios: dict) -> list[dict]:
             compare + "固定工具、专家并发和输出上限，核对恢复后是否再次截断。",
             "比较 reasoning_relapses、reasoning_cutoffs、reasoning_output_tokens 与 reasoning_wait_ms")
     if r["exhausted"]:
-        add("P0", "finish", "主控编排 · 步数预算与交卷", "将验证结果接入结束条件",
+        if r.get("early_finish_step"):
+            change = (f"第 {r['early_finish_step']} 步已开始只允许 done。核对随后几轮是否截断或缺少有效摘要，"
+                      "只调整交卷提示的长度，保留显式交卷要求。")
+        elif r.get("early_finish_step") == 0:
+            change = ("未触发提前收尾。核对最后改动后的测试命令、退出码和通过摘要，"
+                      "检查验证是否过晚，或后续改动是否让验证失效。未核实前保留修复机会。")
+        else:
+            change = ("本次日志未记录提前收尾策略。对比固定预留 2 步与当前版本测试通过后预留 10 步，"
+                      "验证失败或缺失时不提前关闭修复机会。")
+        add("P0", "finish", "主控编排 · 步数预算与交卷", "核对验证与交卷时机",
             "core/edit_recovery.py · EditRecovery.done_only / core/orchestrator.py · _solve_edit",
             f"主控调用 {fmt(r['calls']['main'])} 次，限时收尾 {fmt(r['closing_turns'])} 轮，"
             f"步数收尾 {fmt(r['step_closing_turns'])} 轮，最终耗尽步数。平台判题与程序退出分别核算。",
-            "用当前补丁版本绑定测试结果。仅在目标测试通过且之后无新修改时，将只允许 done 的预留从 2 步提至 10 步。"
-            "验证失败或缺失时不提前关闭修复机会，耗尽时如实报告。",
+            change,
             "step_limit 不再触发，agent_exit 为 0，核对收尾轮数和 f2p、p2p 通过数")
     if r["failed"] and not r["exhausted"]:
         return actions

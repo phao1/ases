@@ -86,8 +86,27 @@ def _line(value: object) -> str:
     return escape(" ".join(str(value).split())).replace("\\", "\\\\").replace("[", "\\[").replace("`", "\\`")
 
 
+def finish_fact(row: dict) -> str:
+    """Describe local evidence separately from grading, including unrecorded older runs."""
+    checked, early, done = (row.get(k) for k in ("verified_test_step", "early_finish_step", "done_step"))
+    if not all(type(step) is int and step >= 0 for step in (checked, early, done)):
+        return ""
+    passed, changed = row.get("last_passed_test_step"), row.get("last_change_step")
+    if checked:
+        check = f"当前补丁的本地测试在第 {checked} 步通过"
+    elif type(passed) is int and passed > 0:
+        reason = f"第 {changed} 步又有修改" if type(changed) is int and changed > passed else "后续命令使验证失效"
+        check = f"第 {passed} 步本地测试通过，但{reason}"
+    else:
+        check = "当前补丁没有可用于提前收尾的测试记录"
+    reserve = f"第 {early} 步起只允许 done" if early else "未提前预留交卷步数"
+    finish = f"第 {done} 步完成交卷" if done else "未记录到成功交卷"
+    return f"{check}，{reserve}，{finish}。"
+
+
 def _baseline(panels: list[dict]) -> list[str]:
     aliases = {}
+    milestones = []
     lines = ["## 复测基线", "", "题目按本单顺序编号。平台耗时与程序耗时分列，缺失项用 — 表示。", "",
              "| 题 / 轮 | 方案 | 证据 | 判题 | 程序 | 平台秒 | 程序秒 | 含缓存 Token | 非缓存 Token | 主控调用 | 纯推理截断 | 恢复后再截断 |",
              "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|"]
@@ -100,7 +119,9 @@ def _baseline(panels: list[dict]) -> list[str]:
                       row["reasoning_cutoffs"], row["reasoning_relapses"])
             lines.append("| " + " | ".join(_line(x).replace("|", "&#124;") if x is not None else "—"
                                            for x in values) + " |")
-    return lines + [""]
+            if fact := finish_fact(row):
+                milestones.append(f"- T{alias} / 第 {panel['rep']} 轮 · {_line(row['name'])}　{fact}")
+    return lines + (["", *milestones] if milestones else []) + [""]
 
 
 def handoff(diagnosis: dict) -> bytes:

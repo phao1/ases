@@ -17,6 +17,7 @@ _COUNTERS = ("output_cutoffs", "reasoning_cutoffs", "reasoning_output_tokens", "
              "focus_after", "reasoning_relapses", "expansions", "unused_expansions", "expert_claims",
              "retained_claims", "stale_claims", "conflicting_claims",
              "step_limit", "last_change_step", "retrievals", "retrieval_hits", "repeat_retrievals",
+             "last_passed_test_step", "verified_test_step", "early_finish_step", "done_step",
              "retrieval_tokens", "board_claims", "reviewed_claims", "regions", "splits", "opencode_steps",
              "opening_regions", "opening_calls", "opening_peak", "opening_replies", "opening_evidence",
              "opening_ms", "opening_tokens", "unmetered", "rejected", "window", "max_delivered_tokens")

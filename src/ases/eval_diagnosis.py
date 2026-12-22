@@ -466,6 +466,9 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     if case["smoke"] and passed and error:
         facts.append("程序异常结束，平台仍将本次作答判为通过。请分别看待判题结果和程序退出状态。")
     trace = _trace_facts(case["trace"], facts)
+    finish = eval_iteration.finish_fact(summary.get("ases") or {})
+    if finish:
+        facts.append(finish)
     detail = _detail(client, case, facts) if client and not error and not passed else None
     checks = []
     issues = {trace, detail}
@@ -507,7 +510,7 @@ def _evidence(case: dict, configs: list[dict], ident: str, client: EvalPlatform 
     if issue == "step_limit":
         steps = _step_facts(summary)
         facts.extend(item for item in steps if item not in facts)
-        evidence["step_detail"] = "".join(steps)
+        evidence["step_detail"] = "".join(steps) + finish
     if case["smoke"] and not summary and error:
         evidence["no_trace"] = True
     if checks:

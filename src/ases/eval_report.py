@@ -3,6 +3,7 @@
 from html import escape
 
 from ases.eval_advice import fmt
+from ases.eval_iteration import finish_fact
 from ases.eval_performance import grade
 from ases.eval_profile_inputs import proposal_facts
 
@@ -143,6 +144,8 @@ def _path(r: dict) -> str:
             parts.append(f"<p>其中有 {fmt(r['tail_repeats'])} 次读取或命令参数重复，需要结合文件有无变化判断。</p>")
     if r.get("last_change_step"):
         parts.append(f"<p>主控最后记录修改在第 {fmt(r['last_change_step'])} 步。</p>")
+    if fact := finish_fact(r):
+        parts.append(f"<p>{_e(fact)}</p>")
     if r["milestones"]:
         marks = [f"{label} #{r['milestones'][key]}" for key, label in
                  (("edit", "修改"), ("test", "测试命令"), ("commit", "提交命令")) if key in r["milestones"]]

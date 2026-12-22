@@ -59,6 +59,7 @@ sys.exit(7)
     result = bash.run_bash(tmp_path, {"command": shlex.join([sys.executable, "-c", program])}, 600,
                            (tmp_path / "private.json",), private_values=("test-only-value",))
     assert result.changed == {"before.py", "added.py", "removed.py"}
+    assert result.returncode == 7
     for text in ("exit code 7", "HEAD-STDOUT", "HEAD-STDERR", "TAIL-STDOUT", "TAIL-STDERR", "truncated"):
         assert text in result.text
     assert len(result.text) < 2_000
@@ -67,6 +68,7 @@ sys.exit(7)
 def test_bash_timeout_kills_process_group(tmp_path):
     result = bash.run_bash(tmp_path, {"command": "sleep 30 & printf '%s\\n' $!; wait", "timeout": 0.5}, 500, ())
     assert "timed out after 0.5 seconds (exit code -9)" in result.text
+    assert result.returncode is None
     pid = int(result.text.splitlines()[1])
     if sys.platform == "linux":
         stat_path = Path(f"/proc/{pid}/stat")
@@ -85,7 +87,8 @@ def test_bash_timeout_kills_process_group(tmp_path):
 def test_bash_falls_back_to_sh_caps_timeout_and_reports_exceptions(tmp_path, monkeypatch):
     sh = shutil.which("sh")
     monkeypatch.setattr(bash.shutil, "which", lambda name: sh if name == "sh" else None)
-    assert "via sh" in bash.run_bash(tmp_path, {"command": "printf 'via sh'"}, 500, ()).text
+    result = bash.run_bash(tmp_path, {"command": "printf 'via sh'"}, 500, ())
+    assert "via sh" in result.text and result.returncode == 0
     seen = []
 
     def failed(shell, command, root, timeout, env, output):
@@ -93,7 +96,8 @@ def test_bash_falls_back_to_sh_caps_timeout_and_reports_exceptions(tmp_path, mon
         raise OSError("scripted subprocess error")
 
     monkeypatch.setattr(bash, "_execute", failed)
-    assert "scripted subprocess error" in bash.run_bash(tmp_path, {"command": "anything"}, 500, ()).text
+    result = bash.run_bash(tmp_path, {"command": "anything"}, 500, ())
+    assert "scripted subprocess error" in result.text and result.returncode is None
     assert "Bash failed" in bash.run_bash(tmp_path, {"command": "anything", "timeout": 900}, 500, ()).text
     assert "positive" in bash.run_bash(tmp_path, {"command": "anything", "timeout": 0}, 500, ()).text
     assert seen == [(sh, 120), (sh, 600)]
