@@ -51,8 +51,8 @@ def select_regions(regions: list[Region], task: str, available: int) -> list[Reg
 
 def opening_review(idx: Index, workdir: Path, task: str, *, llm: CallBudget, run_id: str, window: int,
                    context: ProtocolRun | None, recorder: HandoffRecorder | None) -> OpeningReport | None:
-    # Leave at least an edit and a finish call for the main model.
-    selected = select_regions(idx.regions, task, llm.remaining(reserve=2))
+    # Leave the main model an edit, a verification run and a finish call.
+    selected = select_regions(idx.regions, task, llm.remaining(reserve=3))
     if len(selected) < 2:
         return None
     started = time.monotonic()

@@ -6,6 +6,7 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ases import tokens
 from ases.core.bash import BashResult
@@ -41,7 +42,18 @@ REPLY_CODES = frozenset(_REPLIES.values()) | {"gateway", "other"}
 
 TURN_KINDS = ("explore", "edit", "test", "no_action", "other")
 TEST_RESULTS = {"before_edit", "unknown", "nonzero", "changed", "unsupported", "no_summary", "passed"}
+_CD = re.compile(r"""cd[ \t]+(?:--[ \t]+)?(?P<path>'[^'\n]+'|"[^"\n]+"|[^'"&;|\s]+)[ \t]*(?P<op>&&|;|\n)\s*""")
 _TEST = re.compile(r"(?:go[ \t]+test|(?:python3?[ \t]+-m[ \t]+)?pytest|npm[ \t]+test|cargo[ \t]+test)\b")
+SUITE_GUIDANCE = ("After the last edit run the full local suite directly from the checkout root with Bash "
+                  "(go test ./..., python -m pytest -q, cargo test or npm test as applicable). "
+                  "No pipes, filters or partial targets. Fix failures and retest. "
+                  "Only call done after a verified pass on the current patch.")
+
+
+def _test_command(command: str) -> bool:
+    """Recognize attempts for feedback, including commands that cannot certify a pass."""
+    prefix = _CD.match(command)
+    return bool(_TEST.match(command, prefix.end() if prefix else 0))
 
 
 def _turn_kind(action: Action) -> str:
@@ -52,21 +64,38 @@ def _turn_kind(action: Action) -> str:
     if action.action in {"read", "read_file", "read_symbol", "list_files", "grep", "expand", "callers",
                          "impact", "list_regions", "ask_region", "consult"}:
         return "explore"
-    if action.action == "bash" and isinstance(cmd := action.args.get("command"), str) and _TEST.match(cmd.strip()):
+    if action.action == "bash" and isinstance(cmd := action.args.get("command"), str) and _test_command(cmd.strip()):
         return "test"
     return "other"
 
 
-def _passed_suite(command: str, output: str) -> bool | None:
+def _passed_suite(command: str, output: str, workdir: Path | None = None) -> bool | None:
     """Accept only direct, unfiltered runs with a positive runner summary."""
-    # No shell operators, pipes, run filters or arbitrary target paths. The
-    # process status alone doesn't distinguish a passing suite from zero tests.
-    go_flags = r"(?:[ \t]+(?:-count=1|-race|-v))*"
+    # A literal cd back to the checkout with && preserves the suite's status.
+    # Do not normalize paths through '..', follow shell expansions or trust a subdirectory.
+    if prefix := _CD.match(command):
+        path = prefix["path"]
+        if path.startswith(("'", '"')):
+            path = path[1:-1]
+        at_root = path in (".", "./") or (workdir is not None and workdir.is_absolute()
+                                         and path.rstrip("/") == workdir.as_posix())
+        if prefix["op"] != "&&" or not at_root or re.search(r"[$\x60\\*?\[]", path):
+            return None
+        command = command[prefix.end():]
+    command = re.sub(r"[ \t]+2>&1$", "", command)
+    go_flags = r"(?:[ \t]+(?:-count(?:=|[ \t]+)1|-race|-v))*"
     if re.fullmatch(r"go[ \t]+test" + go_flags + r"[ \t]+\./\.\.\." + go_flags, command):
-        return bool(re.search(r"(?m)^ok[ \t]+\S+[ \t]+(?:\d+(?:\.\d+)?s|\(cached\))[ \t]*$", output))
+        return bool(re.search(r"(?m)^ok[ \t]+\S+[ \t]+(?:\d+(?:\.\d+)?s|\(cached\))[ \t]*$", output)
+                    and not re.search(r"(?m)^(?:FAIL\b|--- FAIL:|panic:)", output))
     if re.fullmatch(r"(?:python3?[ \t]+-m[ \t]+)?pytest(?:[ \t]+(?:-[qvx]+|--disable-warnings))*", command):
         return bool(re.search(r"(?m)^[= ]*[1-9]\d* passed\b.*\bin [\d.]+s\b", output)
                     and not re.search(r"\b[1-9]\d* (?:failed|errors?|deselected)\b", output))
+    if re.fullmatch(r"cargo[ \t]+test(?:[ \t]+--workspace)?", command):
+        return bool(re.search(r"(?m)^test result: ok\. [1-9]\d* passed; 0 failed;", output)
+                    and not re.search(r"test result: FAILED|\b[1-9]\d* (?:failed|filtered out)", output))
+    if re.fullmatch(r"npm[ \t]+test", command):
+        return bool(re.search(r"(?m)^Tests:\s+([1-9]\d*) passed, \1 total\s*$", output)
+                    and not re.search(r"(?m)^FAIL\b|\b[1-9]\d* failed\b", output))
     return None
 
 
@@ -148,16 +177,25 @@ class EditRecovery:
         return self.step_closing or self.remaining is not None
 
     @property
-    def done_only(self) -> bool:
-        # Expand the two-turn reserve only for the currently tested revision.
-        reserve = 10 if self.verified_test_step > self.last_change_step > 0 else 2
-        return self.step_closing and self.edited and self.steps_left <= reserve
+    def verified(self) -> bool:
+        return self.verified_test_step > self.last_change_step > 0
 
-    def observe_bash(self, step: int, command: object, result: BashResult) -> None:
-        if self.finish_by is None:
-            return
+    @property
+    def done_only(self) -> bool:
+        return self.step_closing and self.edited and self.verified and self.steps_left <= 10
+
+    def check_completion(self) -> tuple[bool, str]:
+        if not self.edited:
+            return False, "No files have changed."
+        if self.verified:
+            return True, ""
+        if self.last_test_step > self.last_change_step and self.last_test_result != "passed":
+            return False, f"Last local check at step {self.last_test_step}: {self.last_test_result}."
+        return False, "No valid passing test record for the current patch."
+
+    def observe_bash(self, step: int, command: object, result: BashResult, *, workdir: Path | None = None) -> None:
         cmd = command.strip() if isinstance(command, str) else ""
-        if _TEST.match(cmd):
+        if _test_command(cmd):
             self.last_test_step = step
             if result.returncode is None:
                 self.last_test_result = "unknown"
@@ -167,7 +205,7 @@ class EditRecovery:
                 self.last_test_result = "changed"
             elif not self.last_change_step:
                 self.last_test_result = "before_edit"
-            elif (passed := _passed_suite(cmd, result.text)) is None:
+            elif (passed := _passed_suite(cmd, result.text, workdir)) is None:
                 self.last_test_result = "unsupported"
             elif not passed:
                 self.last_test_result = "no_summary"
@@ -245,28 +283,25 @@ class EditRecovery:
     def instruction(self) -> str:
         budget = (f"{self.steps_left} of {self.step_limit} steps left including this turn and done. "
                   if self.step_closing else "")
-        if self.done_only or self.remaining is not None and self.remaining <= 180 and self.edited:
-            if self.verified_test_step:
-                budget += (f"Local tests passed at step {self.verified_test_step} with no subsequent recorded edit. "
-                           "This does not establish the external grade. ")
+        if self.done_only or (self.remaining is not None and self.remaining <= 180 and self.edited and self.verified):
+            budget += (f"Local tests passed at step {self.verified_test_step} with no subsequent recorded edit. "
+                       "This does not establish the external grade. ")
             return (budget + "Close out the current patch now. Call done with what changed, tests actually run, "
                     "and any remaining failures or uncertainty. Do not start another investigation.")
         hints = []
         if self.repeated_read:
             hints.append("This source address was read recently without a recorded change. Use the evidence to "
-                         "make a small edit, run a focused check or finish. Re-read only to resolve a specific gap.")
+                         "make a small edit or verify the patch. Re-read only to resolve a specific gap.")
         if self.closing:
             if self.remaining is not None:
                 budget += f"Soft completion target in {self.remaining}s. "
             if not self.edited:
                 guidance = ("No edit recorded. Use the evidence already gathered to make the smallest correct change. "
-                            "Reserve a turn for done. Do not repeat broad searches.")
-            elif self.step_closing and self.steps_left <= 10:
-                guidance = ("Finish now. Fix only known blocking issues. Use a short targeted check if needed. "
-                            "Reserve the last two turns for done. Report any unchecked work honestly.")
+                            "Reserve turns for the full test suite and done. Do not repeat broad searches.")
+            elif not self.verified:
+                guidance = "Avoid expanding scope. Reserve time for verification and done. " + SUITE_GUIDANCE
             else:
-                guidance = ("Avoid expanding the scope. Complete the current patch, review the diff, run a short "
-                            "targeted check, then call done. Report incomplete work honestly.")
+                guidance = "Local verification passed. Call done if complete. Retest after any further edit."
             hints.append(budget + guidance)
         if self.focused and not self.cutoffs:
             reason = "Reasoning limit." if self.reasoning_cutoffs == 1 else "Repeated reasoning limits."

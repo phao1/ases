@@ -10,6 +10,7 @@ from ases import tokens
 from ases.bench.schema import Task
 from ases.bench.synth.tasks import make_tasks
 from ases.core import orchestrator as orch
+from ases.core.bash import BashResult
 from ases.gateway.client import FakeClient
 
 
@@ -52,6 +53,21 @@ def repo(tmp_path: Path) -> Path:
 
 def _act(action: str, scratch: str = "", **args) -> str:
     return json.dumps({"scratchpad": scratch, "action": action, "args": args})
+
+
+def test_manual_done_requires_current_verification_without_recovery_options(repo: Path):
+    task = Task("manual", "U1", 0, 0, "Update the fee.")
+    llm = FakeClient(replies=[
+        _act("replace", file="pkg/b.py", old="FEE = 5", new="FEE = 4"),
+        _act("done", summary="unchecked"),
+        _act("bash", command="pytest -q"),
+        _act("done", summary="verified"),
+    ])
+    options = orch.EditOptions(bash=lambda *_: BashResult("2 passed in 0.02s", returncode=0))
+    out = orch.solve(task, repo, llm=llm, pi=None, run_id="manual", window=32000, standalone=True,
+                     multi_agent=False, max_steps=4, edit_options=options)
+    assert len(llm.calls) == 4 and "Cannot finish" in llm.calls[2]["messages"][1]["content"]
+    assert out.answer_text == "verified" and "error" not in out.meta
 
 
 def _ecc_prompt_messages(tmp_path: Path, **options) -> bytes:

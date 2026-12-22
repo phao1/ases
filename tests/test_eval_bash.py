@@ -1,3 +1,4 @@
+import os
 import shlex
 import shutil
 import subprocess
@@ -9,9 +10,31 @@ import pytest
 
 from ases import eval_agent, platform
 from ases.core import bash
+from ases.core.edit_recovery import EditRecovery
 from ases.core.orchestrator import SolveOutcome
 
 pytestmark = pytest.mark.skipif(platform.WINDOWS, reason="The eval binary and Bash tool use POSIX process groups")
+
+
+def test_pipeline_can_hide_a_failing_test_process(tmp_path, monkeypatch):
+    root = tmp_path / "checkout with spaces"
+    root.mkdir()
+    runner = tmp_path / "go"
+    runner.write_text("#!/bin/sh\necho FAIL\necho 'ok example/other 0.01s'\nexit 1\n")
+    runner.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    cmd = f"cd {shlex.quote(str(root))} && go test ./... 2>&1"
+    state = EditRecovery()
+    state.changed(1)
+    direct = bash.run_bash(root, {"command": cmd}, 512, ())
+    assert direct.returncode == 1
+    state.observe_bash(2, cmd, direct, workdir=root)
+    assert state.last_test_result == "nonzero" and not state.verified
+    piped = cmd + " | tail -n 1"
+    masked = bash.run_bash(root, {"command": piped}, 512, ())
+    assert masked.returncode == 0 and "ok example/" in masked.text and "FAIL" not in masked.text
+    state.observe_bash(3, piped, masked, workdir=root)
+    assert state.last_test_result == "unsupported" and not state.verified
 
 
 def test_bash_bounds_output_scrubs_environment_and_tracks_files(tmp_path, monkeypatch):

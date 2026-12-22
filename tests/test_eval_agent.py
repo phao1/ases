@@ -21,14 +21,28 @@ from ases.core.edit_history import ReadHistory
 from ases.core.edit_opening import select_regions
 from ases.core.edit_recovery import EditRecovery
 from ases.core.handoff import Address, Claim, HandoffRecorder
+from ases.core.protocol import Action
 from ases.core.techniques import Techniques
 from ases.gateway.chat import estimate_prompt
 from ases.gateway.client import ContextOverflow, FakeClient
 from ases.index.partition import Region
 
 
+_SUITE = "python -m pytest -q"
+_PY_PASS = BashResult("Bash exit code 0.\n1 passed in 0.01s\n", returncode=0)
+
+
 @pytest.fixture(autouse=True)
 def clean_settings(monkeypatch, tmp_path):
+    # Successful model scripts include an explicit full-suite turn. Never run host pytest.
+    real_bash = eval_agent.run_bash
+
+    def fixture_bash(root, args, *rest, **kwargs):
+        if args.get("command") == _SUITE:
+            return _PY_PASS
+        return real_bash(root, args, *rest, **kwargs)
+
+    monkeypatch.setattr(eval_agent, "run_bash", fixture_bash)
     # Never discover the developer's or CI runner's real OpenCode settings.
     for name in ("HOME", "USERPROFILE"):
         monkeypatch.setenv(name, str(tmp_path / "test-home"))
@@ -52,7 +66,7 @@ def test_opencode_run_applies_edits_without_external_workers(tmp_path, monkeypat
     monkeypatch.chdir(tmp_path)
 
     actions = [("read_file", {"file": settings.name}), ("replace", {"file": source.name, "old": "= 1", "new": "= 2"}),
-               ("done", {"summary": "Updated value.js"})]
+               ("bash", {"command": _SUITE}), ("done", {"summary": "Updated value.js"})]
     fake = FakeClient([json.dumps({"action": action, "args": args}) for action, args in actions])
     gateway = Mock(return_value=nullcontext(Mock(server_port=1)))
     monkeypatch.setattr(cli_solve, "make_server", gateway)
@@ -237,6 +251,8 @@ def test_runner_argv_stream_and_tool_exchange(tmp_path, monkeypatch, capsys, fai
             call = {"type": "function", "id": "call-1", "function": {"name": "Edit", "arguments":
                     json.dumps({"file": "value.py", "old": "value = 1", "new": "value = 2"})}}
             message = {"role": "assistant", "tool_calls": [call], "content": None}
+        elif len(requests) == 2:
+            message = _suite()["choices"][0]["message"]
         else:
             message = {"role": "assistant", "content": '{"action":"done","args":{"summary":"Updated value.py"}}'}
         return json.dumps({"choices": [{"message": message}]}).encode()
@@ -254,7 +270,8 @@ def test_runner_argv_stream_and_tool_exchange(tmp_path, monkeypatch, capsys, fai
     }
     assert source.read_text() == "value = 2\n" and set(tmp_path.iterdir()) == {source}
     assert all(e["session_id"] == events[0]["session_id"] for e in events)
-    assert [e["type"] for e in events] == (["system", "assistant", "user"] + ([] if failure else ["assistant"]) + ["result"])
+    after_edit = [] if failure else ["assistant", "user", "assistant"]
+    assert [e["type"] for e in events] == ["system", "assistant", "user", *after_edit, "result"]
     assert events[0]["cwd"] == str(tmp_path)
     assert events[0]["model"] == "myai/team/model"
     use = events[1]["message"]["content"][0]
@@ -263,7 +280,7 @@ def test_runner_argv_stream_and_tool_exchange(tmp_path, monkeypatch, capsys, fai
     assert use["id"] == observed["tool_use_id"] == requests[1]["messages"][-1]["tool_call_id"] == "call-1"
     assert observed["content"].startswith("replace applied") and requests[1]["messages"][-1]["content"] == observed["content"]
     last = events[-1]
-    turns = 1 if failure else 2
+    turns = 1 if failure else 3
     assert last["num_turns"] == turns and last["is_error"] is failure
     assert last["usage"] == {"input_tokens": 10 * turns, "output_tokens": 4 * turns,
                              "cache_read_input_tokens": 3 * turns, "cache_creation_input_tokens": 0}
@@ -337,6 +354,10 @@ def _function(name, **args):
 
 def _edit(**args):
     return _function("Edit", **({"file": "value.py", "old": "value = 1", "new": "value = 2"} | args))
+
+
+def _suite():
+    return _function("Bash", command=_SUITE)
 
 
 def _done(summary="Finished"):
@@ -424,11 +445,11 @@ def test_locked_window_meters_expert_and_main_calls_and_rejects_overflow(mock_at
                                question="Where is value assigned?"),
         _reply(text='{"kind":"finding","claims":[],"requests":[]}', input_tokens=195_000),
         _reply(_call("Write", {"file": "should-not-exist", "content": "rejected"}), input_tokens=200_000),
-        _edit(), _done(),
+        _edit(), _suite(), _done(),
     ])
     assert not (tmp_path / "should-not-exist").exists()
     telemetry = events[-1]["ases"]
-    assert len(requests) == 5 and telemetry["calls"] == {"main": 4, "expert": 1, "consult": 0}
+    assert len(requests) == 6 and telemetry["calls"] == {"main": 5, "expert": 1, "consult": 0}
     assert telemetry["requested_window"] == telemetry["window"] == 200_000
     assert telemetry["max_delivered_tokens"] == 195_010
     assert telemetry["unmetered"] == 0 and telemetry["rejected"] == 1
@@ -439,7 +460,7 @@ def test_locked_window_honors_smaller_provider_capacity_under_alias(mock_attempt
     _lock_window(monkeypatch, 200_000)
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"provider": {"myai": {
         "models": {"other-name": {"id": "model", "limit": {"context": 65_536, "output": 4096}}}}}}))
-    requests, events, _ = mock_attempt([_edit(), _done()])
+    requests, events, _ = mock_attempt([_edit(), _suite(), _done()])
     assert all(req["model"] == "model" and req["max_tokens"] == 4096 for req in requests)
     telemetry = events[-1]["ases"]
     assert telemetry["requested_window"] == 200_000 and telemetry["window"] == 65_536
@@ -457,7 +478,7 @@ def test_locked_profile_flags_estimated_usage_in_opencode_json(mock_attempt, mon
     _lock_window(monkeypatch, 200_000)
     reply = _edit()
     del reply["usage"]
-    mock_attempt([reply, _done()], argv=["run", "--format", "json", "-m", "myai/model", "Fix"], capture=False)
+    mock_attempt([reply, _suite(), _done()], argv=["run", "--format", "json", "-m", "myai/model", "Fix"], capture=False)
     summary = eval_trace.parse(capsys.readouterr().out)["summary"]
     assert summary["ases"]["window"] == 200_000 and summary["ases"]["unmetered"] == 1
     assert summary["failed"] is False
@@ -494,7 +515,7 @@ def test_packaged_opencode_role_and_patch_collection(mock_attempt, monkeypatch, 
         return "Investigate value.py"
 
     monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", run)
-    requests, events, _ = mock_attempt([_function("Write", file="helper.py", content="v = 2\n"), _done()])
+    requests, events, _ = mock_attempt([_function("Write", file="helper.py", content="v = 2\n"), _suite(), _done()])
     before.assert_called_once_with(tmp_path)
     diff = platform.run_git("diff", cwd=tmp_path, capture_output=True, check=True).stdout
     assert b"+++ b/helper.py" in diff and b"+v = 2" in diff and b"value.py" not in diff
@@ -542,7 +563,7 @@ def test_unusable_replies_are_observed_and_only_the_first_valid_call_is_replayed
         (500, {"error": "temporary failure"}),
         (507, {"error": "temporary storage failure"}),
         _function("Read", file="value.py"),
-        _reply(text="It should be fixed."),
+        _suite(), _reply(text="It should be fixed."),
         _reply(text="Fixed value.py and checked its contents."),
     ]
     requests, events, _ = mock_attempt(replies)
@@ -597,12 +618,12 @@ def test_context_retry_recomposes_and_preserves_the_pair_and_full_gateway_window
                                question="Where is value assigned?"),
         _reply(text='{"kind":"finding","claims":[],"requests":[]}', input_tokens=90_000),
         _edit(new="value = 2\n" + "# new code line\n" * 420),
-        _done(),
+        _suite(), _done(),
     ])
-    assert events[-1]["num_turns"] == 4
+    assert events[-1]["num_turns"] == 5
     assert all(body["max_tokens"] == 16_384 and estimate_prompt(body) + 16_384 <= 100_000 for body in requests)
     assert "tools" not in requests[3] and "response_format" in requests[3]
-    assert events[-1]["usage"]["input_tokens"] == 90_400
+    assert events[-1]["usage"]["input_tokens"] == 90_500
     assert "final_line = 42" in _user(requests[1])
     assert "full result is in the latest Observation" in requests[1]["messages"][-1]["content"]
     assert requests[1]["messages"][-2:] == requests[2]["messages"][-2:]
@@ -612,9 +633,9 @@ def test_context_retry_recomposes_and_preserves_the_pair_and_full_gateway_window
 
 def test_overflow_on_the_first_turn_can_shrink_a_small_map(mock_attempt):
     overflow = (400, {"error": {"code": "context_length_exceeded", "message": "context window exceeded"}})
-    requests, events, _ = mock_attempt([overflow, _edit(), _done()])
+    requests, events, _ = mock_attempt([overflow, _edit(), _suite(), _done()])
     assert estimate_prompt(requests[1]) < estimate_prompt(requests[0])
-    assert events[-1]["num_turns"] == 2
+    assert events[-1]["num_turns"] == 3
 
 
 def test_evaluation_step_and_call_limits(mock_attempt, monkeypatch):
@@ -641,28 +662,89 @@ def _standard_scout(monkeypatch, steps):
     monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", lambda *a, **kw: "Investigate value.py")
 
 
-def test_reserve_two_turns_for_explicit_finish_after_edit(mock_attempt, monkeypatch, tmp_path):
+def test_unverified_edit_keeps_bash_until_last_two_turns(mock_attempt, monkeypatch):
     _standard_scout(monkeypatch, 43)
     read = _function("Read", file="value.py")
-    requests, events, _ = mock_attempt([_edit(), *([read] * 40),
-                                       _function("Write", file="wrong.py", content="blocked"), _done("Edited, unchecked")])
+    requests, events, _ = mock_attempt([_edit(), *([read] * 39), _done("unchecked"), _suite(), _done("verified")])
     assert "steps left" not in _user(requests[2])
     assert "40 of 43 steps left" in _user(requests[3])
     assert "source address was read recently" in _user(requests[3])
-    assert "Reserve the last two turns" in _user(requests[-10])
-    assert len(requests[-3]["tools"]) > 1
-    for body in requests[-2:]:
-        assert [tool["function"]["name"] for tool in body["tools"]] == ["done"]
-        assert "Close out the current patch" in _user(body)
-    assert not (tmp_path / "wrong.py").exists()
-    assert events[-1]["result"] == "Edited, unchecked" and events[-1]["num_turns"] == 43
+    assert "full local suite" in _user(requests[-10])
+    assert "Cannot finish" in _user(requests[-2])
+    assert "Bash" in [t["function"]["name"] for t in requests[-2]["tools"]]
+    assert [t["function"]["name"] for t in requests[-1]["tools"]] == ["done"]
+    assert "Close out the current patch" in _user(requests[-1])
+    assert events[-1]["result"] == "verified" and events[-1]["num_turns"] == 43
     stats = eval_trace.parse_records(events)["summary"]["ases"]
     assert stats["step_limit"] == 43 and stats["step_closing_turns"] == 40
     assert stats["last_change_step"] == 1 and "closing_turns" not in stats
-    assert stats["verified_test_step"] == stats["early_finish_step"] == 0 and stats["done_step"] == 43
+    assert stats["verified_test_step"] == 42 and stats["early_finish_step"] == 0 and stats["done_step"] == 43
 
 
 _GO_PASS = BashResult("Bash exit code 0.\n?  example/lib [no test files]\nok\texample/app\t0.12s\n", returncode=0)
+
+
+@pytest.mark.parametrize("command,output,expected", [
+    ("cd '{root}' && go test -count=1 ./... 2>&1", _GO_PASS.text, "passed"),
+    ('cd -- "{root}/" && go test ./... -count 1', _GO_PASS.text, "passed"),
+    ("cd . && python3 -m pytest -q", _PY_PASS.text, "passed"),
+    ("cd '{root}/sub' && go test ./...", _GO_PASS.text, "unsupported"),
+    ("cd '{root}'; go test ./...", _GO_PASS.text, "unsupported"),
+    ("cd '{root}' && go test ./pkg 2>&1 | tail -20", _GO_PASS.text, "unsupported"),
+    ("cd '{root}' && go test ./... | tee log", _GO_PASS.text, "unsupported"),
+    ("go test ./pkg", _GO_PASS.text, "unsupported"),
+    ("go test ./...", _GO_PASS.text + "FAIL\texample/pkg\n", "no_summary"),
+    ("pytest -q", "1 passed, 1 error in 0.02s", "no_summary"),
+    ("cargo test", "test result: ok. 3 passed; 0 failed; 0 filtered out", "passed"),
+    ("cargo test", "test result: ok. 3 passed; 0 failed; 1 filtered out", "no_summary"),
+    ("npm test", "Tests:  3 passed, 3 total", "passed"),
+    ("npm test", "Tests:  2 passed, 1 failed, 3 total", "no_summary"),
+])
+def test_distinguish_attempts_from_verified_suites(tmp_path, command, output, expected):
+    root = tmp_path / "source tree"
+    cmd = command.format(root=root.as_posix())
+    state = EditRecovery(finish_by=100)
+    state.changed(197)
+    state.record(Action("bash", {"command": cmd}))
+    state.observe_bash(198, cmd, BashResult(output, returncode=0), workdir=root)
+    state.prepare(99, True, used=198, limit=200)
+    assert state.turn_counts["test"] == 1 and state.last_test_step == 198
+    assert state.last_test_result == expected
+    assert state.verified == state.done_only == (expected == "passed")
+
+
+def test_implicit_done_from_prose_also_requires_verification(mock_attempt, monkeypatch):
+    monkeypatch.setattr(eval_agent, "MAX_STEPS", 3)
+    _, events, _ = mock_attempt([_edit(), _reply(text="Complete."), _reply(text="All tests passed.")], status=1)
+    assert events[-1]["result"] == "Step limit reached"
+
+
+def test_failed_partial_run_cannot_be_overridden_by_repeated_done(mock_attempt, monkeypatch, tmp_path):
+    _standard_scout(monkeypatch, 5)
+    failed = BashResult(_GO_PASS.text + "FAIL\texample/pkg\n", returncode=1)
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: failed)
+    check = _function("Bash", command=f"cd '{tmp_path.as_posix()}' && go test ./pkg")
+    requests, events, _ = mock_attempt([_edit(), _function("Read", file="value.py"), check,
+                                       _done("not finished"), _done("passed")], status=1)
+    assert "Cannot finish" in _user(requests[-1]) and "nonzero" in _user(requests[-1])
+    assert {"Bash", "Edit"} <= {t["function"]["name"] for t in requests[-1]["tools"]}
+    stats = events[-1]["ases"]
+    assert stats["last_test_step"] == 3 and stats["last_test_result"] == "nonzero"
+    assert stats["last_passed_test_step"] == stats["done_step"] == 0
+    assert events[-1]["result"] == "Step limit reached"
+
+
+def test_rejected_done_can_repair_then_verify_from_root(mock_attempt, monkeypatch, tmp_path):
+    _standard_scout(monkeypatch, 6)
+    results = iter([BashResult("FAIL", returncode=1), _GO_PASS])
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: next(results))
+    check = _function("Bash", command=f"cd '{tmp_path.as_posix()}' && go test ./... 2>&1")
+    requests, events, _ = mock_attempt([_edit(), check, _done("failed"), _edit(old="value = 2", new="value = 3"),
+                                       check, _done("verified")])
+    assert "Cannot finish" in _user(requests[3])
+    stats = events[-1]["ases"]
+    assert stats["last_change_step"] == 4 and stats["verified_test_step"] == 5
+    assert stats["done_step"] == 6 and events[-1]["result"] == "verified"
 
 
 def test_current_passing_suite_reserves_ten_steps_but_still_requires_done(mock_attempt, monkeypatch, tmp_path):
@@ -704,15 +786,16 @@ def test_passing_local_suite_does_not_mask_missing_done(mock_attempt, monkeypatc
 
 
 def test_command_tracking_does_not_qualify_a_pipeline(mock_attempt, monkeypatch):
-    _standard_scout(monkeypatch, 13)
+    _standard_scout(monkeypatch, 4)
     monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: _GO_PASS)
     requests, events, _ = mock_attempt([_function("Read", file="value.py"), _edit(),
-                                       _function("Bash", command="go test ./... | tail"), _done()])
+                                       _function("Bash", command="go test ./... | tail"), _done()], status=1)
     stats = eval_trace.parse_records(events)["summary"]["ases"]
     assert len(requests[3]["tools"]) > 1
     assert stats["last_test_step"] == 3 and stats["last_test_result"] == "unsupported"
     assert stats["turns_explore"] == stats["turns_edit"] == stats["turns_test"] == stats["turns_other"] == 1
     assert stats["turns_no_action"] == stats["verified_test_step"] == 0
+    assert stats["done_step"] == 0 and events[-1]["result"] == "Step limit reached"
 
 
 def test_shell_change_after_tests_invalidates_early_reserve(mock_attempt, monkeypatch):
@@ -720,11 +803,13 @@ def test_shell_change_after_tests_invalidates_early_reserve(mock_attempt, monkey
     results = iter([_GO_PASS, BashResult("updated", frozenset({"value.py"}), 0)])
     monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: next(results))
     requests, events, _ = mock_attempt([_edit(), _function("Bash", command="go test ./..."),
-                                       _function("Bash", command="format value.py"), _done()])
+                                       _function("Bash", command="format value.py"), *[_done()] * 10], status=1)
+    assert "Cannot finish" in _user(requests[4])
     assert len(requests[3]["tools"]) > 1
     stats = eval_trace.parse_records(events)["summary"]["ases"]
     assert stats["last_change_step"] == 3 and stats["last_passed_test_step"] == 2
     assert stats["verified_test_step"] == stats["early_finish_step"] == 0
+    assert stats["done_step"] == 0 and events[-1]["result"] == "Step limit reached"
 
 
 @pytest.mark.parametrize("cmd,result", [
@@ -768,26 +853,26 @@ def test_unedited_or_nonstandard_runs_never_gain_early_reserve():
 def test_rereading_same_range_after_an_edit_does_not_trigger_repeat_warning(mock_attempt, monkeypatch):
     _standard_scout(monkeypatch, 200)
     read = _function("Read", file="value.py")
-    requests, _, _ = mock_attempt([read, read, _edit(), read, _done()])
+    requests, _, _ = mock_attempt([read, read, _edit(), read, _suite(), _done()])
     assert "source address was read recently" in _user(requests[2])
     assert "source address was read recently" not in _user(requests[4])
 
 
 def test_last_turn_cannot_execute_prose_actions_or_mask_failure(mock_attempt, monkeypatch, tmp_path):
-    _standard_scout(monkeypatch, 3)
+    _standard_scout(monkeypatch, 4)
     disguised = _reply(text=json.dumps({"action": "create_file", "args": {"file": "wrong.py", "content": "bad"}}))
-    requests, events, _ = mock_attempt([_edit(), disguised, _done(" ")], status=1)
-    assert not (tmp_path / "wrong.py").exists() and len(requests) == 3
+    requests, events, _ = mock_attempt([_edit(), _suite(), disguised, _done(" ")], status=1)
+    assert not (tmp_path / "wrong.py").exists() and len(requests) == 4
     assert events[-1]["result"] == "Step limit reached"
     assert (tmp_path / "value.py").read_text() == "value = 2\n"
 
 
 def test_unchanged_worktree_keeps_edit_available_and_cutoff_is_charged(mock_attempt, monkeypatch):
-    _standard_scout(monkeypatch, 4)
-    requests, events, _ = mock_attempt([_function("Read", file="value.py"), _reasoning_limit(), _edit(), _done()])
+    _standard_scout(monkeypatch, 5)
+    requests, events, _ = mock_attempt([_function("Read", file="value.py"), _reasoning_limit(), _edit(), _suite(), _done()])
     assert all("Edit" in [t["function"]["name"] for t in r["tools"]] for r in requests[:3])
     assert requests[2]["max_tokens"] == 16_384 and len(requests[-1]["tools"]) == 1
-    assert events[-1]["num_turns"] == 4 and events[-1]["ases"]["last_change_step"] == 3
+    assert events[-1]["num_turns"] == 5 and events[-1]["ases"]["last_change_step"] == 3
 
 
 def test_evaluation_has_no_dollar_cap(mock_attempt, monkeypatch):
@@ -800,15 +885,15 @@ def test_evaluation_has_no_dollar_cap(mock_attempt, monkeypatch):
     monkeypatch.setattr(eval_agent, "_model", priced)
     monkeypatch.setenv("ASES_C_RUN_USD", "0")
     monkeypatch.setenv("ASES_C_RUN_CALLS", "1")
-    requests, events, _ = mock_attempt([_edit(), _done()])
-    assert len(requests) == 2 and events[-1]["total_cost_usd"] > 0.15
+    requests, events, _ = mock_attempt([_edit(), _suite(), _done()])
+    assert len(requests) == 3 and events[-1]["total_cost_usd"] > 0.15
 
 
 def test_function_prompt_scratchpad_and_legacy_json(mock_attempt):
     requests, events, _ = mock_attempt([
         _function("Write", file="value.py", content="test", scratchpad="I read the existing file"),
         _reply(text='{"action":"replace","args":{"file":"value.py","old":"value = 1","new":"value = 2"}}'),
-        _done(),
+        _suite(), _done(),
     ])
     system, user = requests[0]["messages"]
     assert "Call exactly one function" in system["content"] and "Call exactly one function" in user["content"]
@@ -837,11 +922,11 @@ def test_ablated_edit_tool_schemas_prompt_and_execution(disabled, mock_attempt, 
     for ability, needs in abilities.NEEDS.items():
         if ability != disabled and set(needs) <= set(enabled):
             enabled.append(ability)
-    baseline, _, _ = mock_attempt([_edit(), _done()])
+    baseline, _, _ = mock_attempt([_edit(), _suite(), _done()])
     (tmp_path / "value.py").write_text("value = 1\n", encoding="utf-8")
     (tmp_path / "README.md").write_text("# Notes\nExample documentation.\n", encoding="utf-8")
     monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: json.dumps({"abilities": enabled}).encode())
-    monkeypatch.setattr(eval_agent, "run_bash", lambda *_, **__: BashResult("Bash exit code 0"))
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *_, **__: _PY_PASS)
     expected = _PLAIN_TOOLS.union(*(_SWITCH_TOOLS[name] for name in enabled if name in _SWITCH_TOOLS))
     if "map" in enabled and "overview" not in enabled:
         expected.add("list_regions")
@@ -867,7 +952,7 @@ def test_ablated_edit_tool_schemas_prompt_and_execution(disabled, mock_attempt, 
             replies.append(reply)
             if name in {"ask_region", "consult"}:
                 replies.append(helpers)
-    replies.extend((_function("Write", file="new.txt", content="A new file."), _edit(), _done()))
+    replies.extend((_function("Write", file="new.txt", content="A new file."), _edit(), _suite(), _done()))
     requests, events, _ = mock_attempt(replies)
     first = requests[0]
     system, user = (message["content"] for message in first["messages"])
@@ -905,7 +990,7 @@ def test_knockout_keeps_other_tools_usable(disabled, mock_attempt, monkeypatch, 
     if "consult" in selected:
         actions.extend([_function("consult", question="Check", rounds=[{"scope": "code", "ask": "Check"}]),
                         _reply(text='{"kind":"finding","claims":[],"requests":[]}')])
-    requests, events, _ = mock_attempt([*actions, _edit(), _done()])
+    requests, events, _ = mock_attempt([*actions, _edit(), _suite(), _done()])
     names = {schema["function"]["name"] for schema in requests[0]["tools"]}
     for switch, tools in _SWITCH_TOOLS.items():
         assert (tools <= names) == (switch in selected)
@@ -922,7 +1007,7 @@ def test_plain_read_supports_board_review_without_map(mock_attempt, monkeypatch)
     monkeypatch.setattr(eval_agent.pkgutil, "get_data", lambda *_: b'{"abilities":["board","verify"]}')
     _, events, _ = mock_attempt([_function("board", op="note", text="Initial value", addresses=["value.py:L1-1"]),
                                  _function("Read", file="value.py", start_line=1, end_line=1),
-                                 _function("board", op="verify", id="c000001", reason="The source shows 1"), _edit(), _done()])
+                                 _function("board", op="verify", id="c000001", reason="The source shows 1"), _edit(), _suite(), _done()])
     results = [event["message"]["content"][0]["content"] for event in events if event["type"] == "user"]
     assert any("[verified]" in result for result in results)
 
@@ -939,7 +1024,7 @@ def test_full_agent_only_verifies_complete_lines_delivered_by_plain_read(mock_at
         _function("Read", file="rules.py", start_line=1, end_line=1), verify,
         _function("Read", file="./rules.py", start_line=2), verify,
         _function("board", op="note", text="Long rule", addresses=["rules.py:L3-3"]),
-        _function("board", op="verify", id="c000002", reason="Source checked"), _edit(), _done(),
+        _function("board", op="verify", id="c000002", reason="Source checked"), _edit(), _suite(), _done(),
     ])
     results = [event["message"]["content"][0]["content"] for event in events if event["type"] == "user"]
     assert "[verified]" not in results[2] and "[verified]" in results[4] and "[verified]" not in results[6]
@@ -972,7 +1057,7 @@ def test_result_counts_actual_recursive_edit_splits_and_expert_calls(disabled, r
         return idx
 
     monkeypatch.setattr(cli_solve.index_cache, "load_or_build", regions)
-    main = iter([_function("ask_region", region="r0", question="Read the source"), _edit(), _done()])
+    main = iter([_function("ask_region", region="r0", question="Read the source"), _edit(), _suite(), _done()])
     requests, events, _ = mock_attempt(repeat(lambda body: next(main) if "tools" in body else
                                                _reply(text='{"kind":"finding","claims":[],"requests":[]}')))
     telemetry = events[-1]["ases"]
@@ -981,7 +1066,7 @@ def test_result_counts_actual_recursive_edit_splits_and_expert_calls(disabled, r
     assert telemetry["splits"] == int(recursive)
     expert = sum("tools" not in body for body in requests)
     assert (expert > 0) == ("experts" in enabled)
-    assert telemetry["calls"] == {"main": 3, "expert": expert, "consult": 0}
+    assert telemetry["calls"] == {"main": 4, "expert": expert, "consult": 0}
     assert (expert > 1) is recursive
 
 
@@ -998,16 +1083,17 @@ def test_bad_baked_configuration_exits_with_clear_result(tmp_path, monkeypatch, 
 
 def test_write_with_invalid_text_leaves_no_file_and_can_be_retried(mock_attempt, tmp_path):
     requests, _, _ = mock_attempt([_function("Write", file="new.py", content="\udcff"),
-                                   _function("Write", file="new.py", content="data = 1\n"), _done()])
+                                   _function("Write", file="new.py", content="data = 1\n"), _suite(), _done()])
     assert "Write failed" in _user(requests[1])
     assert (tmp_path / "new.py").read_text() == "data = 1\n"
 
 
-def test_first_done_without_edits_is_refused(mock_attempt):
-    requests, events, _ = mock_attempt([_done("Nothing required"), _done("No patch is possible")])
+def test_repeated_done_without_edits_is_refused(mock_attempt, monkeypatch):
+    monkeypatch.setattr(eval_agent, "MAX_STEPS", 2)
+    requests, events, _ = mock_attempt([_done("Nothing required"), _done("No patch is possible")], status=1)
     assert "No files have changed" in _user(requests[1])
     assert requests[1]["messages"][-1]["role"] == "tool"
-    assert events[-1]["result"] == "No patch is possible"
+    assert events[-1]["result"] == "Step limit reached"
 
 
 def test_absolute_paths_within_workdir(mock_attempt, tmp_path):
@@ -1025,11 +1111,11 @@ def test_absolute_paths_within_workdir(mock_attempt, tmp_path):
                _function("read", address=f"key:{config}#scope.setting"),
                _function("Write", file=str(outside), content="unwanted"),
                _function("Read", file=parent_reference), _function("Write", file=str(new_file), content="data = 1\n"),
-               _edit(file=value), _done()]
+               _edit(file=value), _suite(), _done()]
     requests, _, _ = mock_attempt(replies)
     for request, text in zip(requests[1:], ("1: value = 1", "Files matching ''", "1 matches in 1 files", "# value.py:L1-1",
                                             "Some evidence", "setting = 23", "within the task workdir",
-                                            "within the task workdir", "Created src/new.py", "replace applied"), strict=True):
+                                            "within the task workdir", "Created src/new.py", "replace applied", "1 passed"), strict=True):
         assert text in _user(request)
     assert new_file.read_text() == "data = 1\n"
     assert (tmp_path / "value.py").read_text() == "value = 2\n" and not outside.exists()
@@ -1040,7 +1126,7 @@ def test_absolute_paths_within_workdir(mock_attempt, tmp_path):
 def test_reply_redaction_preserves_placeholders(mock_attempt, monkeypatch, tmp_path, key, expected):
     monkeypatch.setenv("OPENAI_API_KEY", key)
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1/test/v1")
-    requests, events, stderr = mock_attempt([_edit(new=f"value = {key}\npath = '/test'"), _done(f"Updated {key}")])
+    requests, events, stderr = mock_attempt([_edit(new=f"value = {key}\npath = '/test'"), _suite(), _done(f"Updated {key}")])
     assert (tmp_path / "value.py").read_text() == f"value = {expected}\npath = '/test'\n"
     assert events[-1]["result"] == f"Updated {expected}"
     if key != expected:
@@ -1051,9 +1137,9 @@ def test_reply_redaction_preserves_placeholders(mock_attempt, monkeypatch, tmp_p
 def test_model_route_fallback_is_remembered(mock_attempt, monkeypatch, code):
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", '{"provider":{"runner":{}}}')
     requests, events, _ = mock_attempt([
-        (code, {"error": {"message": "Unknown model"}}), _edit(), _done(),
+        (code, {"error": {"message": "Unknown model"}}), _edit(), _suite(), _done(),
     ], argv=["run", "--model", "runner/team/model", "Fix"])
-    assert [body["model"] for body in requests] == ["team/model", "runner/team/model", "runner/team/model"]
+    assert [body["model"] for body in requests] == ["team/model"] + ["runner/team/model"] * 3
     assert events[0]["model"] == "runner/team/model"
 
 
@@ -1069,12 +1155,13 @@ def test_anthropic_does_not_replay_malformed_calls(mock_attempt, monkeypatch):
 
     requests, events, _ = mock_attempt([reply("Read", {"file": "value.py"}),
                                        reply("Edit", {"file": "value.py", "old": "value = 1", "new": "value = 2"}, "edit1"),
+                                       reply("Bash", {"command": _SUITE}, "test1"),
                                        reply("done", {"summary": "Edited"}, "done1")])
     assert all(body["model"] == "model" for body in requests)
     assert len(requests[1]["messages"]) == 1 and "missing an ID" in requests[1]["messages"][0]["content"]
     assert requests[2]["messages"][-2]["content"][0]["id"] == "edit1"
     assert requests[2]["messages"][-1]["content"][0]["tool_use_id"] == "edit1"
-    assert events[-1]["usage"]["input_tokens"] == 15
+    assert events[-1]["usage"]["input_tokens"] == 20
 
 
 @pytest.mark.skipif(platform.WINDOWS, reason="Bash runs in a POSIX process group")
@@ -1093,9 +1180,9 @@ def test_bash_changes_invalidate_board_immediately_and_refresh_index_on_demand(m
                _edit(old="return 1", new="return 1\n    pass"),
                _function("Bash", command="printf 'def added():\\n    return 3\\n' > added.py"),
                _function("board", op="query", filter="stale"), _function("Read", file="value.py"),
-               _function("read", address="sym:added.added"), _done()]
+               _function("read", address="sym:added.added"), _suite(), _done()]
     requests, _, _ = mock_attempt(replies, inspect=lambda *args: seen.append(len(builds)))
-    assert seen == [1, 1, 1, 1, 1, 1, 2]
+    assert seen == [1, 1, 1, 1, 1, 1, 2, 2]
     assert "[stale" in _user(requests[4])
     assert "3:     pass" in _user(requests[5])
     assert "return 3" in _user(requests[6])
@@ -1105,11 +1192,11 @@ def test_bash_changes_invalidate_board_immediately_and_refresh_index_on_demand(m
 def test_bash_only_edit_completes_and_reproduces_a_failure(mock_attempt, tmp_path):
     requests, events, _ = mock_attempt([_function("Bash", command="grep -q 'value = 2' value.py"),
                                        _function("Bash", command="printf 'value = 2\\n' > value.py"),
-                                       _function("Bash", command="grep -q 'value = 2' value.py"), _done()])
+                                       _function("Bash", command="grep -q 'value = 2' value.py"), _suite(), _done()])
     assert "Bash exit code 1" in _user(requests[1])
     assert "Changed paths (1): value.py" in _user(requests[2])
     assert "Bash exit code 0" in _user(requests[3])
-    assert events[-1]["num_turns"] == 4 and (tmp_path / "value.py").read_text() == "value = 2\n"
+    assert events[-1]["num_turns"] == 5 and (tmp_path / "value.py").read_text() == "value = 2\n"
 
 
 @pytest.mark.parametrize("cc", [False, True])
@@ -1120,7 +1207,7 @@ def test_single_dash_leading_prompt_and_missing_ca_warnings(mock_attempt, monkey
     prompt = '-mfoo crashes when value is missing. Preserve "$(quoted)"'
     argv = (["-p", prompt, "--model", "myai/model", "--dangerously-skip-permissions"] if cc
             else ["run", "--model", "myai/model", prompt])
-    requests, _, stderr = mock_attempt([_edit(), _done()], argv=argv)
+    requests, _, stderr = mock_attempt([_edit(), _suite(), _done()], argv=argv)
     assert prompt in _user(requests[0])
     assert "warning: SSL_CERT_FILE" in stderr and "warning: NODE_EXTRA_CA_CERTS" in stderr
 
@@ -1147,7 +1234,7 @@ def test_stream_forces_utf8_and_escapes_bad_codepoints(mock_attempt, monkeypatch
     with monkeypatch.context() as scoped:
         scoped.setattr("sys.stdout", streams[0])
         scoped.setattr("sys.stderr", streams[1])
-        mock_attempt([_edit(new="value = 2  # 中文"), _done("已修复\udcff")], capture=False)
+        mock_attempt([_edit(new="value = 2  # 中文"), _suite(), _done("已修复\udcff")], capture=False)
     stdout, stderr = (buffer.getvalue().decode("utf-8") for buffer in buffers)
     assert json.loads(stdout.splitlines()[-1])["result"] == "已修复\udcff"
     assert "中文" in stdout and "中文" in stderr
@@ -1222,7 +1309,7 @@ def test_write_and_bash_new_files_appear_in_platform_patch(mock_attempt, tmp_pat
     (tmp_path / "existing.txt").write_text("existing\n")
     mock_attempt([_function("Write", file="written [1].txt", content="written by agent\n"),
                   _function("Bash", command="echo shell > shell.txt && echo changed >> existing.txt && touch ignored.txt"),
-                  _done()])
+                  _suite(), _done()])
     diff = platform.run_git("diff", cwd=tmp_path, capture_output=True, text=True, check=True).stdout
     assert diff.count("new file mode") == 2
     assert "written [1].txt" in diff and "+written by agent" in diff
@@ -1234,9 +1321,9 @@ def test_write_and_bash_new_files_appear_in_platform_patch(mock_attempt, tmp_pat
 def test_trace_counts_write_edit_done_with_reused_call_id(mock_attempt):
     from ases.eval_trace import parse
 
-    _, records, _ = mock_attempt([_function("Write", file="new.txt", content="new"), _edit(), _done()])
+    _, records, _ = mock_attempt([_function("Write", file="new.txt", content="new"), _edit(), _suite(), _done()])
     trace = parse("\n".join(json.dumps(record) for record in records))
-    assert trace["summary"]["tools"] == {"Write": 1, "Edit": 1, "done": 1}
+    assert trace["summary"]["tools"] == {"Write": 1, "Edit": 1, "Bash": 1, "done": 1}
     assert all(not event["pending"] for event in trace["events"] if event["kind"] == "tool")
 
 
@@ -1248,9 +1335,9 @@ def test_recover_after_length_stop_without_executing_partial_edits(mock_attempt,
     requests, events, _ = mock_attempt([
         _function("Read", file="earlier.py"), _function("Read", file="another.py"),
         _function("Read", file="value.py", scratchpad="Keep my plan"), truncated, _reply(text="", finish="length"),
-        _reply(text='{"kind":"finding","claims":[],"requests":[]}'), _edit(), _done(),
+        _reply(text='{"kind":"finding","claims":[],"requests":[]}'), _edit(), _suite(), _done(),
     ])
-    assert len(requests) == 8
+    assert len(requests) == 9
     assert "at most 20 changed lines" in _user(requests[4]) and "early_evidence = 42" in _user(requests[4])
     assert "tools" not in requests[5] and "[ASES automatic recovery]" in _user(requests[5])
     compact = _user(requests[6])
@@ -1261,9 +1348,9 @@ def test_recover_after_length_stop_without_executing_partial_edits(mock_attempt,
     assert all("partial.py" not in str(row) for row in requests + events)
     assert all(estimate_prompt(req) + req["max_tokens"] <= 200_000 for req in requests)
     summary = eval_trace.parse_records(events)["summary"]
-    assert summary["turns"] == 7 and summary["tools"]["ask_region"] == 1
+    assert summary["turns"] == 8 and summary["tools"]["ask_region"] == 1
     stats = summary["ases"]
-    assert stats["calls"] == {"main": 7, "expert": 1, "consult": 0}
+    assert stats["calls"] == {"main": 8, "expert": 1, "consult": 0}
     assert stats["output_cutoffs"] == 2 and stats["recovery_expert"] == stats["resumed_after_cutoff"] == 1
     assert "unusable_tail" not in stats
 
@@ -1290,13 +1377,13 @@ def test_cutoff_advisory_obeys_expert_switch_and_eight_turn_stop(mock_attempt, t
 
 def test_cutoff_cannot_consume_last_main_call_or_complete_an_edit(mock_attempt, tmp_path, monkeypatch):
     _lock_window(monkeypatch, 200_000)
-    monkeypatch.setattr(eval_agent, "MAX_CALLS", 6)
+    monkeypatch.setattr(eval_agent, "MAX_CALLS", 7)
     (tmp_path / "another.py").write_text("other_value = 11\n")
     cutoff = _reply(text="Incomplete text", finish="length")
     requests, events, _ = mock_attempt([
-        _function("Read", file="another.py"), _function("Read", file="value.py"), _edit(), cutoff, cutoff, _done("real finish"),
+        _function("Read", file="another.py"), _function("Read", file="value.py"), _edit(), _suite(), cutoff, cutoff, _done("real finish"),
     ])
-    assert len(requests) == 6 and events[-1]["result"] == "real finish"
+    assert len(requests) == 7 and events[-1]["result"] == "real finish"
     assert events[-1]["ases"]["recovery_expert"] == 0 and all("tools" in req for req in requests)
 
 
@@ -1318,9 +1405,9 @@ def test_reasoning_only_shortens_prompt_and_raises_one_request_within_caps(mock_
     requests, events, stderr = mock_attempt([
         _function("Read", file="past.py"), _function("Read", file="value.py"),
         _function("Read", file="value.py", scratchpad="verified public checkpoint"),
-        _reasoning_limit(normal), _edit(), _done(),
+        _reasoning_limit(normal), _edit(), _suite(), _done(),
     ])
-    assert [req["max_tokens"] for req in requests] == [normal] * 4 + [retry, normal]
+    assert [req["max_tokens"] for req in requests] == [normal] * 4 + [retry, normal, normal]
     assert all(estimate_prompt(req) + req["max_tokens"] <= 200_000 for req in requests)
     assert "private-reasoning-marker" not in str(requests) + str(events) + stderr
     assert "old_observation = 42" in _user(requests[3]) and "old_observation = 42" not in _user(requests[4])
@@ -1340,7 +1427,7 @@ def test_repeated_reasoning_stops_keep_focus_across_usable_actions_and_measure_c
     read = _function("Read", file="value.py", scratchpad="keep my checkpoint")
     requests, events, stderr = mock_attempt([
         _function("Read", file="past.py"), _reasoning_limit(), read, _reasoning_limit(), read,
-        *([read] * 6), _edit(), _done(),
+        *([read] * 6), _edit(), _suite(), _done(),
     ])
     assert "old_observation = 42" in _user(requests[3])
     assert "old_observation = 42" not in _user(requests[5])
@@ -1363,7 +1450,7 @@ def test_eval_scout_keeps_short_history_after_first_recovery_without_losing_chec
     (tmp_path / "past.py").write_text("old_observation = 42\n")
     read = _function("Read", file="value.py", scratchpad="verified public checkpoint")
     requests, events, stderr = mock_attempt([
-        _function("Read", file="past.py"), read, read, _reasoning_limit(), *([read] * 7), _edit(), _done(),
+        _function("Read", file="past.py"), read, read, _reasoning_limit(), *([read] * 7), _edit(), _suite(), _done(),
     ])
     assert "old_observation = 42" in _user(requests[3])
     for body in requests[5:12]:
@@ -1387,7 +1474,7 @@ def test_early_focus_sends_less_history_in_controlled_replay(mock_attempt, monke
     (tmp_path / "past.py").write_text("".join(f"original_{i} = {i}\n" for i in range(200)))
     read = _function("Read", file="value.py", scratchpad="public checkpoint")
     replies = [_function("Read", file="past.py"), read, read, _reasoning_limit(), read, read,
-               _reasoning_limit(), read, _edit(), _done()]
+               _reasoning_limit(), read, _edit(), _suite(), _done()]
     record = orchestrator.EditRecovery.record
 
     def prior(self, action):
@@ -1412,9 +1499,10 @@ def test_after_focus_reuses_addresses_preserving_tests_edits_and_new_reads(mock_
     (tmp_path / "past.py").write_text(old)
     first = _function("Read", file="past.py")
     read = _function("Read", file="value.py", scratchpad="keep the checkpoint")
-    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: BashResult("Bash exit code 1.\nfailure_marker", returncode=1))
+    monkeypatch.setattr(eval_agent, "run_bash", lambda root, args, *a, **kw: _PY_PASS if args["command"] == _SUITE
+                        else BashResult("Bash exit code 1.\nfailure_marker", returncode=1))
     replies = [first, _function("Bash", command="pytest"), read, read, _reasoning_limit(), *([read] * 8),
-               first, _edit(file="past.py", old="old_evidence_0", new="new_evidence_0"), first, _done()]
+               first, _edit(file="past.py", old="old_evidence_0", new="new_evidence_0"), first, _suite(), _done()]
     requests, events, _ = mock_attempt(replies)
     assert "old_evidence_20" in _user(requests[4])
     restored = _user(requests[13])
@@ -1427,9 +1515,9 @@ def test_after_focus_reuses_addresses_preserving_tests_edits_and_new_reads(mock_
     assert all(estimate_prompt(req) + req["max_tokens"] <= 200_000 for req in requests)
     assert "old_evidence_20" in str(events) and "private-reasoning-marker" not in str(requests)
     stats = eval_trace.parse_records(events)["summary"]["ases"]
-    assert stats["archived_reads"] == 1 and stats["archive_references"] == 4 and stats["archive_rereads"] == 1
-    assert stats["after_focus_turns"] == 4 and stats["after_focus_cutoffs"] == 0
-    assert stats["last_test_result"] == "nonzero" and stats["turns_no_action"] == 1
+    assert stats["archived_reads"] == 1 and stats["archive_references"] == 5 and stats["archive_rereads"] == 1
+    assert stats["after_focus_turns"] == 5 and stats["after_focus_cutoffs"] == 0
+    assert stats["last_test_result"] == "passed" and stats["turns_test"] == 2 and stats["turns_no_action"] == 1
     # Replay the same actions with only restoration changed.
     final = (tmp_path / "past.py").read_text()
     (tmp_path / "past.py").write_text(old)
@@ -1485,7 +1573,7 @@ def test_address_savings_do_not_resurrect_out_of_budget_history():
 def test_reasoning_stop_after_recovery_is_outside_the_short_relapse_window(mock_attempt, monkeypatch):
     _standard_scout(monkeypatch, 200)
     read = _function("Read", file="value.py")
-    _, events, _ = mock_attempt([_reasoning_limit(), *[read] * 8, _reasoning_limit(), _edit(), _done()])
+    _, events, _ = mock_attempt([_reasoning_limit(), *[read] * 8, _reasoning_limit(), _edit(), _suite(), _done()])
     stats = eval_trace.parse_records(events)["summary"]["ases"]
     assert stats["reasoning_relapses"] == 0 and stats["reasoning_cutoffs"] == 2
     assert stats["after_focus_turns"] == stats["after_focus_cutoffs"] == 1
@@ -1510,14 +1598,15 @@ def test_standard_scout_soft_finish_preserves_actual_edit_and_done(mock_attempt,
     monkeypatch.setattr(eval_agent, "_SOFT_FINISH_S", 90)
     monkeypatch.setattr(eval_bundle, "extract_opencode", lambda state: state / "opencode")
     monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", lambda *a, **kw: "Investigate value.py")
-    requests, events, _ = mock_attempt([_reasoning_limit(), _edit(), _done("Edited, tests not run")])
+    requests, events, _ = mock_attempt([_reasoning_limit(), _edit(), _suite(), _done("Edited and tested")])
     assert "Soft completion target" in _user(requests[0])
     assert "No edit recorded" in _user(requests[1])
-    assert "Close out the current patch" in _user(requests[2])
+    assert "full local suite" in _user(requests[2])
+    assert "Close out the current patch" in _user(requests[3])
     assert all(req["max_tokens"] == 16_384 for req in requests)
     assert (tmp_path / "value.py").read_text() == "value = 2\n"
-    assert events[-1]["result"] == "Edited, tests not run"
-    assert events[-1]["ases"]["closing_turns"] == 3
+    assert events[-1]["result"] == "Edited and tested"
+    assert events[-1]["ases"]["closing_turns"] == 4
 
 
 def test_eight_reasoning_only_replies_keep_stop_and_do_not_replay_or_repeat_raise(mock_attempt, monkeypatch):
@@ -1537,10 +1626,10 @@ def test_extended_output_refusal_returns_to_normal_allowance(mock_attempt, monke
     reply = _reasoning_limit()
     del reply["choices"][0]["message"]["reasoning_content"]
     requests, events, _ = mock_attempt([
-        reply, (status, {"error": {"message": "max_tokens is too high"}}), _edit(), _done(),
+        reply, (status, {"error": {"message": "max_tokens is too high"}}), _edit(), _suite(), _done(),
     ])
-    assert [req["max_tokens"] for req in requests] == [16_384, 32_768, 16_384, 16_384]
-    assert events[-1]["ases"]["calls"]["main"] == 4 and not events[-1]["is_error"]
+    assert [req["max_tokens"] for req in requests] == [16_384, 32_768, 16_384, 16_384, 16_384]
+    assert events[-1]["ases"]["calls"]["main"] == 5 and not events[-1]["is_error"]
 
 
 def test_streamed_reasoning_limit_excludes_partial_tool_calls(monkeypatch):
@@ -1605,20 +1694,20 @@ def test_opening_is_parallel_metered_ordered_and_before_main(mock_attempt, tmp_p
                  "addresses": [f"part{i}.py:L1-1"]}
         return _reply(text=json.dumps({"kind": "finding", "claims": [claim], "requests": ["value.py"]}))
 
-    requests, events, _ = mock_attempt([expert] * 5 + [_edit(), _done()])
-    assert len(requests) == 7 and all("tools" in r for r in requests[5:])
+    requests, events, _ = mock_attempt([expert] * 5 + [_edit(), _suite(), _done()])
+    assert len(requests) == 8 and all("tools" in r for r in requests[5:])
     assert all(estimate_prompt(r) + r["max_tokens"] <= 200_000 for r in requests)
     assert re.findall(r"local finding (\d)", _user(requests[5])) == list("01234")
     assert "value0 = 0" not in _user(requests[5])
     trace = eval_trace.parse_records(events)["summary"]
-    assert trace["turns"] == 2 and trace["abilities"]["experts"] == 5
+    assert trace["turns"] == 3 and trace["abilities"]["experts"] == 5
     assert trace["abilities"]["board"] == 1 and "board" not in trace["tools"]
     assert "ask_region" not in trace["tools"]
-    assert trace["total_input_tokens"] == 700 and trace["output_tokens"] == 70
+    assert trace["total_input_tokens"] == 800 and trace["output_tokens"] == 80
     stats = trace["ases"]
     assert stats["opening_regions"] == stats["opening_replies"] == stats["opening_evidence"] == 5
     assert stats["opening_peak"] == stats["opening_calls"] == stats["board_claims"] == 5
-    assert stats["opening_tokens"] == 550 and stats["calls"] == {"main": 2, "expert": 5, "consult": 0}
+    assert stats["opening_tokens"] == 550 and stats["calls"] == {"main": 3, "expert": 5, "consult": 0}
     assert (tmp_path / "value.py").read_text() == "value = 2\n"
 
 
@@ -1634,7 +1723,7 @@ def test_opening_survives_compaction_and_recovery_is_separate(mock_attempt, tmp_
     requests, events, _ = mock_attempt([
         expert, expert, _function("Read", file="part0.py"), _function("Read", file="part1.py"),
         _reasoning_limit(), _reasoning_limit(32_768), _reply(text='{"kind":"finding","claims":[],"requests":[]}'),
-        _function("Edit", file="part0.py", old="value0 = 0", new="value0 = 7"), _done(),
+        _function("Edit", file="part0.py", old="value0 = 0", new="value0 = 7"), _suite(), _done(),
     ])
     assert requests[5]["max_tokens"] == 32_768 and "[ASES automatic recovery]" in _user(requests[6])
     for i in (2, 5, 7):
@@ -1643,7 +1732,7 @@ def test_opening_survives_compaction_and_recovery_is_separate(mock_attempt, tmp_
     stats = events[-1]["ases"]
     assert stats["opening_calls"] == 2 and stats["opening_tokens"] == 220
     assert stats["calls"]["expert"] == 3 and stats["recovery_expert"] == 1
-    assert stats["calls"]["main"] == events[-1]["num_turns"] == 6
+    assert stats["calls"]["main"] == events[-1]["num_turns"] == 7
 
 
 def test_opening_failures_and_unseen_claims_are_not_evidence(mock_attempt, tmp_path, monkeypatch):
@@ -1653,7 +1742,7 @@ def test_opening_failures_and_unseen_claims_are_not_evidence(mock_attempt, tmp_p
     valid = json.dumps({"kind": "finding", "claims": [claim], "requests": []})
     requests, events, _ = mock_attempt([
         _reply(text=valid), _reply(text="bad response"), _reply(text=valid, finish="length"),
-        (403, {"error": "upstream marker"}), _reasoning_limit(), _edit(), _done(),
+        (403, {"error": "upstream marker"}), _reasoning_limit(), _edit(), _suite(), _done(),
     ])
     stats = events[-1]["ases"]
     assert stats["opening_regions"] == 5 and stats["opening_replies"] == 1
@@ -1666,16 +1755,17 @@ def test_opening_failures_and_unseen_claims_are_not_evidence(mock_attempt, tmp_p
 @pytest.mark.parametrize("options", [{"abilities": abilities.without("experts")}, {"time_limit_s": 300}, {"n": 1}])
 def test_skip_opening_for_disabled_experts_quick_or_one_region(mock_attempt, tmp_path, monkeypatch, options):
     _opening_checkout(tmp_path, monkeypatch, **options)
-    requests, events, _ = mock_attempt([_edit(), _done()])
-    assert len(requests) == 2 and "opening_regions" not in events[-1]["ases"]
+    requests, events, _ = mock_attempt([_edit(), _suite(), _done()])
+    assert len(requests) == 3 and "opening_regions" not in events[-1]["ases"]
 
 
 def test_opening_caps_and_prioritizes_paths_without_using_last_main_calls(mock_attempt, tmp_path, monkeypatch):
     regions = [Region(f"r{i}", [f"p/file{i}.py"], 10) for i in range(8)]
     assert [r.id for r in select_regions(regions, "inspect p/file7.py:L5", 50)] == ["r7", "r0", "r1", "r2", "r3"]
     _opening_checkout(tmp_path, monkeypatch, n=8, abilities=abilities.without("board"))
-    monkeypatch.setattr(eval_agent, "MAX_CALLS", 4)
-    requests, events, _ = mock_attempt([_reply(text='{"answer":"v1 expert lead","evidence":[]}')] * 2 + [_edit(), _done()])
+    monkeypatch.setattr(eval_agent, "MAX_CALLS", 5)
+    experts = [_reply(text='{"answer":"v1 expert lead","evidence":[]}')] * 2
+    requests, events, _ = mock_attempt([*experts, _edit(), _suite(), _done()])
     assert "v1 expert lead" in _user(requests[2]) and "# BOARD" not in _user(requests[2])
-    assert events[-1]["ases"]["opening_regions"] == 2 and events[-1]["num_turns"] == 2
+    assert events[-1]["ases"]["opening_regions"] == 2 and events[-1]["num_turns"] == 3
     assert "opening_evidence" not in events[-1]["ases"]

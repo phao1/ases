@@ -34,7 +34,7 @@ from ases.core.bash import BashResult
 from ases.core.call_budget import CallBudget, account
 from ases.core.consult import CONSULT_TOOL, consult
 from ases.core.edit_opening import OpeningReport, opening_review
-from ases.core.edit_recovery import EditRecovery
+from ases.core.edit_recovery import SUITE_GUIDANCE, EditRecovery
 from ases.core.expert_messages import STRUCTURED_ADDRESSES
 from ases.core.experts import ask_region
 from ases.core.grep import GREP_TOOL, TOOLS_VERSION, GrepResult, search
@@ -249,8 +249,8 @@ KNOWLEDGE_READ_TOOL = '- read {"address": "path#heading", "page": 1} -> numbered
 ADDRESS_GUIDANCE = """\
 Cite evidence by address: path:L10-42, path#heading/sub-heading, sym:pkg.mod.func, key:path#a.b.c, or path.
 """
-BASH_TEST_GUIDANCE = ("Find and run the relevant tests with Bash. Reproduce the problem first and run the tests "
-                      "again to check the fix before calling done.\n")
+BASH_TEST_GUIDANCE = ("Run relevant tests with Bash. Reproduce the problem first. "
+                      "After editing, done requires a passing full suite without pipes or filters.\n")
 
 
 def _system(kind: str, multi_agent: bool = True, *, sweeping: bool = False,
@@ -1074,6 +1074,9 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     user_task = task.type == "U1"
     manual_tests = options.bash is not None and run_check is None and (
         user_task or standalone and task.type != "R4" and not (workdir / "tests").is_dir())
+    if manual_tests and options.recovery is None:
+        # Validation is required even without the Eval-specific soft deadline.
+        options = replace(options, recovery=EditRecovery())
     tool_names = options.tool_names
     flat = (idx.knowledge is not None and techniques.global_view == "off"
             or tool_names is not None and "list_regions" in tool_names)
@@ -1234,11 +1237,15 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         unusable = advisory is not None
         if path_error:
             out = path_error
-        elif options.tool_mode and action.action == "done" and not edited and not refused_done:
+        elif options.tool_mode and not manual_tests and action.action == "done" and not edited and not refused_done:
             refused_done = True
             out = "Cannot finish yet. No files have changed. Make the requested changes, or call done again if no patch is possible."
         elif action.action == "done":
-            ok, detail = (True, "") if manual_tests else run_tests("final")
+            if manual_tests:
+                assert recovery is not None
+                ok, detail = recovery.check_completion()
+            else:
+                ok, detail = run_tests("final")
             if ok and (edited or user_task or refused_done):
                 if user_task:
                     st.trace.append({"step": st.steps, "action": "done"})
@@ -1253,8 +1260,11 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                     recovery.done_step = st.steps + 1
                 return SolveOutcome(summary,
                                     {"steps": st.steps + 1, "trace": st.trace}, scratchpad=st.scratchpad)
-            out = ("Cannot finish: " + ("tests are failing.\n" + detail if not ok
-                                        else "no edit has been made yet."))
+            if manual_tests:
+                out = f"Cannot finish yet. {detail} {SUITE_GUIDANCE}"
+            else:
+                out = ("Cannot finish: " + ("tests are failing.\n" + detail if not ok
+                                            else "no edit has been made yet."))
         elif action.action == "run_tests":
             if manual_tests:
                 out = BASH_TEST_GUIDANCE.strip()
@@ -1266,7 +1276,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             shell = options.bash(workdir, a, limit, omit)
             out = shell.text
             if recovery is not None and manual_tests:
-                recovery.observe_bash(st.steps + 1, a.get("command"), shell)
+                recovery.observe_bash(st.steps + 1, a.get("command"), shell, workdir=workdir)
             if shell.changed:
                 git_patch.include_created(workdir, initial_paths, shell.changed, from_shell=True)
                 edited = True
@@ -1390,6 +1400,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 error = f"8 consecutive unusable model replies. Last observation: {out}"
                 return SolveOutcome(error, {"steps": st.steps, "trace": st.trace, "error": error},
                                     scratchpad=st.scratchpad)
+    if manual_tests:
+        last_ok = bool(options.recovery and options.recovery.verified)
     return SolveOutcome("step limit reached", {"steps": st.steps, "trace": st.trace,
                                                "error": "step limit", "tests_ok": last_ok}, scratchpad=st.scratchpad)
 
