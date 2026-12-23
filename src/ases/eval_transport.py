@@ -135,11 +135,6 @@ def attempt_transport(profile: ModelProfile, *, anthropic: bool, original_model:
         with model_lock:
             selected = model
         response = send(method, path, body, headers, selected)
-        # "This model does not support thinking" is an option rejection.
-        # Let the main client remove the option without switching model aliases.
-        if (response[0] == 400 and b"thinking" in response[2].lower()
-                and json_object(body or b"").get("thinking") == {"type": "disabled"}):
-            return response
         if not original_model or original_model == selected or not _model_error(response[0], response[2]):
             return response
         with model_lock:

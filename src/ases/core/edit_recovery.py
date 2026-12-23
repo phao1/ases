@@ -454,11 +454,10 @@ class EditRecovery:
         if self.total_cutoffs:
             result.update(output_cutoffs=self.total_cutoffs, resumed_after_cutoff=self.recovered,
                           recovery_expert=int(self.expert_requested))
-        if self.history is not None:
-            result.update(self.history.telemetry())
-            if self.reasoning_cutoffs:
-                result.update(after_focus_turns=self.after_focus_turns, after_focus_cutoffs=self.after_focus_cutoffs)
         if self.reasoning_cutoffs:
+            if self.history is not None:
+                result.update(self.history.telemetry(), after_focus_turns=self.after_focus_turns,
+                              after_focus_cutoffs=self.after_focus_cutoffs)
             result.update(reasoning_cutoffs=self.reasoning_cutoffs, extended_output=self.extended_output,
                           focus_after=1 if self.focus_on_first else 2, reasoning_relapses=self.reasoning_relapses,
                           reasoning_wait_ms=self.reasoning_wait_ms, focused_turns=self.focused_turns)

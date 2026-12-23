@@ -176,13 +176,12 @@ def _first_call(call: object, actions: Mapping[str, str] = ACTIONS) -> tuple[str
 
 class EvalToolClient(ProxyClient):
     def __init__(self, *, exchange: ToolExchange, context_window: int, model: str, port: int, timeout_s: float,
-                 recovery_output: int = MAX_OUTPUT, adaptive_thinking: bool = False):
+                 recovery_output: int = MAX_OUTPUT):
         super().__init__(model=model, port=port, timeout_s=timeout_s)
         self.exchange = exchange
         self.actions = exchange.actions
         self.context_window = context_window
         self.recovery_output = min(recovery_output, RECOVERY_OUTPUT)
-        self.adaptive_thinking = adaptive_thinking
 
     def complete(self, body: dict, *, run_id: str, window: int) -> ChatResult:
         # Use the same serialized estimate as the gateway so it never clips the output allowance.
@@ -203,30 +202,6 @@ class EvalToolClient(ProxyClient):
                 # Retry the other 5xx responses once. The local gateway handles 502/503/504.
                 if attempt or exc.status is None or not 500 <= exc.status < 600 or exc.status in {502, 503, 504}:
                     raise
-
-    def _main_completion(self, body: dict, *, run_id: str, window: int) -> ChatResult:
-        recovery = self.exchange.recovery
-        # Let the compact retry reason first. Only intervene if it also
-        # exhausted its output on reasoning. Any usable action clears the streak.
-        if (self.adaptive_thinking and recovery.streak[-2:] == ["reasoning_limit", "reasoning_limit"]
-                and not recovery.verify_now and not recovery.done_only and body["max_tokens"] == MAX_OUTPUT):
-            try:
-                return self.complete({**body, "thinking": {"type": "disabled"}}, run_id=run_id, window=window)
-            except ReplyTruncated as exc:
-                # Some compatible endpoints silently ignore extra fields.
-                # Account for this cutoff normally without replaying a completion.
-                if exc.reasoning_only:
-                    self.adaptive_thinking = False
-                raise
-            except LLMError as exc:
-                # A malformed success response or a transient error must not
-                # pin later turns to an incompatible option either.
-                self.adaptive_thinking = False
-                if exc.status not in (400, 422):
-                    raise
-                # One compatibility retry, through the same metered gateway.
-                return self.complete(body, run_id=run_id, window=window)
-        return self.complete(body, run_id=run_id, window=window)
 
     def chat(self, messages: list[dict], *, run_id: str, window: int, max_tokens: int = 1500,
              json_mode: bool = False, temperature: float = 0.0) -> ChatResult:
@@ -259,7 +234,7 @@ class EvalToolClient(ProxyClient):
                 body["max_tokens"] = recovery.extended_output = min(self.recovery_output, room)
         started = monotonic()
         try:
-            result = self._main_completion(body, run_id=run_id, window=window)
+            result = self.complete(body, run_id=run_id, window=window)
             # ProxyClient catches length stops with no visible text. A partial
             # completion can also contain prose and even a parseable tool call.
             choice = result.raw["choices"][0]

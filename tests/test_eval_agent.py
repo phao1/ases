@@ -1858,63 +1858,22 @@ def test_after_focus_reuses_addresses_preserving_tests_edits_and_new_reads(mock_
     assert sum(map(estimate_prompt, requests)) < sum(map(estimate_prompt, control))
 
 
-def test_large_repeated_reads_use_addresses_without_a_cutoff(mock_attempt, monkeypatch, tmp_path):
-    _standard_scout(monkeypatch, 200)
-    source = "".join(f"# page_{k:02d}_{i} {'x' * 440}\n" for k in range(18) for i in range(80))
-    (tmp_path / "pages.py").write_text(source)
-    monkeypatch.setattr(eval_agent, "run_bash", lambda root, args, *a, **kw: _PY_PASS if args["command"] == _SUITE
-                        else BashResult("failure_marker", returncode=1))
-    pages = [_function("Read", file="pages.py", start_line=1 + 80 * k, end_line=80 + 80 * k) for k in range(18)]
-    replies = [*pages, _function("Bash", command="pytest", scratchpad="check the affected callers"),
-               pages[8], _edit(), _suite(), _done()]
-    requests, events, _ = mock_attempt(replies)
-    assert "page_08_20" in _user(requests[12]) and "Earlier source omitted" not in _user(requests[12])
-    projected = _user(requests[19])
-    assert 'file="pages.py" start_line=641 end_line=720' in projected and "page_08_20" not in projected
-    assert all(s in projected for s in ("page_17_20", "failure_marker", "check the affected callers", "Fix value.py"))
-    assert "page_08_20" in _user(requests[20]) and "replace applied" in _user(requests[21])
-    assert "1 passed in" in _user(requests[22])
-    assert all("thinking" not in body for body in requests)
-    stats = eval_trace.parse_records(events)["summary"]["ases"]
-    assert "reasoning_cutoffs" not in stats
-    assert stats["archive_references"] >= stats["archived_reads"] > 0 and stats["archive_rereads"] == 1
-    assert stats["last_change_step"] == 21 and stats["verified_test_step"] == 22 and stats["done_step"] == 23
-
-    # Same checkout, actions and tool receipts, with only proactive reuse disabled.
-    final = (tmp_path / "value.py").read_bytes()
-    (tmp_path / "value.py").write_text("value = 1\n")
-    monkeypatch.setattr(ReadHistory, "project", lambda self, observations, offset: observations)
-    control, _, _ = mock_attempt(replies)
-    assert final == (tmp_path / "value.py").read_bytes()
-    assert requests[:13] == control[:13] and len(requests) == len(control)
-    assert sum(map(estimate_prompt, requests)) < sum(map(estimate_prompt, control))
-
-
-@pytest.mark.parametrize("trigger", ["cutoff", "slide"])
-def test_history_preserves_recent_partial_and_changed_reads_and_absolute_indices(trigger):
+def test_history_preserves_recent_partial_and_changed_reads_and_absolute_indices():
     history = ReadHistory()
     raw = "evidence" * 800
     for pos, path in enumerate(("unchanged", "changed", "partial", "recent1", "recent2"), start=3):
         history.observe(pos, (Address(path, 4, 90),), raw)
-    history.delivered(["older", raw, raw, raw[:500], raw, raw], 2)
-    original = ["older"] + [raw] * 5
-    history.delivered(original, 2)
+    history.delivered([raw, raw, raw[:500], raw, raw], 3)
+    history.delivered([raw] * 5, 3)
     history.changed({"changed"})
-    assert history.project(original, 2) == original
-    if trigger == "cutoff":
-        history.cutoff()
-        assert "unchanged" in history.project(original, 2)[1]
-    refs = history.project(original[1:], 3)
-    assert "unchanged" in refs[0] and refs[1:] == original[2:]
-    if trigger == "slide":
-        # Recomputing a rejected prompt must not prematurely fold the source.
-        assert history.project(original, 2) == original
+    history.cutoff()
+    original = [raw] * 5
+    refs = history.project(original, 3)
+    assert "unchanged" in refs[0] and refs[1:] == original[1:]
+    assert original == [raw] * 5 and history.project([raw], 7) == [raw]
     assert history.telemetry()["archive_references"] == 0
     history.delivered(refs, 3)
-    assert history.project(original[1:], 3) == refs
     assert history.telemetry()["archive_references"] == 1
-    history.changed({"unchanged"})
-    assert "file changed since this read" in history.project(original[1:], 3)[0]
 
 
 def test_address_savings_do_not_resurrect_out_of_budget_history():
@@ -1924,6 +1883,7 @@ def test_address_savings_do_not_resurrect_out_of_budget_history():
     history.observe(1, (Address("long.py", 3, 80),), raw)
     for _ in range(2):
         history.delivered(obs, 0)
+    history.cutoff()
     st = orchestrator.LoopState(task_text="task", observations=obs)
     window = orchestrator.MAX_OUTPUT + 3100
     # Recomposition can shrink the available prompt while the index keeps
@@ -1948,87 +1908,6 @@ def test_reasoning_stop_after_recovery_is_outside_the_short_relapse_window(mock_
     assert stats["after_focus_turns"] == stats["after_focus_cutoffs"] == 1
     assert [row["step"] for row in stats["reasoning_samples"]] == [1, 10]
     assert stats["archived_reads"] == stats["archive_references"] == 0
-
-
-def test_separated_reasoning_limits_keep_thinking_across_history_restoration(mock_attempt, monkeypatch):
-    _standard_scout(monkeypatch, 200)
-    read = _function("Read", file="value.py")
-    # Each cutoff was followed by useful work. Neither the compact nor
-    # the restored history warrants turning off reasoning for normal turns.
-    requests, events, _ = mock_attempt([
-        _reasoning_limit(), *[read] * 8, _reasoning_limit(),
-        _edit(), *[read] * 15, _suite(), _done(),
-    ])
-    assert all("thinking" not in req for req in requests)
-    assert [req["max_tokens"] for req in requests] == [16_384, 32_768] + [16_384] * 26
-    assert all(estimate_prompt(req) + req["max_tokens"] <= 200_000 for req in requests)
-    assert "private-reasoning-marker" not in str(requests) + str(events)
-    stats = events[-1]["ases"]
-    assert stats["reasoning_cutoffs"] == 2 and stats["reasoning_relapses"] == 0
-    assert stats["last_change_step"] == 11 and stats["verified_test_step"] == 27
-    assert stats["done_step"] == stats["calls"]["main"] == 28
-
-
-@pytest.mark.parametrize("status", [400, 422])
-def test_unsupported_thinking_retries_once_without_changing_route_or_step(mock_attempt, monkeypatch, status):
-    _standard_scout(monkeypatch, 200)
-    requests, events, _ = mock_attempt([
-        _reasoning_limit(), _reasoning_limit(32_768),
-        (status, {"error": {"message": "This model does not support thinking"}}),
-        _edit(), _suite(), _done(),
-    ])
-    assert requests[2] == {**requests[3], "thinking": {"type": "disabled"}}
-    assert [i for i, request in enumerate(requests) if "thinking" in request] == [2]
-    assert {r["model"] for r in requests} == {"model"}
-    stats = events[-1]["ases"]
-    assert stats["calls"]["main"] == len(requests) == 6
-    assert stats["last_change_step"] == 3 and stats["verified_test_step"] == 4 and stats["done_step"] == 5
-
-
-@pytest.mark.parametrize("status, total", [(403, 3), (422, 4)])
-def test_thinking_fallback_neither_retries_auth_nor_loops(mock_attempt, monkeypatch, status, total):
-    _standard_scout(monkeypatch, 200)
-    denied = (status, {"error": {"message": "denied"}})
-    requests, events, _ = mock_attempt([
-        _reasoning_limit(), _reasoning_limit(32_768), denied, denied, _edit(),
-    ], status=1)
-    assert len(requests) == events[-1]["ases"]["calls"]["main"] == total
-    assert [i for i, req in enumerate(requests) if "thinking" in req] == [2]
-
-
-def test_ignored_thinking_option_stops_probing_and_preserves_cutoffs(mock_attempt, monkeypatch):
-    _standard_scout(monkeypatch, 200)
-    requests, events, _ = mock_attempt([
-        _reasoning_limit(), _reasoning_limit(32_768), _reasoning_limit(), _edit(), _done(), _suite(), _done(),
-    ])
-    assert [i for i, req in enumerate(requests) if "thinking" in req] == [2]
-    assert "Cannot finish yet" in _user(requests[5])
-    stats = events[-1]["ases"]
-    assert stats["reasoning_cutoffs"] == 3 and stats["reasoning_output_tokens"] == 65_536
-    assert stats["verified_test_step"] == 6 and stats["done_step"] == stats["calls"]["main"] == 7
-
-
-def test_malformed_success_drops_thinking_without_replaying_the_turn(mock_attempt, monkeypatch):
-    _standard_scout(monkeypatch, 200)
-    requests, events, _ = mock_attempt([
-        _reasoning_limit(), _reasoning_limit(32_768), {"error": {"message": "unsupported option"}},
-        _edit(), _suite(), _done(),
-    ])
-    assert [i for i, req in enumerate(requests) if "thinking" in req] == [2]
-    stats = events[-1]["ases"]
-    assert stats["turns_no_action"] == 3 and stats["last_change_step"] == 4
-    assert stats["calls"]["main"] == stats["done_step"] == 6
-
-
-def test_thinking_recovery_keeps_checkpoint_and_done_requests_unchanged(mock_attempt, monkeypatch):
-    _standard_scout(monkeypatch, 50)
-    read = _function("Read", file="value.py")
-    requests, events, _ = mock_attempt([
-        *[read] * 37, _reasoning_limit(), _reasoning_limit(), _edit(), _suite(), _done(),
-    ])
-    assert [i for i, req in enumerate(requests, 1) if "thinking" in req] == [40]
-    assert [[t["function"]["name"] for t in req["tools"]] for req in requests[-2:]] == [["Bash"], ["done"]]
-    assert events[-1]["ases"]["verified_test_step"] == 41 and events[-1]["ases"]["done_step"] == 42
 
 
 def test_sample_only_aligned_main_turns_and_ignore_unmetered_calls():
@@ -2062,7 +1941,6 @@ def test_standard_scout_soft_finish_preserves_actual_edit_and_done(mock_attempt,
 def test_eight_reasoning_only_replies_keep_stop_and_do_not_replay_or_repeat_raise(mock_attempt, monkeypatch):
     _lock_window(monkeypatch, 200_000)
     requests, events, _ = mock_attempt([_reasoning_limit()] * 8, status=1)
-    assert all("thinking" not in r for r in requests)
     assert [req["max_tokens"] for req in requests] == [16_384, 32_768] + [16_384] * 6
     stats = eval_trace.parse_records(events)["summary"]
     assert stats["last_reply"] == "reasoning_limit" and stats["turns"] == 8
@@ -2177,9 +2055,6 @@ def test_opening_survives_compaction_and_recovery_is_separate(mock_attempt, tmp_
         _function("Edit", file="part0.py", old="value0 = 0", new="value0 = 7"), _suite(), _done(),
     ])
     assert requests[5]["max_tokens"] == 32_768 and "[ASES automatic recovery]" in _user(requests[6])
-    assert all("thinking" not in r for r in requests[:7])
-    assert requests[7]["thinking"] == {"type": "disabled"}
-    assert all("thinking" not in r for r in requests[8:])
     for i in (2, 5, 7):
         assert "lead from part0" in _user(requests[i]) and "lead from part1" in _user(requests[i])
     assert "Stale: 1" in _user(requests[8]) and "lead from part0" not in _user(requests[8])
