@@ -658,11 +658,84 @@ def test_evaluation_step_and_call_limits(mock_attempt, monkeypatch):
     assert events[-1]["subtype"] == "error_max_turns" and events[-1]["num_turns"] == 2
 
 
-def _standard_scout(monkeypatch, steps):
+def _standard_scout(monkeypatch, steps=None):
     _lock_window(monkeypatch, 200_000, opencode="scout")
-    monkeypatch.setattr(eval_agent, "MAX_STEPS", steps)
+    if steps is not None:
+        monkeypatch.setattr(eval_agent, "STANDARD_MAX_STEPS", steps)
     monkeypatch.setattr(eval_bundle, "extract_opencode", lambda state: state / "opencode")
     monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", lambda *a, **kw: "Investigate value.py")
+
+
+def test_standard_scout_can_repair_a_failed_recheck_after_step_200(mock_attempt, monkeypatch, tmp_path):
+    _standard_scout(monkeypatch)
+    read = _function("Read", file="value.py")
+    checked = []
+
+    def run(root, args, *a, **kw):
+        assert args["command"] == _SUITE
+        checked.append((root / "value.py").read_text().strip())
+        if checked[-1] in ("value = 3", "value = 4"):
+            return BashResult("entry point failed", returncode=1)
+        return _PY_PASS
+
+    monkeypatch.setattr(eval_agent, "run_bash", run)
+    # The suite at 183 passes. Edits at 188 and 199 both need repairs.
+    requests, events, _ = mock_attempt([
+        *[read] * 181, _edit(), _suite(), *[read] * 4, _edit(old="value = 2", new="value = 3"),
+        *[read] * 9, _edit(old="value = 3", new="value = 4"),
+        _done("premature"), _edit(old="value = 4", new="value = 5"), *[read] * 5, _done("verified"),
+    ])
+    stats = events[-1]["ases"]
+    assert stats["step_limit"] == 400
+    assert [(c["step"], c["outcome"]) for c in stats["verification_checkpoints"]] == [
+        (183, "passed"), (191, "nonzero"), (200, "nonzero"), (208, "passed")]
+    assert "entry point failed" in _user(requests[198])
+    assert "Cannot finish yet" in _user(requests[199])
+    assert checked == ["value = 2", "value = 3", "value = 4", "value = 5"]
+    assert stats["last_change_step"] == 202 and stats["verified_test_step"] == 208
+    assert stats["done_step"] == 209 and stats["calls"]["main"] == len(requests) == 206
+    assert (tmp_path / "value.py").read_text() == "value = 5\n"
+
+
+@pytest.mark.parametrize("seconds,limit", [(None, 400), (300, 200)])
+def test_scout_budget_never_certifies_a_failed_final_suite(mock_attempt, monkeypatch, seconds, limit):
+    _standard_scout(monkeypatch)
+    if seconds:
+        if not hasattr(signal, "SIGALRM"):
+            pytest.skip("Timed checks use the Linux agent")
+        _lock_window(monkeypatch, 200_000, opencode="scout", time_limit_s=seconds)
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: BashResult("failed", returncode=1))
+    read = _function("Read", file="value.py")
+    requests, events, _ = mock_attempt([*[read] * (limit - 3), _edit(), _suite(), _done()], status=1)
+    assert len(requests) == events[-1]["num_turns"] == limit
+    assert events[-1]["subtype"] == "error_max_turns" and events[-1]["result"] == "Step limit reached"
+    assert "Cannot finish yet" in str(events[-2])
+    if seconds is None:
+        stats = events[-1]["ases"]
+        assert stats["step_limit"] == 400 and stats["step_closing_turns"] == 40
+        assert stats["last_test_step"] == 399 and stats["verified_test_step"] == stats["done_step"] == 0
+    else:
+        assert events[-1]["ases"]["time_limit_s"] == seconds
+
+
+def test_extended_budget_keeps_early_verification_and_reserves_actual_last_turns():
+    state = EditRecovery(finish_by=4500)
+    state.changed(1)
+    for used in range(161):
+        state.prepare(0, True, used=used, limit=400)
+        if state.verify_now:
+            state.record(Action("invalid", {"error": "Unknown tool name"}))
+    assert [(c.step, c.phase) for c in state.checkpoints] == [(101, 1), (103, 1), (161, 2)]
+    state.observe_bash(190, "go test ./pkg", _GO_PASS)
+    state.prepare(0, True, used=190, limit=400)
+    assert state.verify_now and state.checkpoints[-1].phase == 3 and not state.verified
+    state.observe_bash(191, "go test ./...", _GO_PASS)
+    state.prepare(0, True, used=199, limit=400)
+    assert state.verified and not state.done_only
+    state.prepare(3600, True, used=210, limit=400)
+    assert state.closing and state.remaining == 900 and not state.done_only
+    state.prepare(3700, True, used=390, limit=400)
+    assert state.done_only and state.early_finish_step == 391
 
 
 def test_public_behavior_check_drives_repairs_without_certifying_done(mock_attempt, monkeypatch, tmp_path):

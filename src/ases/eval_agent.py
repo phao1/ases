@@ -41,6 +41,7 @@ from ases.models import ModelProfile, completion_base_url
 from ases.privacy import SecretRedactor
 
 MAX_STEPS = 200
+STANDARD_MAX_STEPS = 400
 MAX_CALLS = 800
 # Aim to finish five minutes before the Eval runner's usual 4,800s limit.
 # This only affects prompts. Neither cancel nor declare success on a timer.
@@ -431,7 +432,8 @@ def _run(args: argparse.Namespace) -> int:
                 result = solve_workspace(task, workdir, state_dir, window=window,
                                          techniques=abilities.techniques(selected),
                                          multi_agent="experts" in selected or "consult" in selected,
-                                         max_steps=MAX_STEPS, max_calls=MAX_CALLS, profile=profile, key=key, redact=redact,
+                                         max_steps=STANDARD_MAX_STEPS if standard else MAX_STEPS,
+                                         max_calls=MAX_CALLS, profile=profile, key=key, redact=redact,
                                          ledger=ledger, run_id=run_id, emit=activity,
                                          upstream=attempt_transport(profile, anthropic=selection.anthropic,
                                                                     original_model=selection.route, max_calls=MAX_CALLS),

@@ -53,6 +53,8 @@ SUITE_GUIDANCE = ("After the last edit run the full local suite directly from th
                   "Only call done after a verified pass on the current patch.")
 _CLOSING_STEPS = 40
 _RECHECK_INTERVAL = 8
+# Extra repair turns must not push the first checks past their original slots.
+_VERIFICATION_SPAN = 200
 
 
 def _test_command(command: str) -> bool:
@@ -240,18 +242,19 @@ class EditRecovery:
         if self.last_test_step == self.last_change_step:
             # A suite writing to the checkout cannot trigger its own rerun.
             return 0
+        span = min(self.step_limit, _VERIFICATION_SPAN)
         if self.last_test_step > self.last_change_step:
             # Leave the model free to fix a known failure. A zero-status partial
             # check is different: it gives us no evidence about the full suite.
             if self.last_test_result not in {"passed", "unsupported"}:
                 return 0
-            if self.last_test_result == "unsupported" and self.steps_left <= 10 and self.last_test_step == used:
+            if self.last_test_result == "unsupported" and used >= span - 10 and self.last_test_step == used:
                 return 3
-        # At 50% and 80% of the step budget, skip missed phases rather than
+        # At 50% and 80% of the verification span, skip missed phases rather than
         # spending several turns in a row when the first edit arrives late.
-        if used * 5 >= self.step_limit * 4:
+        if used * 5 >= span * 4:
             return 2
-        return 1 if used * 2 >= self.step_limit else 0
+        return 1 if used * 2 >= span else 0
 
     @property
     def closing(self) -> bool:
