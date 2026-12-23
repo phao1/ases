@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ases import tokens
 from ases.core.bash import BashResult
+from ases.core.behavior import BehaviorCheck
 from ases.core.edit_history import ReadHistory
 from ases.core.protocol import Action
 from ases.index.partition import Region
@@ -142,6 +143,7 @@ class EditRecovery:
     focused: bool = False
     focused_turns: int = 0
     history: ReadHistory | None = None
+    behavior: BehaviorCheck | None = None
     after_focus_left: int = 0
     after_focus_turns: int = 0
     after_focus_cutoffs: int = 0
@@ -275,6 +277,8 @@ class EditRecovery:
     def observe_bash(self, step: int, command: object, result: BashResult, *, workdir: Path | None = None) -> None:
         cmd = command.strip() if isinstance(command, str) else ""
         if _test_command(cmd):
+            if self.behavior is not None:
+                self.behavior.observe(step, cmd, result, self.last_change_step)
             self.last_test_step = step
             if result.returncode is None:
                 self.last_test_result = "unknown"
@@ -304,6 +308,8 @@ class EditRecovery:
 
     def changed(self, step: int) -> None:
         self.last_change_step = step
+        if self.behavior is not None:
+            self.behavior.changed(step)
         self.verified_test_step = 0
         self.recent_reads.clear()
         self.repeated_read = False
@@ -442,6 +448,8 @@ class EditRecovery:
 
     def telemetry(self) -> dict:
         result = {}
+        if self.behavior is not None:
+            result["behavior_check"] = self.behavior.telemetry()
         if self.step_limit and self.finish_by is not None:
             result["verification_checkpoints"] = [asdict(check) for check in self.checkpoints]
             result.update({f"turns_{kind}": self.turn_counts[kind] for kind in TURN_KINDS})

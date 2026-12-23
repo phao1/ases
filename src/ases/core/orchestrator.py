@@ -428,6 +428,11 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
             # Keep a contiguous suffix so handoff evidence still matches what
             # the model sees. Do not mutate history or drop the original task.
             obs = obs[-(len(recovery.streak) + 2):]
+    if recovery is not None and recovery.behavior is not None and not recovery.verify_now and not recovery.closing:
+        guidance = recovery.behavior.guidance(st.steps, recovery.last_change_step,
+                                             suite_passed=recovery.verified_test_step == st.steps)
+        if guidance:
+            instruction += " " + guidance
     history = recovery.history if recovery is not None and not recovery.compact else None
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this

@@ -4,9 +4,11 @@ import os
 import re
 import signal
 import socket
+import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from itertools import repeat
+from pathlib import Path
 from threading import Barrier
 from urllib.error import HTTPError
 from unittest.mock import Mock
@@ -661,6 +663,48 @@ def _standard_scout(monkeypatch, steps):
     monkeypatch.setattr(eval_agent, "MAX_STEPS", steps)
     monkeypatch.setattr(eval_bundle, "extract_opencode", lambda state: state / "opencode")
     monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", lambda *a, **kw: "Investigate value.py")
+
+
+def test_public_behavior_check_drives_repairs_without_certifying_done(mock_attempt, monkeypatch, tmp_path):
+    _standard_scout(monkeypatch, 200)
+    # A real entry point depends on the implementation in another module.
+    (tmp_path / "api.py").write_text("def amount():\n    return 1\n")
+    test = "from api import amount\n\ndef test_amount():\n    assert amount() == 2\n"
+    (tmp_path / "test_api.py").write_text(test)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
+    check = _function("Bash", command="python -m pytest -v test_api.py::test_amount")
+    connect = _edit(file="api.py", old="return 1", new="from value import value\n    return value")
+    requests, events, _ = mock_attempt([
+        check, _edit(), check, _reasoning_limit(), connect, check, _done("focused only"),
+        _function("Bash", command="python -m pytest -v"), _done("verified"),
+    ])
+    assert "public entry" in _user(requests[0])
+    assert "test_amount" in _user(requests[1]) and "failed at step 1" in _user(requests[1])
+    assert "failed at step 3" in _user(requests[4])  # retained across compact recovery
+    assert "Rerun" in _user(requests[5])
+    assert "passed at step 6" in _user(requests[6])
+    assert "Cannot finish yet" in _user(requests[7])
+    stats = events[-1]["ases"]
+    assert stats["behavior_check"] == {"first_run_step": 1, "first_failed_step": 1,
+                                       "first_pass_after_failure_step": 6, "current_pass_step": 6}
+    assert stats["verified_test_step"] == 8 and stats["done_step"] == 9
+    assert len(requests) == stats["calls"]["main"] == 9
+    assert (tmp_path / "test_api.py").read_text() == test
+
+
+def test_missing_behavior_evidence_prompts_before_first_suite_checkpoint(mock_attempt, monkeypatch):
+    _standard_scout(monkeypatch, 200)
+    read = _function("Read", file="value.py")
+    requests, events, _ = mock_attempt([*[read] * 20, _edit(), _suite(), _done()])
+    assert "public entry" in _user(requests[8]) and "public entry" in _user(requests[21])
+    assert sum("public entry" in _user(body) for body in requests[:22]) == 3
+    assert "no focused failure was recorded" in _user(requests[22])
+    assert requests[0]["tools"] == requests[20]["tools"]
+    stats = events[-1]["ases"]
+    assert not any(stats["behavior_check"].values())
+    assert stats["verification_checkpoints"] == [] and stats["done_step"] == 23
 
 
 def test_unverified_edit_keeps_bash_until_last_two_turns(mock_attempt, monkeypatch):

@@ -23,6 +23,7 @@ from ases.agent_package import AgentSettings
 from ases.bench.schema import Task
 from ases.cli_solve import solve_workspace
 from ases.core.bash import run_bash
+from ases.core.behavior import BehaviorCheck
 from ases.core.edit_history import ReadHistory
 from ases.core.edit_opening import OpeningReport
 from ases.core.handoff import read_events
@@ -405,6 +406,7 @@ def _run(args: argparse.Namespace) -> int:
             # change to the output allowance, retry limit or expert trigger.
             exchange.recovery.focus_on_first = True
             exchange.recovery.history = ReadHistory()
+            exchange.recovery.behavior = BehaviorCheck()
         parallel = standard and "experts" in selected
         edit = EditOptions(tool_mode=True, bash=bash, defer_index=True, show_map="map" in selected,
                            tool_names=names, on_split=split, recovery=exchange.recovery,
