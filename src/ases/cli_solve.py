@@ -21,6 +21,7 @@ from ases.agents.pi import LocalPiRunner
 from ases.bench.runners import infra_error
 from ases.bench.schema import Task
 from ases.core import index_cache, orchestrator
+from ases.core.trace import TraceRecorder
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import PROTOCOLS
 from ases.core.techniques import SPLIT_MODES, Techniques
@@ -123,8 +124,11 @@ def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path,
            profile: ModelProfile, key: str | None, redact: SecretRedactor, ledger: Ledger,
            run_id: str, emit: Callable[[dict], None]) -> orchestrator.SolveOutcome:
     recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact.text)
+    trace = TraceRecorder(state_dir / "traces" / f"{run_id}.json", run_id, window=args.window,
+                          protocol=args.protocol or "", redact=redact.text)
     index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=args.window,
                                       profile=args.index_profile, omit=profile.private_paths())
+    outcome = None
     with make_server(0, key, ledger, math.inf, profile=profile) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
@@ -136,9 +140,12 @@ def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path,
             options = {"protocol": "v2", "state_dir": state_dir} if args.protocol == "v2" else {}
             if args.tech or args.techniques.split != "auto" or args.protocol == "v2" and args.index_profile == "knowledge":
                 options.update(techniques=args.techniques, max_calls=args.max_calls)
-            return orchestrator.solve(task, workdir, llm=llm, pi=pi, run_id=run_id, window=args.window,
-                                      index=index, on_event=emit, standalone=True, recorder=recorder, **options)
+            outcome = orchestrator.solve(task, workdir, llm=llm, pi=pi, run_id=run_id, window=args.window,
+                                         index=index, on_event=emit, standalone=True, recorder=recorder,
+                                         trace=trace, **options)
+            return outcome
         finally:
+            trace.finalize(outcome="ok" if outcome is not None and not outcome.meta.get("error") else "error")
             server.shutdown()
             thread.join()
 
