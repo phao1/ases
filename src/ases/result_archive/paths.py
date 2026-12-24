@@ -40,6 +40,9 @@ def result_name(parts: tuple[str, ...]) -> bool:
     if "handoffs" in parts[:-1]:
         return (parts.count("handoffs") == 1 and parts[-2] == "handoffs"
                 and Path(name).suffix == ".jsonl")
+    if "traces" in parts[:-1]:
+        return (parts.count("traces") == 1 and parts[-2] == "traces"
+                and Path(name).suffix in {".json", ".jsonl"})
     return name in RESULT_FILES or (name.startswith("report.") and Path(name).suffix.casefold() not in _MODEL_SUFFIXES)
 
 
