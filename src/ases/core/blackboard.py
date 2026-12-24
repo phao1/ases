@@ -16,6 +16,7 @@ from ases import tokens
 from ases.core.context_sources import log_address
 from ases.core.handoff import Claim as HandoffClaim
 from ases.core.handoff import HandoffRecorder, redact_credentials
+from ases.core.trace import TraceRecorder
 from ases.core.messages import Basis, Claim, Confidence, ContextMessage, Polarity, normalize_item
 from ases.index.codegraph import CodeGraph
 from ases.knowledge.address import Address
@@ -110,8 +111,9 @@ def _row(entry: Entry) -> str:
 
 
 class Blackboard:
-    def __init__(self, recorder: HandoffRecorder | None = None) -> None:
+    def __init__(self, recorder: HandoffRecorder | None = None, *, trace: TraceRecorder | None = None) -> None:
         self.recorder = recorder
+        self.trace = trace
         self.redact = recorder.redact if recorder is not None else redact_credentials
         self.entries: dict[str, Entry] = {}
         self._statuses: dict[str, Status] = {}
@@ -130,6 +132,10 @@ class Blackboard:
                 call += ".expert"
             self.recorder.record("claim", step=step, src=actor, dst="board", call_run_id=call,
                                  claims=(entry.handoff(),))
+        if self.trace is not None:
+            self.trace.instant("board.entry", "board",
+                               args={"id": entry.id, "status": entry.status, "version": entry.version,
+                                     "author": actor, "step": step, "addresses": list(entry.addresses)})
 
     def _append(self, claim: Claim, reader: SourceReader, *, author: str, step: int,
                 supersedes: str | None = None, reason: str = "") -> Entry:
