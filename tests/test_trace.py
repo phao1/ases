@@ -43,7 +43,7 @@ def test_recorder_record_writes_jsonl(tmp_path):
     assert event["ph"] == "X"
     assert event["dur"] == 100
     assert event["args"]["total_tokens"] == 500
-    assert event["pid"] == 1
+    assert "pid" not in event  # Chrome-trace-specific fields were removed
     assert event["tid"] == 1
 
 
@@ -83,47 +83,59 @@ def test_recorder_span_records_error_on_exception(tmp_path):
 
 # -- finalize dual products ---------------------------------------------------
 
-def test_finalize_writes_chrome_and_spans(tmp_path):
+def test_finalize_writes_spans_only(tmp_path):
     trace = TraceRecorder(tmp_path / "run.json", "run", window=10000, protocol="v2")
-    trace.instant("step", "context", args={"step": 1})
+    trace.instant("step", "context", args={"step": 1}, agent="orchestrator")
     trace.record("compose", "context", dur_us=50,
                  args={"total_tokens": 500, "segments": {"system": 100, "map": 200}})
-    trace.record("llm_call", "llm", dur_us=30, args={"prompt_tokens": 100, "completion_tokens": 50})
-    trace.instant("step", "context", args={"step": 2})
-    trace.record("tool:read_file", "tool", dur_us=20, args={"step": 2, "obs_tokens": 10})
+    trace.record("llm_call", "llm", dur_us=30,
+                 args={"prompt_tokens": 100, "completion_tokens": 50,
+                       "input": [{"role": "user", "content": "q"}], "output": "a"},
+                 agent="orchestrator", trigger="task_start")
+    trace.instant("step", "context", args={"step": 2}, agent="orchestrator")
+    trace.record("tool:read_file", "tool", dur_us=20,
+                 args={"step": 2, "obs_tokens": 10, "input": {"file": "m.py"}, "output": "code"},
+                 agent="orchestrator", trigger="llm_step_2")
     trace.finalize("answer")
 
-    assert trace.path.exists()
+    # Chrome Trace Event Format artifact is no longer produced.
+    assert not trace.path.exists()
     assert trace.spans_path.exists()
-
-    chrome = json.loads(trace.path.read_text(encoding="utf-8"))
-    assert chrome["schema"] == SCHEMA
-    assert chrome["run"]["run_id"] == "run"
-    assert chrome["run"]["window"] == 10000
-    assert chrome["run"]["protocol"] == "v2"
-    assert chrome["run"]["outcome"] == "answer"
-    assert len(chrome["traceEvents"]) == 5
 
     spans = json.loads(trace.spans_path.read_text(encoding="utf-8"))
     assert spans["schema"] == SCHEMA
+    assert spans["run"]["run_id"] == "run"
+    assert spans["run"]["window"] == 10000
+    assert spans["run"]["protocol"] == "v2"
+    assert spans["run"]["outcome"] == "answer"
     assert len(spans["steps"]) == 2
     assert spans["steps"][0]["step"] == 1
     assert spans["steps"][1]["step"] == 2
     assert spans["steps"][0]["prompt"]["total_tokens"] == 500
     assert len(spans["steps"][0]["llm"]) == 1
-    assert spans["steps"][0]["llm"][0]["prompt_tokens"] == 100
+    llm = spans["steps"][0]["llm"][0]
+    assert llm["prompt_tokens"] == 100
+    # LLM input/output and coordination fields are recorded.
+    assert llm["input"] == [{"role": "user", "content": "q"}]
+    assert llm["output"] == "a"
+    assert llm["agent"] == "orchestrator"
+    assert llm["trigger"] == "task_start"
     assert len(spans["steps"][1]["tools"]) == 1
-    assert spans["steps"][1]["tools"][0]["action"] == "read_file"
+    tool = spans["steps"][1]["tools"][0]
+    assert tool["action"] == "read_file"
+    # Every action records its input/output, acting agent, and trigger.
+    assert tool["input"] == {"file": "m.py"}
+    assert tool["output"] == "code"
+    assert tool["agent"] == "orchestrator"
+    assert tool["trigger"] == "llm_step_2"
 
 
 def test_finalize_idempotent(tmp_path):
     trace = TraceRecorder(tmp_path / "run.json", "run")
     trace.instant("step", "context", args={"step": 1})
     trace.finalize("answer")
-    chrome_first = trace.path.read_text(encoding="utf-8")
     spans_first = trace.spans_path.read_text(encoding="utf-8")
     trace.finalize("answer")
-    assert trace.path.read_text(encoding="utf-8") == chrome_first
     assert trace.spans_path.read_text(encoding="utf-8") == spans_first
 
 
@@ -299,9 +311,10 @@ def test_blackboard_records_board_entry(tmp_path):
                   confidence="high", basis="expert", addresses=("shop/audit.py",),
                   address_hashes={}, author="expert:r0", step=1)
     board._record(entry, step=1, actor="expert:r0")
-    lines = trace.jsonl_path.read_text(encoding="utf-8").strip().split("\n")
-    assert len(lines) == 1
-    event = json.loads(lines[0])
+    records = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").strip().split("\n") if line.strip()]
+    events = [r for r in records if r["name"] == "board.entry"]
+    assert len(events) == 1
+    event = events[0]
     assert event["name"] == "board.entry"
     assert event["cat"] == "board"
     assert event["ph"] == "i"
@@ -364,16 +377,13 @@ def test_solve_qa_produces_trace_events(tmp_path):
     assert "compose" in names
     assert "llm_call" in names
 
-    # Chrome trace and spans tree should both be written.
-    assert trace.path.exists()
+    # Only the structured span tree is written; no Chrome Trace artifact.
+    assert not trace.path.exists()
     assert trace.spans_path.exists()
-
-    chrome = json.loads(trace.path.read_text(encoding="utf-8"))
-    assert chrome["schema"] == SCHEMA
-    assert chrome["run"]["run_id"] == "run"
 
     spans = json.loads(trace.spans_path.read_text(encoding="utf-8"))
     assert spans["schema"] == SCHEMA
+    assert spans["run"]["run_id"] == "run"
     assert len(spans["steps"]) >= 1
     # Each step should have a compose prompt.
     assert any(step["prompt"] is not None for step in spans["steps"])
@@ -429,8 +439,8 @@ def test_solve_qa_evict_events_match_dropped_observations(tmp_path):
     for step in spans["steps"]:
         for evict in step["evicts"]:
             assert "reason" in evict
-            assert evict["reason"] in {"fifo_obs_keep", "token_budget"}
-            assert "index" in evict
+            assert evict["reason"] in {"fifo_obs_keep", "token_budget", "board_budget", "map_shrink", "obs_truncated"}
+            assert "index" in evict or evict["reason"] == "board_budget" or evict["reason"] == "map_shrink"
 
 
 # -- P1: expert_compose / expert_llm_call / coverage / premises in span tree --------
@@ -548,3 +558,86 @@ def test_lane_region_level_allocation(tmp_path):
     assert tid_r1 != tid_sweep
     # Same region lane returns same tid.
     assert trace.lane("expert:ask_region:r0") == tid_r0
+
+
+# -- E/G/D regressions -----------------------------------------------------
+
+def test_build_span_tree_skips_metadata_lane_events():
+    events = [
+        TraceEvent("thread_name", "__metadata", "M", 0, tid=2, args={"name": "expert:r0"}),
+        TraceEvent("step", "context", "i", 5, args={"step": 1}),
+        TraceEvent("compose", "context", "X", 10, dur=3,
+                   args={"total_tokens": 10, "segments": [{"kind": "task", "tokens": 10}]}),
+    ]
+    tree = build_span_tree(events)
+    assert len(tree["steps"]) == 1
+    assert tree["steps"][0]["step"] == 1
+
+
+def test_run_metadata_records_timestamps_and_commit(tmp_path):
+    trace = TraceRecorder(tmp_path / "run.json", "run", git_commit="deadbeef")
+    trace.instant("step", "context", args={"step": 1})
+    trace.finalize("ok")
+    run = json.loads(trace.spans_path.read_text(encoding="utf-8"))["run"]
+    assert run["started_at"] <= run["finished_at"]
+    assert run["git_commit"] == "deadbeef"
+
+
+def test_ledger_enrichment_fills_cost_and_cache(tmp_path):
+    class _Ledger:
+        def entries(self, run_id):
+            return [{"run_id": run_id, "prompt_tokens": 100, "completion_tokens": 20, "model": "m",
+                     "cache_hit": 80, "cache_miss": 20, "cost_usd": 0.5, "secs": 0.2, "rejected": False}]
+
+    trace = TraceRecorder(tmp_path / "run.json", "run", ledger=_Ledger())
+    trace.record("llm_call", "llm", dur_us=1, args={"run_id": "run", "prompt_tokens": 100}, agent="orchestrator")
+    trace.finalize("ok")
+    llm = json.loads(trace.spans_path.read_text(encoding="utf-8"))["steps"][0]["llm"][0]
+    assert llm["model"] == "m"
+    assert llm["cache_hit"] == 80 and llm["cache_miss"] == 20
+    assert llm["cost_usd"] == 0.5 and llm["secs"] == 0.2
+    assert llm["rejected"] is False
+
+
+# -- C: expert internal events land on the expert lane ---------------------
+
+def test_expert_llm_events_use_expert_lane_and_duration(tmp_path):
+    from ases.core import orchestrator
+    from ases.core.experts import ask_region
+    from ases.index.partition import Region
+    from ases.core.messages import Claim, ContextMessage
+
+    (tmp_path / "m.py").write_text("def f():\n    return 1\n", encoding="utf-8", newline="\n")
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="run", window=6000, profile="code")
+    idx.regions = [Region("r0", ["m.py"], 30000)]
+    finding = ContextMessage("expert", "board", "finding",
+                             [Claim("c", "f returns 1", ["m.py:1-2"], "high", "read")]).to_json()
+    client = FakeClient([finding])
+    trace = TraceRecorder(tmp_path / "traces" / "run.json", "run", window=6000, protocol="v2")
+    ask_region(idx, tmp_path, "r0", "what does f return", llm=client, run_id="run", window=6000, trace=trace, step=0)
+    trace.finalize("ok")
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    expert_llm = [r for r in recs if r["name"] == "expert_llm_call"]
+    assert expert_llm and expert_llm[0]["tid"] != 1
+    assert expert_llm[0]["args"]["run_id"] == "run.expert"
+    assert isinstance(expert_llm[0].get("dur"), int)
+
+
+# -- model identity attached to every LLM span -----------------------------
+
+def test_llm_spans_carry_model_identity(tmp_path):
+    info = {"model_id": "maas-qwen3.7-plus", "model_name": "Qwen3.7 Plus",
+            "model_profile": "qwen", "model_api": "https://api.example.com/v1", "context_window": 128000}
+    trace = TraceRecorder(tmp_path / "run.json", "run", model_info=info)
+    trace.record("llm_call", "llm", dur_us=1, args={"run_id": "run", "prompt_tokens": 10}, agent="orchestrator")
+    trace.record("expert_llm_call", "llm", dur_us=1, args={"run_id": "run.expert", "prompt_tokens": 5}, agent="expert:r0")
+    trace.finalize("ok")
+    spans = json.loads(trace.spans_path.read_text(encoding="utf-8"))
+    assert spans["run"]["model"]["model_id"] == "maas-qwen3.7-plus"
+    llm = spans["steps"][0]["llm"][0]
+    assert llm["model_id"] == "maas-qwen3.7-plus"
+    assert llm["model_name"] == "Qwen3.7 Plus"
+    assert llm["model_api"] == "https://api.example.com/v1"
+    assert llm["context_window"] == 128000
+    expert = spans["steps"][0]["expert_llm"][0]
+    assert expert["model_id"] == "maas-qwen3.7-plus"

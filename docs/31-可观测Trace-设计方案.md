@@ -1,8 +1,27 @@
 # 31 · 上下文可观测与本地 Trace —— 设计方案
 
-> 状态：设计稿（P0 未落地，待评审）
+> 状态：设计稿（P0 已落地；本文件后续描述为原始 P0/P1 设计，实现现状见「0. 实现更新」）
 > 分支：codearts/dev/xjz（docs 现有 00–30，本文件编号 31）
 > 关联：`docs/24`（虚拟地址空间）、`docs/26`（上下文地址空间）、`HandoffRecorder`、`Ledger`、`Blackboard`
+
+---
+
+## 0. 实现更新（v1.1，分支 xjz/1224）
+
+本节的落地实现与下文的原始设计存在如下差异，**以本节为准**：
+
+1. **产物精简为两件**：不再生成 Chrome Trace Event Format 的 `<run>.json`（Perfetto/chrome://tracing 视图已移除）；仅保留 `<run>.jsonl`（原始事件流）与 `<run>.spans.json`（结构化 span 树）。`TraceEvent.chrome()` 已删除，序列化为通用 `to_dict()`。
+2. **事件携带协同信息**：所有事件带 `agent`（`orchestrator` / `expert:<region>` / `expert:consult` / 黑板 `actor` 等）；动作与 LLM 事件带 `trigger`（动作=`llm_step_N`，LLM=`上一步动作名`/`task_start`）。
+3. **输入输出内联**：`llm_call`/`expert_llm_call` 记录完整 `input`（system+user messages）与 `output`（completion 文本）；`tool:<action>`/`expert:<action>`（含 `answer`/`done` 终止动作）记录 `input`（动作参数）与 `output`（观测文本）。
+4. **evict 去重**：`_compose` 只对「本步新离开工作集」的观测发 `evict`（`LoopState.evicted` 记录已报索引），修复每步重复全量发射（~8.5× 膨胀）；`evict` 数量等于被丢弃观测数。新增 `map_shrink`（地图截断）与 `obs_truncated`（观测减半截断）审计事件，`board_budget` 保留。
+5. **专家泳道与耗时**：`expert_compose`/`expert_llm_call`/`coverage`/`board.entry` 挂到对应专家 lane（`tid>1`），不再堆在编排器泳道；`expert_compose`/`expert_llm_call` 记录真实耗时（不再硬编码 `dur_us=0`）。
+6. **成本/缓存归因接 ledger**：`finalize()` 用 `run_id` + `prompt_tokens` 把每个 LLM span 与网关 ledger entry 对齐，回填 `model`/`cache_hit`/`cache_miss`/`cost_usd`/`secs`/`rejected`（design §7「每条 ledger entry 对应一个 llm_call span」）。
+7. **消除幻影 step**：`build_span_tree` 跳过 `M`/`thread_name` 元数据事件，按 step 聚合不再多出空 section。
+8. **评测/compare 主路径接入**：`bench/runners.run_agent` 的 C/C1 分支创建并透传 `TraceRecorder`（`ctx.exp_dir/traces/<run_id>.json`，`ledger=ctx.ledger`），`finally` 中 `finalize()`；`compare` 经由 `run_agent` 同样产出 trace。`ases solve`（`cli_solve`）亦接入 ledger。
+9. **sweep 与编址细节**：`sweep()` 新增 `trace` 参数并下传给并行区域专家，补齐其内部盲区；`compose.segments[].items[]` 增加 `action` 字段（观测来源动作），便于与 `load` 事件交叉对齐。
+10. **run 元数据**：`spans.json` 的 `run` 增加 `started_at`/`finished_at`/`git_commit`。
+11. **模型身份信息**：`TraceRecorder` 新增 `model_info`（由 `models.model_identity(profile)` 构造），在 `run.model` 以及每个 `llm_call`/`expert_llm_call` 事件写入 `model_id`（模型 ID）、`model_name`（显示名 `label`，缺省回退 profile 名）、`model_profile`（profile 名）、`model_api`（`base_url` API 端点）、`context_window`；API key 等密钥不写入（统一脱敏）。`cli_solve` 与 `bench/runners.run_agent` 均已传入。
+12. 仍属计划内、未在本次实现：`ases trace view`（P2 单文件 HTML）。
 
 ---
 

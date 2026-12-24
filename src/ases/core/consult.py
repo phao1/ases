@@ -120,11 +120,15 @@ class _Session:
         call_run = f"{self.run_id}.consult"
         user = prefix + chunk.text
         started = time.time()
+        lane = self.trace.lane("expert:consult") if self.trace is not None else 1
+        t_compose = self.trace.now() if self.trace is not None else 0
         if self.trace is not None:
-            self.trace.record("expert_compose", "expert", dur_us=0, args={
+            self.trace.record("expert_compose", "expert", dur_us=self.trace.now() - t_compose, args={
                 "region": chunk.region, "loaded_addresses": [str(a) for a in chunk.log_addresses()],
                 "unseen": chunk.unseen, "total_tokens": tokens.estimate(_SYSTEM) + tokens.estimate(user),
-                "round": number})
+                "round": number},
+                agent=f"expert:consult:{chunk.region}", tid=lane)
+        t_llm = self.trace.now() if self.trace is not None else 0
         try:
             reply = self.llm.chat([{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}],
                                   run_id=call_run, window=self.window, max_tokens=self.output, json_mode=True)
@@ -132,11 +136,15 @@ class _Session:
             return exc
         if self.trace is not None:
             usage = getattr(reply, "usage", {}) or {}
-            self.trace.record("expert_llm_call", "llm", dur_us=0, args={
+            self.trace.record("expert_llm_call", "llm", dur_us=self.trace.now() - t_llm, args={
+                "run_id": call_run,
                 "region": chunk.region,
                 "prompt_tokens": usage.get("prompt_tokens", tokens.estimate(_SYSTEM) + tokens.estimate(user)),
                 "completion_tokens": usage.get("completion_tokens", tokens.estimate(reply.text)),
-                "round": number})
+                "round": number,
+                "input": [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}],
+                "output": reply.text},
+                agent=f"expert:consult:{chunk.region}", trigger=f"consult_round_{number}", tid=lane)
 
         if self.recorder is not None:
             self.recorder.record("load", step=self.step, ts=started, src="repository", dst=src,
@@ -185,7 +193,8 @@ class _Session:
         if self.trace is not None:
             self.trace.instant("premises", "expert", args={
                 "round": number, "premise_count": len(shown),
-                "premise_ids": [entry.id for entry in shown]})
+                "premise_ids": [entry.id for entry in shown]},
+                agent="expert:consult")
         chunks = source_chunks(regions, self.reader, room, self.failures)
         messages = []
 

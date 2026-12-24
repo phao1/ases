@@ -234,7 +234,8 @@ def expert_concurrency() -> int:
 
 def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: str,
           window: int, observation_budget: int, recorder: HandoffRecorder | None = None,
-          step: int = 0, protocol: ProtocolVersion = "v1", recursive: bool = False) -> SweepResult:
+          step: int = 0, protocol: ProtocolVersion = "v1", recursive: bool = False,
+          trace: "TraceRecorder | None" = None) -> SweepResult:
     concurrency = expert_concurrency()
     plans = {}
     if recursive:
@@ -252,10 +253,10 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
         try:
             if protocol == "v2":
                 return ask_region(idx, workdir, region, question, llm=client, run_id=run_id, window=window,
-                                  for_sweep=True, recorder=recorder, step=step, protocol="v2",
+                                  for_sweep=True, recorder=recorder, step=step, protocol="v2", trace=trace,
                                   **({"request_limit": request_limit} if request_limit != 3 else {}))
             return ask_region(idx, workdir, region, question, llm=client, run_id=run_id,
-                              window=window, for_sweep=True, recorder=recorder, step=step)
+                              window=window, for_sweep=True, recorder=recorder, step=step, trace=trace)
         except (BudgetExhausted, LLMError, OSError, RecursionError) as exc:
             return RegionAnswer({}, type(exc).__name__)
 
