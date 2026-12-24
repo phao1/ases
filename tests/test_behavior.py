@@ -50,9 +50,16 @@ def test_same_case_must_fail_then_pass_after_an_edit(command, failed, passed, co
     ("go test -v -run TestAmount", BashResult("--- FAIL: TestAmount (0s)\n[...command output truncated...]", returncode=1)),
     ("go test -v -run TestAmount2", BashResult("--- FAIL: TestAmount (0s)", returncode=1)),
 ])
-def test_ambiguous_results_do_not_anchor_behavior(command, result):
+@pytest.mark.parametrize("offered", [False, True])
+def test_ambiguous_results_do_not_anchor_behavior(command, result, offered):
     state = EditRecovery(behavior=BehaviorCheck())
-    state.observe_bash(1, command, result)
+    if offered:
+        state.changed(1)
+        state.prepare(0, True, used=1, limit=400)
+        assert state.behavior_now
+    state.observe_bash(2 if offered else 1, command, result)
+    state.prepare(0, offered, used=2 if offered else 1, limit=400)
+    assert not state.behavior_now and not state.verified
     assert not any(state.telemetry()["behavior_check"].values())
 
 
@@ -67,3 +74,42 @@ def test_another_case_or_full_suite_cannot_supply_missing_focused_receipt():
     assert check.first_failed_step == 1 and check.current_pass_step == 0
     assert state.verified and state.verified_test_step == 4
     assert "behavior_check" not in EditRecovery().telemetry()
+
+
+@pytest.mark.parametrize("used,now", [(360, 0), (399, 0), (20, 3600)])
+def test_first_edit_during_step_or_time_closing_never_competes_with_finish(used, now):
+    state = EditRecovery(behavior=BehaviorCheck(), finish_by=4500)
+    state.changed(used)
+    state.prepare(now, True, used=used, limit=400)
+    assert state.closing and not state.behavior_now
+    assert state.telemetry()["behavior_offer_step"] == 0
+
+
+def test_behavior_offer_requires_a_real_change_and_a_free_turn():
+    state = EditRecovery(behavior=BehaviorCheck(), finish_by=4500)
+    state.prepare(0, True, used=1, limit=400)  # A no-op edit has no change receipt.
+    assert not state.behavior_now
+    state.changed(2)
+    state.cutoffs = 1
+    state.prepare(0, True, used=2, limit=400)
+    assert not state.behavior_now
+    state.cutoffs = 0
+    state.prepare(0, True, used=3, limit=400)
+    assert state.behavior_now
+    state.prepare(0, True, used=4, limit=400)
+    assert not state.behavior_now and state.behavior_offer_step == 4
+
+    other = EditRecovery()
+    other.changed(1)
+    other.prepare(0, True, used=1, limit=400)
+    assert not other.behavior_now and "behavior_offer_step" not in other.telemetry()
+
+
+def test_first_single_case_pass_or_existing_failure_needs_no_offer():
+    for status, code in (("PASSED", 0), ("FAILED", 1)):
+        state = EditRecovery(behavior=BehaviorCheck(), finish_by=4500)
+        result = BashResult(f"test_api.py::test_amount {status}", returncode=code)
+        state.observe_bash(1, "pytest -v test_api.py::test_amount", result)
+        state.changed(2)
+        state.prepare(0, True, used=2, limit=400)
+        assert not state.behavior_now and not state.verified
