@@ -422,3 +422,16 @@ def select_profile(path: Path | None = None, name: str | None = None, *,
     if api_key_env is not None:
         profile = replace(profile, api_key_env=api_key_env, api_key_file=None)
     return profile
+
+
+def model_identity(profile: "ModelProfile | None") -> dict | None:
+    """Model metadata to attach to traces (never includes secrets such as API keys)."""
+    if profile is None:
+        return None
+    return {
+        "model_id": profile.model,
+        "model_name": profile.label or profile.name,
+        "model_profile": profile.name,
+        "model_api": profile.base_url,
+        "context_window": profile.context_window,
+    }

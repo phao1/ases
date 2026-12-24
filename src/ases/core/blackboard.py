@@ -135,7 +135,8 @@ class Blackboard:
         if self.trace is not None:
             self.trace.instant("board.entry", "board",
                                args={"id": entry.id, "status": entry.status, "version": entry.version,
-                                     "author": actor, "step": step, "addresses": list(entry.addresses)})
+                                     "author": actor, "step": step, "addresses": list(entry.addresses)},
+                               agent=actor, tid=self.trace.lane(actor))
 
     def _append(self, claim: Claim, reader: SourceReader, *, author: str, step: int,
                 supersedes: str | None = None, reason: str = "") -> Entry:

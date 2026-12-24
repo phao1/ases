@@ -273,13 +273,20 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     context = f"expert:{region_id}"
     call_run_id = f"{run_id}.expert"
     started = time.time() if recorder is not None else None
+    role = "sweep" if for_sweep else "ask_region"
+    lane = trace.lane(f"expert:{role}:{region_id}") if trace is not None else 1
+    t_compose = trace.now() if trace is not None else 0
+    expert_system = system
+    expert_user = user
     if trace is not None:
-        trace.record("expert_compose", "expert", dur_us=0, args={
+        trace.record("expert_compose", "expert", dur_us=trace.now() - t_compose, args={
             "region": region_id, "loaded_addresses": [str(a) for a in shown],
             "unseen": skipped, "total_tokens": tokens.estimate(system) + tokens.estimate(user),
             "segments": [{"kind": "system", "tokens": tokens.estimate(system)},
                          {"kind": "source", "tokens": used},
-                         {"kind": "question", "tokens": tokens.estimate(question)}]})
+                         {"kind": "question", "tokens": tokens.estimate(question)}]},
+            agent=context, tid=lane)
+    t_llm = trace.now() if trace is not None else 0
     try:
         res = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
                        run_id=call_run_id, window=window, max_tokens=EXPERT_OUTPUT,
@@ -294,11 +301,16 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         return split_answer(message, protocol, for_sweep=for_sweep, verify=verify)
     if trace is not None:
         usage = getattr(res, "usage", {}) or {}
-        trace.record("expert_llm_call", "llm", dur_us=0, args={
+        trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
+            "run_id": call_run_id,
             "region": region_id,
             "prompt_tokens": usage.get("prompt_tokens", tokens.estimate(system) + tokens.estimate(user)),
             "completion_tokens": usage.get("completion_tokens", tokens.estimate(res.text)),
-            "round": 1})
+            "round": 1,
+            "input": [{"role": "system", "content": expert_system},
+                      {"role": "user", "content": expert_user}],
+            "output": res.text},
+            agent=context, trigger=role, tid=lane)
     if recorder is not None:
         recorder.record("load", step=step, ts=started, src="repository", dst=context,
                         call_run_id=call_run_id, addresses=shown, unseen=map(Address, skipped))

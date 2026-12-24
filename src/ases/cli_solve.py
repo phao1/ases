@@ -30,7 +30,7 @@ from ases.gateway.proxy import make_server
 from ases.knowledge import PROFILES
 from ases.ledger import Ledger
 from ases.model_options import add_model_args, profile_from_args
-from ases.models import ModelProfile
+from ases.models import ModelProfile, model_identity
 from ases.paths import windows_filename
 from ases.privacy import SecretRedactor
 from ases.repository import excluded
@@ -125,7 +125,8 @@ def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path,
            run_id: str, emit: Callable[[dict], None]) -> orchestrator.SolveOutcome:
     recorder = HandoffRecorder(state_dir / "handoffs" / f"{run_id}.jsonl", run_id, redact=redact.text)
     trace = TraceRecorder(state_dir / "traces" / f"{run_id}.json", run_id, window=args.window,
-                          protocol=args.protocol or "", redact=redact.text)
+                          protocol=args.protocol or "", redact=redact.text, ledger=ledger,
+                          model_info=model_identity(profile))
     index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=args.window,
                                       profile=args.index_profile, omit=profile.private_paths())
     outcome = None

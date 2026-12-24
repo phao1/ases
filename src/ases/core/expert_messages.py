@@ -133,21 +133,29 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
         user = "".join(parts) + question_text + suffix
         if unseen:
             user += tokens.truncate_to(f"\n\nFiles not shown in full: {', '.join(unseen)}", room - tokens.estimate(user))
+        lane = trace.lane(f"expert:ask_region:{region.id}") if trace is not None else 1
+        t_compose = trace.now() if trace is not None else 0
         if trace is not None:
-            trace.record("expert_compose", "expert", dur_us=0, args={
+            trace.record("expert_compose", "expert", dur_us=trace.now() - t_compose, args={
                 "region": region.id, "loaded_addresses": list(delivered.keys()),
                 "unseen": unseen, "total_tokens": tokens.estimate(system) + tokens.estimate(user),
-                "round": round_num})
+                "round": round_num},
+                agent=f"expert:{region.id}", tid=lane)
         started = time.time() if recorder is not None else None
+        t_llm = trace.now() if trace is not None else 0
         reply = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
                          run_id=expert_run, window=window, max_tokens=output, json_mode=True)
         if trace is not None:
             usage = getattr(reply, "usage", {}) or {}
-            trace.record("expert_llm_call", "llm", dur_us=0, args={
+            trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
+                "run_id": expert_run,
                 "region": region.id,
                 "prompt_tokens": usage.get("prompt_tokens", tokens.estimate(system) + tokens.estimate(user)),
                 "completion_tokens": usage.get("completion_tokens", tokens.estimate(reply.text)),
-                "round": round_num})
+                "round": round_num,
+                "input": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "output": reply.text},
+                agent=f"expert:{region.id}", trigger=f"round_{round_num}", tid=lane)
         if recorder is not None:
             addresses = []
             for value in new:

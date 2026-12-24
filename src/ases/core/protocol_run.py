@@ -113,7 +113,8 @@ class ProtocolRun:
             for message in messages:
                 self.trace.instant("coverage", "expert", args={
                     "src": message.src, "seen": list(message.coverage.seen),
-                    "unseen": list(message.coverage.unseen)})
+                    "unseen": list(message.coverage.unseen)},
+                    agent=message.src, tid=self.trace.lane(message.src))
         return entries
 
     def read(self, action: str, args: dict, graph: CodeGraph, budget: int) -> ToolResult:
@@ -249,7 +250,8 @@ class ProtocolRun:
                                      addresses=addresses)
                 if self.trace is not None:
                     self.trace.instant("load", "context", args={"src": f"tool:{obs.action}",
-                                                                "addresses": [str(a) for a in addresses]})
+                                                                "addresses": [str(a) for a in addresses]},
+                                       agent="orchestrator")
         for path, spans in grep_spans.items():
             self._read[path] = merge_spans((*self._read.get(path, ()), *spans))
 

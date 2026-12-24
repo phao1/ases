@@ -27,10 +27,11 @@ from ases.core.handoff import HandoffRecorder
 from ases.core.messages import ProtocolVersion
 from ases.core.techniques import Techniques
 from ases.core.tools import TestRun
+from ases.core.trace import TraceRecorder
 from ases.gateway.client import LLMClient, ReplyTruncated
 from ases.knowledge import IndexProfile
 from ases.ledger import Ledger, summarize
-from ases.models import ModelProfile
+from ases.models import ModelProfile, model_identity
 from ases.platform import open_locked, rmtree
 from ases.privacy import SecretRedactor
 from ases.repository import excluded, scan_sources, source_documents
@@ -354,8 +355,19 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
 
             options["index"] = load_or_build(workdir, ctx.exp_dir, run_id=run_id, window=window,
                                              profile="knowledge")
-        outcome = solve(public_task, workdir, llm=ctx.llm, pi=ctx.pi, run_id=run_id, window=window,
-                        multi_agent=group == "C", on_region_count=set_run_caps, **options)
+        protocol_name = selection.get("protocol", "") if isinstance(selection, dict) else ""
+        trace = TraceRecorder(ctx.exp_dir / "traces" / f"{run_id}.json", run_id, window=window,
+                              protocol=str(protocol_name or ""),
+                              redact=ctx.redact.text if ctx.redact is not None else None,
+                              ledger=ctx.ledger, git_commit=ctx.git_commit,
+                              model_info=model_identity(ctx.profile))
+        options["trace"] = trace
+        outcome = None
+        try:
+            outcome = solve(public_task, workdir, llm=ctx.llm, pi=ctx.pi, run_id=run_id, window=window,
+                            multi_agent=group == "C", on_region_count=set_run_caps, **options)
+        finally:
+            trace.finalize(outcome="ok" if outcome is not None and not outcome.meta.get("error") else "error")
         result.answer_text = outcome.answer_text
         result.meta.update(outcome.meta)
         if ctx.plan is not None:

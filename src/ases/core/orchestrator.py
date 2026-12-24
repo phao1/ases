@@ -345,13 +345,16 @@ class LoopState:
     observations: list[str] = field(default_factory=list)
     steps: int = 0
     trace: list[dict] = field(default_factory=list)
+    obs_actions: list[str] = field(default_factory=list)
+    evicted: set[int] = field(default_factory=set)
 
 
 def _compose_segments(system: str, the_map: str, st: LoopState, obs: list[str], kept: list[int],
                       board: object | None, map_shrunk: bool, window: int, budget: int, *,
                       offset: int = 0) -> dict:
     """Token account for one assembled prompt (segment-attributed; sums to ``total_tokens``)."""
-    items = [{"index": index, "global_index": offset + i, "tokens": tokens.estimate(text), "kept": True}
+    items = [{"index": index, "global_index": offset + i, "tokens": tokens.estimate(text), "kept": True,
+              "action": st.obs_actions[index] if index < len(st.obs_actions) else ""}
              for i, (index, text) in enumerate(zip(kept, obs))]
     segments = [
         {"kind": "system", "tokens": tokens.estimate(system), "kept": True},
@@ -378,10 +381,18 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
     board = context.board.render(board_budget) if context is not None else None
     started = trace.now() if trace is not None else 0
     if trace is not None:
+        # Only report observations that leave the working set this step (not the whole backlog).
         for index in range(len(st.observations) - len(obs)):
+            if index in st.evicted:
+                continue
+            st.evicted.add(index)
             trace.record("evict", "context", args={"index": index, "reason": "fifo_obs_keep",
-                                                   "tokens": tokens.estimate(st.observations[index])})
+                                                   "tokens": tokens.estimate(st.observations[index]),
+                                                   "action": st.obs_actions[index] if index < len(st.obs_actions) else ""},
+                         agent="orchestrator")
     map_shrunk = False
+    map_evicted = False
+    obs_truncated = False
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this
         # keeps the provider's prefix cache valid from one step to the next.
@@ -403,42 +414,67 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
                 offset = len(st.observations) - len(obs)
                 info = _compose_segments(system, the_map, st, obs, kept, board, map_shrunk,
                                          window, budget, offset=offset)
-                trace.record("compose", "context", dur_us=trace.now() - started, args=info)
+                trace.record("compose", "context", dur_us=trace.now() - started, args=info,
+                             agent="orchestrator")
                 trace.instant("window", "context",
-                              args={"used": info["total_tokens"], "budget": budget, "window": window})
+                              args={"used": info["total_tokens"], "budget": budget, "window": window},
+                              agent="orchestrator")
             return msgs
         if len(obs) > 1:
             dropped = kept[0] if kept else 0
             obs = obs[1:]
             kept = kept[1:] if kept else kept
-            if trace is not None:
+            if trace is not None and dropped not in st.evicted:
+                st.evicted.add(dropped)
                 trace.record("evict", "context", args={"index": dropped, "reason": "token_budget",
-                                                       "tokens": tokens.estimate(st.observations[dropped])})
+                                                       "tokens": tokens.estimate(st.observations[dropped]),
+                                                       "action": st.obs_actions[dropped] if dropped < len(st.obs_actions) else ""},
+                             agent="orchestrator")
         elif len(the_map) > 400:
+            before_map = tokens.estimate(the_map)
             the_map = tokens.truncate_to(the_map, max(100, tokens.estimate(the_map) * 2 // 3),
                                          marker="\n[...map truncated]")
             map_shrunk = True
+            if trace is not None and not map_evicted:
+                map_evicted = True
+                trace.record("evict", "context", args={"reason": "map_shrink", "before_tokens": before_map,
+                                                       "after_tokens": tokens.estimate(the_map)},
+                             agent="orchestrator")
         elif obs and tokens.estimate(obs[0]) > 200:
+            before_obs = tokens.estimate(obs[0])
+            idx0 = kept[0] if kept else 0
             obs = [tokens.truncate_to(obs[0], max(200, tokens.estimate(obs[0]) // 2))]
+            if trace is not None and not obs_truncated:
+                obs_truncated = True
+                trace.record("evict", "context", args={"reason": "obs_truncated", "index": idx0,
+                                                       "before_tokens": before_obs,
+                                                       "after_tokens": tokens.estimate(obs[0]),
+                                                       "action": st.obs_actions[idx0] if idx0 < len(st.obs_actions) else ""},
+                             agent="orchestrator")
         elif obs:
             dropped = kept[0] if kept else 0
             obs = []
-            if trace is not None:
+            if trace is not None and dropped not in st.evicted:
+                st.evicted.add(dropped)
                 trace.record("evict", "context", args={"index": dropped, "reason": "token_budget",
-                                                       "tokens": tokens.estimate(st.observations[dropped])})
+                                                       "tokens": tokens.estimate(st.observations[dropped]),
+                                                       "action": st.obs_actions[dropped] if dropped < len(st.obs_actions) else ""},
+                             agent="orchestrator")
         elif board is not None and context is not None and board_budget > 0:
             board_budget //= 2
             board = context.board.render(board_budget)
             if trace is not None:
                 trace.instant("evict", "context",
-                              args={"reason": "board_budget", "budget": board_budget})
+                              args={"reason": "board_budget", "budget": board_budget},
+                              agent="orchestrator")
         else:
             raise PromptOverflow("Task and instructions exceed the available context window")
 
 
 def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int,
                 stop_on_overflow: bool = False, on_delivered: Callable[[], None] | None = None,
-                trace: TraceRecorder | None = None) -> Action:
+                trace: TraceRecorder | None = None, agent: str = "orchestrator",
+                trigger: str | None = None) -> Action:
     started = trace.now() if trace is not None else 0
     try:
         res = llm.chat(msgs, run_id=run_id, window=window, max_tokens=MAX_OUTPUT, json_mode=True)
@@ -446,7 +482,9 @@ def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int,
         if stop_on_overflow:
             raise
         if trace is not None:
-            trace.record("llm_call", "llm", dur_us=trace.now() - started, args={"overflow": True})
+            trace.record("llm_call", "llm", dur_us=trace.now() - started,
+                         args={"overflow": True, "input": msgs},
+                         agent=agent, trigger=trigger)
         return Action("invalid", {"error": "context overflow; observations were trimmed"})
     if on_delivered is not None:
         on_delivered()
@@ -455,11 +493,14 @@ def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int,
         prompt_tokens = usage.get("prompt_tokens",
                                   tokens.estimate("".join(str(m.get("content", "")) for m in msgs)))
         trace.record("llm_call", "llm", dur_us=trace.now() - started, args={
+            "run_id": run_id,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": usage.get("completion_tokens", tokens.estimate(getattr(res, "text", ""))),
             "cache_hit": usage.get("prompt_cache_hit_tokens"),
             "cache_miss": usage.get("prompt_cache_miss_tokens"),
-        })
+            "input": msgs,
+            "output": getattr(res, "text", ""),
+        }, agent=agent, trigger=trigger)
     return parse_action(res.text)
 
 
@@ -497,7 +538,8 @@ def _action_event(on_event: Callable[[dict], None] | None, action: Action) -> No
 def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id: str, window: int,
                stop_on_overflow: bool, on_event: Callable[[dict], None] | None,
                handoff: OrchestratorHandoff | None, context: ProtocolRun | None = None,
-               flat_map: str | None = None, trace: TraceRecorder | None = None) -> tuple[Action, PromptView | None]:
+               flat_map: str | None = None, trace: TraceRecorder | None = None,
+               trigger: str | None = None) -> tuple[Action, PromptView | None]:
     view = PromptView() if handoff is not None or context is not None else None
     msgs = _compose(system, idx.repo_map if flat_map is None else flat_map, st, window, idx.budgets, view=view,
                     context=context, trace=trace)
@@ -511,7 +553,7 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
             if handoff is not None:
                 handoff.prompt(view, st.steps, started)
     action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow,
-                         on_delivered=delivered, trace=trace)
+                         on_delivered=delivered, trace=trace, agent="orchestrator", trigger=trigger)
     _action_event(on_event, action)
     _remember(st, action, idx.budgets)
     if handoff is not None and isinstance(action.scratchpad, str):
@@ -533,6 +575,7 @@ def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budget
     }):
         handoff.observe(len(st.observations), action.action, heading, result if isinstance(result, ToolResult) else None)
     st.observations.append(tokens.truncate_to(heading + text, b.obs_max))
+    st.obs_actions.append(action.action)
     # A truncated pattern or selector can replay a different grep. Keep these arguments as JSON.
     args = (action.args.copy() if action.action == "grep" else
             {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()})
@@ -784,17 +827,19 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
     st = LoopState(task_text=task_text)
     handoff = OrchestratorHandoff(recorder, has_regions=bool(region_list) and (paged or multi_agent)) if recorder else None
     sweep_meta: dict[str, int] = {}
+    last_action = "task_start"
     while st.steps < step_limit:
         if trace is not None:
-            trace.instant("step", "context", args={"step": st.steps + 1})
+            trace.instant("step", "context", args={"step": st.steps + 1}, agent="orchestrator")
         if st.steps == step_limit - 1 or isinstance(llm, CallBudget) and llm.split and llm.remaining() == 1:
             # Graceful finish: a run that found the answer must not lose it to the step limit.
             st.observations.append(FINAL_STEP_NOTE if context is None else FINAL_STEP_NOTE.replace(
                 "scratchpad and observations", "board, scratchpad and observations"))
+            st.obs_actions.append("final_note")
         try:
             action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
                                       stop_on_overflow=stop_on_overflow, on_event=on_event, handoff=handoff,
-                                      context=context, flat_map=flat_map, trace=trace)
+                                      context=context, flat_map=flat_map, trace=trace, trigger=last_action)
         except BudgetExhausted:
             if not isinstance(llm, CallBudget) or not llm.split:
                 raise
@@ -827,6 +872,10 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                 else:
                     claims = text_claims(rendered) if user_task else (*text_claims(deriv), Claim(rendered, verdict="final"))
                 handoff.finish(view, st.steps, claims)
+            if trace is not None:
+                trace.record("tool:answer", "tool", dur_us=0,
+                             args={"step": st.steps, "input": dict(action.args), "output": text},
+                             agent="orchestrator", trigger=f"llm_step_{st.steps + 1}")
             meta = {"steps": st.steps + 1, "trace": st.trace, **sweep_meta, **review_meta}
             if context is not None and (items := answer_items(task.type, value, text)) is not None:
                 meta["unverified_items"] = context.board.unverified(items, idx.graph)
@@ -839,7 +888,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
             result = sweep(idx, workdir, str(action.args.get("question", "")), llm=llm, run_id=run_id,
                            window=window, observation_budget=idx.budgets.obs_max
                            - tokens.estimate(_observation_head(action)), recorder=recorder, step=st.steps,
-                           **options)
+                           trace=trace, **options)
             if context is not None:
                 context.receive(result.messages, idx.graph, step=st.steps)
             out = result.text
@@ -857,18 +906,25 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
         if trace is not None:
             elapsed = trace.now() - t_tool
             obs_text = out if isinstance(out, str) else getattr(out, "text", "")
+            trigger = f"llm_step_{st.steps + 1}"
             trace.record(f"tool:{action.action}", "tool", dur_us=elapsed,
-                         args={"step": st.steps, "obs_tokens": tokens.estimate(obs_text)})
+                         args={"step": st.steps, "obs_tokens": tokens.estimate(obs_text),
+                               "input": dict(action.args), "output": obs_text},
+                         agent="orchestrator", trigger=trigger)
             if action.action in {"ask_region", "sweep", "consult", "delegate"}:
                 region_id = str(action.args.get("region", ""))
                 lane_name = (f"expert:{action.action}:{region_id}" if region_id
                              else f"expert:{action.action}")
                 lane = trace.lane(lane_name)
                 trace.instant("context_switch", "context", tid=lane,
-                              args={"from": "orchestrator", "to": lane_name, "reason": action.action})
+                              args={"from": "orchestrator", "to": lane_name, "reason": action.action},
+                              agent="orchestrator", trigger=trigger)
                 trace.record(f"expert:{action.action}", "expert", tid=lane, dur_us=elapsed,
-                             args={"step": st.steps, "region": region_id or None})
+                             args={"step": st.steps, "region": region_id or None,
+                                   "input": dict(action.args), "output": obs_text},
+                             agent=lane_name, trigger=trigger)
         _observe(st, action, out, idx.budgets, handoff, context)
+        last_action = action.action
         st.steps += 1
     return SolveOutcome("ANSWER=none", {"steps": st.steps, "trace": st.trace, "error": "step limit", **sweep_meta},
                         scratchpad=st.scratchpad)
@@ -1053,6 +1109,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     st = LoopState(task_text=task.prompt)
     handoff = OrchestratorHandoff(recorder) if recorder is not None else None
     st.observations.append("[run_tests (initial)]\n" + first)
+    st.obs_actions.append("run_tests")
     edited = False
 
     def refresh_changed(paths: set[str]) -> None:
@@ -1062,13 +1119,14 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             if context is not None:
                 context.invalidate(paths, idx.graph, step=st.steps)
 
+    last_action = "task_start"
     while st.steps < max_steps:
         if trace is not None:
-            trace.instant("step", "context", args={"step": st.steps + 1})
+            trace.instant("step", "context", args={"step": st.steps + 1}, agent="orchestrator")
         try:
             action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
                                       stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
-                                      flat_map=flat_map, trace=trace)
+                                      flat_map=flat_map, trace=trace, trigger=last_action)
         except BudgetExhausted:
             if not isinstance(llm, CallBudget) or not llm.split:
                 raise
@@ -1084,6 +1142,10 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 summary = str(a.get("summary", "done"))
                 if handoff is not None and view is not None:
                     handoff.finish(view, st.steps, text_claims(summary))
+                if trace is not None:
+                    trace.record("tool:done", "tool", dur_us=0,
+                                 args={"step": st.steps, "input": dict(action.args), "output": summary},
+                                 agent="orchestrator", trigger=f"llm_step_{st.steps + 1}")
                 return SolveOutcome(summary,
                                     {"steps": st.steps + 1, "trace": st.trace}, scratchpad=st.scratchpad)
             out = ("Cannot finish: " + ("tests are failing.\n" + detail if not ok
@@ -1149,18 +1211,25 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         if trace is not None:
             elapsed = trace.now() - t_tool
             obs_text = out if isinstance(out, str) else getattr(out, "text", "")
+            trigger = f"llm_step_{st.steps + 1}"
             trace.record(f"tool:{action.action}", "tool", dur_us=elapsed,
-                         args={"step": st.steps, "obs_tokens": tokens.estimate(obs_text)})
+                         args={"step": st.steps, "obs_tokens": tokens.estimate(obs_text),
+                               "input": dict(action.args), "output": obs_text},
+                         agent="orchestrator", trigger=trigger)
             if action.action in {"ask_region", "sweep", "consult", "delegate"}:
                 region_id = str(action.args.get("region", ""))
                 lane_name = (f"expert:{action.action}:{region_id}" if region_id
                              else f"expert:{action.action}")
                 lane = trace.lane(lane_name)
                 trace.instant("context_switch", "context", tid=lane,
-                              args={"from": "orchestrator", "to": lane_name, "reason": action.action})
+                              args={"from": "orchestrator", "to": lane_name, "reason": action.action},
+                              agent="orchestrator", trigger=trigger)
                 trace.record(f"expert:{action.action}", "expert", tid=lane, dur_us=elapsed,
-                             args={"step": st.steps, "region": region_id or None})
+                             args={"step": st.steps, "region": region_id or None,
+                                   "input": dict(action.args), "output": obs_text},
+                             agent=lane_name, trigger=trigger)
         _observe(st, action, out, idx.budgets, handoff, context)
+        last_action = action.action
         st.steps += 1
     return SolveOutcome("step limit reached", {"steps": st.steps, "trace": st.trace,
                                                "error": "step limit", "tests_ok": last_ok}, scratchpad=st.scratchpad)

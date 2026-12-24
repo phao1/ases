@@ -1,10 +1,15 @@
 """Local JSON trace for context observability (design: docs/31).
 
-One event stream, three artifacts under ``traces/``:
+One event stream, two artifacts under ``traces/``:
 
 - ``<run>.jsonl``       raw events, one per line (streamed; crash-recoverable)
-- ``<run>.json``        Chrome Trace Event Format (Perfetto / chrome://tracing / speedscope)
-- ``<run>.spans.json``  structured span tree (per-step segments / evicts / llm / experts)
+- ``<run>.spans.json``  structured span tree (per-step segments / evicts / llm / tools / experts)
+
+Every event carries the acting ``agent`` (who produced it) and, where a piece of
+work was triggered by a prior decision, a ``trigger`` string linking it back. LLM
+and tool/expert spans additionally record their full ``input`` (prompt messages or
+action arguments) and ``output`` (completion text or observation) so a run can be
+replayed from the trace alone.
 
 The recorder is a pure side channel: any write failure disables it and never
 touches the solve path. ``ts``/``dur`` are measured wall-clock microseconds since
@@ -34,7 +39,7 @@ def redact_credentials(text: str) -> str:
 
 @dataclass
 class TraceEvent:
-    """One Chrome-Trace-compatible event (``ph`` is ``X``/``i``/``M``)."""
+    """One raw trace event (``ph`` is ``X`` done / ``i`` instant / ``M`` metadata)."""
 
     name: str
     cat: str
@@ -44,8 +49,8 @@ class TraceEvent:
     dur: int | None = None
     args: dict = field(default_factory=dict)
 
-    def chrome(self) -> dict:
-        event = {"name": self.name, "cat": self.cat, "ph": self.ph, "ts": self.ts, "pid": 1,
+    def to_dict(self) -> dict:
+        event = {"name": self.name, "cat": self.cat, "ph": self.ph, "ts": self.ts,
                  "tid": self.tid, "args": self.args}
         if self.dur is not None:
             event["dur"] = self.dur
@@ -76,7 +81,8 @@ class TraceRecorder:
     """Append-only trace writer with graceful degradation (see module docstring)."""
 
     def __init__(self, path: Path, run_id: str, *, window: int = 0, protocol: str = "",
-                 redact: Callable[[str], str] | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+                 redact: Callable[[str], str] | None = None, clock: Callable[[], float] = time.monotonic,
+                 ledger: object | None = None, git_commit: str = "", model_info: dict | None = None) -> None:
         self.path = path
         self.run_id = run_id
         self.window = window
@@ -86,6 +92,10 @@ class TraceRecorder:
         self._redact = redact
         self._clock = clock
         self._t0 = clock()
+        self._started_at = time.time()
+        self._git_commit = git_commit
+        self._ledger = ledger
+        self._model_info = model_info
         self._lock = Lock()
         self._events: list[TraceEvent] = []
         self._lanes: dict[str, int] = {}
@@ -127,7 +137,7 @@ class TraceRecorder:
         if not self._enabled:
             return
         event = TraceEvent(name, cat, ph, ts, tid=tid, dur=dur, args=self.redact(args or {}))
-        line = json.dumps(event.chrome(), ensure_ascii=True, separators=(",", ":")) + "\n"
+        line = json.dumps(event.to_dict(), ensure_ascii=True, separators=(",", ":")) + "\n"
         with self._lock:
             if not self._enabled:
                 return
@@ -139,17 +149,30 @@ class TraceRecorder:
                 return
             self._events.append(event)
 
-    def record(self, name: str, cat: str, *, tid: int = 1, dur_us: int | None = None,
-               args: dict | None = None) -> None:
-        """Emit a span (``X`` when ``dur_us`` is given, else an instant ``i``)."""
-        self._emit(name, cat, "X" if dur_us is not None else "i", tid, self.now(), dur_us, args or {})
+    @staticmethod
+    def _tag(args: dict | None, agent: str | None, trigger: str | None) -> dict:
+        """Merge coordination fields into a copy of ``args`` (never mutating the caller's dict)."""
+        payload = dict(args or {})
+        if agent is not None:
+            payload.setdefault("agent", agent)
+        if trigger is not None:
+            payload.setdefault("trigger", trigger)
+        return payload
 
-    def instant(self, name: str, cat: str, *, tid: int = 1, args: dict | None = None) -> None:
-        self._emit(name, cat, "i", tid, self.now(), None, args or {})
+    def record(self, name: str, cat: str, *, tid: int = 1, dur_us: int | None = None,
+               args: dict | None = None, agent: str | None = None, trigger: str | None = None) -> None:
+        """Emit a span (``X`` when ``dur_us`` is given, else an instant ``i``)."""
+        self._emit(name, cat, "X" if dur_us is not None else "i", tid, self.now(), dur_us,
+                   self._tag(args, agent, trigger))
+
+    def instant(self, name: str, cat: str, *, tid: int = 1, args: dict | None = None,
+                agent: str | None = None, trigger: str | None = None) -> None:
+        self._emit(name, cat, "i", tid, self.now(), None, self._tag(args, agent, trigger))
 
     @contextmanager
-    def span(self, name: str, cat: str, *, tid: int = 1, args: dict | None = None) -> Iterator[_Span]:
-        with _Span(self, name, cat, tid, args or {}) as span:
+    def span(self, name: str, cat: str, *, tid: int = 1, args: dict | None = None,
+             agent: str | None = None, trigger: str | None = None) -> Iterator[_Span]:
+        with _Span(self, name, cat, tid, self._tag(args, agent, trigger)) as span:
             yield span
 
     def lane(self, name: str) -> int:
@@ -163,24 +186,79 @@ class TraceRecorder:
         self._emit("thread_name", "__metadata", "M", tid, 0, None, {"name": name})
         return tid
 
-    # -- finalize ---------------------------------------------------------------------------
+    # -- ledger enrichment ------------------------------------------------------------------
+    def _enrich_llm_from_ledger(self) -> None:
+        """Fill model/cache/cost/latency on llm spans from the gateway ledger (design §7).
+
+        Each gateway call writes a ledger entry carrying the real model, cache split, cost and
+        wall-clock cost/latency that the upstream response does not expose. We pair every
+        ``llm_call``/``expert_llm_call`` event with a ledger entry for the same ``run_id`` by
+        matching ``prompt_tokens`` (exact when usage is known, else first unused entry)."""
+        if self._ledger is None:
+            return
+        events = [event for event in self._events
+                  if event.name in {"llm_call", "expert_llm_call"} and event.args.get("run_id")]
+        used: dict[str, set[int]] = {}
+        for event in sorted(events, key=lambda e: e.ts):
+            run_id = event.args.get("run_id")
+            try:
+                entries = self._ledger.entries(run_id)
+            except Exception:  # noqa: BLE001 - enrichment is best effort, never fatal
+                continue
+            if not entries:
+                continue
+            taken = used.setdefault(run_id, set())
+            prompt_tokens = event.args.get("prompt_tokens")
+            target = next((i for i, entry in enumerate(entries)
+                           if i not in taken and entry.get("prompt_tokens") == prompt_tokens), None)
+            if target is None:
+                target = next((i for i, entry in enumerate(entries)
+                               if i not in taken and entry.get("prompt_tokens") is not None), None)
+            if target is None:
+                continue
+            taken.add(target)
+            entry = entries[target]
+            args = event.args
+            args["model"] = entry.get("model")
+            args["cache_hit"] = entry.get("cache_hit")
+            args["cache_miss"] = entry.get("cache_miss")
+            args["cost_usd"] = entry.get("cost_usd")
+            args["secs"] = entry.get("secs")
+            args["rejected"] = entry.get("rejected")
+            if entry.get("prompt_tokens") is not None:
+                args["prompt_tokens"] = entry["prompt_tokens"]
+            if entry.get("completion_tokens") is not None:
+                args["completion_tokens"] = entry["completion_tokens"]
+
+    # -- model / finalize -------------------------------------------------------------------
+    def _attach_model_info(self) -> None:
+        """Attach model identity (id / name / api / profile / context window) to every LLM span."""
+        if not self._model_info:
+            return
+        info = self.redact(dict(self._model_info))
+        for event in self._events:
+            if event.name in {"llm_call", "expert_llm_call"}:
+                for key, value in info.items():
+                    event.args.setdefault(key, value)
+
     def finalize(self, outcome: str | None = None) -> None:
-        """Write ``.json`` (Chrome view) and ``.spans.json`` (tree) from the event stream."""
+        """Write ``.spans.json`` (structured tree) from the in-memory event stream."""
         if self._finalized or not self._enabled:
             return
         self._finalized = True
+        self._enrich_llm_from_ledger()
+        self._attach_model_info()
         run = {"run_id": self.run_id, "window": self.window, "protocol": self.protocol,
-               "outcome": outcome or "", "event_count": len(self._events)}
-        chrome = {"schema": SCHEMA, "run": run, "displayTimeUnit": "ms",
-                  "traceEvents": [event.chrome() for event in self._events]}
+               "outcome": outcome or "", "event_count": len(self._events),
+               "started_at": self._started_at, "finished_at": time.time(), "git_commit": self._git_commit,
+               "model": self.redact(dict(self._model_info)) if self._model_info else None}
         spans = build_span_tree(self._events, run)
-        for target, payload in ((self.path, chrome), (self.spans_path, spans)):
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(json.dumps(payload, ensure_ascii=True, separators=(",", ":")) + "\n",
-                                  encoding="utf-8", newline="\n")
-            except OSError:
-                self._disable()
+        try:
+            self.spans_path.parent.mkdir(parents=True, exist_ok=True)
+            self.spans_path.write_text(json.dumps(spans, ensure_ascii=True, separators=(",", ":")) + "\n",
+                                       encoding="utf-8", newline="\n")
+        except OSError:
+            self._disable()
 
 
 def build_span_tree(events: list[TraceEvent], run: dict | None = None) -> dict:
@@ -197,6 +275,8 @@ def build_span_tree(events: list[TraceEvent], run: dict | None = None) -> dict:
         return current
 
     for event in ordered:
+        if event.ph == "M" or event.name == "thread_name":
+            continue  # metadata lane labels must not spawn a phantom step section
         if event.name == "step" and event.ph == "i":
             section = _section(event.ts)
             section["step"] = event.args.get("step", 0)
