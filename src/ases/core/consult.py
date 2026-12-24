@@ -18,6 +18,7 @@ from ases.core.context_sources import log_address
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import Claim, ContextMessage, Coverage
 from ases.core.sweep import Candidate, expert_concurrency, lead_batches, merge_candidates, reduce_candidates
+from ases.core.trace import TraceRecorder
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.knowledge.address import Address
 from ases.knowledge.spans import SourceReader
@@ -104,6 +105,7 @@ class _Session:
     limit: int
     recorder: HandoffRecorder | None
     step: int
+    trace: TraceRecorder | None = None
     calls: int = 0
     stopped: bool = False
     failures: list[str] = field(default_factory=list)
@@ -118,11 +120,23 @@ class _Session:
         call_run = f"{self.run_id}.consult"
         user = prefix + chunk.text
         started = time.time()
+        if self.trace is not None:
+            self.trace.record("expert_compose", "expert", dur_us=0, args={
+                "region": chunk.region, "loaded_addresses": [str(a) for a in chunk.log_addresses()],
+                "unseen": chunk.unseen, "total_tokens": tokens.estimate(_SYSTEM) + tokens.estimate(user),
+                "round": number})
         try:
             reply = self.llm.chat([{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}],
                                   run_id=call_run, window=self.window, max_tokens=self.output, json_mode=True)
         except (BudgetExhausted, ContextOverflow, LLMError, OSError, RecursionError) as exc:
             return exc
+        if self.trace is not None:
+            usage = getattr(reply, "usage", {}) or {}
+            self.trace.record("expert_llm_call", "llm", dur_us=0, args={
+                "region": chunk.region,
+                "prompt_tokens": usage.get("prompt_tokens", tokens.estimate(_SYSTEM) + tokens.estimate(user)),
+                "completion_tokens": usage.get("completion_tokens", tokens.estimate(reply.text)),
+                "round": number})
 
         if self.recorder is not None:
             self.recorder.record("load", step=self.step, ts=started, src="repository", dst=src,
@@ -168,6 +182,10 @@ class _Session:
         prefix = heading + premise_heading + premises + source_heading
         shown = _shown(premises, previous)
         room -= tokens.estimate(premises)
+        if self.trace is not None:
+            self.trace.instant("premises", "expert", args={
+                "round": number, "premise_count": len(shown),
+                "premise_ids": [entry.id for entry in shown]})
         chunks = source_chunks(regions, self.reader, room, self.failures)
         messages = []
 
@@ -225,7 +243,7 @@ class _Session:
 def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, llm: LLMClient, run_id: str,
             window: int, observation_budget: int, board: Blackboard, max_calls: int,
             recorder: HandoffRecorder | None = None, step: int = 0, omit: tuple[Path, ...] = (),
-            allow_nodes: bool = True) -> ConsultResult:
+            allow_nodes: bool = True, trace: TraceRecorder | None = None) -> ConsultResult:
     """Post each round in source order, then pass its claims to the next round within the window."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Consult requires a nonempty question.")
@@ -240,7 +258,7 @@ def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, 
     view = idx.knowledge
     reader = SourceReader(workdir, idx.graph, omit=(*omit, *(view.omit if view else ())), large_python=view is None,
                           strict_lines=True, extended=view is not None)
-    session = _Session(reader, board, llm, run_id, window, max_calls, recorder, step)
+    session = _Session(reader, board, llm, run_id, window, max_calls, recorder, step, trace=trace)
     entries: tuple[Entry, ...] = ()
     completed = 0
     with ThreadPoolExecutor(max_workers=concurrency) as pool:

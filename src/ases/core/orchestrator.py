@@ -348,9 +348,11 @@ class LoopState:
 
 
 def _compose_segments(system: str, the_map: str, st: LoopState, obs: list[str], kept: list[int],
-                      board: object | None, map_shrunk: bool, window: int, budget: int) -> dict:
+                      board: object | None, map_shrunk: bool, window: int, budget: int, *,
+                      offset: int = 0) -> dict:
     """Token account for one assembled prompt (segment-attributed; sums to ``total_tokens``)."""
-    items = [{"index": index, "tokens": tokens.estimate(text), "kept": True} for index, text in zip(kept, obs)]
+    items = [{"index": index, "global_index": offset + i, "tokens": tokens.estimate(text), "kept": True}
+             for i, (index, text) in enumerate(zip(kept, obs))]
     segments = [
         {"kind": "system", "tokens": tokens.estimate(system), "kept": True},
         {"kind": "map", "tokens": tokens.estimate(the_map), "kept": True, "truncated": map_shrunk},
@@ -361,7 +363,7 @@ def _compose_segments(system: str, the_map: str, st: LoopState, obs: list[str], 
         segments.append({"kind": "board", "tokens": tokens.estimate(board.text), "kept": True})
     segments.append({"kind": "scratchpad", "tokens": tokens.estimate(st.scratchpad or "(empty)"), "kept": True})
     total = sum(segment["tokens"] for segment in segments)
-    return {"window": window, "budget": budget, "total_tokens": total, "segments": segments}
+    return {"window": window, "budget": budget, "total_tokens": total, "segments": segments, "offset": offset}
 
 
 def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets", *,
@@ -398,7 +400,9 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
                 if board is not None:
                     view.board_claims = [entry.handoff("retained") for entry in board.entries]
             if trace is not None:
-                info = _compose_segments(system, the_map, st, obs, kept, board, map_shrunk, window, budget)
+                offset = len(st.observations) - len(obs)
+                info = _compose_segments(system, the_map, st, obs, kept, board, map_shrunk,
+                                         window, budget, offset=offset)
                 trace.record("compose", "context", dur_us=trace.now() - started, args=info)
                 trace.instant("window", "context",
                               args={"used": info["total_tokens"], "budget": budget, "window": window})
@@ -425,6 +429,9 @@ def _compose(system: str, repo_map: str, st: LoopState, window: int, b: "Budgets
         elif board is not None and context is not None and board_budget > 0:
             board_budget //= 2
             board = context.board.render(board_budget)
+            if trace is not None:
+                trace.instant("evict", "context",
+                              args={"reason": "board_budget", "budget": board_budget})
         else:
             raise PromptOverflow("Task and instructions exceed the available context window")
 
@@ -536,7 +543,8 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                  window: int, multi_agent: bool = True, *, paged_regions: bool = False,
                  user_task: bool = False, recorder: HandoffRecorder | None = None,
                  step: int = 0, context: ProtocolRun | None = None, techniques: Techniques = Techniques(),
-                 file_tools: bool = False, recursive: bool = False) -> str | ToolResult | None:
+                 file_tools: bool = False, recursive: bool = False,
+                 trace: TraceRecorder | None = None) -> str | ToolResult | None:
     a, g = action.args, idx.graph
     view = idx.knowledge
     budget = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
@@ -555,7 +563,8 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                                  window=window, observation_budget=budget, board=context.board,
                                  max_calls=remaining if remaining is not None else limit - context.consult_calls,
                                  recorder=recorder, step=step,
-                                 omit=context.omit, allow_nodes=view is None or techniques.global_view == "on")
+                                 omit=context.omit, allow_nodes=view is None or techniques.global_view == "on",
+                                 trace=trace)
             except ValueError as exc:
                 return f"Consult: {exc}"
             context.consult_calls += result.calls
@@ -566,7 +575,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                 options["request_limit"] = 0
             result = ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")),
                                 llm=llm, run_id=run_id, window=window, recorder=recorder, step=step, protocol="v2",
-                                **options)
+                                trace=trace, **options)
             if result.message is None:
                 return f"Expert failed: {result.error}"
             entries = context.receive((result.message,), g, step=step)
@@ -633,7 +642,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         if recursive:
             options["recursive"] = True
         return ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")), llm=llm,
-                          run_id=run_id, window=window, recorder=recorder, step=step, **options)
+                          run_id=run_id, window=window, recorder=recorder, step=step, trace=trace, **options)
     if action.action == "list_regions" and paged_regions:
         return list_regions(idx.regions, a.get("page"), idx.budgets.obs_max)
     return None
@@ -840,7 +849,8 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
                                paged_regions=paged or flat, user_task=user_task, recorder=recorder, step=st.steps,
-                               context=context, techniques=techniques, file_tools=file_tools, recursive=recursive)
+                               context=context, techniques=techniques, file_tools=file_tools, recursive=recursive,
+                               trace=trace)
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
                    "Reply with one JSON object using the listed tools.")
@@ -850,10 +860,14 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
             trace.record(f"tool:{action.action}", "tool", dur_us=elapsed,
                          args={"step": st.steps, "obs_tokens": tokens.estimate(obs_text)})
             if action.action in {"ask_region", "sweep", "consult", "delegate"}:
-                lane = trace.lane(action.action)
+                region_id = str(action.args.get("region", ""))
+                lane_name = (f"expert:{action.action}:{region_id}" if region_id
+                             else f"expert:{action.action}")
+                lane = trace.lane(lane_name)
                 trace.instant("context_switch", "context", tid=lane,
-                              args={"from": "orchestrator", "to": f"expert:{action.action}", "reason": action.action})
-                trace.record(f"expert:{action.action}", "expert", tid=lane, dur_us=elapsed, args={"step": st.steps})
+                              args={"from": "orchestrator", "to": lane_name, "reason": action.action})
+                trace.record(f"expert:{action.action}", "expert", tid=lane, dur_us=elapsed,
+                             args={"step": st.steps, "region": region_id or None})
         _observe(st, action, out, idx.budgets, handoff, context)
         st.steps += 1
     return SolveOutcome("ANSWER=none", {"steps": st.steps, "trace": st.trace, "error": "step limit", **sweep_meta},
@@ -1128,7 +1142,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
                                user_task=user_task, recorder=recorder, step=st.steps, context=context,
-                               techniques=techniques, paged_regions=flat, recursive=recursive)
+                               techniques=techniques, paged_regions=flat, recursive=recursive, trace=trace)
             if out is None:
                 out = (f"Invalid or unknown action {action.action!r}: {a.get('error', '')}. "
                        "Reply with one JSON object using the listed tools.")
@@ -1138,10 +1152,14 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             trace.record(f"tool:{action.action}", "tool", dur_us=elapsed,
                          args={"step": st.steps, "obs_tokens": tokens.estimate(obs_text)})
             if action.action in {"ask_region", "sweep", "consult", "delegate"}:
-                lane = trace.lane(action.action)
+                region_id = str(action.args.get("region", ""))
+                lane_name = (f"expert:{action.action}:{region_id}" if region_id
+                             else f"expert:{action.action}")
+                lane = trace.lane(lane_name)
                 trace.instant("context_switch", "context", tid=lane,
-                              args={"from": "orchestrator", "to": f"expert:{action.action}", "reason": action.action})
-                trace.record(f"expert:{action.action}", "expert", tid=lane, dur_us=elapsed, args={"step": st.steps})
+                              args={"from": "orchestrator", "to": lane_name, "reason": action.action})
+                trace.record(f"expert:{action.action}", "expert", tid=lane, dur_us=elapsed,
+                             args={"step": st.steps, "region": region_id or None})
         _observe(st, action, out, idx.budgets, handoff, context)
         st.steps += 1
     return SolveOutcome("step limit reached", {"steps": st.steps, "trace": st.trace,

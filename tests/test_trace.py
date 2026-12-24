@@ -431,3 +431,120 @@ def test_solve_qa_evict_events_match_dropped_observations(tmp_path):
             assert "reason" in evict
             assert evict["reason"] in {"fifo_obs_keep", "token_budget"}
             assert "index" in evict
+
+
+# -- P1: expert_compose / expert_llm_call / coverage / premises in span tree --------
+
+def test_build_span_tree_expert_compose():
+    events = [
+        TraceEvent("step", "context", "i", 0, args={"step": 1}),
+        TraceEvent("expert_compose", "expert", "X", 10, dur=0,
+                   args={"region": "r0", "loaded_addresses": ["file.py:1-10"],
+                         "unseen": ["file2.py"], "total_tokens": 500, "round": 1}),
+    ]
+    tree = build_span_tree(events)
+    assert len(tree["steps"]) == 1
+    assert len(tree["steps"][0]["expert_compose"]) == 1
+    compose = tree["steps"][0]["expert_compose"][0]
+    assert compose["region"] == "r0"
+    assert compose["round"] == 1
+    assert compose["loaded_addresses"] == ["file.py:1-10"]
+    assert compose["unseen"] == ["file2.py"]
+
+
+def test_build_span_tree_expert_llm_call():
+    events = [
+        TraceEvent("step", "context", "i", 0, args={"step": 1}),
+        TraceEvent("expert_llm_call", "llm", "X", 10, dur=0,
+                   args={"region": "r0", "prompt_tokens": 400, "completion_tokens": 100, "round": 1}),
+    ]
+    tree = build_span_tree(events)
+    assert len(tree["steps"]) == 1
+    assert len(tree["steps"][0]["expert_llm"]) == 1
+    llm = tree["steps"][0]["expert_llm"][0]
+    assert llm["region"] == "r0"
+    assert llm["prompt_tokens"] == 400
+    assert llm["completion_tokens"] == 100
+    assert llm["round"] == 1
+
+
+def test_build_span_tree_coverage():
+    events = [
+        TraceEvent("step", "context", "i", 0, args={"step": 1}),
+        TraceEvent("coverage", "expert", "i", 10,
+                   args={"src": "expert:r0", "seen": ["file.py:1-10"], "unseen": ["file2.py"]}),
+    ]
+    tree = build_span_tree(events)
+    assert len(tree["steps"]) == 1
+    assert len(tree["steps"][0]["coverage"]) == 1
+    cov = tree["steps"][0]["coverage"][0]
+    assert cov["src"] == "expert:r0"
+    assert cov["seen"] == ["file.py:1-10"]
+    assert cov["unseen"] == ["file2.py"]
+
+
+def test_build_span_tree_premises():
+    events = [
+        TraceEvent("step", "context", "i", 0, args={"step": 1}),
+        TraceEvent("premises", "expert", "i", 10,
+                   args={"round": 2, "premise_count": 3, "premise_ids": ["c1", "c2", "c3"]}),
+    ]
+    tree = build_span_tree(events)
+    assert len(tree["steps"]) == 1
+    assert len(tree["steps"][0]["premises"]) == 1
+    prem = tree["steps"][0]["premises"][0]
+    assert prem["round"] == 2
+    assert prem["premise_count"] == 3
+    assert prem["premise_ids"] == ["c1", "c2", "c3"]
+
+
+# -- P1: board_budget evict reason ----------------------------------------
+
+def test_build_span_tree_board_budget_evict():
+    events = [
+        TraceEvent("step", "context", "i", 0, args={"step": 1}),
+        TraceEvent("evict", "context", "i", 10, args={"reason": "board_budget", "budget": 500}),
+    ]
+    tree = build_span_tree(events)
+    assert len(tree["steps"]) == 1
+    assert len(tree["steps"][0]["evicts"]) == 1
+    assert tree["steps"][0]["evicts"][0]["reason"] == "board_budget"
+    assert tree["steps"][0]["evicts"][0]["budget"] == 500
+
+
+# -- P1: compose segments with global_index and offset --------------------
+
+def test_build_span_tree_compose_with_offset_and_global_index():
+    events = [
+        TraceEvent("step", "context", "i", 0, args={"step": 1}),
+        TraceEvent("compose", "context", "X", 10, dur=5, args={
+            "window": 10000, "budget": 8000, "total_tokens": 500, "offset": 2,
+            "segments": [
+                {"kind": "system", "tokens": 100, "kept": True},
+                {"kind": "observations", "tokens": 300, "kept": True,
+                 "items": [{"index": 0, "global_index": 2, "tokens": 150, "kept": True},
+                           {"index": 1, "global_index": 3, "tokens": 150, "kept": True}]},
+            ]}),
+    ]
+    tree = build_span_tree(events)
+    assert len(tree["steps"]) == 1
+    prompt = tree["steps"][0]["prompt"]
+    assert prompt is not None
+    assert prompt["offset"] == 2
+    obs_segment = next(s for s in prompt["segments"] if s["kind"] == "observations")
+    assert obs_segment["items"][0]["global_index"] == 2
+    assert obs_segment["items"][1]["global_index"] == 3
+
+
+# -- P1: region-level lane allocation -------------------------------------
+
+def test_lane_region_level_allocation(tmp_path):
+    trace = TraceRecorder(tmp_path / "run.json", "run")
+    tid_r0 = trace.lane("expert:ask_region:r0")
+    tid_r1 = trace.lane("expert:ask_region:r1")
+    tid_sweep = trace.lane("expert:sweep")
+    assert tid_r0 != tid_r1
+    assert tid_r0 != tid_sweep
+    assert tid_r1 != tid_sweep
+    # Same region lane returns same tid.
+    assert trace.lane("expert:ask_region:r0") == tid_r0

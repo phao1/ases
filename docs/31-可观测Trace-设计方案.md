@@ -277,7 +277,7 @@ class TraceRecorder:
 | 阶段 | 内容 | 是否改行为 |
 |---|---|---|
 | **P0** | `TraceRecorder` 骨架 + `run/step/compose/tool/llm_call` 事件 + **段 token 账** + **evict** + `load` 汇入 + `finalize()` 生成 `trace.json`（Chrome）+ `trace.spans.json`（树）+ 归档白名单 + `tests/test_trace.py` | 否（纯旁路） |
-| P1 | `expert:*` 多专家 span + `context_switch` + 多专家 `tid` 泳道 + `board.*` 事件 | 否 |
+| **P1** | 见 §15：多 agent / 多窗口 / 上下文$编址可观测增强（专家内部埋点、区域级 lane、global_index、board 裁剪、coverage、premises） | 否 |
 | P2 | 成本按段分摊（cache 前缀对齐）、`ases trace view` HTML（消费 spans.json）、导航效率指标（expand 次数/读入 token，服务 docs/28 E2） | 否 |
 | P3 | 段地址化（`ctx:`，对接 docs/26），trace 的 segment 携带 `ContextAddress`，实现 pin/LRU 换出并在 `evict.reason` 体现 | 否（编址本身另立任务） |
 
@@ -339,14 +339,137 @@ class TraceRecorder:
 
 ---
 
+## 15. P1 增强：多 Agent / 多窗口 / 上下文编址可观测
+
+P0 已覆盖 orchestrator 主循环的组装/换出/换入/LLM调用/工具/黑板/窗口水位。P1 聚焦三个盲区：**专家内部上下文**、**并行专家区分**、**上下文编址与组装细节**。
+
+### 15.1 多窗口与多 Agent 的上下文模型
+
+ASES 不存在多个并行 solve 实例各自独立 window 的场景——`window` 是全局参数，驱动预算计算。但同一 window 下存在多个**独立 LLM 上下文**：
+
+| 场景 | 独立上下文 | 当前 trace 覆盖 |
+|---|---|---|
+| orchestrator 主循环 | 单一 LLM 上下文 | ✅ `compose` + `window` + `llm_call` |
+| `sweep` 并行区域专家 | N 个专家各自独立 LLM 调用，不同区域源码 | ❌ 只有 orchestrator 层 `expert:sweep` span |
+| `consult` 多轮协商 | 每轮独立 LLM 调用，前轮 claims 作下轮 premises | ❌ premises 传递和裁剪不可见 |
+| `delegate` Pi worker | 独立进程，独立 window（`scaled(window)`） | ❌ Pi 内部黑盒 |
+| `ask_region` 单区域专家 | 独立 LLM 调用，区域源码 + 问题 | ❌ 专家内部 prompt 组装和 LLM token 不可见 |
+
+### 15.2 增强埋点清单
+
+| # | 能力 | 埋点位置 | 事件 | ph | args 关键字段 |
+|---|---|---|---|---|---|
+| 12 | **专家内部组装** | `expert_messages.ask()`（v2）/ `experts.ask_region()`（v1） | `expert_compose` | X | region、loaded_addresses[]、unseen[]、total_tokens、segments |
+| 13 | **专家内部 LLM 调用** | 同上 | `expert_llm_call` | X | region、prompt_tokens、completion_tokens、round（1st/2nd） |
+| 14 | **区域级 lane 分配** | orchestrator `_solve_qa` / `_solve_edit` | `context_switch` + `expert:<action>` | i+X | lane 名含 region_id（如 `expert:ask_region:r0`） |
+| 15 | **compose 全局编址** | `orchestrator._compose_segments` | `compose` args 增强 | X | segments[].items[].global_index、offset |
+| 16 | **黑板裁剪** | `orchestrator._compose` board_budget 缩减处 | `evict` | i | reason=`board_budget`、budget |
+| 17 | **专家 coverage** | `protocol_run.receive()` | `coverage` | i | region、seen[]、unseen[] |
+| 18 | **consult premises** | `consult.ask_round()` | `premises` | i | round、claims_count、tokens、truncated |
+
+### 15.3 上下文编址与组装细节
+
+**全局 observation 编址**：当前 `compose` 的 `segments[].items[].index` 是局部索引（在 `obs` 列表中的位置），无法对应回 `st.observations` 全局序列。P1 在 `compose` args 中增加 `offset` 字段（= 被淘汰的旧 observation 数量），并在 items 中增加 `global_index`（= `offset + local_index`），使 trace 能追踪每条 observation 的全局生命周期（从 `load` → 多步 `compose` → `evict`）。
+
+**黑板裁剪审计**：`_compose` 在 token 预算紧张时会缩减 board budget（`board_budget //= 2`），当前无 trace。P1 在此处加 `evict(reason="board_budget")` instant，记录裁剪后的 budget 值，使"黑板可见条目随预算变化"可追踪。
+
+**专家 coverage 盲区**：专家返回的 `ContextMessage` 包含 `Coverage(seen, unseen)`，表示专家看到了哪些源码、没看到哪些。P1 在 `protocol_run.receive()` 中加 `coverage` instant，记录每个专家的 seen/unseen 地址列表，使"专家源码覆盖盲区"在 trace 时间轴上可见。
+
+**consult premises 传递**：每轮 consult 将前轮 claims 渲染为 `ContextMessage.render(room // 2)` 文本，嵌入下轮 prompt。P1 在 `ask_round()` 中加 `premises` instant，记录传递的 claims 数、渲染后 token 数、是否被裁剪，使多轮协商的信息流可追踪。
+
+### 15.4 区域级 lane 分配
+
+当前 `trace.lane(action.action)` 按动作类型分配泳道，所有 `ask_region` 共享 tid=2。但 `sweep` 内部并行查询了多个区域专家（r0, r1, r2...），在 trace 中无法区分。
+
+P1 改为按区域 ID 分配 lane：
+- `ask_region` → `trace.lane(f"expert:ask_region:{region_id}")`
+- `sweep` → `trace.lane("expert:sweep")`（sweep 本身是编排器动作，内部并行专家各自有独立 lane）
+- `consult` → `trace.lane("expert:consult")`
+- `delegate` → `trace.lane(f"expert:delegate:{file}")`
+
+这样在 Perfetto 中，每个区域专家是独立泳道，`context_switch` 标记跨泳道跳转，并行专家的时序关系一目了然。
+
+### 15.5 专家内部埋点设计
+
+专家内部（`expert_messages.ask()` / `experts.ask_region()` v1 路径）需要记录两个关键事件：
+
+**(a) `expert_compose`** — 专家 prompt 组装快照：
+```json
+{"name":"expert_compose","cat":"expert","ph":"X","ts":...,"dur":...,"pid":1,"tid":<lane>,
+ "args":{"region":"r0","loaded_addresses":["shop/audit.py:1-14"],"unseen":["shop/big.py"],
+         "total_tokens":3200,"segments":[{"kind":"source","tokens":2800},{"kind":"question","tokens":400}]}}
+```
+
+**(b) `expert_llm_call`** — 专家 LLM 调用计量：
+```json
+{"name":"expert_llm_call","cat":"llm","ph":"X","ts":...,"dur":...,"pid":1,"tid":<lane>,
+ "args":{"region":"r0","prompt_tokens":3200,"completion_tokens":180,"round":1}}
+```
+
+`round` 字段区分第一轮（初始源码 + 问题）和第二轮（追加请求源码后重新提问）。
+
+### 15.6 build_span_tree 增强
+
+`build_span_tree` 需要识别新增事件类型：
+
+| 事件 | 归入 step 字段 | 说明 |
+|---|---|---|
+| `expert_compose` | `experts[].compose` | 专家 prompt 组装快照 |
+| `expert_llm_call` | `experts[].llm` | 专家 LLM 调用计量 |
+| `coverage` | `experts[].coverage` | 专家源码覆盖盲区 |
+| `premises` | `experts[].premises` | consult premises 传递 |
+| `evict(reason="board_budget")` | `evicts[]` | 黑板裁剪 |
+
+### 15.7 P1 示例片段
+
+**多区域 sweep 的 trace（3 个并行区域专家）：**
+
+```json
+{"name":"context_switch","cat":"context","ph":"i","ts":300000,"pid":1,"tid":2,
+ "args":{"from":"orchestrator","to":"expert:ask_region:r0","reason":"sweep"}}
+{"name":"expert_compose","cat":"expert","ph":"X","ts":301000,"dur":800,"pid":1,"tid":2,
+ "args":{"region":"r0","loaded_addresses":["shop/audit.py:1-14"],"unseen":[],"total_tokens":3200}}
+{"name":"expert_llm_call","cat":"llm","ph":"X","ts":302000,"dur":1200000,"pid":1,"tid":2,
+ "args":{"region":"r0","prompt_tokens":3200,"completion_tokens":180,"round":1}}
+{"name":"context_switch","cat":"context","ph":"i","ts":300000,"pid":1,"tid":3,
+ "args":{"from":"orchestrator","to":"expert:ask_region:r1","reason":"sweep"}}
+{"name":"expert_compose","cat":"expert","ph":"X","ts":301200,"dur":600,"pid":1,"tid":3,
+ "args":{"region":"r1","loaded_addresses":["shop/other1.py:1-5"],"unseen":[],"total_tokens":800}}
+{"name":"expert_llm_call","cat":"llm","ph":"X","ts":302200,"dur":900000,"pid":1,"tid":3,
+ "args":{"region":"r1","prompt_tokens":800,"completion_tokens":120,"round":1}}
+```
+
+**compose 全局编址（offset=8，保留最后 2 条 observation）：**
+
+```json
+{"name":"compose","cat":"context","ph":"X","ts":...,"args":{
+  "offset":8,
+  "segments":[{"kind":"observations","items":[
+    {"index":8,"global_index":8,"tokens":1200,"kept":true},
+    {"index":9,"global_index":9,"tokens":900,"kept":true}]}]}}
+{"name":"evict","cat":"context","ph":"i","ts":...,"args":{"index":7,"global_index":7,"reason":"fifo_obs_keep","tokens":300}}
+```
+
+**黑板裁剪 evict：**
+
+```json
+{"name":"evict","cat":"context","ph":"i","ts":...,"args":{"reason":"board_budget","budget":500}}
+```
+
+---
+
 ## 14. 变更影响面（预估，仅作落地参考）
 
 | 文件 | 变更 |
 |---|---|
 | `src/ases/core/trace.py` | **新增** `TraceRecorder` + `TraceEvent` + `build_span_tree` |
-| `src/ases/core/orchestrator.py` | `_compose` 加 compose/evict/segment 埋点；`_observe` 加 `tool:*`；主循环加 `step`；`solve` 签名加 `trace`；透传 |
-| `src/ases/core/protocol_run.py` | `delivered` 处把 `load` 汇入 trace（沿用现有 `record("load")` 点） |
+| `src/ases/core/orchestrator.py` | `_compose` 加 compose/evict/segment 埋点 + global_index/offset + board_budget evict；`_observe` 加 `tool:*`；主循环加 `step`；`solve` 签名加 `trace`；透传；区域级 lane 分配 |
+| `src/ases/core/protocol_run.py` | `delivered` 处把 `load` 汇入 trace；`receive` 加 `coverage` instant |
 | `src/ases/core/blackboard.py` | `_record` 加 `board.*` 瞬时事件 |
+| `src/ases/core/expert_messages.py` | `ask()` 加 `trace` 参数，记录 `expert_compose` / `expert_llm_call` |
+| `src/ases/core/experts.py` | `ask_region()` v1 路径加 `trace` 参数，记录 `expert_compose` / `expert_llm_call` |
+| `src/ases/core/consult.py` | `ask_round()` 加 `trace` 参数，记录 `premises` instant |
+| `src/ases/core/trace.py` | `build_span_tree` 识别 `expert_compose`/`expert_llm_call`/`coverage`/`premises` 事件 |
 | `src/ases/cli_solve.py` | `_solve` 建 `TraceRecorder(state_dir/"traces"/…)`、透传、`finalize()` |
 | `src/ases/result_archive/paths.py` + `__init__.py` | 白名单加 `trace.json` / `trace.jsonl` / `trace.spans.json` |
-| `tests/test_trace.py` | **新增** |
+| `tests/test_trace.py` | **新增** + P1 增强 |

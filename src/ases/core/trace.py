@@ -192,7 +192,8 @@ def build_span_tree(events: list[TraceEvent], run: dict | None = None) -> dict:
     def _section(ts: int) -> dict:
         nonlocal current
         current = {"step": 0, "ts_us": ts, "dur_us": 0, "prompt": None, "evicts": [], "loads": [],
-                   "llm": [], "tools": [], "experts": [], "boards": [], "switches": [], "window": None}
+                   "llm": [], "tools": [], "experts": [], "boards": [], "switches": [], "window": None,
+                   "expert_compose": [], "expert_llm": [], "coverage": [], "premises": []}
         return current
 
     for event in ordered:
@@ -212,7 +213,7 @@ def build_span_tree(events: list[TraceEvent], run: dict | None = None) -> dict:
             section["prompt"] = event.args.get("segments") and {
                 "window": event.args.get("window"), "budget": event.args.get("budget"),
                 "total_tokens": event.args.get("total_tokens"), "segments": event.args.get("segments", []),
-                "dur_us": event.dur} or section["prompt"]
+                "offset": event.args.get("offset", 0), "dur_us": event.dur} or section["prompt"]
         elif event.name == "evict":
             section["evicts"].append(event.args)
         elif event.name == "load":
@@ -229,6 +230,14 @@ def build_span_tree(events: list[TraceEvent], run: dict | None = None) -> dict:
             section["switches"].append(event.args)
         elif event.name == "window":
             section["window"] = event.args
+        elif event.name == "expert_compose":
+            section["expert_compose"].append({**event.args, "dur_us": event.dur})
+        elif event.name == "expert_llm_call":
+            section["expert_llm"].append({**event.args, "dur_us": event.dur})
+        elif event.name == "coverage":
+            section["coverage"].append(event.args)
+        elif event.name == "premises":
+            section["premises"].append(event.args)
     for index, section in enumerate(steps):
         end = steps[index + 1]["ts_us"] if index + 1 < len(steps) else None
         if end is None:

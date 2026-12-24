@@ -108,7 +108,13 @@ class ProtocolRun:
                             extended=not self.large_python)
 
     def receive(self, messages: tuple[ContextMessage, ...], graph: CodeGraph, *, step: int) -> tuple[Entry, ...]:
-        return self.board.receive(messages, self.reader(graph), step=step)
+        entries = self.board.receive(messages, self.reader(graph), step=step)
+        if self.trace is not None:
+            for message in messages:
+                self.trace.instant("coverage", "expert", args={
+                    "src": message.src, "seen": list(message.coverage.seen),
+                    "unseen": list(message.coverage.unseen)})
+        return entries
 
     def read(self, action: str, args: dict, graph: CodeGraph, budget: int) -> ToolResult:
         if action == "read_symbol":
