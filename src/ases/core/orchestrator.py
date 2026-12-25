@@ -913,8 +913,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                          agent="orchestrator", trigger=trigger)
             if action.action in {"ask_region", "sweep", "consult", "delegate"}:
                 region_id = str(action.args.get("region", ""))
-                lane_name = (f"expert:{action.action}:{region_id}" if region_id
-                             else f"expert:{action.action}")
+                lane_name = f"expert:{region_id}" if region_id else f"expert:{action.action}"
                 lane = trace.lane(lane_name)
                 trace.instant("context_switch", "context", tid=lane,
                               args={"from": "orchestrator", "to": lane_name, "reason": action.action},
@@ -1218,8 +1217,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                          agent="orchestrator", trigger=trigger)
             if action.action in {"ask_region", "sweep", "consult", "delegate"}:
                 region_id = str(action.args.get("region", ""))
-                lane_name = (f"expert:{action.action}:{region_id}" if region_id
-                             else f"expert:{action.action}")
+                lane_name = f"expert:{region_id}" if region_id else f"expert:{action.action}"
                 lane = trace.lane(lane_name)
                 trace.instant("context_switch", "context", tid=lane,
                               args={"from": "orchestrator", "to": lane_name, "reason": action.action},

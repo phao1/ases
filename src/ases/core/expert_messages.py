@@ -133,7 +133,7 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
         user = "".join(parts) + question_text + suffix
         if unseen:
             user += tokens.truncate_to(f"\n\nFiles not shown in full: {', '.join(unseen)}", room - tokens.estimate(user))
-        lane = trace.lane(f"expert:ask_region:{region.id}") if trace is not None else 1
+        lane = trace.lane(f"expert:{region.id}") if trace is not None else 1
         t_compose = trace.now() if trace is not None else 0
         if trace is not None:
             trace.record("expert_compose", "expert", dur_us=trace.now() - t_compose, args={

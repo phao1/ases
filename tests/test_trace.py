@@ -550,14 +550,14 @@ def test_build_span_tree_compose_with_offset_and_global_index():
 
 def test_lane_region_level_allocation(tmp_path):
     trace = TraceRecorder(tmp_path / "run.json", "run")
-    tid_r0 = trace.lane("expert:ask_region:r0")
-    tid_r1 = trace.lane("expert:ask_region:r1")
+    tid_r0 = trace.lane("expert:r0")
+    tid_r1 = trace.lane("expert:r1")
     tid_sweep = trace.lane("expert:sweep")
     assert tid_r0 != tid_r1
     assert tid_r0 != tid_sweep
     assert tid_r1 != tid_sweep
-    # Same region lane returns same tid.
-    assert trace.lane("expert:ask_region:r0") == tid_r0
+    # A single expert identity maps to one stable lane.
+    assert trace.lane("expert:r0") == tid_r0
 
 
 # -- E/G/D regressions -----------------------------------------------------
@@ -641,3 +641,43 @@ def test_llm_spans_carry_model_identity(tmp_path):
     assert llm["context_window"] == 128000
     expert = spans["steps"][0]["expert_llm"][0]
     assert expert["model_id"] == "maas-qwen3.7-plus"
+
+
+# -- one expert = one lane (dispatch / internal / output aligned) ----------
+
+def test_ask_region_events_share_single_expert_lane(tmp_path):
+    from ases.core import orchestrator
+    from ases.bench.schema import Task
+    from ases.core.messages import Claim, ContextMessage
+
+    (tmp_path / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8", newline="\n")
+    (tmp_path / "b.py").write_text("def g():\n    return 2\n", encoding="utf-8", newline="\n")
+    task = Task("audit", "T1", 1, 0, "What does f return?", answer=1)
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="run", window=12000)
+    region = idx.regions[0].id
+    finding = ContextMessage("expert", "board", "finding",
+                             [Claim("c", "f returns 1", ["a.py:1-2"], "high", "read")]).to_json()
+    client = FakeClient([
+        json.dumps({"action": "ask_region", "scratchpad": "",
+                    "args": {"region": region, "question": "what does f return"}}),
+        finding,
+        json.dumps({"action": "answer", "scratchpad": "", "args": {"value": 1}}),
+    ])
+    trace = TraceRecorder(tmp_path / "traces" / "run.json", "run", window=12000, protocol="v2")
+    orchestrator.solve_qa(task, tmp_path, idx, llm=client, run_id="run", window=12000,
+                          multi_agent=True, trace=trace)
+    trace.finalize("answer")
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    wanted = f"expert:{region}"
+    tids = set()
+    for rec in recs:
+        args, name = rec["args"], rec["name"]
+        if (name == "context_switch" and args.get("to") == wanted) \
+                or name == "expert:ask_region" \
+                or (name in ("expert_compose", "expert_llm_call") and args.get("region") == region) \
+                or (name == "coverage" and args.get("src") == wanted) \
+                or (name == "board.entry" and args.get("author") == wanted):
+            tids.add(rec["tid"])
+    # Dispatch span, inner compose/LLM and (when v2) coverage/board all share ONE expert lane.
+    assert tids and tids != {1}, tids
+    assert len(tids) == 1, tids

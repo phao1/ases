@@ -274,7 +274,7 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     call_run_id = f"{run_id}.expert"
     started = time.time() if recorder is not None else None
     role = "sweep" if for_sweep else "ask_region"
-    lane = trace.lane(f"expert:{role}:{region_id}") if trace is not None else 1
+    lane = trace.lane(f"expert:{region_id}") if trace is not None else 1
     t_compose = trace.now() if trace is not None else 0
     expert_system = system
     expert_user = user
