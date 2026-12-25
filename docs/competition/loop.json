@@ -1,0 +1,13 @@
+{
+  "direction": "06-merge",
+  "suite": "cross",
+  "source": "synthdocs/cross/tasks.jsonl",
+  "type": "T7",
+  "fixed": "protocol=v2,index=knowledge,verify=on,resolve=off",
+  "variable": "merge",
+  "arms": [
+    "off",
+    "item"
+  ],
+  "test": "test_item_merge.py"
+}

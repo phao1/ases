@@ -19,6 +19,10 @@ _OPTIONS = {"index": ("auto", *PROFILES), "protocol": ("auto", *PROTOCOLS),
                             ("auto", "on", "off"))}
 
 
+# Local diagnostic only. The formal-v2 protocol and Portal keep their frozen option list.
+_ALLOWED = {**_OPTIONS, "merge": ("auto", "off", "item")}
+
+
 @dataclass(frozen=True)
 class Techniques:
     index: Literal["auto", "code", "knowledge"] = "auto"
@@ -30,11 +34,14 @@ class Techniques:
     recursive: Toggle = "auto"
     resolve: Toggle = "auto"
     split: SplitMode = "auto"
+    merge: Literal["auto", "off", "item"] = "auto"
 
     def __post_init__(self) -> None:
-        for name, options in _OPTIONS.items():
+        for name, options in _ALLOWED.items():
             if getattr(self, name) not in options:
                 raise ValueError(f"{name} must be one of {', '.join(options)}")
+        if self.merge != "auto" and (self.protocol == "v1" or self.verify != "on" or self.resolve == "auto"):
+            raise ValueError("explicit merge requires protocol=v2, verify=on and explicit resolve=off or on")
         if self.consult == "on" and self.protocol == "v1":
             raise ValueError("consult=on requires protocol=v2")
         if self.global_view == "on" and self.index == "code":
@@ -51,7 +58,7 @@ class Techniques:
         if not isinstance(value, Mapping):
             raise ValueError("techniques must be an object")
         for name in value:
-            if name not in _OPTIONS:
+            if name not in _ALLOWED:
                 raise ValueError(f"Unknown technique {name!r}")
         return cls(**value)
 
@@ -86,6 +93,8 @@ class Techniques:
                 multi_agent: bool, qa: bool, regions: int = 0) -> Techniques:
         index = default_index if self.index == "auto" else self.index
         protocol = default_protocol if self.protocol == "auto" else self.protocol
+        if self.merge != "auto" and not qa:
+            raise ValueError("explicit merge requires an audit task")
         if self.consult == "on" and not multi_agent:
             raise ValueError("consult=on requires helper agents (group C)")
         if self.sweep == "on" and not (qa and multi_agent):
@@ -105,7 +114,7 @@ class Techniques:
     def to_dict(self) -> dict[str, str]:
         values = asdict(self)
         # Older result rows omit the new switches when they use their defaults.
-        for name in ("recursive", "resolve", "split"):
+        for name in ("recursive", "resolve", "split", "merge"):
             if values[name] == "auto":
                 del values[name]
         return values

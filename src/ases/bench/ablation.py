@@ -117,6 +117,8 @@ def _markdown(report: dict) -> str:
 
 
 def _arms(switches: list[str], tasks: list[Task], group: str) -> dict[str, Techniques]:
+    if "merge" in switches:
+        raise ValueError("Use two run --tech conditions with merge=off and merge=item on audit tasks")
     if not switches or set(switches) - Techniques.__dataclass_fields__.keys():
         raise ValueError("--switches must list one or more of " + ", ".join(Techniques.__dataclass_fields__))
     multi = group == "C"

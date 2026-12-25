@@ -12,6 +12,7 @@ from hashlib import sha256
 from ases import tokens
 from ases.core.blackboard import Blackboard, Dependency, Entry, item_key
 from ases.core.handoff_context import citations
+from ases.core.item_proof import VERIFY_ITEM, item_blocks, proof_address
 from ases.core.messages import Claim
 from ases.core.review_source import ReviewSource, excerpt, fitting
 from ases.core.source_blocks import Block, Sources, chunks, loaded_spans
@@ -95,6 +96,7 @@ class VerifiedItems:
     unverified: list[str]
     dropped: list[str]
     checked: int
+    proof_stats: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +104,7 @@ class AnswerReview:
     board: Blackboard
     source: ReviewSource
     question: str
+    bind_items: bool = False
 
     def _key(self, item: str) -> str:
         return item_key(item, self.source.reader.graph)
@@ -235,26 +238,54 @@ class AnswerReview:
         first_name = {}
         for name, key in keys.items():
             first_name.setdefault(key, name)
+        stats = {"pending": len(pending), "no_target": 0, "invalid_proof": 0, "accepted": 0,
+                 "refuted": 0, "undecided": 0, "not_called": len(pending)} if self.bind_items else {}
         for key, active in sorted(pending, key=lambda pair: max(map(_priority, pair[1]), default=(-1, False))):
             if not self.source.calls.remaining():
                 break
             name = first_name[key]
-            blocks, entry = self._item_sources(name, active)
-            if not blocks:
-                continue
             prompt = self._verification_prompt(name, active)
-            data, called = self.source.ask(_VERIFY, prompt, blocks, "verify", reserve=0)
+            if self.bind_items:
+                witnesses = (e.addresses for e in sorted(active, key=_priority, reverse=True))
+                blocks = item_blocks(self.source.reader, name, witnesses, self.source.room(VERIFY_ITEM, prompt))
+                if not blocks:
+                    stats["no_target"] += 1
+                    stats["not_called"] -= 1
+                    continue
+                # Bind the verdict to a fresh declaration-backed claim. Do not
+                # promote an unrelated witness just because its item name matched.
+                entry = None
+            else:
+                blocks, entry = self._item_sources(name, active)
+                if not blocks:
+                    continue
+            system = VERIFY_ITEM if self.bind_items else _VERIFY
+            data, called = self.source.ask(system, prompt, blocks, "verify", reserve=0)
             checked += called
             status = data.get("verdict")
-            proof = excerpt(data.get("quote"), blocks)
-            if status not in ("verified", "refuted") or proof is None:
-                continue
+            if self.bind_items:
+                if not called:
+                    continue
+                stats["not_called"] -= 1
+                if status not in ("verified", "refuted"):
+                    stats["undecided"] += 1
+                    continue
+                address = proof_address(blocks[0], data.get("line"), data.get("quote"))
+                if address is None:
+                    stats["invalid_proof"] += 1
+                    continue
+                stats["accepted" if status == "verified" else "refuted"] += 1
+            else:
+                proof = excerpt(data.get("quote"), blocks)
+                if status not in ("verified", "refuted") or proof is None:
+                    continue
+                address = proof.address
             read = loaded_spans(blocks)
             if entry is None:
                 entry = self.board.add(Claim("auto", f"{name} belongs in the answer", [block.address for block in blocks],
                                              "medium", "read", name, "positive"), self.source.reader,
                                        author="orchestrator", step=self.source.step)
-            reason = f"Item verification at {proof.address}: {data['quote'].strip()}"
+            reason = f"Item verification at {address}: {data['quote'].strip()}"
             self.board.review(entry.id, status, reason, read, step=self.source.step)
             self._handoff("verify", (entry.id,))
             if status == "refuted":
@@ -262,7 +293,7 @@ class AnswerReview:
 
         kept = [item for item in items if keys[item] not in dropped]
         unverified = self.board.unverified(kept, self.source.reader.graph)
-        return VerifiedItems(kept, unverified, [item for item, key in keys.items() if key in dropped], checked)
+        return VerifiedItems(kept, unverified, [item for item, key in keys.items() if key in dropped], checked, stats)
 
     def reread(self, disputes: Disputes, value: object, derivation: str) -> tuple[object, str]:
         claims = [self.board.entries[entry_id] for entry_id in dict.fromkeys(

@@ -217,6 +217,11 @@ def _rlm_sources(task: Task, workdir: Path) -> tuple[dict[str, str], list[str]]:
 def run_techniques(selection: Techniques, group: str, task: Task, regions: int = 0) -> Techniques:
     if group not in CORE_GROUPS:
         return Techniques().for_run(multi_agent=False, qa=task.type in QA_TYPES)
+    if selection.merge != "auto":
+        from ases.core.answer_review import AUDIT_TYPES
+
+        if task.type not in AUDIT_TYPES:
+            raise ValueError("explicit merge requires tasks of type T6, T7 or R6")
     synthdocs = task.type in SYNTHDOCS_TYPES
     return selection.for_run(default_index="knowledge" if synthdocs else "code",
                              default_protocol="v2" if synthdocs else "v1", multi_agent=group == "C",

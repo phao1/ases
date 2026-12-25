@@ -908,6 +908,8 @@ def _review_answer(action: Action, task: Task, value: object, derivation: str, r
         meta["conflicts"] = disputes.counts
     if items is not None and (enforce or disputes.pairs):
         checked = review.check_items(items, disputes, verify=enforce)
+        if checked.proof_stats:
+            meta["item_proof"] = checked.proof_stats
         if checked.dropped:
             value = (json.dumps(checked.items, ensure_ascii=False)
                      if task.type == "U2" and isinstance(value, str) and value.lstrip().startswith("[")
@@ -938,6 +940,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
              on_region_count: Callable[[int], None] | None = None,
              trace: TraceRecorder | None = None) -> SolveOutcome:
     split = None
+    if techniques.merge != "auto" and task.type not in AUDIT_TYPES:
+        raise ValueError("explicit merge requires tasks of type T6, T7 or R6")
     if techniques.split == "question":
         split = split_for_question(idx, task.prompt)
         idx = split.index
@@ -1051,7 +1055,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
             if context is not None and isinstance(llm, CallBudget) and (resolving or enforce):
                 reader = context.reader(idx.graph)
                 review = AnswerReview(context.board, ReviewSource(reader, llm, window, run_id, st.steps, recorder),
-                                      task.prompt)
+                                      task.prompt, bind_items=techniques.merge == "item")
                 value, deriv, review_meta = _review_answer(action, task, value, deriv, review, resolving=resolving,
                                                           enforce=enforce, report_conflicts=techniques.resolve == "on",
                                                           report_verification=report_verification)
