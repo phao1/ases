@@ -738,15 +738,25 @@ def test_extended_budget_keeps_early_verification_and_reserves_actual_last_turns
     assert state.done_only and state.early_finish_step == 391
 
 
-def test_public_behavior_check_drives_repairs_without_certifying_done(mock_attempt, monkeypatch, tmp_path):
+@pytest.fixture
+def named_pytest_project(tmp_path, monkeypatch):
+    # Nested pytest must not inherit this repository's -q when --basetemp
+    # is inside the checkout. It would print dots instead of named events.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
+    return tmp_path
+
+
+def test_public_behavior_check_drives_repairs_without_certifying_done(mock_attempt, monkeypatch, named_pytest_project):
+    tmp_path = named_pytest_project
     _standard_scout(monkeypatch, 200)
     # A real entry point depends on the implementation in another module.
     (tmp_path / "api.py").write_text("def amount():\n    return 1\n")
     test = "from api import amount\n\ndef test_amount():\n    assert amount() == 2\n"
     (tmp_path / "test_api.py").write_text(test)
-    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
-    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
     check = _function("Bash", command="python -m pytest -v test_api.py::test_amount")
     connect = _edit(file="api.py", old="return 1", new="from value import value\n    return value")
     requests, events, _ = mock_attempt([
@@ -768,11 +778,9 @@ def test_public_behavior_check_drives_repairs_without_certifying_done(mock_attem
     assert (tmp_path / "test_api.py").read_text() == test
 
 
-def test_behavior_offer_reaches_the_model_and_records_a_real_red_green_case(mock_attempt, monkeypatch, tmp_path):
+def test_behavior_offer_reaches_the_model_and_records_a_real_red_green_case(mock_attempt, monkeypatch, named_pytest_project):
+    tmp_path = named_pytest_project
     _standard_scout(monkeypatch)
-    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
-    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
     (tmp_path / "api.py").write_text("from value import value\n\ndef amount():\n    return value\n")
     test = "from api import amount\n\ndef test_amount():\n    assert amount() == 2\n"
     check = _function("Bash", command="python -m pytest -v test_api.py::test_amount")
