@@ -5,6 +5,7 @@ from __future__ import annotations
 from ases import tokens
 from ases.core.handoff import HandoffEvent
 from ases.core.orchestrator import Budgets, Index, _observation_head, build_index, source_tool
+from ases.core.partition_controls import place
 from ases.core.protocol import Action
 from ases.core.protocol_run import ProtocolRun, ToolResult
 from ases.core.question_split import split_for_question
@@ -56,6 +57,8 @@ def core_metrics(row: RunResult, task: Task, graph: codegraph.CodeGraph, window:
     else:
         regions = partition.regions(graph, cap_tokens=budgets.region_cap) if needs_regions else []
         index = Index(graph, "", regions, budgets)
+    if needs_regions:
+        index = place(index, selection.get("split", "auto"))
     if needs_regions and selection.get("split") == "question":
         index = split_for_question(index, task.prompt).index
     context = (ProtocolRun(graph.root, None, omit=(), large_python=not knowledge)

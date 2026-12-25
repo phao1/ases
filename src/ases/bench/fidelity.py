@@ -17,7 +17,7 @@ from ases.core.grep import TOOLS_VERSION
 from ases.core.handoff import HandoffEvent, read_events
 from ases.core.handoff_context import FINAL_CONTEXT
 from ases.core.source_metrics import aggregate_metrics
-from ases.index import codegraph
+from ases.index import codegraph, partition
 from ases.ledger import Ledger
 from ases.platform import rmtree
 
@@ -117,6 +117,11 @@ def _post_hoc(code: CodeItems, row: RunResult, graph: codegraph.CodeGraph, windo
     visible = None
     if isinstance(trace, list):
         synthdocs = code.kind in SYNTHDOCS_TYPES
+        if row.meta.get("techniques", {}).get("split") in partition.CONTROL_MODES and any(
+                event.get("action") in {"ask_region", "sweep"} for event in trace):
+            # No logged handoff. The historical static-directory estimator would
+            # assign these region IDs to different files, overstating coverage.
+            return _Stages(None, None, None, final, extras)
         if synthdocs:
             trace = [event for event in trace if version == TOOLS_VERSION and event.get("action") == "grep"]
         if trace or not synthdocs:

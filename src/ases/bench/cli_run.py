@@ -24,7 +24,7 @@ from ases.bench.runners import (
 )
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task, TaskType, read_tasks
 from ases.core.messages import PROTOCOLS
-from ases.core.techniques import Techniques
+from ases.core.techniques import SPLIT_MODES, Techniques
 from ases.gateway.client import ProxyClient
 from ases.gateway.proxy import make_server
 from ases.knowledge import PROFILES
@@ -47,6 +47,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     run.add_argument("--groups", default="A,B,B0,C")
     run.add_argument("--protocol", choices=PROTOCOLS, help="alias for --tech protocol=…")
     run.add_argument("--index-profile", choices=PROFILES, help="alias for --tech index=…")
+    run.add_argument("--split", choices=SPLIT_MODES, help="alias for --tech split=…")
     run.add_argument("--tech", action="append", default=[], metavar="NAME=VALUE[,NAME=VALUE]")
     run.add_argument("--proxy-port", type=int, help="existing gateway using EXP/ledger.jsonl")
     run.add_argument("--rlm-local", action="store_true", help="use the local RLM subprocess for trusted runs")
@@ -119,7 +120,8 @@ def _run(args: argparse.Namespace) -> int:
     groups = csv_values(args.groups)
     if not groups or set(groups).difference(GROUPS):
         raise ValueError(f"groups must be selected from {','.join(GROUPS)}")
-    techniques = Techniques.from_flags(args.tech).with_aliases(index_profile=args.index_profile, protocol=args.protocol)
+    techniques = Techniques.from_flags(args.tech).with_aliases(
+        index_profile=args.index_profile, protocol=args.protocol, split=args.split)
     profile = profile_from_args(args)
     return run_experiment(args, groups, select_tasks(args, groups, profile), techniques,
                           exp=args.exp, budget=args.budget, profile=profile)
@@ -171,7 +173,7 @@ def _run_locked(args: argparse.Namespace, groups: list[str], tasks: list[Task], 
     revision = run_git("rev-parse", "HEAD", cwd=config.REPO_ROOT,
                        capture_output=True, encoding="utf-8", errors="replace").stdout.strip()
     private = {"handler", "models_file", "upstream_base_url", "api_key_env", "env_file",
-               "tech", "protocol", "index_profile", "switches", "group"}
+               "tech", "protocol", "index_profile", "split", "switches", "group"}
     settings = {name: str(value) if isinstance(value, Path) else value
                 for name, value in vars(args).items() if name not in private}
     if techniques.protocol == "v2":

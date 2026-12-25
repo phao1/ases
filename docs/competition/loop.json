@@ -1,0 +1,14 @@
+{
+  "direction": "02-partition",
+  "suite": "shop",
+  "source": "s0-900k/dev.jsonl",
+  "type": "T6",
+  "fixed": "protocol=v2,index=code,global_view=off,sweep=on,consult=off,recursive=off,resolve=off,verify=on",
+  "variable": "split",
+  "arms": [
+    "static",
+    "directory",
+    "random"
+  ],
+  "test": "test_partition_controls.py"
+}

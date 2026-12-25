@@ -429,7 +429,8 @@ def test_options_budget_and_model_diagnostics(serve_portal, batch_setup, repo):
             "consult": ("互相提问", toggle), "sweep": ("逐块通读", toggle),
             "verify": ("交卷前核对", toggle), "global_view": ("先看全貌", toggle),
             "recursive": ("大块继续拆", toggle), "resolve": ("说法不一时复核", toggle),
-            "split": ("分块方式", {"auto": "自动", "static": "固定分块", "question": "按问题分"}),
+            "split": ("分块方式", {"auto": "自动", "static": "固定分块", "question": "按问题分",
+                                  "directory": "按路径分", "random": "固定随机分块"}),
         }
         assert all(item["explain"] for item in options["techniques"])
         assert request("POST", "/api/models/test", {"name": _MODEL})[0] == 403

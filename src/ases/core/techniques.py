@@ -11,8 +11,8 @@ from ases.core.messages import PROTOCOLS, ProtocolVersion
 from ases.knowledge.address import PROFILES, IndexProfile
 
 Toggle = Literal["auto", "on", "off"]
-SplitMode = Literal["auto", "static", "question"]
-SPLIT_MODES = ("auto", "static", "question")
+SplitMode = Literal["auto", "static", "question", "directory", "random"]
+SPLIT_MODES = ("auto", "static", "question", "directory", "random")
 _OPTIONS = {"index": ("auto", *PROFILES), "protocol": ("auto", *PROTOCOLS),
             "split": SPLIT_MODES,
             **dict.fromkeys(("consult", "sweep", "verify", "global_view", "recursive", "resolve"),
@@ -96,7 +96,7 @@ class Techniques:
             sweep=_toggle(self.sweep, multi_agent and qa and regions > SWEEP_MIN_REGIONS),
             verify=_toggle(self.verify, multi_agent or protocol == "v2" or index == "knowledge"),
             global_view=_toggle(self.global_view, index == "knowledge"),
-            split=self.split if qa else "auto",
+            split="auto" if not qa and self.split == "question" else self.split,
         )
 
     def automatic_review(self, regions: int) -> bool:

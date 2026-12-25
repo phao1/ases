@@ -28,7 +28,7 @@ from ases.agents.kernels import Kernel
 from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task
 from ases.config import Budget, SWEEP_MIN_REGIONS
-from ases.core import git_patch, repository_tools, source_trace, tools
+from ases.core import git_patch, partition_controls, repository_tools, source_trace, tools
 from ases.core.answer_review import AUDIT_TYPES, AnswerReview, Disputes
 from ases.core.bash import BashResult
 from ases.core.call_budget import CallBudget, account
@@ -929,6 +929,18 @@ def _review_answer(action: Action, task: Task, value: object, derivation: str, r
     return value, derivation, meta
 
 
+def _apply_placement(idx: Index, techniques: Techniques, trace: TraceRecorder | None,
+                     window: int) -> tuple[Index, dict]:
+    if techniques.split not in ("static", *partition.CONTROL_MODES):
+        return idx, {}
+    idx = partition_controls.place(idx, techniques.split)
+    graph = idx.knowledge.graph if idx.knowledge else idx.graph
+    placement = partition_controls.metrics(graph, idx.regions, techniques.split)
+    if trace is not None:
+        trace.instant("partition", "index", args={**placement, "window": window}, agent="orchestrator")
+    return idx, placement
+
+
 def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: str, window: int,
              max_steps: int | None = None, multi_agent: bool = True,
              on_event: Callable[[dict], None] | None = None,
@@ -937,6 +949,7 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
              techniques: Techniques = Techniques(), max_calls: int | None = None,
              on_region_count: Callable[[int], None] | None = None,
              trace: TraceRecorder | None = None) -> SolveOutcome:
+    idx, placement = _apply_placement(idx, techniques, trace, window)
     split = None
     if techniques.split == "question":
         split = split_for_question(idx, task.prompt)
@@ -968,11 +981,14 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
         outcome.meta["protocol"] = selected.protocol
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
-    if split is not None:
+    if placement:
+        outcome.meta["partition"] = placement
+    if placement or split is not None:
         shown = _flat_map(idx) if view is not None and selected.global_view == "off" else idx.repo_map
-        outcome.meta.update(split={"mode": "question", "moved_files": split.moved_files,
-                                   "top_files": list(split.top_files)},
-                            regions=len(idx.regions), map_tokens=tokens.estimate(shown))
+        outcome.meta.update(regions=len(idx.regions), map_tokens=tokens.estimate(shown))
+    if split is not None:
+        outcome.meta["split"] = {"mode": "question", "moved_files": split.moved_files,
+                                 "top_files": list(split.top_files)}
     return outcome
 
 
@@ -1229,7 +1245,12 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                state_dir: Path | None = None, techniques: Techniques = Techniques(),
                test_isolation: Isolation | None = None, max_calls: int | None = None,
                cancelled: Event | None = None, on_action: ActionObserver | None = None,
-               edit_options: EditOptions = EditOptions(), trace: TraceRecorder | None = None) -> SolveOutcome:
+               edit_options: EditOptions = EditOptions(), trace: TraceRecorder | None = None,
+               on_region_count: Callable[[int], None] | None = None) -> SolveOutcome:
+    idx, placement = _apply_placement(idx, techniques, trace, window)
+    if on_region_count is not None:
+        on_region_count(len(idx.regions))
+    initial_map = _flat_map(idx) if idx.knowledge and techniques.global_view == "off" else idx.repo_map
     view = idx.knowledge
     selected = _indexed_techniques(techniques, idx, protocol, multi_agent=multi_agent, qa=False)
     recursive = multi_agent and (selected.recursive == "on" or selected.recursive == "auto"
@@ -1254,6 +1275,8 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
         outcome.meta["protocol"] = selected.protocol
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
+    if placement:
+        outcome.meta.update(partition=placement, regions=placement["regions"], map_tokens=tokens.estimate(initial_map))
     return outcome
 
 
@@ -1305,8 +1328,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         if view is None:
             fresh_graph = _user_graph(workdir) if user_task else codegraph.build(
                 workdir, include_tests=task.type == "R4", skip_invalid=context is not None)
-            if flat or idx.graph.java_packages or fresh_graph.java_packages:
-                fresh = index_for_window(fresh_graph, window)
+            if flat or idx.graph.java_packages or fresh_graph.java_packages or techniques.split in partition.CONTROL_MODES:
+                fresh = partition_controls.place(index_for_window(fresh_graph, window), techniques.split)
                 idx.repo_map, idx.regions = fresh.repo_map, fresh.regions
                 if flat:
                     flat_map = edit_map()
@@ -1316,6 +1339,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         fresh = build_index(workdir, llm=llm, run_id=run_id, window=window, profile="knowledge",
                             halo_tokens=view.halo_tokens, summaries=view.summarize, cards_dir=view.summary_cache,
                             previous=idx, omit=view.omit)
+        fresh = partition_controls.place(fresh, techniques.split)
         idx.graph, idx.repo_map, idx.regions, idx.knowledge = fresh.graph, fresh.repo_map, fresh.regions, fresh.knowledge
         idx.question_splits.clear()
         if flat:
@@ -1718,13 +1742,12 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
                        recorder=recorder, techniques=selection, state_dir=state_dir, max_calls=max_calls,
                        on_region_count=on_region_count, trace=trace)
     else:
-        if on_region_count is not None:
-            on_region_count(len(idx.regions))
         out = solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window,
                          multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check,
                          recorder=recorder, techniques=selection, state_dir=state_dir, test_isolation=test_isolation,
                          max_calls=max_calls, cancelled=cancelled, on_action=on_action,
-                         max_steps=30 if max_steps is None else max_steps, edit_options=edit_options, trace=trace)
+                         max_steps=30 if max_steps is None else max_steps, edit_options=edit_options, trace=trace,
+                         on_region_count=on_region_count)
     shown = _flat_map(idx) if idx.knowledge is not None and selected.global_view == "off" else idx.repo_map
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent)
     out.meta.setdefault("regions", len(idx.regions))

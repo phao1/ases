@@ -269,8 +269,9 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
             meta = {key: outcome.meta[key] for key in ("protocol", "unverified_items", "conflicts", "verification")
                     if key in outcome.meta}
             completed.update(run_id=run_id, meta=meta)
-        if "split" in outcome.meta:
-            completed.setdefault("meta", {})["split"] = outcome.meta["split"]
+        for field in ("split", "partition"):
+            if field in outcome.meta:
+                completed.setdefault("meta", {})[field] = outcome.meta[field]
         if "source_metrics" in outcome.meta:
             completed.update(source_metrics=outcome.meta["source_metrics"], source_steps=source_steps(outcome.meta))
         emit(completed)

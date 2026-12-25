@@ -10,7 +10,7 @@ from ases.compare import CompareSpec, ComparisonJob, estimate
 from ases.compare.engine import CompareRuntime
 from ases.compare.spec import BIG_WINDOW, SMALL_WINDOW
 from ases.core.messages import PROTOCOLS
-from ases.core.techniques import Techniques
+from ases.core.techniques import SPLIT_MODES, Techniques
 from ases.knowledge import PROFILES
 from ases.model_options import add_model_args, profile_from_args
 from ases.models import ModelProfile
@@ -28,6 +28,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     compare.add_argument("--mode", choices=("edit", "qa"), required=True)
     compare.add_argument("--index-profile", choices=PROFILES)
     compare.add_argument("--protocol", choices=PROTOCOLS)
+    compare.add_argument("--split", choices=SPLIT_MODES, help="alias for --tech split=…")
     compare.add_argument("--tech", action="append", default=[], metavar="NAME=VALUE[,NAME=VALUE]")
     compare.add_argument("--groups", default="C,B")
     compare.add_argument("--small-window", type=int, default=SMALL_WINDOW)
@@ -79,7 +80,8 @@ def _compare_repository(args: argparse.Namespace, runtime: CompareRuntime) -> in
             raise ValueError("Provide the prompt in a separate file")
         prompt = path.read_text(encoding="utf-8")
     fields = {key: getattr(args, key) for key in CompareSpec.__dataclass_fields__ if key != "techniques"}
-    spec = CompareSpec.parse({**fields, "prompt": prompt, "techniques": Techniques.from_flags(args.tech)})
+    techniques = Techniques.from_flags(args.tech).with_aliases(split=args.split)
+    spec = CompareSpec.parse({**fields, "prompt": prompt, "techniques": techniques})
     if not args.confirm_cost:
         result = estimate(spec, runtime.profile, omit=runtime.private_paths())
         print(json.dumps(runtime.redactor().json(result), ensure_ascii=False, indent=2))

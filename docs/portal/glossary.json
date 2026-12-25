@@ -264,8 +264,9 @@
     },
     "split": {
       "name": "分块方式",
-      "explain": "按问题分时，先把和问题相关的文件挪到同几块里，再分给助手看。",
-      "options": {"auto": "自动", "static": "固定分块", "question": "按问题分"}
+      "explain": "固定分块按依赖聚合。按路径和固定随机分块使用相同容量，忽略依赖。按问题分只对问答生效。",
+      "options": {"auto": "自动", "static": "固定分块", "question": "按问题分",
+                    "directory": "按路径分", "random": "固定随机分块"}
     },
     "recursive": {
       "name": "大块继续拆",

@@ -1,5 +1,6 @@
 """Partition a weighted file graph under a token budget."""
 
+import hashlib
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -56,12 +57,38 @@ def groups(files: Mapping[str, int], edges: Iterable[tuple[str, str, int]],
             neighbors[a][other] = neighbors[other][a] = weight
             edge = (a, other) if a < other else (other, a)
             heappush(heap, (-weight, edge))
+    return _pack(clusters, sizes, sorted(clusters, key=lambda k: (-sizes[k], k)), cap_tokens)
+
+
+CONTROL_MODES = ("directory", "random")
+RANDOM_SEED = 2026
+
+
+def control_regions(files: Mapping[str, int], cap_tokens: int, mode: str) -> list[Region]:
+    """Edge-blind controls with the same capacity, first-fit and canonical IDs."""
+    if cap_tokens < 1:
+        raise ValueError("cap_tokens must be positive")
+    if mode == "directory":
+        order = sorted(files)
+    elif mode == "random":
+        # Fixed permutation independent of input iteration, process hash salt and RNG state.
+        def rank(path: str) -> tuple[bytes, str]:
+            return hashlib.sha256(f"{RANDOM_SEED}\0{path}".encode()).digest(), path
+
+        order = sorted(files, key=rank)
+    else:
+        raise ValueError(f"Unknown partition control: {mode!r}")
+    return _pack({path: [path] for path in files}, files, order, cap_tokens)
+
+
+def _pack(clusters: Mapping[str, list[str]], sizes: Mapping[str, int],
+          order: Iterable[str], cap_tokens: int) -> list[Region]:
     # Each subtree tracks its largest remaining capacity. Descend left first to
     # preserve first-fit order without scanning all existing bins for each file.
     leaves = 1 << max(0, (len(clusters) - 1).bit_length())
     remaining = [-1] * (2 * leaves)
     bins: list[Region] = []
-    for key in sorted(clusters, key=lambda k: (-sizes[k], k)):
+    for key in order:
         size = sizes[key]
         if remaining[1] >= size:
             slot = 1
