@@ -15,8 +15,9 @@ SplitMode = Literal["auto", "static", "question"]
 SPLIT_MODES = ("auto", "static", "question")
 _OPTIONS = {"index": ("auto", *PROFILES), "protocol": ("auto", *PROTOCOLS),
             "split": SPLIT_MODES,
-            **dict.fromkeys(("consult", "sweep", "verify", "global_view", "recursive", "resolve"),
-                            ("auto", "on", "off"))}
+            **dict.fromkeys(("consult", "sweep", "verify"), ("auto", "on", "off")),
+            "global_view": ("auto", "on", "off", "query"),
+            **dict.fromkeys(("recursive", "resolve"), ("auto", "on", "off"))}
 
 
 @dataclass(frozen=True)
@@ -26,7 +27,7 @@ class Techniques:
     consult: Toggle = "auto"
     sweep: Toggle = "auto"
     verify: Toggle = "auto"
-    global_view: Toggle = "auto"
+    global_view: Literal["auto", "on", "off", "query"] = "auto"
     recursive: Toggle = "auto"
     resolve: Toggle = "auto"
     split: SplitMode = "auto"
@@ -37,8 +38,12 @@ class Techniques:
                 raise ValueError(f"{name} must be one of {', '.join(options)}")
         if self.consult == "on" and self.protocol == "v1":
             raise ValueError("consult=on requires protocol=v2")
-        if self.global_view == "on" and self.index == "code":
-            raise ValueError("global_view=on requires index=knowledge")
+        if self.hierarchy and self.index == "code":
+            raise ValueError(f"global_view={self.global_view} requires index=knowledge")
+
+    @property
+    def hierarchy(self) -> bool:
+        return self.global_view in ("on", "query")
 
     @classmethod
     def options(cls) -> dict[str, tuple[str, ...]]:
@@ -95,7 +100,7 @@ class Techniques:
             consult=_toggle(self.consult, multi_agent and protocol == "v2"),
             sweep=_toggle(self.sweep, multi_agent and qa and regions > SWEEP_MIN_REGIONS),
             verify=_toggle(self.verify, multi_agent or protocol == "v2" or index == "knowledge"),
-            global_view=_toggle(self.global_view, index == "knowledge"),
+            global_view="query" if self.global_view == "query" else _toggle(self.global_view, index == "knowledge"),
             split=self.split if qa else "auto",
         )
 

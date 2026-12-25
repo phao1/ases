@@ -24,7 +24,7 @@ _WORD = re.compile(rf"(?P<cjk>[{_CJK}]+)|[^\W{_CJK}]+")
 _IDENTIFIER = re.compile(r"_+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
-def _terms(text: str) -> Iterator[str]:
+def search_terms(text: str) -> Iterator[str]:
     for match in _WORD.finditer(text):
         word = match[0]
         if match["cjk"]:
@@ -53,7 +53,7 @@ def _document(idx: Index, name: str) -> str:
 
 
 def _scores(idx: Index, question: str) -> dict[str, float]:
-    query = set(_terms(question))
+    query = set(search_terms(question))
     if not query:
         return {}
     graph = idx.knowledge.graph if idx.knowledge is not None else idx.graph
@@ -63,7 +63,7 @@ def _scores(idx: Index, question: str) -> dict[str, float]:
     for name in sorted(graph.files):
         size = 0
         matched: Counter[str] = Counter()
-        for term in _terms(_document(idx, name)):
+        for term in search_terms(_document(idx, name)):
             size += 1
             if term in query:
                 matched[term] += 1

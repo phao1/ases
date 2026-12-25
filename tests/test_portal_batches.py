@@ -427,7 +427,7 @@ def test_options_budget_and_model_diagnostics(serve_portal, batch_setup, repo):
             "index": ("资料目录", {"auto": "自动", "code": "只看代码", "knowledge": "代码和文档一起"}),
             "protocol": ("交流方式", {"auto": "自动", "v1": "各写各的", "v2": "共享白板"}),
             "consult": ("互相提问", toggle), "sweep": ("逐块通读", toggle),
-            "verify": ("交卷前核对", toggle), "global_view": ("先看全貌", toggle),
+            "verify": ("交卷前核对", toggle), "global_view": ("先看全貌", {**toggle, "query": "按问题导航"}),
             "recursive": ("大块继续拆", toggle), "resolve": ("说法不一时复核", toggle),
             "split": ("分块方式", {"auto": "自动", "static": "固定分块", "question": "按问题分"}),
         }

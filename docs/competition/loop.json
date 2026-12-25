@@ -1,0 +1,14 @@
+{
+  "direction": "03-navigation",
+  "suite": "nav2m",
+  "source": "s0-900k/dev.jsonl",
+  "type": "T2",
+  "fixed": "protocol=v2,index=knowledge,split=static",
+  "variable": "global_view",
+  "arms": [
+    "on",
+    "query"
+  ],
+  "test": "test_query_navigation.py",
+  "scout": "test_query_navigation_only_changes_standard_scout_with_overview"
+}

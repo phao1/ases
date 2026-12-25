@@ -139,6 +139,19 @@ def cutoff_samples(value: object) -> list[dict]:
     return samples
 
 
+def query_metrics(value: dict) -> dict:
+    """Expose only the known mode and bounded counts for the initial task map."""
+    if value.get("global_view") != "query":
+        return {}
+    result = {"global_view": "query"}
+    details = value.get("query_navigation")
+    if isinstance(details, dict) and isinstance(details.get("map_changed"), bool):
+        keys = ("matched_units", "changed_nodes")
+        if all(type(details.get(k)) is int and 0 <= details[k] < 2**63 for k in keys):
+            result["query_navigation"] = {k: details[k] for k in (*keys, "map_changed")}
+    return result
+
+
 def _telemetry(value: dict) -> dict:
     counters = ("splits", "regions", "window", "requested_window", "max_delivered_tokens", "time_limit_s",
                 *OPENING_COUNTERS,
@@ -180,7 +193,7 @@ def _telemetry(value: dict) -> dict:
     if isinstance(calls := value.get("calls"), dict):
         result["calls"] = {_clean(role)[:_INPUT_LIMIT]: count for role, count in calls.items()
                            if type(count) is int and _number(count) is not None}
-    return result | numeric_metrics(value)
+    return result | numeric_metrics(value) | query_metrics(value)
 
 
 def _source_steps(value: object) -> list[dict]:

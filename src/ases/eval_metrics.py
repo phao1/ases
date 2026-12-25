@@ -14,7 +14,7 @@ from ases.eval_catalog import _NO_DATE, _date
 from ases.eval_experiments import LARGE, SMALL
 from ases.eval_holdout import DEMO, DEMO_NOTE, platform_suite
 from ases.eval_observability import _flag, attempt_id
-from ases.eval_trace import OPENING_COUNTERS, STARTUP_CODES
+from ases.eval_trace import OPENING_COUNTERS, STARTUP_CODES, query_metrics
 
 _MIN_FORMAL_TASKS = 30
 _RESAMPLES = 2_000
@@ -93,6 +93,7 @@ def execution_evidence(trace: dict) -> dict:
         result["ases"].update({k: ases[k] for k in OPENING_COUNTERS
                                if type(ases.get(k)) is int and ases[k] >= 0})
         result["ases"].update(numeric_metrics(ases))
+        result["ases"].update(query_metrics(ases))
         result["ases"]["calls"] = {role: calls[role] for role in ("opencode", "main", "expert", "consult")
                                    if isinstance(calls, dict) and type(calls.get(role)) is int}
     return result

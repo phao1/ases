@@ -39,6 +39,7 @@ SelectionMode = Literal["all", "first", "types", "ids"]
 _LOG = logging.getLogger(__name__)
 _TECHNIQUE_MESSAGES = {
     "consult=on requires protocol=v2": "打开「互相提问」需要选择「共享白板」。",
+    "global_view=query requires index=knowledge": "按问题导航需要选择「代码和文档一起」。",
     "global_view=on requires index=knowledge": "打开「先看全貌」需要选择「代码和文档一起」。",
     "consult=on requires helper agents (group C)": "打开「互相提问」时，请取消选择「ASES 去掉区域专家」。",
     "sweep=on requires a QA task with helper agents (group C)":

@@ -2327,3 +2327,24 @@ def test_opening_caps_and_prioritizes_paths_without_using_last_main_calls(mock_a
     assert "v1 expert lead" in _user(requests[2]) and "# BOARD" not in _user(requests[2])
     assert events[-1]["ases"]["opening_regions"] == 2 and events[-1]["num_turns"] == 3
     assert "opening_evidence" not in events[-1]["ases"]
+
+
+@pytest.mark.parametrize("variant", ["standard", "no-overview", "no-scout"])
+def test_query_navigation_only_changes_standard_scout_with_overview(mock_attempt, monkeypatch, tmp_path, variant):
+    _standard_scout(monkeypatch)
+    if variant == "no-overview":
+        _lock_window(monkeypatch, 200_000, opencode="scout", abilities=abilities.without("overview"))
+    if variant == "no-scout":
+        _lock_window(monkeypatch, 200_000)
+    (tmp_path / "charges.py").write_text(
+        "".join(f"def fee_{i}(): return {i}\n" for i in range(24)) + "def settleRefund(): return 0\n")
+    requests, events, _ = mock_attempt([_edit(), _suite(), _done()],
+                                       argv=["run", "--model", "myai/model", "Fix refund in value.py"])
+    telemetry = events[-1]["ases"]
+    assert ("sym:charges.settleRefund" in _user(requests[0])) == (variant == "standard")
+    if variant == "standard":
+        assert telemetry["global_view"] == "query" and telemetry["query_navigation"]["map_changed"]
+        measured = eval_trace.parse_records(events)["summary"]["ases"]
+        assert measured["query_navigation"] == telemetry["query_navigation"]
+    else:
+        assert "query_navigation" not in telemetry and "global_view" not in telemetry

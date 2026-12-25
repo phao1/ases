@@ -43,6 +43,7 @@ from ases.core.handoff_context import OrchestratorHandoff, PromptView, evidence_
 from ases.core.messages import ProtocolVersion
 from ases.core.protocol import Action, parse_action
 from ases.core.protocol_run import ProtocolRun, ToolResult, answer_items, board_tools, protocol_run
+from ases.core.query_navigation import Navigation, prioritize
 from ases.core.question_split import QuestionSplit, split_for_question
 from ases.core.region_directory import LIST_REGIONS_TOOL, list_regions, region_directory
 from ases.core.review_source import ReviewSource
@@ -800,7 +801,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                  step: int = 0, context: ProtocolRun | None = None, techniques: Techniques = Techniques(),
                  file_tools: bool = False, recursive: bool = False, track_file_reads: bool = False,
                  on_split: Callable[[], None] | None = None, advisory: bool = False,
-                 trace: TraceRecorder | None = None) -> str | ToolResult | None:
+                 trace: TraceRecorder | None = None, navigation: Navigation | None = None) -> str | ToolResult | None:
     a, g = action.args, idx.graph
     view = idx.knowledge
     budget = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
@@ -820,7 +821,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                                  window=window, observation_budget=budget, board=context.board,
                                  max_calls=remaining if remaining is not None else limit - context.consult_calls,
                                  recorder=recorder, step=step,
-                                 omit=context.omit, allow_nodes=view is None or techniques.global_view == "on",
+                                 omit=context.omit, allow_nodes=view is None or techniques.hierarchy,
                                  trace=trace)
             except ValueError as exc:
                 return f"Consult: {exc}"
@@ -845,8 +846,9 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                 return context.board.query("coverage", 1, budget).text
             return ToolResult(rendered, entries=tuple(entry for entry in entries
                                                       if (entry.item or entry.claim).strip() in rendered))
-    if action.action == "expand" and view is not None and techniques.global_view == "on":
-        return view.tree.expand(str(a.get("node", "")), page=a.get("page", 1), max_tokens=budget)
+    if action.action == "expand" and view is not None and techniques.hierarchy:
+        tree = navigation.tree if navigation else view.tree
+        return tree.expand(str(a.get("node", "")), page=a.get("page", 1), max_tokens=budget)
     if action.action == "grep":
         page = grep_observation(action, workdir, idx.budgets, all_sources=view is not None or user_task or file_tools,
                                 omit=context.omit if context is not None else view.omit if view else idx.omit,
@@ -952,7 +954,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                and (resolving or selected.resolve == "off" and techniques.verify == "on"))
     if recursive or resolving or enforce:
         llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
-    sources = source_trace.SourceTrace(idx, hierarchy=selected.global_view == "on") if source_trace.enabled() else None
+    navigation = prioritize(idx, task.prompt) if selected.global_view == "query" else None
+    sources = source_trace.SourceTrace(idx, hierarchy=selected.hierarchy) if source_trace.enabled() else None
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on", trace=trace) as context:
         outcome = _solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window, max_steps=max_steps,
@@ -960,7 +963,7 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                             recorder=recorder, context=context, techniques=selected,
                             file_tools=techniques.index == "code" and task.type in SYNTHDOCS_TYPES,
                             recursive=recursive, resolving=resolving, enforce=enforce,
-                            report_verification=selected.resolve != "auto", sources=sources, trace=trace)
+                            report_verification=selected.resolve != "auto", sources=sources, trace=trace, navigation=navigation)
         if sources is not None:
             sources.finish(outcome.meta, task.type, outcome.answer, outcome.answer_text,
                            context.board.entries.values() if context else ())
@@ -973,6 +976,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
         outcome.meta.update(split={"mode": "question", "moved_files": split.moved_files,
                                    "top_files": list(split.top_files)},
                             regions=len(idx.regions), map_tokens=tokens.estimate(shown))
+    if navigation:
+        navigation.record(outcome.meta)
     return outcome
 
 
@@ -981,14 +986,14 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
               stop_on_overflow: bool, recorder: HandoffRecorder | None, context: ProtocolRun | None,
               techniques: Techniques, file_tools: bool, recursive: bool, resolving: bool,
               enforce: bool, report_verification: bool, sources: source_trace.SourceTrace | None,
-              trace: TraceRecorder | None = None) -> SolveOutcome:
+              trace: TraceRecorder | None = None, navigation: Navigation | None = None) -> SolveOutcome:
     sweeping = techniques.sweep == "on"
     consulting = techniques.consult == "on"
     verifying = techniques.verify == "on"
     step_limit = max_steps or 20 + (0 if sweeping else len(idx.regions))
     knowledge = idx.knowledge is not None
     flat = knowledge and techniques.global_view == "off"
-    flat_map = _flat_map(idx) if flat else None
+    flat_map = _flat_map(idx) if flat else (navigation.repo_map if navigation else None)
     region_list, paged = ("", False) if knowledge else region_directory(idx.regions, idx.budgets.map_max // 2)
     user_task = task.type == "U2"
     system = _system("qa", multi_agent, sweeping=sweeping, paged_regions=paged or flat, user_task=user_task,
@@ -1100,7 +1105,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
                                paged_regions=paged or flat, user_task=user_task, recorder=recorder, step=st.steps,
                                context=context, techniques=techniques, file_tools=file_tools, recursive=recursive,
-                               trace=trace)
+                               trace=trace, navigation=navigation)
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
                    "Reply with one JSON object using the listed tools.")
@@ -1238,7 +1243,8 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
         llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
         if edit_options.tool_mode and max_calls is not None:
             llm.split = True
-    sources = (source_trace.SourceTrace(idx, hierarchy=selected.global_view == "on", show_map=edit_options.show_map)
+    navigation = prioritize(idx, task.prompt) if selected.global_view == "query" else None
+    sources = (source_trace.SourceTrace(idx, hierarchy=selected.hierarchy, show_map=edit_options.show_map)
                if source_trace.enabled() else None)
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on", trace=trace) as context:
@@ -1246,7 +1252,7 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
                               run_check=run_check, recorder=recorder, context=context, techniques=selected,
                               test_isolation=test_isolation, recursive=recursive, cancelled=cancelled, on_action=on_action,
-                              options=edit_options, sources=sources, trace=trace)
+                              options=edit_options, sources=sources, trace=trace, navigation=navigation)
         if sources is not None:
             sources.finish(outcome.meta, task.type, None, outcome.answer_text,
                            context.board.entries.values() if context else ())
@@ -1254,6 +1260,8 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
         outcome.meta["protocol"] = selected.protocol
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
+    if navigation:
+        navigation.record(outcome.meta)
     return outcome
 
 
@@ -1276,7 +1284,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 recorder: HandoffRecorder | None, context: ProtocolRun | None,
                 techniques: Techniques, test_isolation: Isolation | None, recursive: bool,
                 cancelled: Event | None, on_action: ActionObserver | None, options: EditOptions,
-                sources: source_trace.SourceTrace | None, trace: TraceRecorder | None = None) -> SolveOutcome:
+                sources: source_trace.SourceTrace | None, trace: TraceRecorder | None = None,
+                navigation: Navigation | None = None) -> SolveOutcome:
     user_task = task.type == "U1"
     manual_tests = options.bash is not None and run_check is None and (
         user_task or standalone and task.type != "R4" and not (workdir / "tests").is_dir())
@@ -1290,7 +1299,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
 
     def edit_map() -> str | None:
         if not flat:
-            return None
+            return navigation.repo_map if navigation else None
         if idx.knowledge is not None:
             return _flat_map(idx)
         budget = idx.budgets.map_max
@@ -1300,7 +1309,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     flat_map = edit_map()
 
     def refresh_index() -> None:
-        nonlocal flat_map
+        nonlocal flat_map, navigation
         view = idx.knowledge
         if view is None:
             fresh_graph = _user_graph(workdir) if user_task else codegraph.build(
@@ -1318,8 +1327,9 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                             previous=idx, omit=view.omit)
         idx.graph, idx.repo_map, idx.regions, idx.knowledge = fresh.graph, fresh.repo_map, fresh.regions, fresh.knowledge
         idx.question_splits.clear()
-        if flat:
-            flat_map = edit_map()
+        if navigation:
+            navigation = prioritize(idx, task.prompt)
+        flat_map = edit_map()
 
     def run_tests(phase: str = "") -> tuple[bool, str]:
         if phase:
@@ -1595,7 +1605,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                                    user_task=user_task, recorder=recorder, step=st.steps, context=context,
                                    techniques=techniques, paged_regions=flat, recursive=recursive and advisory is None,
                                    track_file_reads=options.tool_mode and techniques.verify == "on",
-                                   on_split=options.on_split, advisory=advisory is not None, trace=trace)
+                                   on_split=options.on_split, advisory=advisory is not None, trace=trace,
+                                   navigation=navigation)
             except LLMError as exc:
                 if not options.tool_mode:
                     raise

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ases import tokens
 from ases.core.handoff import HandoffEvent
 from ases.core.orchestrator import Budgets, Index, _observation_head, build_index, source_tool
 from ases.core.protocol import Action
 from ases.core.protocol_run import ProtocolRun, ToolResult
+from ases.core.query_navigation import prioritize
 from ases.core.question_split import split_for_question
 from ases.core.region_directory import list_regions
 from ases.core.source_metrics import COUNTS, RATES, hits_evidence, numeric_metrics, summarize_steps
@@ -48,7 +51,7 @@ def core_metrics(row: RunResult, task: Task, graph: codegraph.CodeGraph, window:
     selection = row.meta.get("techniques", {})
     profile = selection.get("index", row.meta.get("index_profile"))
     knowledge = profile == "knowledge" or profile is None and any(s.get("action") == "expand" for s in trace)
-    hierarchy = selection.get("global_view", "on" if knowledge else "off") == "on"
+    hierarchy = selection.get("global_view", "on" if knowledge else "off") in ("on", "query")
     budgets = Budgets.for_window(window)
     needs_regions = any(step.get("action") in {"expand", "list_regions", "ask_region"} for step in trace)
     if knowledge and (needs_regions or any(s.get("action") == "read" for s in trace)):
@@ -58,6 +61,9 @@ def core_metrics(row: RunResult, task: Task, graph: codegraph.CodeGraph, window:
         index = Index(graph, "", regions, budgets)
     if needs_regions and selection.get("split") == "question":
         index = split_for_question(index, task.prompt).index
+    if needs_regions and selection.get("global_view") == "query" and index.knowledge:
+        tree = prioritize(index, task.prompt).tree
+        index = replace(index, knowledge=replace(index.knowledge, tree=tree))
     context = (ProtocolRun(graph.root, None, omit=(), large_python=not knowledge)
                if row.meta.get("protocol") == "v2" else None)
     sources = SourceTrace(index, hierarchy=hierarchy)
