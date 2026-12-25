@@ -161,6 +161,7 @@ def test_custom_rewrite_headers_output_limit_and_openai_cache(tmp_path, monkeypa
     [(method, path, payload, headers)] = calls
     assert (method, path) == ("POST", "/v1/chat/completions")
     assert payload == {"model": profile.model, "custom": "request", "top_p": .5, "stream": True,
+                       "thinking": {"type": "disabled"},
                        "messages": _MESSAGES, "tools": tools, "max_completion_tokens": 12}
     assert headers["X-Probe"] == "probe-header-value" and "Authorization" not in headers
     entry, = ledger.entries()
@@ -469,3 +470,22 @@ def test_profile_tls_options_and_timeout(tmp_path, monkeypatch, verify_tls):
     else:
         assert not loaded
         assert options["context"].verify_mode == ssl.CERT_NONE and not options["context"].check_hostname
+
+
+def test_custom_profile_no_think_policy(tmp_path):
+    calls = []
+
+    def upstream(method, path, body, headers):
+        calls.append(json.loads(body))
+        return _measured()
+
+    # Default (`no_think=True`, i.e. `ases serve` without `--think`) disables thinking for custom too.
+    with _gateway(Ledger(tmp_path / "a"), _profile(), upstream) as client:
+        client.chat(_MESSAGES, run_id="raw-a", window=500)
+    assert calls[-1]["thinking"] == {"type": "disabled"}
+
+    # `--think` (no_think=False) leaves thinking untouched for custom profiles.
+    calls.clear()
+    with _gateway(Ledger(tmp_path / "b"), _profile(), upstream, no_think=False) as client:
+        client.chat(_MESSAGES, run_id="raw-b", window=500)
+    assert "thinking" not in calls[-1]

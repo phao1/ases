@@ -184,7 +184,7 @@ def test_run_free_profile_windows_index_manifest_resume_and_redaction(tmp_path, 
     monkeypatch.setenv("ASES_TEST_ENDPOINT_HEADER", _HEADER)
 
     def respond(request):
-        assert request["model"] == _MODEL and "thinking" not in request
+        assert request["model"] == _MODEL and request["thinking"] == {"type": "disabled"}
         answer = {"action": "answer", "value": 7, "scratchpad": f"{url} {_KEY} {_HEADER}"}
         return _reply(json.dumps(answer), usage=None)
 
