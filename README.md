@@ -1,5 +1,7 @@
 # ASES — Autonomous Software Engineering System
 
+**当前实验 05-consistency**　[研究与离线结果](docs/competition/05-consistency.md) · [启动与复核一轮实验](docs/competition/README.md)
+
 仓库太大，模型一次读不完时，ASES 让多个编程助手分头阅读，再核对线索、回答问题或修改代码。我们用同一批题检查这种分工能否达到大窗口助手的通过率，同时比较费用和耗时。
 
 第一轮实验把每次请求和回复的总长度分别限制在 10 万和 20 万 token。生产中，ASES 的每个助手最多用 20 万 token。长期目标是在 100 万到 100 亿 token 的工程中保持相同的解题能力。

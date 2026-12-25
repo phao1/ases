@@ -1,0 +1,14 @@
+{
+  "direction": "05-consistency",
+  "suite": "edits",
+  "source": "s0-900k-edit/dev.jsonl",
+  "type": "T3",
+  "fixed": "protocol=v2,index=knowledge",
+  "variable": "consistency",
+  "arms": [
+    "observe",
+    "fresh"
+  ],
+  "test": "test_fresh_observations.py",
+  "scout": "test_scout_suppresses_superseded_reads_in_prompts_only"
+}

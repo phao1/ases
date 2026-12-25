@@ -11,12 +11,17 @@ from ases.core.messages import PROTOCOLS, ProtocolVersion
 from ases.knowledge.address import PROFILES, IndexProfile
 
 Toggle = Literal["auto", "on", "off"]
+Consistency = Literal["auto", "observe", "fresh"]
 SplitMode = Literal["auto", "static", "question"]
 SPLIT_MODES = ("auto", "static", "question")
 _OPTIONS = {"index": ("auto", *PROFILES), "protocol": ("auto", *PROTOCOLS),
             "split": SPLIT_MODES,
             **dict.fromkeys(("consult", "sweep", "verify", "global_view", "recursive", "resolve"),
                             ("auto", "on", "off"))}
+
+
+# Opt-in CLI experiment. Keep the registered formal protocol and Portal options stable.
+_ALLOWED = {**_OPTIONS, "consistency": ("auto", "observe", "fresh")}
 
 
 @dataclass(frozen=True)
@@ -30,11 +35,14 @@ class Techniques:
     recursive: Toggle = "auto"
     resolve: Toggle = "auto"
     split: SplitMode = "auto"
+    consistency: Consistency = "auto"
 
     def __post_init__(self) -> None:
-        for name, options in _OPTIONS.items():
+        for name, options in _ALLOWED.items():
             if getattr(self, name) not in options:
                 raise ValueError(f"{name} must be one of {', '.join(options)}")
+        if self.consistency != "auto" and self.protocol == "v1":
+            raise ValueError("explicit consistency requires protocol=v2")
         if self.consult == "on" and self.protocol == "v1":
             raise ValueError("consult=on requires protocol=v2")
         if self.global_view == "on" and self.index == "code":
@@ -51,7 +59,7 @@ class Techniques:
         if not isinstance(value, Mapping):
             raise ValueError("techniques must be an object")
         for name in value:
-            if name not in _OPTIONS:
+            if name not in _ALLOWED:
                 raise ValueError(f"Unknown technique {name!r}")
         return cls(**value)
 
@@ -105,7 +113,7 @@ class Techniques:
     def to_dict(self) -> dict[str, str]:
         values = asdict(self)
         # Older result rows omit the new switches when they use their defaults.
-        for name in ("recursive", "resolve", "split"):
+        for name in ("recursive", "resolve", "split", "consistency"):
             if values[name] == "auto":
                 del values[name]
         return values

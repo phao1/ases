@@ -2327,3 +2327,18 @@ def test_opening_caps_and_prioritizes_paths_without_using_last_main_calls(mock_a
     assert "v1 expert lead" in _user(requests[2]) and "# BOARD" not in _user(requests[2])
     assert events[-1]["ases"]["opening_regions"] == 2 and events[-1]["num_turns"] == 3
     assert "opening_evidence" not in events[-1]["ases"]
+
+
+def test_scout_suppresses_superseded_reads_in_prompts_only(mock_attempt, monkeypatch):
+    from ases.eval_metrics import execution_evidence
+
+    _standard_scout(monkeypatch, 200)
+    read = _function("Read", file="value.py")
+    requests, events, _ = mock_attempt([read, _edit(), read, _suite(), _done()])
+    assert "1: value = 1" in _user(requests[1])
+    assert "1: value = 1" not in _user(requests[2]) and "[Stale source" in _user(requests[2])
+    assert "1: value = 2" in _user(requests[-1])
+    assert "1: value = 1" in str(events)
+    stats = execution_evidence(eval_trace.parse_records(events)["summary"])["ases"]
+    assert stats["obsolete_source_views"] == stats["obsolete_masked_views"] == 3
+    assert stats["obsolete_board_views"] == stats["obsolete_grep_views"] == 0

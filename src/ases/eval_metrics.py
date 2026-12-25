@@ -14,7 +14,7 @@ from ases.eval_catalog import _NO_DATE, _date
 from ases.eval_experiments import LARGE, SMALL
 from ases.eval_holdout import DEMO, DEMO_NOTE, platform_suite
 from ases.eval_observability import _flag, attempt_id
-from ases.eval_trace import OPENING_COUNTERS, STARTUP_CODES
+from ases.eval_trace import CONSISTENCY_COUNTERS, OPENING_COUNTERS, STARTUP_CODES
 
 _MIN_FORMAL_TASKS = 30
 _RESAMPLES = 2_000
@@ -90,7 +90,7 @@ def execution_evidence(trace: dict) -> dict:
         if type(limit := ases.get("scout_timeout_s")) is int and 0 < limit < 100_000:
             result["ases"]["scout_timeout_s"] = limit
         calls = ases.get("calls", {})
-        result["ases"].update({k: ases[k] for k in OPENING_COUNTERS
+        result["ases"].update({k: ases[k] for k in (*OPENING_COUNTERS, *CONSISTENCY_COUNTERS)
                                if type(ases.get(k)) is int and ases[k] >= 0})
         result["ases"].update(numeric_metrics(ases))
         result["ases"]["calls"] = {role: calls[role] for role in ("opencode", "main", "expert", "consult")

@@ -242,6 +242,8 @@ def freeze(root: Path, *, source: SourceRevision, profile: ModelProfile, kernel:
     path = root / "protocol.json"
     if path.exists():
         raise ValueError(f"A formal protocol already exists in {root}")
+    if techniques.consistency != "auto":
+        raise ValueError("The consistency experiment is unavailable in formal-v2")
     conditions = _selected_techniques(techniques)
     seeds = _new_seeds(seed_count)
     task_files = _task_files(seeds)

@@ -139,9 +139,12 @@ def cutoff_samples(value: object) -> list[dict]:
     return samples
 
 
+CONSISTENCY_COUNTERS = ("obsolete_source_views", "obsolete_grep_views", "obsolete_board_views", "obsolete_masked_views")
+
+
 def _telemetry(value: dict) -> dict:
     counters = ("splits", "regions", "window", "requested_window", "max_delivered_tokens", "time_limit_s",
-                *OPENING_COUNTERS,
+                *OPENING_COUNTERS, *CONSISTENCY_COUNTERS,
                 "output_cutoffs", "reasoning_cutoffs", "extended_output", "resumed_after_cutoff", "recovery_expert",
                 "reasoning_wait_ms", "reasoning_output_tokens", "focused_turns", "closing_turns",
                 "focus_after", "reasoning_relapses",

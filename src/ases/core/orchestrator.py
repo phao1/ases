@@ -521,6 +521,8 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
     map_shrunk = False
     map_evicted = False
     obs_truncated = False
+    freshness = context if context is not None and context.consistency != "auto" else None
+    obsolete: dict[int, str] = {}
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this
         # keeps the provider's prefix cache valid from one step to the next.
@@ -539,7 +541,14 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                 if projected != obs:
                     obs = projected
                     continue
+            if freshness is not None:
+                projected, obsolete = freshness.project(obs, len(st.observations) - len(obs))
+                freshness = None
+                if projected != obs:
+                    obs = projected
+                    continue
             if view is not None:
+                view.obsolete = {i: kind for i, kind in obsolete.items() if i >= len(st.observations) - len(obs)}
                 view.observations = obs
                 view.offset = len(st.observations) - len(obs)
                 view.scratchpad = st.scratchpad
@@ -955,6 +964,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
     sources = source_trace.SourceTrace(idx, hierarchy=selected.global_view == "on") if source_trace.enabled() else None
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on", trace=trace) as context:
+        if context is not None:
+            context.consistency = selected.consistency
         outcome = _solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window, max_steps=max_steps,
                             multi_agent=multi_agent, on_event=on_event, stop_on_overflow=stop_on_overflow,
                             recorder=recorder, context=context, techniques=selected,
@@ -966,6 +977,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                            context.board.entries.values() if context else ())
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
+        if context.consistency != "auto":
+            outcome.meta["consistency"] = context.replay_counts
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
     if split is not None:
@@ -1242,6 +1255,8 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                if source_trace.enabled() else None)
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on", trace=trace) as context:
+        if context is not None:
+            context.consistency = selected.consistency
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
                               run_check=run_check, recorder=recorder, context=context, techniques=selected,
@@ -1252,6 +1267,8 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                            context.board.entries.values() if context else ())
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
+        if context.consistency != "auto":
+            outcome.meta["consistency"] = context.replay_counts
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
     return outcome

@@ -18,6 +18,7 @@ from ases.core.grep import GrepResult, Hit
 from ases.core.handoff import Address as LogAddress, HandoffRecorder
 from ases.core.trace import TraceRecorder
 from ases.core.handoff_context import PromptView
+from ases.core.techniques import Consistency
 from ases.core.messages import PROTOCOLS, Claim, ContextMessage, ProtocolVersion
 from ases.index.codegraph import CodeGraph
 from ases.knowledge.address import Address
@@ -61,6 +62,7 @@ class ToolResult:
     virtual: str = ""
     locations: tuple[tuple[LogAddress, Span], ...] | None = None
     grep: GrepResult | None = None
+    revisions: tuple[tuple[str, int], ...] = ()
 
     @classmethod
     def source(cls, file: SourceFile | LogRange, page: SourcePage) -> ToolResult:
@@ -102,6 +104,8 @@ class ProtocolRun:
         self._generations: dict[str, int] = {}
         self._observations: dict[int, _Observation] = {}
         self.consult_calls = 0
+        self.consistency: Consistency = "auto"
+        self.replay_counts = {f"obsolete_{kind}_views": 0 for kind in ("source", "grep", "board", "masked")}
 
     def reader(self, graph: CodeGraph | None) -> SourceReader:
         return SourceReader(self.root, graph, omit=self.omit, large_python=self.large_python, strict_lines=True,
@@ -164,7 +168,7 @@ class ProtocolRun:
                 if type(page) is not int or page < 1 or not isinstance(label, str):
                     raise ValueError("Query requires a positive page number and a text filter.")
                 view = self.board.query(label, page, budget)
-                return ToolResult(view.text, entries=view.entries)
+                return ToolResult(view.text, entries=view.entries, revisions=view.revisions)
             entry_id, reason = args.get("id"), args.get("reason", "")
             if not isinstance(reason, str) or (entry_id is not None and not isinstance(entry_id, str)):
                 raise ValueError("Provide a text id and reason.")
@@ -186,14 +190,52 @@ class ProtocolRun:
                 raise ValueError("Use query, note, verify or refute. Verify and refute require an id and reason.")
         except ValueError as exc:
             return ToolResult(f"Board: {exc}")
-        return ToolResult(f"Board: {entry.id} [{entry.status}] version {entry.version}")
+        return ToolResult(f"Board: {entry.id} [{entry.status}] version {entry.version}",
+                          revisions=((entry.id, entry.version),))
 
     def observe(self, position: int, action: str, heading: str, result: ToolResult) -> None:
         grep_paths = {hit.path for _, hit in result.grep.hits} if result.grep is not None else set()
-        if result.rows or result.entries or grep_paths:
+        track_revision = self.consistency != "auto" and (result.path or result.revisions)
+        if result.rows or result.entries or grep_paths or track_revision:
             self._observations[position] = _Observation(
                 action, heading, result, self._generations.get(result.path, 0),
                 grep_generations={path: self._generations.get(path, 0) for path in grep_paths})
+
+    def _obsolete(self, obs: _Observation) -> str:
+        result = obs.result
+        if result.path and self._generations.get(result.path, 0) != obs.generation:
+            return "source"
+        if any(self._generations.get(p, 0) != gen for p, gen in obs.grep_generations.items()):
+            return "grep"
+        if any(self.board.entries[key].version != version for key, version in result.revisions):
+            return "board"
+        # A helper's finding is still useful on promotion to verified.
+        for prior in result.entries:
+            current = self.board.entries[prior.id]
+            if current.version != prior.version and current.status in {"stale", "refuted", "conflict"}:
+                return "board"
+        return ""
+
+    def project(self, observations: list[str], offset: int) -> tuple[list[str], dict[int, str]]:
+        """Guard whole snapshots. Never splice lines into an apparent fresh tool response."""
+        projected = observations.copy()
+        obsolete = {}
+        for i, text in enumerate(observations, offset):
+            obs = self._observations.get(i)
+            # Previously archived reads already have a stale-aware reference.
+            if obs is None or not text.startswith(obs.heading) or not (kind := self._obsolete(obs)):
+                continue
+            obsolete[i] = kind
+            if self.consistency == "fresh":
+                path = json.dumps(obs.result.path, ensure_ascii=False)
+                hint = f"reread {path}" if kind == "source" else "rerun grep" if kind == "grep" else "query BOARD"
+                message = f"[Stale {kind} snapshot. Please {hint}.]"
+                # A replacement is not evidence and carries no tool heading.
+                room = min(120, tokens.estimate(text) - 1)
+                if tokens.estimate(message) > room:
+                    message = f"[Stale {kind}]"
+                projected[i - offset] = tokens.truncate_to(message, max(0, room), marker="")
+        return projected, obsolete
 
     @staticmethod
     def _grep_span(hit: Hit, reader: SourceReader) -> Span | None:
@@ -214,6 +256,14 @@ class ProtocolRun:
         return (start, end) if start < end else None
 
     def delivered(self, view: PromptView, step: int, ts: float, *, graph: CodeGraph | None = None) -> None:
+        # Failed compose attempts and overflow retries are not model exposures.
+        for kind in view.obsolete.values():
+            self.replay_counts[f"obsolete_{kind}_views"] += 1
+            if self.consistency == "fresh":
+                self.replay_counts["obsolete_masked_views"] += 1
+        if view.obsolete and self.trace is not None:
+            self.trace.instant("obsolete_views", "context", args={"step": step, "mode": self.consistency,
+                               "positions": sorted(view.obsolete)}, agent="orchestrator")
         grep_reader = None
         grep_spans: dict[str, list[Span]] = defaultdict(list)
         for position, text in enumerate(view.observations, view.offset):

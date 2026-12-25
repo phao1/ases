@@ -81,6 +81,8 @@ class Dependency:
 class BoardView:
     text: str
     entries: tuple[Entry, ...] = ()
+    # A partial query row may carry a status even if it earns no handoff credit.
+    revisions: tuple[tuple[str, int], ...] = ()
 
 
 def item_key(item: str, graph: CodeGraph | None) -> str:
@@ -310,21 +312,24 @@ class Blackboard:
             else:
                 rows = ((row, entry) for row, entry in entries if label == "all" or label in row.casefold())
         current, used, shown, visible = 1, 0, [], []
+        revisions: dict[str, int] = {}
         for row, entry in rows:
             while row:
                 chunk = tokens.truncate_to(row, room - 1, marker="")
                 cost = tokens.estimate(chunk + "\n")
                 if used + cost > room:
                     if current == page:
-                        return BoardView(heading + "\n".join(shown) + hint, tuple(visible))
+                        return BoardView(heading + "\n".join(shown) + hint, tuple(visible), tuple(revisions.items()))
                     current, used, shown, visible = current + 1, 0, [], []
                 if current == page:
                     shown.append(chunk)
+                    if entry is not None:
+                        revisions[entry.id] = entry.version
                     if entry is not None and (entry.item or entry.claim).strip() in chunk:
                         visible.append(entry)
                 used += cost
                 row = row[len(chunk):]
-        return BoardView(heading + ("\n".join(shown) or "(no results)"), tuple(visible))
+        return BoardView(heading + ("\n".join(shown) or "(no results)"), tuple(visible), tuple(revisions.items()))
 
     def save(self, state_dir: Path, run_id: str) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", run_id):
