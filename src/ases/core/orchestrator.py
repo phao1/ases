@@ -122,6 +122,49 @@ def _flat_map(idx: Index) -> str:
     return region_directory(idx.regions, idx.budgets.map_max)[0]
 
 
+def _tree_depth(tree: object) -> int:
+    """Longest root->leaf depth of a KnowledgeTree (iterative, cycle-safe)."""
+    nodes = getattr(tree, "nodes", {}) or {}
+    root = getattr(tree, "root", None)
+    if root is None or root not in nodes:
+        return 0
+    depth, stack, seen = 0, [(root, 0)], set()
+    while stack:
+        node_id, level = stack.pop()
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        depth = max(depth, level)
+        node = nodes.get(node_id)
+        for child in getattr(node, "children", ()) or ():
+            stack.append((child, level + 1))
+    return depth
+
+
+def index_trace_args(index: "Index", *, event: str, trigger: str, window: int = 0) -> dict:
+    """Structured summary of an index build/cache decision (design §3)."""
+    args = {
+        "event": event, "trigger": trigger, "index_profile": index.profile, "window": window,
+        "files": len(getattr(index.graph, "files", {}) or {}),
+        "symbols": len(getattr(index.graph, "symbols", {}) or {}),
+        "regions": [{"id": r.id, "files": len(r.files), "tokens": r.tokens, "oversized": r.oversized}
+                    for r in index.regions],
+    }
+    tree = getattr(index.knowledge, "tree", None) if index.knowledge is not None else None
+    if tree is not None:
+        args["tree_nodes"] = len(getattr(tree, "nodes", {}) or {})
+        args["tree_depth"] = _tree_depth(tree)
+    return args
+
+
+def trace_index(trace: "TraceRecorder | None", index: "Index", *, event: str = "index",
+                trigger: str = "solve", window: int = 0) -> None:
+    """Emit one ``index`` event (build/rebuild/cache-hit) with counts and partition detail."""
+    if trace is not None:
+        trace.instant("index", "index", args=index_trace_args(index, event=event, trigger=trigger, window=window),
+                      agent="orchestrator")
+
+
 def _indexed_techniques(techniques: Techniques, idx: Index, protocol: ProtocolVersion | None, *,
                         multi_agent: bool, qa: bool) -> Techniques:
     selected = techniques.with_aliases(protocol=protocol).for_run(default_index=idx.profile,
@@ -136,7 +179,8 @@ def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: in
                 cards_dir: Path | None = None, include_tests: bool = False,
                 paths: Collection[Path] | None = None, profile: IndexProfile = "code",
                 halo_tokens: int = 0, summaries: bool = False, previous: Index | None = None,
-                omit: tuple[Path, ...] = ()) -> Index:
+                omit: tuple[Path, ...] = (), trace: "TraceRecorder | None" = None,
+                trigger: str = "solve") -> Index:
     if profile == "knowledge":
         if cards_dir is not None:
             cards_dir = cards_dir.resolve()
@@ -150,7 +194,9 @@ def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: in
         view = build_view(graph, region_cap=b.region_cap, window=window, run_id=run_id,
                           halo_tokens=halo_tokens, omit=omit, summaries=summaries, llm=llm,
                           summary_cache=cards_dir, previous=previous.knowledge if previous else None)
-        return Index(graph.code, view.tree.render(b.map_max), view.regions, b, view)
+        idx = Index(graph.code, view.tree.render(b.map_max), view.regions, b, view)
+        trace_index(trace, idx, event="index_build", trigger=trigger, window=window)
+        return idx
     if profile != "code":
         raise ValueError("Unknown index profile")
     graph = codegraph.build(workdir, include_tests=include_tests, paths=paths)
@@ -158,7 +204,9 @@ def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: in
     if llm is not None and cards_dir is not None:
         from ases.index.cards import build_cards
         cards = build_cards(graph, llm, run_id=f"{run_id}.index", window=window, cache_dir=cards_dir)
-    return index_for_window(graph, window, cards=cards, omit=omit)
+    idx = index_for_window(graph, window, cards=cards, omit=omit)
+    trace_index(trace, idx, event="index_build", trigger=trigger, window=window)
+    return idx
 
 
 # --------------------------------------------------------------------------------------------
@@ -501,7 +549,12 @@ def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int,
             "input": msgs,
             "output": getattr(res, "text", ""),
         }, agent=agent, trigger=trigger)
-    return parse_action(res.text)
+    action = parse_action(res.text)
+    if trace is not None and action.action == "invalid":
+        trace.instant("decision_parse", "parse",
+                      args={"reason": action.args.get("error"), "output_head": res.text[:200]},
+                      agent=agent, trigger=trigger)
+    return action
 
 
 def _remember(st: LoopState, action: Action, b: "Budgets") -> None:
@@ -1272,16 +1325,27 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
         llm = CallBudget(llm)
     if idx is None and selected.index == "knowledge":
         idx = build_index(workdir, llm=llm, run_id=run_id, window=window, profile="knowledge",
-                          halo_tokens=halo_tokens, summaries=summaries, cards_dir=cards_dir)
+                          halo_tokens=halo_tokens, summaries=summaries, cards_dir=cards_dir,
+                          trace=trace, trigger="knowledge")
     elif idx is None and task.type in {"U1", "U2"}:
         workdir = workdir.resolve()
         idx = index_for_window(_user_graph(workdir), window)
         paths = tokens.truncate_to(repository_tools.list_paths(workdir), idx.budgets.map_max // 3)
         idx.repo_map = paths + "\n\n" + tokens.truncate_to(idx.repo_map, idx.budgets.map_max - tokens.estimate(paths))
+        trace_index(trace, idx, event="index_build", trigger="solve", window=window)
     elif idx is None:
         index_options = {"include_tests": True} if task.repo and task.repo.get("kind") == "real" else {}
         idx = build_index(workdir, llm=llm if cards_dir else None, run_id=run_id, window=window,
-                          cards_dir=cards_dir, **index_options)
+                          cards_dir=cards_dir, trace=trace, trigger="solve", **index_options)
+    if trace is not None:
+        _b = idx.budgets
+        trace.instant("budgets", "context", args={
+            "obs_keep": _b.obs_keep, "obs_max": _b.obs_max, "scratch_max": _b.scratch_max,
+            "map_max": _b.map_max, "region_cap": _b.region_cap,
+            "window": window, "index_profile": idx.profile,
+            "max_calls": getattr(llm, "limit", None), "regions": len(idx.regions),
+            "mode": "edit" if task.type not in QA_TYPES else "qa",
+        }, agent="orchestrator")
     if task.type in QA_TYPES:
         out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
                        multi_agent=multi_agent, on_event=on_event, stop_on_overflow=standalone,

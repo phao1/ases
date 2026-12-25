@@ -6,7 +6,7 @@
 
 ---
 
-## 0. 实现更新（v1.1，分支 xjz/1224）
+## 0. 实现更新（v1.1 + v1.2，main）
 
 本节的落地实现与下文的原始设计存在如下差异，**以本节为准**：
 
@@ -21,7 +21,13 @@
 9. **sweep 与编址细节**：`sweep()` 新增 `trace` 参数并下传给并行区域专家，补齐其内部盲区；`compose.segments[].items[]` 增加 `action` 字段（观测来源动作），便于与 `load` 事件交叉对齐。
 10. **run 元数据**：`spans.json` 的 `run` 增加 `started_at`/`finished_at`/`git_commit`。
 11. **模型身份信息**：`TraceRecorder` 新增 `model_info`（由 `models.model_identity(profile)` 构造），在 `run.model` 以及每个 `llm_call`/`expert_llm_call` 事件写入 `model_id`（模型 ID）、`model_name`（显示名 `label`，缺省回退 profile 名）、`model_profile`（profile 名）、`model_api`（`base_url` API 端点）、`context_window`；API key 等密钥不写入（统一脱敏）。`cli_solve` 与 `bench/runners.run_agent` 均已传入。
-12. 仍属计划内、未在本次实现：`ases trace view`（P2 单文件 HTML）。
+12. **新增埋点（v1.2）**：
+    - `context_message`：`ContextMessage.render` 压缩快照——`claims_before/after`、`cut` 名单、`chars_before/after`、`tokens_before/after`、保留的 `unseen/requests`、`budget`。
+    - `budgets`：run 起始发射 `obs_keep/obs_max/scratch_max/map_max/region_cap` 及 `window/index_profile/max_calls/regions/mode`。
+    - `index`：索引决策事件（`event`=index_build/index_rebuild/index_cache_hit、`trigger`、`files`/`symbols`、`regions` 明细、knowledge `tree_nodes`/`tree_depth`），由 `build_index` 与 `index_cache.load_or_build` 发射。
+    - `lead_triage`：sweep 领队 LLM 调用的 `input`/`output`/`dur` 与 `kept`/`dropped`/`invented`/`error`。
+    - `decision_parse`：`_llm_action` 解析失败回退（`reason`/`output_head`）。
+13. 仍属计划内、未在本次实现：`ases trace view`（P2 单文件 HTML）。
 
 ---
 

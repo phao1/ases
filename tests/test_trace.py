@@ -681,3 +681,85 @@ def test_ask_region_events_share_single_expert_lane(tmp_path):
     # Dispatch span, inner compose/LLM and (when v2) coverage/board all share ONE expert lane.
     assert tids and tids != {1}, tids
     assert len(tids) == 1, tids
+
+
+# -- newly instrumented events ---------------------------------------------
+
+def test_context_message_compression_emits_event(tmp_path):
+    from ases.core.messages import ContextMessage, Claim, Coverage
+
+    claims = [Claim(f"c{i}", "value " * 20, [], "low" if i % 2 else "high", "read") for i in range(12)]
+    message = ContextMessage("expert:r0", "board", "finding", claims, Coverage([], []))
+    trace = TraceRecorder(tmp_path / "run.json", "run")
+    message.render(30, trace=trace)
+    trace.finalize("ok")
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    events = [r for r in recs if r["name"] == "context_message"]
+    assert len(events) == 1
+    args = events[0]["args"]
+    assert args["claims_before"] == 12 and args["claims_after"] < 12 and args["cut"]
+    assert args["chars_after"] <= args["chars_before"]
+    assert args["agent"] == "expert:r0"
+
+
+def test_budgets_event_emitted(tmp_path):
+    from ases.core import orchestrator
+    from ases.bench.schema import Task
+    from ases.gateway.client import FakeClient
+
+    (tmp_path / "m.py").write_text("def f():\n    return 1\n", encoding="utf-8", newline="\n")
+    task = Task("t", "T1", 1, 0, "q", answer=1)
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="run", window=10000)
+    answer = json.dumps({"action": "answer", "scratchpad": "", "args": {"value": 1}})
+    client = FakeClient(responder=lambda _messages: answer)
+    trace = TraceRecorder(tmp_path / "traces" / "run.json", "run", window=10000)
+    orchestrator.solve(task, tmp_path, llm=client, pi=None, run_id="run", window=10000, index=idx, trace=trace)
+    trace.finalize("ok")
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    budgets = [r for r in recs if r["name"] == "budgets"]
+    assert budgets and {"obs_keep", "obs_max", "scratch_max", "map_max", "region_cap"} <= budgets[0]["args"].keys()
+
+
+def test_index_event_emitted(tmp_path):
+    from ases.core import orchestrator
+
+    (tmp_path / "m.py").write_text("def f():\n    return 1\n", encoding="utf-8", newline="\n")
+    trace = TraceRecorder(tmp_path / "traces" / "run.json", "run", window=10000)
+    orchestrator.build_index(tmp_path, llm=None, run_id="run", window=10000, trace=trace)
+    trace.finalize("ok")
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    index_events = [r for r in recs if r["name"] == "index"]
+    assert index_events
+    args = index_events[0]["args"]
+    assert args["event"] == "index_build" and args["files"] >= 1 and "regions" in args
+
+
+def test_lead_triage_event_records_io_and_duration(tmp_path):
+    from ases.core.sweep import reduce_candidates, Candidate
+    from ases.gateway.client import FakeClient
+
+    batch = [Candidate("foo", ("a.py:1-2",), ("r0",)), Candidate("bar", ("b.py:3-4",), ("r0",))]
+    client = FakeClient([json.dumps({"keep": ["foo"], "drop": [{"candidate": "bar", "why": "dup"}]})])
+    trace = TraceRecorder(tmp_path / "run.json", "run", window=10000)
+    decision = reduce_candidates(batch, "[]", client, "run", 10000, trace=trace)
+    trace.finalize("ok")
+    assert decision.dropped == {"bar"}
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    lead = [r for r in recs if r["name"] == "lead_triage"]
+    assert lead and lead[0]["args"]["output"] and lead[0]["args"]["kept"] == 1
+    assert "bar" in lead[0]["args"]["dropped"] and isinstance(lead[0].get("dur"), int)
+
+
+def test_decision_parse_event_on_invalid_output(tmp_path):
+    from ases.core import orchestrator
+    from ases.gateway.client import FakeClient
+
+    client = FakeClient(["this is prose, not an action"])
+    trace = TraceRecorder(tmp_path / "run.json", "run", window=10000)
+    action = orchestrator._llm_action(client, [{"role": "user", "content": "hi"}],
+                                      run_id="run", window=10000, trace=trace)
+    trace.finalize("ok")
+    assert action.action == "invalid"
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    parse = [r for r in recs if r["name"] == "decision_parse"]
+    assert parse and parse[0]["args"]["reason"]

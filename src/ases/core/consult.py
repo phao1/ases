@@ -186,7 +186,7 @@ class _Session:
             self.failures.append(f"Round {number}: question and instructions leave too little source budget")
             self.stopped = True
             return ()
-        premises = _as_message(previous, f"round {number - 1}").render(room // 2) if previous else "(none)"
+        premises = _as_message(previous, f"round {number - 1}").render(room // 2, trace=self.trace) if previous else "(none)"
         prefix = heading + premise_heading + premises + source_heading
         shown = _shown(premises, previous)
         room -= tokens.estimate(premises)
@@ -239,7 +239,8 @@ class _Session:
             try:
                 decision = reduce_candidates(batch, payload, self.llm, self.run_id, self.window, self.recorder,
                                              self.step, system=system, output=self.output,
-                                             call_run_id=f"{self.run_id}.consult", stop_on_budget=True)
+                                             call_run_id=f"{self.run_id}.consult", stop_on_budget=True,
+                                             trace=self.trace)
             except BudgetExhausted:
                 self.failures.append("Lead: BudgetExhausted")
                 break
@@ -287,7 +288,7 @@ def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, 
     if session.failures:
         summary += "\nIncomplete coverage or reduction: " + "; ".join(session.failures)
     header = tokens.truncate_to(summary, observation_budget // 2, marker="…")
-    detail = _as_message(entries, "consult").render(observation_budget - tokens.estimate(header + "\n"))
+    detail = _as_message(entries, "consult").render(observation_budget - tokens.estimate(header + "\n"), trace=trace)
     if tokens.estimate(header + "\n" + detail) > observation_budget:
         return ConsultResult(header, calls=session.calls)
     return ConsultResult(header + "\n" + detail, _shown(detail, entries), session.calls)

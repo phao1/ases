@@ -178,7 +178,7 @@ def test_c_task_fuse_uses_regional_limits(ctx, tasks, monkeypatch, group, region
     task = tasks[0]
     run_id = f"{group}-{task.id}-r0"
 
-    def index(workdir, *, llm, run_id, window, cards_dir):
+    def index(workdir, *, llm, run_id, window, cards_dir, **kwargs):
         directory = [Region(f"r{i}", [f"m{i}.py"], 4) for i in range(regions)]
         return orchestrator.Index(CodeGraph(workdir), "map", directory, orchestrator.Budgets.for_window(window))
 

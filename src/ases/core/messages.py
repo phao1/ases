@@ -122,7 +122,7 @@ class ContextMessage:
         except (ValueError, RecursionError):
             return cls(src, dst, "finding", [Claim("raw", text[:300], [], "low", "inferred")], coverage)
 
-    def render(self, budget_tokens: int) -> str:
+    def render(self, budget_tokens: int, *, trace: object | None = None) -> str:
         """Always include unseen addresses and requests, even if they alone exceed the budget."""
         unseen = [f"{value} ({self.coverage.reasons[value]})" if value in self.coverage.reasons else value
                   for value in self.coverage.unseen]
@@ -168,4 +168,16 @@ class ContextMessage:
             else:
                 high = middle - 1
         text = display(kept, low)
-        return text + seen if tokens.estimate(text + seen) <= budget_tokens else text
+        rendered = text + seen if tokens.estimate(text + seen) <= budget_tokens else text
+        if trace is not None:
+            before = display(set(range(len(self.claims))), 1_000_000)
+            trace.instant("context_message", "message", args={
+                "src": self.src, "dst": self.dst, "kind": self.kind,
+                "claims_before": len(self.claims), "claims_after": len(kept),
+                "cut": [self.claims[i].id for i in range(len(self.claims)) if i not in kept],
+                "chars_before": len(before), "chars_after": len(rendered),
+                "tokens_before": tokens.estimate(before), "tokens_after": tokens.estimate(rendered),
+                "unseen_kept": len(self.coverage.unseen), "requests_kept": len(self.requests),
+                "budget": budget_tokens,
+            }, agent=self.src)
+        return rendered

@@ -128,7 +128,8 @@ def _solve(args: argparse.Namespace, task: Task, workdir: Path, state_dir: Path,
                           protocol=args.protocol or "", redact=redact.text, ledger=ledger,
                           model_info=model_identity(profile))
     index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=args.window,
-                                      profile=args.index_profile, omit=profile.private_paths())
+                                      profile=args.index_profile, omit=profile.private_paths(),
+                                      trace=trace, trigger="solve")
     outcome = None
     with make_server(0, key, ledger, math.inf, profile=profile) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)

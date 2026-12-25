@@ -350,17 +350,17 @@ def run_agent(ctx: RunContext, task: Task, workdir: Path, result: RunResult, *,
             options["test_isolation"] = ctx.test_isolation
         if platform.WINDOWS and ctx.cancelled is not None:
             options["cancelled"] = ctx.cancelled
-        if selection["index"] == "knowledge":
-            from ases.core.index_cache import load_or_build
-
-            options["index"] = load_or_build(workdir, ctx.exp_dir, run_id=run_id, window=window,
-                                             profile="knowledge")
         protocol_name = selection.get("protocol", "") if isinstance(selection, dict) else ""
         trace = TraceRecorder(ctx.exp_dir / "traces" / f"{run_id}.json", run_id, window=window,
                               protocol=str(protocol_name or ""),
                               redact=ctx.redact.text if ctx.redact is not None else None,
                               ledger=ctx.ledger, git_commit=ctx.git_commit,
                               model_info=model_identity(ctx.profile))
+        if selection["index"] == "knowledge":
+            from ases.core.index_cache import load_or_build
+
+            options["index"] = load_or_build(workdir, ctx.exp_dir, run_id=run_id, window=window,
+                                             profile="knowledge", trace=trace, trigger="knowledge")
         options["trace"] = trace
         outcome = None
         try:

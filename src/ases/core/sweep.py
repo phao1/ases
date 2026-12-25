@@ -129,22 +129,38 @@ def lead_batches(candidates: list[Candidate], window: int, *, system: str = LEAD
 def reduce_candidates(batch: list[Candidate], payload: str, llm: LLMClient, run_id: str,
                       window: int, recorder: HandoffRecorder | None = None, step: int = 0, *,
                       system: str = LEAD_SYSTEM, output: int = LEAD_OUTPUT, call_run_id: str | None = None,
-                      stop_on_budget: bool = False) -> _LeadDecision:
+                      stop_on_budget: bool = False, trace: object | None = None) -> _LeadDecision:
     lead_run = call_run_id or f"{run_id}.lead"
+    started = trace.now() if trace is not None else 0
+
+    def _emit(reply_text: str, error: str | None, kept: int, dropped: set[str], invented: int) -> None:
+        if trace is None:
+            return
+        args = {"run_id": lead_run, "kept": kept, "dropped": sorted(dropped), "invented": invented,
+                "input": [{"role": "system", "content": system}, {"role": "user", "content": payload}],
+                "output": reply_text}
+        if error:
+            args["error"] = error
+        trace.record("lead_triage", "lead", dur_us=trace.now() - started, args=args,
+                     agent="lead", trigger="sweep")
+
     try:
         reply = llm.chat([{"role": "system", "content": system},
                           {"role": "user", "content": payload}],
                          run_id=lead_run, window=window, max_tokens=output, json_mode=True)
         data = json.loads(reply.text)
     except ContextOverflow:
+        _emit("", "context overflow", 0, set(), 0)
         return _LeadDecision(error="context overflow")
     except (BudgetExhausted, LLMError, OSError, ValueError, RecursionError) as exc:
         if stop_on_budget and isinstance(exc, BudgetExhausted):
             raise
+        _emit("", type(exc).__name__, 0, set(), 0)
         return _LeadDecision(error=type(exc).__name__)
     keep = data.get("keep") if isinstance(data, dict) else None
     drop = data.get("drop") if isinstance(data, dict) else None
     if not isinstance(keep, list) or not isinstance(drop, list):
+        _emit(reply.text, "unstructured lead response", 0, set(), 0)
         return _LeadDecision(error="unstructured lead response")
 
     expected = {candidate.candidate for candidate in batch}
@@ -154,6 +170,7 @@ def reduce_candidates(batch: list[Candidate], payload: str, llm: LLMClient, run_
     invented = [name for name in keep_names + drop_names if name not in expected]
     # Explicit drops are the only way to remove a candidate. Keep wins if both lists name it.
     dropped = expected.intersection(drop_names).difference(keep_names)
+    _emit(reply.text, None, len(keep_names), dropped, len(invented))
     if recorder is not None and (dropped or invented):
         claims = [Claim(candidate.candidate, evidence_addresses(candidate.evidence), "dropped")
                   for candidate in batch if candidate.candidate in dropped]
@@ -359,7 +376,7 @@ def sweep(idx: Index, workdir: Path, question: str, *, llm: LLMClient, run_id: s
                 kept.extend(batch)
                 continue
             batches += 1
-            decision = reduce_candidates(batch, payload, client, run_id, window, recorder, step)
+            decision = reduce_candidates(batch, payload, client, run_id, window, recorder, step, trace=trace)
             invented += decision.invented
             if decision.error:
                 failures.append(f"lead level {depth + 1} batch {batches}: {decision.error}")
