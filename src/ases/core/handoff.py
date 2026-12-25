@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal
 
+HANDOFF_COUNTERS = ("handoff_active", "handoff_rows", "handoff_limited", "handoff_packed", "handoff_query_only")
 EventKind = Literal["load", "claim", "query", "answer"]
 _RANGE = re.compile(r"(.+):(\d+)(?:-(\d+))?")
 _CREDENTIAL = re.compile(r"\b(?:sk-[\w-]{6,}|Bearer[ \t]+[\w./+=-]+)", re.I)

@@ -126,6 +126,7 @@ class PromptView:
     scratchpad: str = ""
     has_map: bool = False
     board_claims: list[Claim] = field(default_factory=list)
+    handoff_metrics: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass

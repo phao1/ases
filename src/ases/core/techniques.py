@@ -12,11 +12,15 @@ from ases.knowledge.address import PROFILES, IndexProfile
 
 Toggle = Literal["auto", "on", "off"]
 SplitMode = Literal["auto", "static", "question"]
+HandoffMode = Literal["auto", "prefix", "evidence"]
 SPLIT_MODES = ("auto", "static", "question")
 _OPTIONS = {"index": ("auto", *PROFILES), "protocol": ("auto", *PROTOCOLS),
             "split": SPLIT_MODES,
             **dict.fromkeys(("consult", "sweep", "verify", "global_view", "recursive", "resolve"),
                             ("auto", "on", "off"))}
+
+# CLI experiments are not part of the frozen ECC protocol or the Portal switch list.
+_ACCEPTED = {**_OPTIONS, "handoff": ("auto", "prefix", "evidence")}
 
 
 @dataclass(frozen=True)
@@ -30,11 +34,14 @@ class Techniques:
     recursive: Toggle = "auto"
     resolve: Toggle = "auto"
     split: SplitMode = "auto"
+    handoff: HandoffMode = "auto"
 
     def __post_init__(self) -> None:
-        for name, options in _OPTIONS.items():
+        for name, options in _ACCEPTED.items():
             if getattr(self, name) not in options:
                 raise ValueError(f"{name} must be one of {', '.join(options)}")
+        if self.handoff != "auto" and self.protocol == "v1":
+            raise ValueError("explicit handoff requires protocol=v2")
         if self.consult == "on" and self.protocol == "v1":
             raise ValueError("consult=on requires protocol=v2")
         if self.global_view == "on" and self.index == "code":
@@ -51,7 +58,7 @@ class Techniques:
         if not isinstance(value, Mapping):
             raise ValueError("techniques must be an object")
         for name in value:
-            if name not in _OPTIONS:
+            if name not in _ACCEPTED:
                 raise ValueError(f"Unknown technique {name!r}")
         return cls(**value)
 
@@ -105,7 +112,7 @@ class Techniques:
     def to_dict(self) -> dict[str, str]:
         values = asdict(self)
         # Older result rows omit the new switches when they use their defaults.
-        for name in ("recursive", "resolve", "split"):
+        for name in ("recursive", "resolve", "split", "handoff"):
             if values[name] == "auto":
                 del values[name]
         return values

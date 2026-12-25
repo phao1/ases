@@ -1,0 +1,14 @@
+{
+  "direction": "04-protocol",
+  "suite": "cross",
+  "source": "synthdocs/cross/tasks.jsonl",
+  "type": "T7",
+  "fixed": "protocol=v2,index=knowledge",
+  "variable": "handoff",
+  "arms": [
+    "prefix",
+    "evidence"
+  ],
+  "test": "test_handoff_evidence.py",
+  "scout": "test_standard_scout_handoff_preserves_long_claim_addresses_in_first_prompt"
+}

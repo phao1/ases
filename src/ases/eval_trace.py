@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 
 from ases.core.edit_recovery import HTTP_ERROR, REPLY_CODES, TEST_RESULTS, TURN_KINDS, reply_category
+from ases.core.handoff import HANDOFF_COUNTERS
 from ases.core.source_metrics import numeric_metrics
 from ases.privacy import SecretRedactor
 
@@ -141,7 +142,7 @@ def cutoff_samples(value: object) -> list[dict]:
 
 def _telemetry(value: dict) -> dict:
     counters = ("splits", "regions", "window", "requested_window", "max_delivered_tokens", "time_limit_s",
-                *OPENING_COUNTERS,
+                *OPENING_COUNTERS, *HANDOFF_COUNTERS,
                 "output_cutoffs", "reasoning_cutoffs", "extended_output", "resumed_after_cutoff", "recovery_expert",
                 "reasoning_wait_ms", "reasoning_output_tokens", "focused_turns", "closing_turns",
                 "focus_after", "reasoning_relapses",

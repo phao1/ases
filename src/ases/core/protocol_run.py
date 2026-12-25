@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -15,7 +15,8 @@ from ases.core import tools
 from ases.core.blackboard import Blackboard, Entry
 from ases.core.context_sources import log_spans, template_locations
 from ases.core.grep import GrepResult, Hit
-from ases.core.handoff import Address as LogAddress, HandoffRecorder
+from ases.core.handoff import HANDOFF_COUNTERS, Address as LogAddress, HandoffRecorder
+from ases.core.techniques import HandoffMode
 from ases.core.trace import TraceRecorder
 from ases.core.handoff_context import PromptView
 from ases.core.messages import PROTOCOLS, Claim, ContextMessage, ProtocolVersion
@@ -92,7 +93,8 @@ class _Observation:
 
 class ProtocolRun:
     def __init__(self, workdir: Path, recorder: HandoffRecorder | None, *, omit: tuple[Path, ...],
-                 large_python: bool, verify: bool = True, trace: TraceRecorder | None = None) -> None:
+                 large_python: bool, verify: bool = True, trace: TraceRecorder | None = None,
+                 handoff: HandoffMode = "auto") -> None:
         self.root, self.omit, self.large_python = workdir.resolve(), omit, large_python
         self.board = Blackboard(recorder, trace=trace)
         self.recorder = recorder
@@ -102,6 +104,8 @@ class ProtocolRun:
         self._generations: dict[str, int] = {}
         self._observations: dict[int, _Observation] = {}
         self.consult_calls = 0
+        self.handoff = handoff
+        self.handoff_metrics = Counter(dict.fromkeys(HANDOFF_COUNTERS, 0))
 
     def reader(self, graph: CodeGraph | None) -> SourceReader:
         return SourceReader(self.root, graph, omit=self.omit, large_python=self.large_python, strict_lines=True,
@@ -214,6 +218,8 @@ class ProtocolRun:
         return (start, end) if start < end else None
 
     def delivered(self, view: PromptView, step: int, ts: float, *, graph: CodeGraph | None = None) -> None:
+        # The draft may have been recomposed or rejected. Count only the accepted prompt.
+        self.handoff_metrics.update(view.handoff_metrics)
         grep_reader = None
         grep_spans: dict[str, list[Span]] = defaultdict(list)
         for position, text in enumerate(view.observations, view.offset):
@@ -317,7 +323,8 @@ def answer_items(kind: str, value: object, answer: str) -> list[str] | None:
 @contextmanager
 def protocol_run(protocol: ProtocolVersion, workdir: Path, run_id: str, state_dir: Path | None,
                  recorder: HandoffRecorder | None, *, omit: tuple[Path, ...],
-                 large_python: bool, verify: bool = True, trace: TraceRecorder | None = None) -> Iterator[ProtocolRun | None]:
+                 large_python: bool, verify: bool = True, trace: TraceRecorder | None = None,
+                 handoff: HandoffMode = "auto") -> Iterator[ProtocolRun | None]:
     if protocol not in PROTOCOLS:
         raise ValueError("protocol must be v1 or v2")
     if protocol == "v1":
@@ -325,7 +332,8 @@ def protocol_run(protocol: ProtocolVersion, workdir: Path, run_id: str, state_di
         return
     state = (state_dir or workdir / ".ases").resolve()
     blocked = (*omit, state) if state.is_relative_to(workdir.resolve()) and state != workdir.resolve() else omit
-    ctx = ProtocolRun(workdir, recorder, omit=blocked, large_python=large_python, verify=verify, trace=trace)
+    ctx = ProtocolRun(workdir, recorder, omit=blocked, large_python=large_python, verify=verify, trace=trace,
+                      handoff=handoff)
     try:
         yield ctx
     finally:

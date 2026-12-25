@@ -491,7 +491,7 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
     obs = st.observations[-b.obs_keep:]
     the_map = repo_map
     board_budget = min(window // 6, b.obs_max)
-    board = context.board.render(board_budget) if context is not None else None
+    board = context.board.render(board_budget, handoff=context.handoff) if context is not None else None
     instruction = "Call exactly one function." if tool_mode else "Reply with one JSON object."
     if recovery is not None and (recovery.verify_now or recovery.cutoffs or recovery.focused
                                  or recovery.closing or recovery.repeated_read):
@@ -546,6 +546,7 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                 view.has_map = bool(the_map)
                 if board is not None:
                     view.board_claims = [entry.handoff("retained") for entry in board.entries]
+                    view.handoff_metrics = board.handoff_metrics
             if trace is not None:
                 offset = len(st.observations) - len(obs)
                 info = _compose_segments(system, the_map or "", st, obs, kept, board, map_shrunk,
@@ -599,7 +600,7 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                              agent="orchestrator")
         elif board is not None and context is not None and board_budget > 0:
             board_budget //= 2
-            board = context.board.render(board_budget)
+            board = context.board.render(board_budget, handoff=context.handoff)
             if trace is not None:
                 trace.instant("evict", "context",
                               args={"reason": "board_budget", "budget": board_budget},
@@ -954,7 +955,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
         llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
     sources = source_trace.SourceTrace(idx, hierarchy=selected.global_view == "on") if source_trace.enabled() else None
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
-                      large_python=view is None, verify=selected.verify == "on", trace=trace) as context:
+                      large_python=view is None, verify=selected.verify == "on", trace=trace,
+                      handoff=selected.handoff) as context:
         outcome = _solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window, max_steps=max_steps,
                             multi_agent=multi_agent, on_event=on_event, stop_on_overflow=stop_on_overflow,
                             recorder=recorder, context=context, techniques=selected,
@@ -966,6 +968,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                            context.board.entries.values() if context else ())
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
+        if context.handoff != "auto":
+            outcome.meta["handoff_metrics"] = dict(context.handoff_metrics)
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
     if split is not None:
@@ -1241,7 +1245,8 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
     sources = (source_trace.SourceTrace(idx, hierarchy=selected.global_view == "on", show_map=edit_options.show_map)
                if source_trace.enabled() else None)
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
-                      large_python=view is None, verify=selected.verify == "on", trace=trace) as context:
+                      large_python=view is None, verify=selected.verify == "on", trace=trace,
+                      handoff=selected.handoff) as context:
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
                               run_check=run_check, recorder=recorder, context=context, techniques=selected,
@@ -1252,6 +1257,8 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                            context.board.entries.values() if context else ())
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
+        if context.handoff != "auto":
+            outcome.meta["handoff_metrics"] = dict(context.handoff_metrics)
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
     return outcome

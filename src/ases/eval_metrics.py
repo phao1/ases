@@ -7,6 +7,7 @@ from functools import lru_cache
 from statistics import fmean, median
 
 from ases.bench.report import DEFAULT_EPSILON, MIN_PAIRS, bootstrap_interval
+from ases.core.handoff import HANDOFF_COUNTERS
 from ases.core.source_metrics import aggregate_metrics, numeric_metrics
 from ases.eval_ablation import _number, _task
 from ases.eval_bundle import VERSION
@@ -90,7 +91,7 @@ def execution_evidence(trace: dict) -> dict:
         if type(limit := ases.get("scout_timeout_s")) is int and 0 < limit < 100_000:
             result["ases"]["scout_timeout_s"] = limit
         calls = ases.get("calls", {})
-        result["ases"].update({k: ases[k] for k in OPENING_COUNTERS
+        result["ases"].update({k: ases[k] for k in (*OPENING_COUNTERS, *HANDOFF_COUNTERS)
                                if type(ases.get(k)) is int and ases[k] >= 0})
         result["ases"].update(numeric_metrics(ases))
         result["ases"]["calls"] = {role: calls[role] for role in ("opencode", "main", "expert", "consult")
@@ -201,7 +202,8 @@ def _observations(plan: dict, index: int, arm: dict, traces: dict) -> dict:
             # Small, numeric counters for comparing the two paths without exporting tool contents.
             record = trace.get("ases") or {}
             counters = ("window", "max_delivered_tokens", "rejected", "regions", "splits", "expert_claims",
-                        "retained_claims", "board_claims", "reviewed_claims", "opencode_steps", *OPENING_COUNTERS)
+                        "retained_claims", "board_claims", "reviewed_claims", "opencode_steps",
+                        *OPENING_COUNTERS, *HANDOFF_COUNTERS)
             evidence["diagnostics"] = {"window_ok": verified, "tool_errors": trace.get("errors"),
                                        **numeric_metrics(record),
                                        **{k: record[k] for k in counters if k in record}}

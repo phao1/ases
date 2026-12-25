@@ -7,7 +7,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
@@ -18,6 +18,7 @@ from ases.core.handoff import Claim as HandoffClaim
 from ases.core.handoff import HandoffRecorder, redact_credentials
 from ases.core.trace import TraceRecorder
 from ases.core.messages import Basis, Claim, Confidence, ContextMessage, Polarity, normalize_item
+from ases.core.techniques import HandoffMode
 from ases.index.codegraph import CodeGraph
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
@@ -81,6 +82,7 @@ class Dependency:
 class BoardView:
     text: str
     entries: tuple[Entry, ...] = ()
+    handoff_metrics: dict[str, int] = field(default_factory=dict)
 
 
 def item_key(item: str, graph: CodeGraph | None) -> str:
@@ -99,15 +101,22 @@ def _overlap(a: Iterable[Dependency], b: Iterable[Dependency]) -> bool:
                for start, end in left.spans for other_start, other_end in right.spans)
 
 
-def _row(entry: Entry) -> str:
+def _row(entry: Entry, *, detail_limit: int | None = None) -> str:
     label = " ".join(entry.item.split())
     text = " ".join(entry.claim.split())
     polarity = f"/{entry.polarity}" if entry.polarity else ""
     rules = f" rules={', '.join(entry.rule_ids)}" if entry.rule_ids else ""
     dispute = f" refutes={entry.refutes}" if entry.refutes else ""
     evidence = " @ " + ", ".join(entry.addresses) if entry.addresses else ""
-    return (f"{entry.id} [{entry.status}{polarity}] {label + ' — ' if label else ''}{text}"
-            f" [{entry.confidence}/{entry.basis}]{rules}{dispute}{evidence}")
+    prefix = f"{entry.id} [{entry.status}{polarity}] " + (label + " — " if label else "")
+    suffix = f" [{entry.confidence}/{entry.basis}]{rules}{dispute}{evidence}"
+    if detail_limit is not None:
+        # Only prose may be elided. Never emit an address prefix that looks like another valid address.
+        room = detail_limit - tokens.estimate(prefix + suffix)
+        if room < 1:
+            return ""
+        text = tokens.truncate_to(text, room, marker="…")
+    return prefix + text + suffix
 
 
 class Blackboard:
@@ -256,7 +265,7 @@ class Blackboard:
                 reason = self._unseen_reasons.get((author, value)) if label == "unseen" else None
                 yield f"{label.capitalize()} ({author}): {value}" + (f" ({reason})" if reason else "")
 
-    def render(self, budget_tokens: int) -> BoardView:
+    def render(self, budget_tokens: int, *, handoff: HandoffMode = "auto") -> BoardView:
         """Keep priority and pagination hints stable across turns."""
         counts = Counter(entry.status for entry in self.entries.values())
         signals = Counter(label for label, _, _ in self._signals)
@@ -266,8 +275,11 @@ class Blackboard:
         total = sum(counts[status] for status in _ACTIVE)
         hint = f"\nUse board query for more ({total} active entries)."
         capacity = budget_tokens - tokens.estimate(footer + hint + "\n")
+        metrics = Counter()
+        if handoff != "auto":
+            metrics["handoff_active"] = sum(bool(e.addresses) for e in self.entries.values() if e.status in _ACTIVE)
         if capacity <= 0:
-            return BoardView(tokens.truncate_to(footer, budget_tokens, marker=""))
+            return BoardView(tokens.truncate_to(footer, budget_tokens, marker=""), handoff_metrics=dict(metrics))
         signal_room = min(capacity, max(24, capacity // 3)) if total else capacity
         visible_signals = []
         for row in self._signal_rows(("requests", "unseen")):
@@ -281,16 +293,41 @@ class Blackboard:
         rows, visible = [], []
         ordered = (entry for status in _ACTIVE for entry in self.entries.values() if entry.status == status)
         for entry in ordered:
-            row = tokens.truncate_to(_row(entry), min(130, capacity - 1), marker="…")
+            full = _row(entry)
+            limit = min(130, capacity - 1)
+            row = tokens.truncate_to(full, limit, marker="…")
+            limited = row != full and bool(entry.addresses)
+            pointer = False
+            if limited and handoff == "evidence":
+                row = _row(entry, detail_limit=limit)
+                if not row:
+                    pointer = True
+                    row = f"{entry.id} [{entry.status}] … query board by ID"
+                    if tokens.estimate(row) > limit:
+                        # The footer already reserves a query instruction.
+                        row = f"{entry.id}…"
+                        if tokens.estimate(row) > limit:
+                            break
             cost = tokens.estimate(row + "\n")
             if not row.startswith(entry.id) or cost > capacity:
                 break
             rows.append(row)
-            if (entry.item or entry.claim).strip() in row:
+            if handoff != "auto" and entry.addresses:
+                metrics["handoff_rows"] += 1
+                metrics["handoff_limited"] += int(limited)
+                metrics["handoff_packed"] += int(limited and handoff == "evidence" and not pointer)
+                metrics["handoff_query_only"] += int(pointer)
+            if limited and handoff == "evidence":
+                # The row delivered an item or just an excerpt. Never attest the full claim for an excerpt.
+                if not pointer and entry.item.strip():
+                    visible.append(entry)
+            elif (entry.item or entry.claim).strip() in row:
                 visible.append(entry)
             capacity -= cost
-        more = len(rows) < total or sum(signals[label] for label in ("requests", "unseen")) > len(visible_signals)
-        return BoardView("\n".join([*rows, *visible_signals, footer + (hint if more else "")]), tuple(visible))
+        more = (len(rows) < total or sum(signals[label] for label in ("requests", "unseen")) > len(visible_signals)
+                or metrics["handoff_query_only"] > 0)
+        return BoardView("\n".join([*rows, *visible_signals, footer + (hint if more else "")]),
+                         tuple(visible), dict(metrics))
 
     def query(self, filter_by: str, page: int, budget: int) -> BoardView:
         label = filter_by.strip().casefold()

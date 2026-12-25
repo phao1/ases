@@ -2315,6 +2315,10 @@ def test_skip_opening_for_disabled_experts_quick_or_one_region(mock_attempt, tmp
     _opening_checkout(tmp_path, monkeypatch, **options)
     requests, events, _ = mock_attempt([_edit(), _suite(), _done()])
     assert len(requests) == 3 and "opening_regions" not in events[-1]["ases"]
+    if options.get("n") == 1:
+        assert events[-1]["ases"]["handoff_limited"] == 0
+    else:
+        assert "handoff_limited" not in events[-1]["ases"]
 
 
 def test_opening_caps_and_prioritizes_paths_without_using_last_main_calls(mock_attempt, tmp_path, monkeypatch):
@@ -2327,3 +2331,23 @@ def test_opening_caps_and_prioritizes_paths_without_using_last_main_calls(mock_a
     assert "v1 expert lead" in _user(requests[2]) and "# BOARD" not in _user(requests[2])
     assert events[-1]["ases"]["opening_regions"] == 2 and events[-1]["num_turns"] == 3
     assert "opening_evidence" not in events[-1]["ases"]
+    assert "handoff_limited" not in events[-1]["ases"]
+
+
+def test_standard_scout_handoff_preserves_long_claim_addresses_in_first_prompt(mock_attempt, tmp_path, monkeypatch):
+    _opening_checkout(tmp_path, monkeypatch, n=2)
+
+    def expert(body):
+        i, = re.findall(r"### part(\d).py", _user(body))
+        claim = {"id": "f1", "text": "中文说明" * 70, "basis": "read", "confidence": "low",
+                 "addresses": [f"part{i}.py:L1-1"], "rule_ids": ["POL-8"]}
+        return _reply(text=json.dumps({"kind": "finding", "claims": [claim], "requests": []}))
+
+    requests, events, _ = mock_attempt([expert, expert, _edit(), _suite(), _done()])
+    assert len(requests) == 5
+    for i in range(2):
+        assert f"[low/read] rules=POL-8 @ part{i}.py:L1-1" in _user(requests[2])
+    assert all(estimate_prompt(r) + r["max_tokens"] <= 200_000 for r in requests)
+    stats = eval_trace.parse_records(events)["summary"]["ases"]
+    assert stats["handoff_active"] == stats["handoff_rows"] == stats["handoff_limited"] == 6
+    assert stats["handoff_packed"] == 6 and stats["handoff_query_only"] == 0
