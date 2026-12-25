@@ -19,7 +19,7 @@ from ases import abilities, cli, cli_solve, eval_agent, eval_bundle, eval_openco
 from ases import eval_tools, eval_trace, eval_transport, platform
 from ases.bench.schema import Task
 from ases.core import git_patch, orchestrator
-from ases.core.bash import BashResult
+from ases.core.bash import BashResult, run_bash
 from ases.core.edit_history import ReadHistory
 from ases.core.edit_opening import select_regions
 from ases.core.edit_recovery import EditRecovery
@@ -770,44 +770,6 @@ def test_soft_finish_preserves_standard_step_checkpoints(mock_attempt, monkeypat
     assert stats["calls"]["main"] == len(requests) == step + 1 and stats["step_limit"] == 400
 
 
-@pytest.mark.parametrize("code,kind", [(3, "pytest_internal"), (-6, "signal"), (1, "test_failure")])
-def test_closing_recovers_real_suite_receipt_in_main_requests(mock_attempt, monkeypatch, code, kind):
-    _standard_scout(monkeypatch)
-    clock = Mock(wraps=eval_agent.time)
-    clock.monotonic.return_value = 1000
-    monkeypatch.setattr(eval_agent, "time", clock)
-    monkeypatch.setattr(orchestrator, "time", clock)
-
-    def enter_closing(number, body):
-        if number == 3:
-            clock.monotonic.return_value += 3600
-
-    failed = BashResult("1 failed" if code == 1 else "runner stopped", returncode=code)
-    results = iter([failed, _PY_PASS, failed, failed, _PY_PASS])
-    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: next(results))
-    read = _function("Read", file="value.py")
-    requests, events, _ = mock_attempt([
-        _edit(), _suite(), _function("Bash", command="pytest tests/unit"),
-        read, _done("too early"), _suite(), read, _edit(old="value = 2", new="value = 3"),
-        _suite(), read, _edit(old="value = 3", new="value = 4"), _suite(), _done(),
-    ], inspect=enter_closing)
-    # Inspect serialized upstream bodies including replay, not just the state or prompt builder.
-    turns = [i for i, body in enumerate(requests, 1) if "Diagnose now" in _user(body)]
-    assert turns == [4, 10]
-    for step in turns:
-        body = requests[step - 1]
-        assert body["tools"] == requests[0]["tools"]
-        assert f"pytest exit {code}" in _user(body).rsplit("# Step ", 1)[1]
-    assert "Cannot finish yet" in _user(requests[5]) and f"pytest exit {code}" in _user(requests[5])
-    stats = events[-1]["ases"]
-    assert stats["verification_checkpoints"] == [] and stats["rejected_done"] == 1
-    assert stats["first_suite_receipt"]["step"] == 2
-    assert [(r["change_step"], r["suite_step"], r["step"], r["kind"], r["action"])
-            for r in stats["suite_recoveries"]] == [(1, 2, 4, kind, "explore"), (8, 9, 10, kind, "explore")]
-    assert (stats["last_change_step"], stats["verified_test_step"], stats["done_step"]) == (11, 12, 13)
-    assert stats["calls"]["main"] == len(requests) == 13 and stats["step_limit"] == 400
-
-
 @pytest.fixture
 def named_pytest_project(tmp_path, monkeypatch):
     # Nested pytest must not inherit this repository's -q when --basetemp
@@ -818,6 +780,57 @@ def named_pytest_project(tmp_path, monkeypatch):
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
     return tmp_path
+
+
+@pytest.mark.skipif(platform.WINDOWS, reason="The Bash tool requires POSIX process groups")
+def test_real_suite_timeout_reaches_one_ordinary_main_request(mock_attempt, monkeypatch, named_pytest_project):
+    _standard_scout(monkeypatch)
+    # Restore the real executor for this temporary pytest project, including the full command.
+    monkeypatch.setattr(eval_agent, "run_bash", run_bash)
+    (named_pytest_project / "test_value.py").write_text(
+        "import time\nfrom value import value\n\n"
+        "def test_fast():\n    assert value > 0\n\n"
+        "def test_slow():\n    if value == 2:\n        time.sleep(30)\n")
+    full = _function("Bash", command=_SUITE, timeout=1)
+    subset = _function("Bash", command=_SUITE + " test_value.py::test_fast")
+    requests, events, _ = mock_attempt([
+        _edit(), full, subset, _done("too early"), full, _function("Read", file="value.py"),
+        _edit(old="value = 2", new="value = 3"), _suite(), _done(),
+    ])
+    # Inspect serialized upstream messages. Only the active instruction is an offer.
+    instructions = [_user(body).rsplit("# Step ", 1)[1] for body in requests]
+    assert [i for i, text in enumerate(instructions, 1) if "Diagnose the delay" in text] == [3]
+    assert "full pytest suite at step 2" in instructions[2]
+    assert requests[2]["tools"] == requests[0]["tools"]
+    assert "Bash timed out after 1 second" in _user(requests[3]) and "1 passed" in _user(requests[3])
+    assert "Cannot finish yet" in _user(requests[4])
+    stats = events[-1]["ases"]
+    assert stats["suite_timeout_steps"] == [2, 5]
+    assert stats["suite_recoveries"] == [
+        {"step": 3, "change_step": 1, "suite_step": 2, "runner": "pytest", "kind": "suite_timeout",
+         "action": "test"}]
+    assert stats["rejected_done"] == 1 and stats["verification_checkpoints"] == []
+    assert (stats["last_change_step"], stats["verified_test_step"], stats["done_step"]) == (7, 8, 9)
+    assert stats["calls"]["main"] == len(requests) == 9 and stats["step_limit"] == 400
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_checkpoint_diagnosis_depends_only_on_executor_receipt(mock_attempt, monkeypatch, timed_out):
+    _standard_scout(monkeypatch)
+    # Identical tool text and no exit status. Only one actually hit the Bash deadline.
+    result = BashResult("Bash timed out after 600 seconds (exit code -9).", timed_out=timed_out)
+    results = iter([result, _PY_PASS])
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: next(results))
+    read = _function("Read", file="value.py")
+    requests, events, _ = mock_attempt([*[read] * 99, _edit(), _suite(), read, _suite(), _done()])
+    stats = events[-1]["ases"]
+    assert stats["verification_checkpoints"] == [
+        {"step": 101, "phase": 1, "bash_only": True, "outcome": "unknown"}]
+    assert requests[101]["tools"] == requests[0]["tools"]
+    turns = [i for i, body in enumerate(requests, 1) if "Diagnose the delay" in _user(body)]
+    assert turns == ([102] if timed_out else [])
+    assert [r["step"] for r in stats.get("suite_recoveries", [])] == turns
+    assert stats["verified_test_step"] == 103 and stats["done_step"] == 104
 
 
 def test_public_behavior_check_drives_repairs_without_certifying_done(mock_attempt, monkeypatch, named_pytest_project):

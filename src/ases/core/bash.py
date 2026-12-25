@@ -28,6 +28,8 @@ class BashResult:
     changed: frozenset[str] = frozenset()
     # Only a completed process has a status. Never infer it from command output.
     returncode: int | None = None
+    # Only the executor's own deadline can set this, never a child exit or signal.
+    timed_out: bool = False
 
 
 def _environment(private_values: tuple[str, ...]) -> dict[str, str]:
@@ -86,7 +88,7 @@ class _Output:
 
 
 def _execute(shell: str, command: str, root: Path, timeout: float, env: dict[str, str],
-             output: _Output) -> tuple[str, int | None]:
+             output: _Output) -> tuple[str, int | None, bool]:
     argv = [shell, "-c", command]
     with platform.process_tree(argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, bufsize=0) as (process, kill):
@@ -106,11 +108,11 @@ def _execute(shell: str, command: str, root: Path, timeout: float, env: dict[str
             process.wait(timeout=max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             kill()
-            return f"Bash timed out after {timeout:g} seconds (exit code {process.wait()}).", None
+            return f"Bash timed out after {timeout:g} seconds (exit code {process.wait()}).", None, True
         except BaseException:
             kill()
             raise
-    return f"Bash exit code {process.returncode}.", process.returncode
+    return f"Bash exit code {process.returncode}.", process.returncode, False
 
 
 def run_bash(root: Path, args: dict, budget: int, omit: tuple[Path, ...], *,
@@ -132,14 +134,15 @@ def run_bash(root: Path, args: dict, budget: int, omit: tuple[Path, ...], *,
         env = _environment(private_values)
         before = _snapshot(root, omit)
         try:
-            status, code = _execute(shell, command, root, timeout, env, output)
+            status, code, timed_out = _execute(shell, command, root, timeout, env, output)
         finally:
             after = _snapshot(root, omit)
             changed = frozenset(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
     except Exception as exc:
         status = redact(f"Bash failed: {exc}")
-        code = None
+        code, timed_out = None, False
     if changed:
         names = ", ".join(islice(sorted(changed), 10))
         status += "\n" + tokens.truncate_to(redact(f"Changed paths ({len(changed)}): {names}"), budget // 4)
-    return BashResult(status + "\n" + output.render(budget - tokens.estimate(status + "\n"), redact), changed, code)
+    return BashResult(status + "\n" + output.render(budget - tokens.estimate(status + "\n"), redact),
+                      changed, code, timed_out=timed_out)

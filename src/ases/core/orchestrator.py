@@ -433,6 +433,8 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                                              suite_passed=recovery.verified_test_step == st.steps)
         if guidance:
             instruction += " " + guidance
+    if recovery is not None and (diagnosis := recovery.timeout_guidance()):
+        instruction += " " + diagnosis
     history = recovery.history if recovery is not None and not recovery.compact else None
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this

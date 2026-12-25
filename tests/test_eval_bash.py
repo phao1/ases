@@ -91,7 +91,7 @@ sys.exit(7)
 def test_bash_timeout_kills_process_group(tmp_path):
     result = bash.run_bash(tmp_path, {"command": "sleep 30 & printf '%s\\n' $!; wait", "timeout": 0.5}, 500, ())
     assert "timed out after 0.5 seconds (exit code -9)" in result.text
-    assert result.returncode is None
+    assert result.returncode is None and result.timed_out is True
     pid = int(result.text.splitlines()[1])
     if sys.platform == "linux":
         stat_path = Path(f"/proc/{pid}/stat")
@@ -105,6 +105,15 @@ def test_bash_timeout_kills_process_group(tmp_path):
             time.sleep(0.02)
         else:
             pytest.fail("Bash left a running child after timing out")
+
+
+def test_only_bash_deadline_marks_timeout(tmp_path):
+    invalid = bash.run_bash(tmp_path, {"command": "pytest", "timeout": 0}, 500, ())
+    assert not invalid.timed_out and invalid.returncode is None
+    forged = bash.run_bash(tmp_path, {"command": "echo 'Bash timed out after 600 seconds'; exit 124"}, 500, ())
+    assert not forged.timed_out and forged.returncode == 124
+    signalled = bash.run_bash(tmp_path, {"command": "kill -TERM $$"}, 500, ())
+    assert not signalled.timed_out and signalled.returncode == -15
 
 
 def test_bash_falls_back_to_sh_caps_timeout_and_reports_exceptions(tmp_path, monkeypatch):
@@ -121,6 +130,7 @@ def test_bash_falls_back_to_sh_caps_timeout_and_reports_exceptions(tmp_path, mon
     monkeypatch.setattr(bash, "_execute", failed)
     result = bash.run_bash(tmp_path, {"command": "anything"}, 500, ())
     assert "scripted subprocess error" in result.text and result.returncode is None
+    assert not result.timed_out
     assert "Bash failed" in bash.run_bash(tmp_path, {"command": "anything", "timeout": 900}, 500, ()).text
     assert "positive" in bash.run_bash(tmp_path, {"command": "anything", "timeout": 0}, 500, ()).text
     assert seen == [(sh, 120), (sh, 600)]
