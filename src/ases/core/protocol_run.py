@@ -17,7 +17,7 @@ from ases.core.context_sources import log_spans, template_locations
 from ases.core.grep import GrepResult, Hit
 from ases.core.handoff import Address as LogAddress, HandoffRecorder
 from ases.core.trace import TraceRecorder
-from ases.core.handoff_context import PromptView
+from ases.core.handoff_context import PromptView, citations
 from ases.core.messages import PROTOCOLS, Claim, ContextMessage, ProtocolVersion
 from ases.index.codegraph import CodeGraph
 from ases.knowledge.address import Address
@@ -102,6 +102,8 @@ class ProtocolRun:
         self._generations: dict[str, int] = {}
         self._observations: dict[int, _Observation] = {}
         self.consult_calls = 0
+        self.recall_cited = False
+        self.recall_stats = {"pressure_turns": 0, "recalled_turns": 0}
 
     def reader(self, graph: CodeGraph | None) -> SourceReader:
         return SourceReader(self.root, graph, omit=self.omit, large_python=self.large_python, strict_lines=True,
@@ -213,10 +215,66 @@ class ProtocolRun:
             return line_start, line_end
         return (start, end) if start < end else None
 
+    def cited_page(self, visible: dict[int, str], scratchpad: str, entries: tuple[Entry, ...],
+                   excluded: set[int]) -> int | None:
+        """Newest direct read supporting an outstanding citation, without doing more I/O."""
+        refs = set(citations(scratchpad))
+        for entry in entries:
+            if entry.status in {"verified", "conflict", "proposed"}:
+                refs.update(entry.handoff().evidence)
+        # A more recent page may already carry the same lines. Never recall a
+        # partially delivered tool body, a folded page or a previous generation.
+        refs = {ref for ref in refs if ref.start is not None and ref.start <= (ref.end or ref.start)}
+        if not refs:
+            return None
+        before = min(visible)
+        seen: dict[str, tuple[Span, ...]] = {}
+        for position, obs in reversed(self._observations.items()):
+            result = obs.result
+            if (position in excluded or obs.action not in {"read", "read_file", "read_symbol"}
+                    or not result.rows or result.virtual
+                    or obs.generation != self._generations.get(result.path, 0)):
+                continue
+            matches = {r for r in refs if r.location == result.path}
+            if not matches:
+                continue
+            if position < before:
+                if obs.delivered != len(result.text):
+                    continue
+                spans = tuple(span for _, span in result.rows)
+            else:
+                # Check actual current coverage, including a brand new read that
+                # has not been delivered yet, without counting it as delivered.
+                text = visible.get(position, "")
+                if not text.startswith(obs.heading):
+                    continue
+                _, spans = result.delivered_spans(text[len(obs.heading):])
+            shown = result.addresses(merge_spans(spans))
+            # Multiple adjacent visible reads can jointly cover a citation.
+            # A recalled page, in contrast, must support it on its own.
+            lines = tuple((a.start, (a.end or a.start) + 1) for a in shown
+                          if a.location == result.path and a.start is not None)
+            prior = () if position < before else seen.get(result.path, ())
+            covered = merge_spans((*prior, *lines))
+            supported = {r for r in matches if r.start is not None
+                         and covers(covered, ((r.start, (r.end or r.start) + 1),))}
+            if position < before:
+                if supported:
+                    return position
+                continue
+            seen[result.path] = covered
+            refs -= supported
+            if not refs:
+                break
+        return None
+
     def delivered(self, view: PromptView, step: int, ts: float, *, graph: CodeGraph | None = None) -> None:
         grep_reader = None
         grep_spans: dict[str, list[Span]] = defaultdict(list)
-        for position, text in enumerate(view.observations, view.offset):
+        if self.recall_cited:
+            self.recall_stats["pressure_turns"] += int(view.under_pressure)
+            self.recall_stats["recalled_turns"] += int(view.recalled is not None)
+        for position, text in view.indexed():
             obs = self._observations.get(position)
             if obs is None or not text.startswith(obs.heading):
                 continue

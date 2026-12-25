@@ -19,6 +19,10 @@ _OPTIONS = {"index": ("auto", *PROFILES), "protocol": ("auto", *PROTOCOLS),
                             ("auto", "on", "off"))}
 
 
+# CLI candidate only. Leave the frozen formal-v2 schema and Portal menu intact.
+_ALLOWED = {**_OPTIONS, "recall": ("auto", "cited")}
+
+
 @dataclass(frozen=True)
 class Techniques:
     index: Literal["auto", "code", "knowledge"] = "auto"
@@ -30,11 +34,14 @@ class Techniques:
     recursive: Toggle = "auto"
     resolve: Toggle = "auto"
     split: SplitMode = "auto"
+    recall: Literal["auto", "cited"] = "auto"
 
     def __post_init__(self) -> None:
-        for name, options in _OPTIONS.items():
+        for name, options in _ALLOWED.items():
             if getattr(self, name) not in options:
                 raise ValueError(f"{name} must be one of {', '.join(options)}")
+        if self.recall == "cited" and self.protocol == "v1":
+            raise ValueError("recall=cited requires protocol=v2")
         if self.consult == "on" and self.protocol == "v1":
             raise ValueError("consult=on requires protocol=v2")
         if self.global_view == "on" and self.index == "code":
@@ -51,7 +58,7 @@ class Techniques:
         if not isinstance(value, Mapping):
             raise ValueError("techniques must be an object")
         for name in value:
-            if name not in _OPTIONS:
+            if name not in _ALLOWED:
                 raise ValueError(f"Unknown technique {name!r}")
         return cls(**value)
 
@@ -105,7 +112,7 @@ class Techniques:
     def to_dict(self) -> dict[str, str]:
         values = asdict(self)
         # Older result rows omit the new switches when they use their defaults.
-        for name in ("recursive", "resolve", "split"):
+        for name in ("recursive", "resolve", "split", "recall"):
             if values[name] == "auto":
                 del values[name]
         return values

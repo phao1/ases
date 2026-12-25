@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -408,6 +408,9 @@ def _run(args: argparse.Namespace) -> int:
             exchange.recovery.focus_on_first = True
             exchange.recovery.history = ReadHistory()
             exchange.recovery.behavior = BehaviorCheck()
+        techniques = abilities.techniques(selected)
+        if standard and "board" in selected:
+            techniques = replace(techniques, recall="cited")
         parallel = standard and "experts" in selected
         edit = EditOptions(tool_mode=True, bash=bash, defer_index=True, show_map="map" in selected,
                            tool_names=names, on_split=split, recovery=exchange.recovery,
@@ -430,7 +433,7 @@ def _run(args: argparse.Namespace) -> int:
             ledger.set_run_caps(run_id, (MAX_CALLS, None))
             try:
                 result = solve_workspace(task, workdir, state_dir, window=window,
-                                         techniques=abilities.techniques(selected),
+                                         techniques=techniques,
                                          multi_agent="experts" in selected or "consult" in selected,
                                          max_steps=STANDARD_MAX_STEPS if standard else MAX_STEPS,
                                          max_calls=MAX_CALLS, profile=profile, key=key, redact=redact,
@@ -443,6 +446,8 @@ def _run(args: argparse.Namespace) -> int:
                                          on_action=on_action, edit_options=edit, opencode=opencode,
                                          on_region_count=regions if "map" in selected else None,
                                          reply_redactor=SecretRedactor(None, secrets=secrets))
+                if "recall" in result.meta:
+                    telemetry.update(result.meta["recall"])
                 if "source_metrics" in result.meta:
                     telemetry.update(result.meta["source_metrics"])
                     if steps := source_steps(result.meta):

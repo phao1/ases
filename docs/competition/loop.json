@@ -1,0 +1,14 @@
+{
+  "direction": "01-address",
+  "suite": "cross",
+  "source": "synthdocs/cross/tasks.jsonl",
+  "type": "T8",
+  "fixed": "protocol=v2,index=knowledge",
+  "variable": "recall",
+  "arms": [
+    "auto",
+    "cited"
+  ],
+  "test": "test_cited_recall.py",
+  "boundary": "test_recall_boundary.py"
+}

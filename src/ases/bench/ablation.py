@@ -119,6 +119,8 @@ def _markdown(report: dict) -> str:
 def _arms(switches: list[str], tasks: list[Task], group: str) -> dict[str, Techniques]:
     if not switches or set(switches) - Techniques.__dataclass_fields__.keys():
         raise ValueError("--switches must list one or more of " + ", ".join(Techniques.__dataclass_fields__))
+    if "recall" in switches and switches != ["recall"]:
+        raise ValueError("Run the recall ablation separately under protocol v2")
     multi = group == "C"
     all_qa = all(task.type in QA_TYPES for task in tasks)
     if group == "C1" and set(switches).intersection({"consult", "sweep", "recursive"}):
@@ -129,6 +131,8 @@ def _arms(switches: list[str], tasks: list[Task], group: str) -> dict[str, Techn
                       sweep="on" if multi and all_qa else "auto", verify="on", global_view="on",
                       recursive="on" if "recursive" in switches else "auto",
                       resolve="on" if "resolve" in switches else "auto")
+    if switches == ["recall"]:
+        return {"full": replace(full, recall="cited"), "no-recall": full}
     alternatives = {
         "index": {"index": "code", "global_view": "off"},
         "protocol": {"protocol": "v1", "consult": "off", **({"resolve": "off"} if full.resolve == "on" else {})},

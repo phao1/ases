@@ -144,7 +144,7 @@ def _telemetry(value: dict) -> dict:
                 *OPENING_COUNTERS,
                 "output_cutoffs", "reasoning_cutoffs", "extended_output", "resumed_after_cutoff", "recovery_expert",
                 "reasoning_wait_ms", "reasoning_output_tokens", "focused_turns", "closing_turns",
-                "focus_after", "reasoning_relapses",
+                "focus_after", "reasoning_relapses", "pressure_turns", "recalled_turns",
                 "after_focus_turns", "after_focus_cutoffs", "archived_reads", "archive_references", "archive_rereads",
                 "last_test_step", *(f"turns_{kind}" for kind in TURN_KINDS),
                 "step_limit", "step_closing_turns", "last_change_step",

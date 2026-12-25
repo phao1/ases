@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import textwrap
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -119,13 +120,21 @@ def worker_claims(text: str) -> tuple[Claim, ...]:
 
 @dataclass
 class PromptView:
-    """The observation suffix and scratchpad selected by the prompt budget."""
+    """The selected observations and scratchpad selected by the prompt budget."""
 
     observations: list[str] = field(default_factory=list)
     offset: int = 0
     scratchpad: str = ""
     has_map: bool = False
     board_claims: list[Claim] = field(default_factory=list)
+    positions: tuple[int, ...] = ()
+    recalled: int | None = None
+    under_pressure: bool = False
+
+    def indexed(self) -> Iterator[tuple[int, str]]:
+        if self.positions:
+            return zip(self.positions, self.observations, strict=True)
+        return enumerate(self.observations, self.offset)
 
 
 @dataclass
@@ -171,7 +180,7 @@ class OrchestratorHandoff:
                 self.recorder.record("load", step=step, ts=ts, src=f"index:{name}", dst="orchestrator",
                                      addresses=(Address("map"),))
                 self.seen_directories.add(name)
-        for i, text in enumerate(view.observations, view.offset):
+        for i, text in view.indexed():
             if (obs := self.observations.get(i)) is None or not text.startswith(obs.heading):
                 continue
             body = text[len(obs.heading):]
@@ -199,7 +208,7 @@ class OrchestratorHandoff:
 
     def finish(self, view: PromptView, step: int, claims: tuple[Claim, ...]) -> None:
         retained = [*text_claims(view.scratchpad), *view.board_claims]
-        for i, text in enumerate(view.observations, view.offset):
+        for i, text in view.indexed():
             if (obs := self.observations.get(i)) is not None and text.startswith(obs.heading):
                 retained.extend(obs.claims(text))
         self.recorder.record("claim", step=step, src="orchestrator", dst=FINAL_CONTEXT, claims=retained)

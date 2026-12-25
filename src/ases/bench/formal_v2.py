@@ -242,6 +242,8 @@ def freeze(root: Path, *, source: SourceRevision, profile: ModelProfile, kernel:
     path = root / "protocol.json"
     if path.exists():
         raise ValueError(f"A formal protocol already exists in {root}")
+    if techniques.recall != "auto":
+        raise ValueError("Recall is a dev experiment, outside frozen ecc-v2")
     conditions = _selected_techniques(techniques)
     seeds = _new_seeds(seed_count)
     task_files = _task_files(seeds)

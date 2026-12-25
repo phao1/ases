@@ -90,7 +90,7 @@ def execution_evidence(trace: dict) -> dict:
         if type(limit := ases.get("scout_timeout_s")) is int and 0 < limit < 100_000:
             result["ases"]["scout_timeout_s"] = limit
         calls = ases.get("calls", {})
-        result["ases"].update({k: ases[k] for k in OPENING_COUNTERS
+        result["ases"].update({k: ases[k] for k in (*OPENING_COUNTERS, "pressure_turns", "recalled_turns")
                                if type(ases.get(k)) is int and ases[k] >= 0})
         result["ases"].update(numeric_metrics(ases))
         result["ases"]["calls"] = {role: calls[role] for role in ("opencode", "main", "expert", "consult")

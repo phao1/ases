@@ -462,9 +462,9 @@ def _compose_segments(system: str, the_map: str, st: LoopState, obs: list[str], 
                       board: object | None, map_shrunk: bool, window: int, budget: int, *,
                       offset: int = 0) -> dict:
     """Token account for one assembled prompt (segment-attributed; sums to ``total_tokens``)."""
-    items = [{"index": index, "global_index": offset + i, "tokens": tokens.estimate(text), "kept": True,
+    items = [{"index": index, "global_index": index, "tokens": tokens.estimate(text), "kept": True,
               "action": st.obs_actions[index] if index < len(st.obs_actions) else ""}
-             for i, (index, text) in enumerate(zip(kept, obs))]
+             for index, text in zip(kept, obs)]
     segments = [
         {"kind": "system", "tokens": tokens.estimate(system), "kept": True},
         {"kind": "map", "tokens": tokens.estimate(the_map), "kept": True, "truncated": map_shrunk},
@@ -521,6 +521,9 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
     map_shrunk = False
     map_evicted = False
     obs_truncated = False
+    recall = context is not None and context.recall_cited and not (recovery and recovery.compact)
+    recalled = None
+    pressure = False
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this
         # keeps the provider's prefix cache valid from one step to the next.
@@ -539,15 +542,41 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                 if projected != obs:
                     obs = projected
                     continue
+            if recall and kept and kept[0] > 0 and context is not None and board is not None:
+                pressure = True
+                recall = False
+                # Swap one old browse result only. The newest tool result and
+                # the count, window, recovery and output reserves are protected.
+                victim = kept[0]
+                if (len(kept) > 1 and victim < len(st.obs_actions)
+                        and st.obs_actions[victim] in {"grep", "list_files", "list_regions", "expand"}):
+                    archive = recovery.history if recovery else None
+                    excluded = {i for i, r in archive.reads.items() if r.fold or r.stale} if archive else set()
+                    candidate = context.cited_page(dict(zip(kept, obs)), st.scratchpad, board.entries, excluded)
+                    if candidate is not None:
+                        page = st.observations[candidate]
+                        # In tool mode JSON escaping is charged to the prompt.
+                        def cost(text: str) -> int:
+                            return tokens.estimate(json.dumps(text, ensure_ascii=False) if tool_mode else text)
+                        if cost(page) < cost(obs[0]):
+                            recalled = candidate
+                            kept[0], obs[0] = candidate, page
+                            continue
             if view is not None:
                 view.observations = obs
-                view.offset = len(st.observations) - len(obs)
+                view.offset = kept[0] if obs else len(st.observations)
+                view.positions = tuple(kept) if recalled is not None else ()
+                view.recalled = recalled
+                view.under_pressure = pressure
                 view.scratchpad = st.scratchpad
                 view.has_map = bool(the_map)
                 if board is not None:
                     view.board_claims = [entry.handoff("retained") for entry in board.entries]
             if trace is not None:
-                offset = len(st.observations) - len(obs)
+                offset = kept[0] if obs else len(st.observations)
+                if recalled is not None:
+                    trace.instant("recall", "context", args={"address": f"ctx:obs#{recalled}",
+                                  "replaced": victim}, agent="orchestrator")
                 info = _compose_segments(system, the_map or "", st, obs, kept, board, map_shrunk,
                                          window, budget, offset=offset)
                 trace.record("compose", "context", dur_us=trace.now() - started, args=info,
@@ -590,7 +619,7 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                              agent="orchestrator")
         elif obs:
             dropped = kept[0]
-            obs = []
+            obs, kept = [], []
             if trace is not None and dropped not in st.evicted:
                 st.evicted.add(dropped)
                 trace.record("evict", "context", args={"index": dropped, "reason": "token_budget",
@@ -693,7 +722,7 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
     if view is not None:
         def delivered() -> None:
             if history is not None:
-                history.delivered(view.observations, view.offset)
+                history.delivered(view.observations, view.offset, view.positions)
             if context is not None:
                 context.delivered(view, st.steps, started, graph=idx.graph)
             if handoff is not None:
@@ -955,6 +984,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
     sources = source_trace.SourceTrace(idx, hierarchy=selected.global_view == "on") if source_trace.enabled() else None
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on", trace=trace) as context:
+        if context is not None:
+            context.recall_cited = selected.recall == "cited"
         outcome = _solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window, max_steps=max_steps,
                             multi_agent=multi_agent, on_event=on_event, stop_on_overflow=stop_on_overflow,
                             recorder=recorder, context=context, techniques=selected,
@@ -966,6 +997,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                            context.board.entries.values() if context else ())
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
+        if context.recall_cited:
+            outcome.meta["recall"] = context.recall_stats
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
     if split is not None:
@@ -1242,6 +1275,8 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                if source_trace.enabled() else None)
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
                       large_python=view is None, verify=selected.verify == "on", trace=trace) as context:
+        if context is not None:
+            context.recall_cited = selected.recall == "cited"
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
                               run_check=run_check, recorder=recorder, context=context, techniques=selected,
@@ -1252,6 +1287,8 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                            context.board.entries.values() if context else ())
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
+        if context.recall_cited:
+            outcome.meta["recall"] = context.recall_stats
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
     return outcome
