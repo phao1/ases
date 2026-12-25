@@ -18,6 +18,7 @@ from ases.core.context_sources import log_address
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import Claim, ContextMessage, Coverage
 from ases.core.sweep import Candidate, expert_concurrency, lead_batches, merge_candidates, reduce_candidates
+from ases.core.trace import TraceRecorder, prompt_budget
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.knowledge.address import Address
 from ases.knowledge.spans import SourceReader
@@ -104,6 +105,7 @@ class _Session:
     limit: int
     recorder: HandoffRecorder | None
     step: int
+    trace: TraceRecorder | None = None
     calls: int = 0
     stopped: bool = False
     failures: list[str] = field(default_factory=list)
@@ -118,11 +120,48 @@ class _Session:
         call_run = f"{self.run_id}.consult"
         user = prefix + chunk.text
         started = time.time()
+        lane = self.trace.lane("expert:consult") if self.trace is not None else 1
+        t_compose = self.trace.now() if self.trace is not None else 0
+        if self.trace is not None:
+            self.trace.record("expert_compose", "expert", dur_us=self.trace.now() - t_compose, args={
+                "region": chunk.region, "loaded_addresses": [str(a) for a in chunk.log_addresses()],
+                "unseen": chunk.unseen, "total_tokens": tokens.estimate(_SYSTEM) + tokens.estimate(user),
+                "round": number},
+                agent=f"expert:consult:{chunk.region}", tid=lane)
+        prompt_tokens = tokens.estimate(_SYSTEM) + tokens.estimate(user)
+        budget = prompt_budget(prompt_tokens, self.window, self.output)
+        expert_input = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}]
+        if not budget["ok"]:
+            if self.trace is not None:
+                self.trace.record("expert_llm_call", "llm", dur_us=0, args={
+                    "run_id": call_run, "region": chunk.region, "round": number,
+                    "input": expert_input, "output": "", "error": "preflight_overflow", **budget},
+                    agent=f"expert:consult:{chunk.region}", trigger=f"consult_round_{number}", tid=lane)
+            return ContextOverflow("predicted context overflow")
+        t_llm = self.trace.now() if self.trace is not None else 0
         try:
-            reply = self.llm.chat([{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}],
-                                  run_id=call_run, window=self.window, max_tokens=self.output, json_mode=True)
+            reply = self.llm.chat(expert_input, run_id=call_run, window=self.window,
+                                  max_tokens=self.output, json_mode=True)
         except (BudgetExhausted, ContextOverflow, LLMError, OSError, RecursionError) as exc:
+            if self.trace is not None:
+                self.trace.record("expert_llm_call", "llm", dur_us=self.trace.now() - t_llm, args={
+                    "run_id": call_run, "region": chunk.region, "round": number,
+                    "input": expert_input, "output": "", "error": type(exc).__name__, **budget},
+                    agent=f"expert:consult:{chunk.region}", trigger=f"consult_round_{number}", tid=lane)
             return exc
+        if self.trace is not None:
+            usage = getattr(reply, "usage", {}) or {}
+            self.trace.record("expert_llm_call", "llm", dur_us=self.trace.now() - t_llm, args={
+                "run_id": call_run,
+                "region": chunk.region,
+                "prompt_tokens": usage.get("prompt_tokens", prompt_tokens),
+                "completion_tokens": usage.get("completion_tokens", tokens.estimate(reply.text)),
+                "round": number,
+                "input": expert_input,
+                "output": reply.text,
+                "window": budget["window"], "max_tokens": budget["max_tokens"],
+                "reasoning_reserve": budget["reasoning_reserve"]},
+                agent=f"expert:consult:{chunk.region}", trigger=f"consult_round_{number}", tid=lane)
 
         if self.recorder is not None:
             self.recorder.record("load", step=self.step, ts=started, src="repository", dst=src,
@@ -164,10 +203,15 @@ class _Session:
             self.failures.append(f"Round {number}: question and instructions leave too little source budget")
             self.stopped = True
             return ()
-        premises = _as_message(previous, f"round {number - 1}").render(room // 2) if previous else "(none)"
+        premises = _as_message(previous, f"round {number - 1}").render(room // 2, trace=self.trace) if previous else "(none)"
         prefix = heading + premise_heading + premises + source_heading
         shown = _shown(premises, previous)
         room -= tokens.estimate(premises)
+        if self.trace is not None:
+            self.trace.instant("premises", "expert", args={
+                "round": number, "premise_count": len(shown),
+                "premise_ids": [entry.id for entry in shown]},
+                agent="expert:consult")
         chunks = source_chunks(regions, self.reader, room, self.failures)
         messages = []
 
@@ -212,7 +256,8 @@ class _Session:
             try:
                 decision = reduce_candidates(batch, payload, self.llm, self.run_id, self.window, self.recorder,
                                              self.step, system=system, output=self.output,
-                                             call_run_id=f"{self.run_id}.consult", stop_on_budget=True)
+                                             call_run_id=f"{self.run_id}.consult", stop_on_budget=True,
+                                             trace=self.trace)
             except BudgetExhausted:
                 self.failures.append("Lead: BudgetExhausted")
                 break
@@ -225,7 +270,7 @@ class _Session:
 def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, llm: LLMClient, run_id: str,
             window: int, observation_budget: int, board: Blackboard, max_calls: int,
             recorder: HandoffRecorder | None = None, step: int = 0, omit: tuple[Path, ...] = (),
-            allow_nodes: bool = True) -> ConsultResult:
+            allow_nodes: bool = True, trace: TraceRecorder | None = None) -> ConsultResult:
     """Post each round in source order, then pass its claims to the next round within the window."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Consult requires a nonempty question.")
@@ -240,7 +285,7 @@ def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, 
     view = idx.knowledge
     reader = SourceReader(workdir, idx.graph, omit=(*omit, *(view.omit if view else ())), large_python=view is None,
                           strict_lines=True, extended=view is not None)
-    session = _Session(reader, board, llm, run_id, window, max_calls, recorder, step)
+    session = _Session(reader, board, llm, run_id, window, max_calls, recorder, step, trace=trace)
     entries: tuple[Entry, ...] = ()
     completed = 0
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -260,7 +305,7 @@ def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, 
     if session.failures:
         summary += "\nIncomplete coverage or reduction: " + "; ".join(session.failures)
     header = tokens.truncate_to(summary, observation_budget // 2, marker="…")
-    detail = _as_message(entries, "consult").render(observation_budget - tokens.estimate(header + "\n"))
+    detail = _as_message(entries, "consult").render(observation_budget - tokens.estimate(header + "\n"), trace=trace)
     if tokens.estimate(header + "\n" + detail) > observation_budget:
         return ConsultResult(header, calls=session.calls)
     return ConsultResult(header + "\n" + detail, _shown(detail, entries), session.calls)

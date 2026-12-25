@@ -16,6 +16,7 @@ from ases.core.blackboard import Blackboard, Entry
 from ases.core.context_sources import log_spans, template_locations
 from ases.core.grep import GrepResult, Hit
 from ases.core.handoff import Address as LogAddress, HandoffRecorder
+from ases.core.trace import TraceRecorder
 from ases.core.handoff_context import PromptView
 from ases.core.messages import PROTOCOLS, Claim, ContextMessage, ProtocolVersion
 from ases.index.codegraph import CodeGraph
@@ -91,10 +92,11 @@ class _Observation:
 
 class ProtocolRun:
     def __init__(self, workdir: Path, recorder: HandoffRecorder | None, *, omit: tuple[Path, ...],
-                 large_python: bool, verify: bool = True) -> None:
+                 large_python: bool, verify: bool = True, trace: TraceRecorder | None = None) -> None:
         self.root, self.omit, self.large_python = workdir.resolve(), omit, large_python
-        self.board = Blackboard(recorder)
+        self.board = Blackboard(recorder, trace=trace)
         self.recorder = recorder
+        self.trace = trace
         self.verify = verify
         self._read: dict[str, tuple[Span, ...]] = {}
         self._generations: dict[str, int] = {}
@@ -106,7 +108,14 @@ class ProtocolRun:
                             extended=not self.large_python)
 
     def receive(self, messages: tuple[ContextMessage, ...], graph: CodeGraph, *, step: int) -> tuple[Entry, ...]:
-        return self.board.receive(messages, self.reader(graph), step=step)
+        entries = self.board.receive(messages, self.reader(graph), step=step)
+        if self.trace is not None:
+            for message in messages:
+                self.trace.instant("coverage", "expert", args={
+                    "src": message.src, "seen": list(message.coverage.seen),
+                    "unseen": list(message.coverage.unseen)},
+                    agent=message.src, tid=self.trace.lane(message.src))
+        return entries
 
     def read(self, action: str, args: dict, graph: CodeGraph, budget: int) -> ToolResult:
         if action == "read_symbol":
@@ -235,9 +244,14 @@ class ProtocolRun:
             obs.delivered = shown
             key = result.virtual or result.path
             self._read[key] = merge_spans((*self._read.get(key, ()), *spans))
+            addresses = result.addresses(merge_spans(spans))
             if self.recorder is not None:
                 self.recorder.record("load", step=step, ts=ts, src=f"tool:{obs.action}", dst="orchestrator",
-                                     addresses=result.addresses(merge_spans(spans)))
+                                     addresses=addresses)
+                if self.trace is not None:
+                    self.trace.instant("load", "context", args={"src": f"tool:{obs.action}",
+                                                                "addresses": [str(a) for a in addresses]},
+                                       agent="orchestrator")
         for path, spans in grep_spans.items():
             self._read[path] = merge_spans((*self._read.get(path, ()), *spans))
 
@@ -303,7 +317,7 @@ def answer_items(kind: str, value: object, answer: str) -> list[str] | None:
 @contextmanager
 def protocol_run(protocol: ProtocolVersion, workdir: Path, run_id: str, state_dir: Path | None,
                  recorder: HandoffRecorder | None, *, omit: tuple[Path, ...],
-                 large_python: bool, verify: bool = True) -> Iterator[ProtocolRun | None]:
+                 large_python: bool, verify: bool = True, trace: TraceRecorder | None = None) -> Iterator[ProtocolRun | None]:
     if protocol not in PROTOCOLS:
         raise ValueError("protocol must be v1 or v2")
     if protocol == "v1":
@@ -311,7 +325,7 @@ def protocol_run(protocol: ProtocolVersion, workdir: Path, run_id: str, state_di
         return
     state = (state_dir or workdir / ".ases").resolve()
     blocked = (*omit, state) if state.is_relative_to(workdir.resolve()) and state != workdir.resolve() else omit
-    ctx = ProtocolRun(workdir, recorder, omit=blocked, large_python=large_python, verify=verify)
+    ctx = ProtocolRun(workdir, recorder, omit=blocked, large_python=large_python, verify=verify, trace=trace)
     try:
         yield ctx
     finally:

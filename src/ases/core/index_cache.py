@@ -184,9 +184,12 @@ def _load_knowledge(root: Path, state_dir: Path, run_id: str, window: int,
 def load_or_build(root: Path, state_dir: Path, *, run_id: str, window: int,
                   profile: IndexProfile = "code", halo_tokens: int = 0,
                   summaries: bool = False, llm: LLMClient | None = None,
-                  omit: tuple[Path, ...] = ()) -> orchestrator.Index:
+                  omit: tuple[Path, ...] = (), trace: object | None = None,
+                  trigger: str = "solve") -> orchestrator.Index:
     if profile == "knowledge":
-        return _load_knowledge(root, state_dir, run_id, window, halo_tokens, summaries, llm, omit)
+        index = _load_knowledge(root, state_dir, run_id, window, halo_tokens, summaries, llm, omit)
+        orchestrator.trace_index(trace, index, event="index_build", trigger=trigger, window=window)
+        return index
     if profile != "code":
         raise ValueError("Unknown index profile")
     if state_dir != root and state_dir.is_relative_to(root):
@@ -194,15 +197,19 @@ def load_or_build(root: Path, state_dir: Path, *, run_id: str, window: int,
     digest, sources = _tree(root, state_dir, omit)
     path = state_dir / "index" / digest
     cached = _read_index(path, root, window, sources)
+    status = "index_build"
     if cached is None:
         index = orchestrator.build_index(root, llm=None, run_id=run_id, window=window, paths=sources, omit=omit)
         if _tree(root, state_dir, omit)[0] != digest:
+            orchestrator.trace_index(trace, index, event="index_build", trigger="tree_changed", window=window)
             return index
     else:
         index, changed_window = cached
         index.omit = omit
         if not changed_window:
+            orchestrator.trace_index(trace, index, event="index_cache_hit", trigger=trigger, window=window)
             return index
+        status = "index_rebuild"
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {"version": _VERSION, "window": window, "graph": index.graph.to_json(), "repo_map": index.repo_map,
             "regions": [asdict(region) for region in index.regions]}
@@ -210,4 +217,5 @@ def load_or_build(root: Path, state_dir: Path, *, run_id: str, window: int,
         staged = Path(temp) / "index.json"
         staged.write_text(json.dumps(data), encoding="utf-8", newline="\n")
         atomic_replace(staged, path)
+    orchestrator.trace_index(trace, index, event=status, trigger=trigger, window=window)
     return index

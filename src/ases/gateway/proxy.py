@@ -427,6 +427,11 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                 invalid_body = True
             if "messages" in request and custom:
                 request, prompt_estimate = profile_request(request, profile, window, job=job)
+                if no_think:
+                    # Custom profiles bypass `_rewrite`; apply the same no_think policy here so
+                    # `make_server(no_think=True)` (default, `ases serve` without `--think`) disables
+                    # thinking for custom profiles exactly like the built-in profile.
+                    request["thinking"] = {"type": "disabled"}
                 raw = encode_request(request)
             else:
                 changed_model = (profile is not None and "messages" in request and request.get("model") != profile.model)

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ases import tokens
 from ases.index import codegraph
+from ases.repository import MAX_SOURCE_BYTES
 
 from .address import Address
 from .definitions import Declaration
@@ -18,8 +19,8 @@ from .logs import LogSummary, is_log, summarize_log
 from .references import References
 from .settings import CONFIG_SUFFIXES, config_keys
 from .sources import (
-    CodeSource, ConfigSource, DocumentSource, TextSource, Unit, content_hash, has_headings, read_index_source,
-    source_paths,
+    CodeSource, ConfigSource, DocumentSource, TextSource, Unit, content_hash, fragment_units, has_headings,
+    read_index_source, source_paths,
 )
 from .sql import sql_declarations
 
@@ -95,11 +96,21 @@ def _declaration_units(path: str, text: str, prefix: str, declarations: list[Dec
     return result
 
 
+def _oversized(path: Path) -> bool:
+    if path.suffix == ".java":
+        return False
+    try:
+        return path.stat().st_size > MAX_SOURCE_BYTES
+    except OSError:
+        return False
+
+
 def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path, ...] = (),
           include_tests: bool = False) -> KnowledgeGraph:
     root = root.resolve()
     selected = None if paths is None else set(paths)
-    sources = {p.relative_to(root): p for p in source_paths(root, omit=omit, include_tests=include_tests)
+    sources = {p.relative_to(root): p for p in source_paths(root, omit=omit, include_tests=include_tests,
+                                                            include_oversized=True)
                if selected is None or p in selected}
     code_paths = [(rel, path) for rel, path in sources.items() if rel.suffix in codegraph.CODE_SUFFIXES]
 
@@ -130,7 +141,7 @@ def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path
             hashes[name] = summary.raw_hash
             kinds[name] = "log"
             continue
-        if (text := read_index_source(path)) is None:
+        if (text := read_index_source(path, allow_oversized=True)) is None:
             continue
         files[name] = code.files[name] if name in code.files else tokens.estimate(text)
         hashes[name] = content_hash(text)
@@ -182,7 +193,7 @@ def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path
             units[name] = [Unit(address, "log summary", f"Log summary for {relative.name}", files[name],
                                 refs.find(name, summary.text), content_hash(summary.text))]
             continue
-        if name not in files or (text := read_index_source(path)) is None:
+        if name not in files or (text := read_index_source(path, allow_oversized=True)) is None:
             continue
         if name in code_adapter.by_file:
             entries = code_adapter.units(name, text, refs.find_code(name, text))
@@ -190,14 +201,18 @@ def build(root: Path, *, paths: Collection[Path] | None = None, omit: tuple[Path
             prefix, declarations = structured[name]
             entries = (_declaration_units(name, text, prefix, declarations, refs)
                        if declarations else TextSource(refs).units(name, text))
-        elif name in headings:
+        elif name in headings and headings[name]:
             entries = DocumentSource(refs, headings[name]).units(name, text)
         elif name in configs:
             entries = ConfigSource(refs, configs[name]).units(name, text)
+        elif _oversized(path):
+            entries = fragment_units(name, text, refs)
         else:
             entries = TextSource(refs).units(name, text)
             if refs.structured_paths:
-                entries[0] = replace(entries[0], refs=list(dict.fromkeys((*entries[0].refs, *refs.find_code(name, text)))))
+                entries[0] = replace(
+                    entries[0],
+                    refs=list(dict.fromkeys((*entries[0].refs, *refs.find_code(name, text)))))
         units[name] = entries
 
     refs.addresses.update((unit.address, path) for path, entries in units.items() for unit in entries)

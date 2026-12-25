@@ -19,6 +19,7 @@ from ases.paths import repo_relative
 from ases.repository import MAX_SOURCE_BYTES, excluded, is_source, repo_files
 
 from .address import Address
+from .fragments import plan
 from .headings import Section, sections
 from .logs import is_log
 from .references import References
@@ -82,7 +83,8 @@ def _git_ignored(root: Path, candidates: list[Path]) -> set[str]:
     return {item.decode("utf-8", errors="surrogateescape") for item in result.stdout.split(b"\0") if item}
 
 
-def source_paths(root: Path, *, omit: tuple[Path, ...] = (), include_tests: bool = False) -> Iterator[Path]:
+def source_paths(root: Path, *, omit: tuple[Path, ...] = (), include_tests: bool = False,
+                 include_oversized: bool = False) -> Iterator[Path]:
     relatives = list(repo_files(root, omit=(root / ".ases", *omit)))
     ignored = _git_ignored(root, relatives)
     java = JavaPaths(root)
@@ -95,7 +97,8 @@ def source_paths(root: Path, *, omit: tuple[Path, ...] = (), include_tests: bool
         if java_file and not java.allowed(relative, include_tests=include_tests):
             continue
         path = source_path(root, relative.as_posix(), omit=omit)
-        if path is not None and (java_file or is_log(relative) or path.stat().st_size <= MAX_SOURCE_BYTES):
+        if path is not None and (java_file or is_log(relative) or include_oversized
+                                 or path.stat().st_size <= MAX_SOURCE_BYTES):
             yield path
 
 
@@ -121,8 +124,21 @@ def read_source(path: Path, *, max_bytes: int | None = MAX_SOURCE_BYTES,
         return None
 
 
-def read_index_source(path: Path) -> str | None:
-    return read_source(path, max_bytes=None if path.suffix == ".java" else MAX_SOURCE_BYTES)
+def read_index_source(path: Path, *, allow_oversized: bool = False) -> str | None:
+    limit = None if path.suffix == ".java" or allow_oversized else MAX_SOURCE_BYTES
+    return read_source(path, max_bytes=limit)
+
+
+def fragment_units(path: str, text: str, references: References) -> list[Unit]:
+    """Address an oversized file by contiguous line fragments (docs/22 §2)."""
+    lines = text.splitlines(keepends=True)
+    units = []
+    for fragment in plan(path, text):
+        source = "".join(lines[fragment.start - 1:fragment.end])
+        address = str(Address("lines", path, start=fragment.start, end=fragment.end))
+        units.append(Unit(address, "fragment", fragment.title, tokens.estimate(source),
+                          references.find(path, source), content_hash(source)))
+    return units
 
 
 class CodeSource:

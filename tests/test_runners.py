@@ -137,8 +137,9 @@ def test_c_solver_receives_public_task_and_small_window(ctx, tasks, monkeypatch)
     task = tasks[0]
     module = ModuleType("ases.core.orchestrator")
 
-    def solve(public, workdir, *, llm, pi, run_id, window, multi_agent, on_region_count):
+    def solve(public, workdir, *, llm, pi, run_id, window, multi_agent, on_region_count, trace=None):
         assert multi_agent is True
+        assert trace is not None and hasattr(trace, "spans_path")
         assert public.answer is None and public.meta == {} and public.hidden_tests == {}
         assert public.prompt.startswith(task.prompt) and public.prompt.endswith("ANSWER=<integer>.")
         assert workdir.name == run_id and window == ctx.small_window
@@ -177,7 +178,7 @@ def test_c_task_fuse_uses_regional_limits(ctx, tasks, monkeypatch, group, region
     task = tasks[0]
     run_id = f"{group}-{task.id}-r0"
 
-    def index(workdir, *, llm, run_id, window, cards_dir):
+    def index(workdir, *, llm, run_id, window, cards_dir, **kwargs):
         directory = [Region(f"r{i}", [f"m{i}.py"], 4) for i in range(regions)]
         return orchestrator.Index(CodeGraph(workdir), "map", directory, orchestrator.Budgets.for_window(window))
 

@@ -27,7 +27,7 @@ from ases.agents.isolation import Isolation
 from ases.agents.kernels import Kernel
 from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task
-from ases.config import Budget
+from ases.config import Budget, SWEEP_MIN_REGIONS
 from ases.core import git_patch, repository_tools, source_trace, tools
 from ases.core.answer_review import AUDIT_TYPES, AnswerReview, Disputes
 from ases.core.bash import BashResult
@@ -48,6 +48,7 @@ from ases.core.region_directory import LIST_REGIONS_TOOL, list_regions, region_d
 from ases.core.review_source import ReviewSource
 from ases.core.sweep import sweep
 from ases.core.techniques import Techniques
+from ases.core.trace import TraceRecorder
 from ases.gateway.chat import estimate_prompt
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.index import codegraph, partition, repomap
@@ -139,6 +140,49 @@ def _flat_map(idx: Index) -> str:
     return region_directory(idx.regions, idx.budgets.map_max)[0]
 
 
+def _tree_depth(tree: object) -> int:
+    """Longest root->leaf depth of a KnowledgeTree (iterative, cycle-safe)."""
+    nodes = getattr(tree, "nodes", {}) or {}
+    root = getattr(tree, "root", None)
+    if root is None or root not in nodes:
+        return 0
+    depth, stack, seen = 0, [(root, 0)], set()
+    while stack:
+        node_id, level = stack.pop()
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        depth = max(depth, level)
+        node = nodes.get(node_id)
+        for child in getattr(node, "children", ()) or ():
+            stack.append((child, level + 1))
+    return depth
+
+
+def index_trace_args(index: "Index", *, event: str, trigger: str, window: int = 0) -> dict:
+    """Structured summary of an index build/cache decision (design §3)."""
+    args = {
+        "event": event, "trigger": trigger, "index_profile": index.profile, "window": window,
+        "files": len(getattr(index.graph, "files", {}) or {}),
+        "symbols": len(getattr(index.graph, "symbols", {}) or {}),
+        "regions": [{"id": r.id, "files": len(r.files), "tokens": r.tokens, "oversized": r.oversized}
+                    for r in index.regions],
+    }
+    tree = getattr(index.knowledge, "tree", None) if index.knowledge is not None else None
+    if tree is not None:
+        args["tree_nodes"] = len(getattr(tree, "nodes", {}) or {})
+        args["tree_depth"] = _tree_depth(tree)
+    return args
+
+
+def trace_index(trace: "TraceRecorder | None", index: "Index", *, event: str = "index",
+                trigger: str = "solve", window: int = 0) -> None:
+    """Emit one ``index`` event (build/rebuild/cache-hit) with counts and partition detail."""
+    if trace is not None:
+        trace.instant("index", "index", args=index_trace_args(index, event=event, trigger=trigger, window=window),
+                      agent="orchestrator")
+
+
 def _indexed_techniques(techniques: Techniques, idx: Index, protocol: ProtocolVersion | None, *,
                         multi_agent: bool, qa: bool) -> Techniques:
     selected = techniques.with_aliases(protocol=protocol).for_run(default_index=idx.profile,
@@ -153,7 +197,8 @@ def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: in
                 cards_dir: Path | None = None, include_tests: bool = False,
                 paths: Collection[Path] | None = None, profile: IndexProfile = "code",
                 halo_tokens: int = 0, summaries: bool = False, previous: Index | None = None,
-                omit: tuple[Path, ...] = ()) -> Index:
+                omit: tuple[Path, ...] = (), trace: "TraceRecorder | None" = None,
+                trigger: str = "solve") -> Index:
     if profile == "knowledge":
         if cards_dir is not None:
             cards_dir = cards_dir.resolve()
@@ -167,7 +212,9 @@ def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: in
         view = build_view(graph, region_cap=b.region_cap, window=window, run_id=run_id,
                           halo_tokens=halo_tokens, omit=omit, summaries=summaries, llm=llm,
                           summary_cache=cards_dir, previous=previous.knowledge if previous else None)
-        return Index(graph.code, view.tree.render(b.map_max), view.regions, b, view)
+        idx = Index(graph.code, view.tree.render(b.map_max), view.regions, b, view)
+        trace_index(trace, idx, event="index_build", trigger=trigger, window=window)
+        return idx
     if profile != "code":
         raise ValueError("Unknown index profile")
     graph = codegraph.build(workdir, include_tests=include_tests, paths=paths)
@@ -175,7 +222,9 @@ def build_index(workdir: Path, *, llm: LLMClient | None, run_id: str, window: in
     if llm is not None and cards_dir is not None:
         from ases.index.cards import build_cards
         cards = build_cards(graph, llm, run_id=f"{run_id}.index", window=window, cache_dir=cards_dir)
-    return index_for_window(graph, window, cards=cards, omit=omit)
+    idx = index_for_window(graph, window, cards=cards, omit=omit)
+    trace_index(trace, idx, event="index_build", trigger=trigger, window=window)
+    return idx
 
 
 # --------------------------------------------------------------------------------------------
@@ -405,6 +454,28 @@ class LoopState:
     observations: list[str] = field(default_factory=list)
     steps: int = 0
     trace: list[dict] = field(default_factory=list)
+    obs_actions: list[str] = field(default_factory=list)
+    evicted: set[int] = field(default_factory=set)
+
+
+def _compose_segments(system: str, the_map: str, st: LoopState, obs: list[str], kept: list[int],
+                      board: object | None, map_shrunk: bool, window: int, budget: int, *,
+                      offset: int = 0) -> dict:
+    """Token account for one assembled prompt (segment-attributed; sums to ``total_tokens``)."""
+    items = [{"index": index, "global_index": offset + i, "tokens": tokens.estimate(text), "kept": True,
+              "action": st.obs_actions[index] if index < len(st.obs_actions) else ""}
+             for i, (index, text) in enumerate(zip(kept, obs))]
+    segments = [
+        {"kind": "system", "tokens": tokens.estimate(system), "kept": True},
+        {"kind": "map", "tokens": tokens.estimate(the_map), "kept": True, "truncated": map_shrunk},
+        {"kind": "task", "tokens": tokens.estimate(st.task_text), "kept": True},
+        {"kind": "observations", "tokens": sum(item["tokens"] for item in items), "kept": True, "items": items},
+    ]
+    if board is not None:
+        segments.append({"kind": "board", "tokens": tokens.estimate(board.text), "kept": True})
+    segments.append({"kind": "scratchpad", "tokens": tokens.estimate(st.scratchpad or "(empty)"), "kept": True})
+    total = sum(segment["tokens"] for segment in segments)
+    return {"window": window, "budget": budget, "total_tokens": total, "segments": segments, "offset": offset}
 
 
 def _prompt_size(messages: list[dict], *, tool_mode: bool) -> int:
@@ -413,7 +484,8 @@ def _prompt_size(messages: list[dict], *, tool_mode: bool) -> int:
 
 def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "Budgets", *,
              view: PromptView | None = None, context: ProtocolRun | None = None,
-             tool_mode: bool = False, recovery: EditRecovery | None = None) -> list[dict]:
+             tool_mode: bool = False, recovery: EditRecovery | None = None,
+             trace: TraceRecorder | None = None) -> list[dict]:
     """Assemble the prompt under budget: drop old observations, then shrink the map."""
     budget = window - MAX_OUTPUT - 200
     obs = st.observations[-b.obs_keep:]
@@ -434,6 +506,21 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
         if guidance:
             instruction += " " + guidance
     history = recovery.history if recovery is not None and not recovery.compact else None
+    kept = list(range(len(st.observations) - len(obs), len(st.observations)))
+    started = trace.now() if trace is not None else 0
+    if trace is not None:
+        # Only report observations that leave the working set this step (not the whole backlog).
+        for index in range(len(st.observations) - len(obs)):
+            if index in st.evicted:
+                continue
+            st.evicted.add(index)
+            trace.record("evict", "context", args={"index": index, "reason": "fifo_obs_keep",
+                                                   "tokens": tokens.estimate(st.observations[index]),
+                                                   "action": st.obs_actions[index] if index < len(st.obs_actions) else ""},
+                         agent="orchestrator")
+    map_shrunk = False
+    map_evicted = False
+    obs_truncated = False
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this
         # keeps the provider's prefix cache valid from one step to the next.
@@ -459,39 +546,107 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                 view.has_map = bool(the_map)
                 if board is not None:
                     view.board_claims = [entry.handoff("retained") for entry in board.entries]
+            if trace is not None:
+                offset = len(st.observations) - len(obs)
+                info = _compose_segments(system, the_map or "", st, obs, kept, board, map_shrunk,
+                                         window, budget, offset=offset)
+                trace.record("compose", "context", dur_us=trace.now() - started, args=info,
+                             agent="orchestrator")
+                trace.instant("window", "context",
+                              args={"used": info["total_tokens"], "budget": budget, "window": window},
+                              agent="orchestrator")
             return msgs
         if len(obs) > 1:
+            dropped = kept[0]
             obs = obs[1:]
+            kept = kept[1:]
+            if trace is not None and dropped not in st.evicted:
+                st.evicted.add(dropped)
+                trace.record("evict", "context", args={"index": dropped, "reason": "token_budget",
+                                                       "tokens": tokens.estimate(st.observations[dropped]),
+                                                       "action": st.obs_actions[dropped] if dropped < len(st.obs_actions) else ""},
+                             agent="orchestrator")
         elif the_map and (len(the_map) > 400 or tool_mode and not obs):
-            smaller = tokens.estimate(the_map) * 2 // 3
+            before_map = tokens.estimate(the_map)
+            smaller = before_map * 2 // 3
             the_map = tokens.truncate_to(the_map, smaller if tool_mode else max(100, smaller),
                                          marker="\n[...map truncated]")
+            map_shrunk = True
+            if trace is not None and not map_evicted:
+                map_evicted = True
+                trace.record("evict", "context", args={"reason": "map_shrink", "before_tokens": before_map,
+                                                       "after_tokens": tokens.estimate(the_map)},
+                             agent="orchestrator")
         elif obs and tokens.estimate(obs[0]) > 200:
+            before_obs = tokens.estimate(obs[0])
+            idx0 = kept[0]
             obs = [tokens.truncate_to(obs[0], max(200, tokens.estimate(obs[0]) // 2))]
+            if trace is not None and not obs_truncated:
+                obs_truncated = True
+                trace.record("evict", "context", args={"reason": "obs_truncated", "index": idx0,
+                                                       "before_tokens": before_obs,
+                                                       "after_tokens": tokens.estimate(obs[0]),
+                                                       "action": st.obs_actions[idx0] if idx0 < len(st.obs_actions) else ""},
+                             agent="orchestrator")
         elif obs:
+            dropped = kept[0]
             obs = []
+            if trace is not None and dropped not in st.evicted:
+                st.evicted.add(dropped)
+                trace.record("evict", "context", args={"index": dropped, "reason": "token_budget",
+                                                       "tokens": tokens.estimate(st.observations[dropped]),
+                                                       "action": st.obs_actions[dropped] if dropped < len(st.obs_actions) else ""},
+                             agent="orchestrator")
         elif board is not None and context is not None and board_budget > 0:
             board_budget //= 2
             board = context.board.render(board_budget)
+            if trace is not None:
+                trace.instant("evict", "context",
+                              args={"reason": "board_budget", "budget": board_budget},
+                              agent="orchestrator")
         else:
             raise PromptOverflow("Task and instructions exceed the available context window")
 
 
 def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int,
                 stop_on_overflow: bool = False, on_delivered: Callable[[], None] | None = None,
-                tool_mode: bool = False) -> Action:
+                tool_mode: bool = False,
+                trace: TraceRecorder | None = None, agent: str = "orchestrator",
+                trigger: str | None = None) -> Action:
+    started = trace.now() if trace is not None else 0
     try:
         res = llm.chat(msgs, run_id=run_id, window=window, max_tokens=MAX_OUTPUT, json_mode=not tool_mode)
     except ContextOverflow:
         if stop_on_overflow:
             raise
+        if trace is not None:
+            trace.record("llm_call", "llm", dur_us=trace.now() - started,
+                         args={"overflow": True, "input": msgs},
+                         agent=agent, trigger=trigger)
         return Action("invalid", {"error": "context overflow; observations were trimmed"})
     if on_delivered is not None:
         on_delivered()
+    if trace is not None:
+        usage = getattr(res, "usage", {}) or {}
+        prompt_tokens = usage.get("prompt_tokens",
+                                  tokens.estimate("".join(str(m.get("content", "")) for m in msgs)))
+        trace.record("llm_call", "llm", dur_us=trace.now() - started, args={
+            "run_id": run_id,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": usage.get("completion_tokens", tokens.estimate(getattr(res, "text", ""))),
+            "cache_hit": usage.get("prompt_cache_hit_tokens"),
+            "cache_miss": usage.get("prompt_cache_miss_tokens"),
+            "input": msgs,
+            "output": getattr(res, "text", ""),
+        }, agent=agent, trigger=trigger)
     action = parse_action(res.text)
     if tool_mode and action.action == "invalid" and not res.text.lstrip().startswith(("{", "[", "```")):
         if prose := res.text.strip():
             return Action("prose", {"summary": prose})
+    if trace is not None and action.action == "invalid":
+        trace.instant("decision_parse", "parse",
+                      args={"reason": action.args.get("error"), "output_head": res.text[:200]},
+                      agent=agent, trigger=trigger)
     return action
 
 
@@ -530,7 +685,8 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
                stop_on_overflow: bool, on_event: Callable[[dict], None] | None,
                handoff: OrchestratorHandoff | None, context: ProtocolRun | None = None,
                flat_map: str | None = None, tool_mode: bool = False,
-               show_map: bool = True, recovery: EditRecovery | None = None) -> tuple[Action, PromptView | None]:
+               show_map: bool = True, recovery: EditRecovery | None = None,
+               trace: TraceRecorder | None = None, trigger: str | None = None) -> tuple[Action, PromptView | None]:
     history = recovery.history if recovery is not None else None
     view = PromptView() if handoff is not None or context is not None or history is not None else None
     delivered = None
@@ -547,17 +703,25 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
     while True:
         repo_map = (idx.repo_map if flat_map is None else flat_map) if show_map else None
         msgs = _compose(system, repo_map, st, compose_window,
-                        idx.budgets, view=view, context=context, tool_mode=tool_mode, recovery=recovery)
+                        idx.budgets, view=view, context=context, tool_mode=tool_mode, recovery=recovery, trace=trace)
         started = time.time() if view is not None else 0.0
         try:
             action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow,
-                                 on_delivered=delivered, tool_mode=tool_mode)
+                                 on_delivered=delivered, tool_mode=tool_mode, trace=trace, trigger=trigger)
             break
         except ContextOverflow:
             if not retries:
                 raise
             compose_window = _prompt_size(msgs, tool_mode=tool_mode) * 85 // 100 + MAX_OUTPUT + 200
             retries -= 1
+    if trace is not None and action.action != "invalid":
+        trace.instant("decision", "decision", args={
+            "step": st.steps,
+            "action": action.action,
+            "args": {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()},
+            "scratchpad": action.scratchpad,
+            "trigger": trigger,
+        }, agent="orchestrator", trigger=trigger)
     _action_event(on_event, action)
     _remember(st, action, idx.budgets)
     if handoff is not None and isinstance(action.scratchpad, str):
@@ -582,10 +746,12 @@ def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budget
     if handoff is not None and not tracked_by_protocol:
         handoff.observe(len(st.observations), action.action, heading, result if isinstance(result, ToolResult) else None)
     st.observations.append(tokens.truncate_to(heading + text, b.obs_max))
+    st.obs_actions.append(action.action)
     # A truncated pattern or selector can replay a different grep. Keep these arguments as JSON.
     args = (action.args.copy() if action.action == "grep" else
             {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()})
-    st.trace.append({"step": st.steps, "action": action.action, "args": args})
+    st.trace.append({"step": st.steps, "action": action.action, "args": args,
+                     "tokens": tokens.estimate(heading + text)})
     if sources is not None:
         sources.observe(st.trace[-1], action, st.observations[-1].removeprefix(heading))
 
@@ -633,7 +799,8 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                  user_task: bool = False, recorder: HandoffRecorder | None = None,
                  step: int = 0, context: ProtocolRun | None = None, techniques: Techniques = Techniques(),
                  file_tools: bool = False, recursive: bool = False, track_file_reads: bool = False,
-                 on_split: Callable[[], None] | None = None, advisory: bool = False) -> str | ToolResult | None:
+                 on_split: Callable[[], None] | None = None, advisory: bool = False,
+                 trace: TraceRecorder | None = None) -> str | ToolResult | None:
     a, g = action.args, idx.graph
     view = idx.knowledge
     budget = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
@@ -653,7 +820,8 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                                  window=window, observation_budget=budget, board=context.board,
                                  max_calls=remaining if remaining is not None else limit - context.consult_calls,
                                  recorder=recorder, step=step,
-                                 omit=context.omit, allow_nodes=view is None or techniques.global_view == "on")
+                                 omit=context.omit, allow_nodes=view is None or techniques.global_view == "on",
+                                 trace=trace)
             except ValueError as exc:
                 return f"Consult: {exc}"
             context.consult_calls += result.calls
@@ -666,7 +834,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                 options["request_limit"] = 0
             result = ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")),
                                 llm=llm, run_id=run_id, window=window, recorder=recorder, step=step, protocol="v2",
-                                **options)
+                                trace=trace, **options)
             if result.message is None:
                 return f"Expert failed: {result.error}"
             entries = context.receive((result.message,), g, step=step)
@@ -709,7 +877,7 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
         if on_split is not None:
             options["on_split"] = on_split
         return ask_region(idx, workdir, str(a.get("region", "")), str(a.get("question", "")), llm=llm,
-                          run_id=run_id, window=window, recorder=recorder, step=step, **options)
+                          run_id=run_id, window=window, recorder=recorder, step=step, trace=trace, **options)
     if action.action == "list_regions" and paged_regions:
         return list_regions(idx.regions, a.get("page"), idx.budgets.obs_max)
     return None
@@ -767,7 +935,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
              stop_on_overflow: bool = False, recorder: HandoffRecorder | None = None,
              protocol: ProtocolVersion | None = None, state_dir: Path | None = None,
              techniques: Techniques = Techniques(), max_calls: int | None = None,
-             on_region_count: Callable[[int], None] | None = None) -> SolveOutcome:
+             on_region_count: Callable[[int], None] | None = None,
+             trace: TraceRecorder | None = None) -> SolveOutcome:
     split = None
     if techniques.split == "question":
         split = split_for_question(idx, task.prompt)
@@ -785,13 +954,13 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
         llm = account(llm, Budget().c_task_caps(len(idx.regions))[0] if max_calls is None else max_calls)
     sources = source_trace.SourceTrace(idx, hierarchy=selected.global_view == "on") if source_trace.enabled() else None
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
-                      large_python=view is None, verify=selected.verify == "on") as context:
+                      large_python=view is None, verify=selected.verify == "on", trace=trace) as context:
         outcome = _solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window, max_steps=max_steps,
                             multi_agent=multi_agent, on_event=on_event, stop_on_overflow=stop_on_overflow,
                             recorder=recorder, context=context, techniques=selected,
                             file_tools=techniques.index == "code" and task.type in SYNTHDOCS_TYPES,
                             recursive=recursive, resolving=resolving, enforce=enforce,
-                            report_verification=selected.resolve != "auto", sources=sources)
+                            report_verification=selected.resolve != "auto", sources=sources, trace=trace)
         if sources is not None:
             sources.finish(outcome.meta, task.type, outcome.answer, outcome.answer_text,
                            context.board.entries.values() if context else ())
@@ -811,7 +980,8 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
               max_steps: int | None, multi_agent: bool, on_event: Callable[[dict], None] | None,
               stop_on_overflow: bool, recorder: HandoffRecorder | None, context: ProtocolRun | None,
               techniques: Techniques, file_tools: bool, recursive: bool, resolving: bool,
-              enforce: bool, report_verification: bool, sources: source_trace.SourceTrace | None) -> SolveOutcome:
+              enforce: bool, report_verification: bool, sources: source_trace.SourceTrace | None,
+              trace: TraceRecorder | None = None) -> SolveOutcome:
     sweeping = techniques.sweep == "on"
     consulting = techniques.consult == "on"
     verifying = techniques.verify == "on"
@@ -854,15 +1024,19 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
     st = LoopState(task_text=task_text)
     handoff = OrchestratorHandoff(recorder, has_regions=bool(region_list) and (paged or multi_agent)) if recorder else None
     sweep_meta: dict[str, int] = {}
+    last_action = "task_start"
     while st.steps < step_limit:
+        if trace is not None:
+            trace.instant("step", "context", args={"step": st.steps + 1}, agent="orchestrator")
         if st.steps == step_limit - 1 or isinstance(llm, CallBudget) and llm.split and llm.remaining() == 1:
             # Graceful finish: a run that found the answer must not lose it to the step limit.
             st.observations.append(FINAL_STEP_NOTE if context is None else FINAL_STEP_NOTE.replace(
                 "scratchpad and observations", "board, scratchpad and observations"))
+            st.obs_actions.append("final_note")
         try:
             action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
                                       stop_on_overflow=stop_on_overflow, on_event=on_event, handoff=handoff,
-                                      context=context, flat_map=flat_map)
+                                      context=context, flat_map=flat_map, trace=trace, trigger=last_action)
         except BudgetExhausted:
             if not isinstance(llm, CallBudget) or not llm.split:
                 raise
@@ -899,10 +1073,15 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                 else:
                     claims = text_claims(rendered) if user_task else (*text_claims(deriv), Claim(rendered, verdict="final"))
                 handoff.finish(view, st.steps, claims)
+            if trace is not None:
+                trace.record("tool:answer", "tool", dur_us=0,
+                             args={"step": st.steps, "input": dict(action.args), "output": text},
+                             agent="orchestrator", trigger=f"llm_step_{st.steps + 1}")
             meta = {"steps": st.steps + 1, "trace": st.trace, **sweep_meta, **review_meta}
             if context is not None and (items := answer_items(task.type, value, text)) is not None:
                 meta["unverified_items"] = context.board.unverified(items, idx.graph)
             return SolveOutcome(text, meta, answer=value, scratchpad=st.scratchpad)
+        t_tool = trace.now() if trace is not None else 0
         if action.action == "sweep" and sweeping:
             options = {"protocol": "v2"} if context is not None else {}
             if recursive:
@@ -910,7 +1089,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
             result = sweep(idx, workdir, str(action.args.get("question", "")), llm=llm, run_id=run_id,
                            window=window, observation_budget=idx.budgets.obs_max
                            - tokens.estimate(_observation_head(action)), recorder=recorder, step=st.steps,
-                           **options)
+                           trace=trace, **options)
             if context is not None:
                 context.receive(result.messages, idx.graph, step=st.steps)
             out = result.text
@@ -920,11 +1099,32 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
         else:
             out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
                                paged_regions=paged or flat, user_task=user_task, recorder=recorder, step=st.steps,
-                               context=context, techniques=techniques, file_tools=file_tools, recursive=recursive)
+                               context=context, techniques=techniques, file_tools=file_tools, recursive=recursive,
+                               trace=trace)
         if out is None:
             out = (f"Invalid or unknown action {action.action!r}: {action.args.get('error', '')}. "
                    "Reply with one JSON object using the listed tools.")
+        if trace is not None:
+            elapsed = trace.now() - t_tool
+            obs_text = out if isinstance(out, str) else getattr(out, "text", "")
+            trigger = f"llm_step_{st.steps + 1}"
+            trace.record(f"tool:{action.action}", "tool", dur_us=elapsed,
+                         args={"step": st.steps, "obs_tokens": tokens.estimate(obs_text),
+                               "input": dict(action.args), "output": obs_text},
+                         agent="orchestrator", trigger=trigger)
+            if action.action in {"ask_region", "sweep", "consult", "delegate"}:
+                region_id = str(action.args.get("region", ""))
+                lane_name = f"expert:{region_id}" if region_id else f"expert:{action.action}"
+                lane = trace.lane(lane_name)
+                trace.instant("context_switch", "context", tid=lane,
+                              args={"from": "orchestrator", "to": lane_name, "reason": action.action},
+                              agent="orchestrator", trigger=trigger)
+                trace.record(f"expert:{action.action}", "expert", tid=lane, dur_us=elapsed,
+                             args={"step": st.steps, "region": region_id or None,
+                                   "input": dict(action.args), "output": obs_text},
+                             agent=lane_name, trigger=trigger)
         _observe(st, action, out, idx.budgets, handoff, context, sources)
+        last_action = action.action
         st.steps += 1
     return SolveOutcome("ANSWER=none", {"steps": st.steps, "trace": st.trace, "error": "step limit", **sweep_meta},
                         scratchpad=st.scratchpad)
@@ -1029,7 +1229,7 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                state_dir: Path | None = None, techniques: Techniques = Techniques(),
                test_isolation: Isolation | None = None, max_calls: int | None = None,
                cancelled: Event | None = None, on_action: ActionObserver | None = None,
-               edit_options: EditOptions = EditOptions()) -> SolveOutcome:
+               edit_options: EditOptions = EditOptions(), trace: TraceRecorder | None = None) -> SolveOutcome:
     view = idx.knowledge
     selected = _indexed_techniques(techniques, idx, protocol, multi_agent=multi_agent, qa=False)
     recursive = multi_agent and (selected.recursive == "on" or selected.recursive == "auto"
@@ -1041,12 +1241,12 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
     sources = (source_trace.SourceTrace(idx, hierarchy=selected.global_view == "on", show_map=edit_options.show_map)
                if source_trace.enabled() else None)
     with protocol_run(selected.protocol, workdir, run_id, state_dir, recorder, omit=view.omit if view else idx.omit,
-                      large_python=view is None, verify=selected.verify == "on") as context:
+                      large_python=view is None, verify=selected.verify == "on", trace=trace) as context:
         outcome = _solve_edit(task, workdir, idx, llm=llm, pi=pi, run_id=run_id, window=window, max_steps=max_steps,
                               multi_agent=multi_agent, standalone=standalone, on_event=on_event,
                               run_check=run_check, recorder=recorder, context=context, techniques=selected,
                               test_isolation=test_isolation, recursive=recursive, cancelled=cancelled, on_action=on_action,
-                              options=edit_options, sources=sources)
+                              options=edit_options, sources=sources, trace=trace)
         if sources is not None:
             sources.finish(outcome.meta, task.type, None, outcome.answer_text,
                            context.board.entries.values() if context else ())
@@ -1076,7 +1276,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 recorder: HandoffRecorder | None, context: ProtocolRun | None,
                 techniques: Techniques, test_isolation: Isolation | None, recursive: bool,
                 cancelled: Event | None, on_action: ActionObserver | None, options: EditOptions,
-                sources: source_trace.SourceTrace | None) -> SolveOutcome:
+                sources: source_trace.SourceTrace | None, trace: TraceRecorder | None = None) -> SolveOutcome:
     user_task = task.type == "U1"
     manual_tests = options.bash is not None and run_check is None and (
         user_task or standalone and task.type != "R4" and not (workdir / "tests").is_dir())
@@ -1158,6 +1358,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     if not manual_tests:
         last_ok, first = run_tests("initial")
         st.observations.append("[run_tests (initial)]\n" + first)
+        st.obs_actions.append("run_tests")
     if (options.on_opening and options.tool_mode and multi_agent and max_steps >= 2
             and (tool_names is None or "ask_region" in tool_names) and len(idx.regions) >= 2
             and isinstance(llm, CallBudget) and llm.split and not (cancelled and cancelled.is_set())):
@@ -1165,6 +1366,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                                  context=context, recorder=recorder)
         if opening:
             st.observations.append(opening.observation)
+            st.obs_actions.append("opening_review")
             options.on_opening(opening)
     edited = False
     refused_done = previous_prose = False
@@ -1189,7 +1391,10 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 context.invalidate(paths, graph, step=st.steps)
 
     recovery = options.recovery
+    last_action = "task_start"
     while st.steps < max_steps:
+        if trace is not None:
+            trace.instant("step", "context", args={"step": st.steps + 1}, agent="orchestrator")
         if recovery is not None:
             recovery.prepare(time.monotonic(), edited, used=st.steps, limit=max_steps)
         recheck = recovery.recheck() if manual_tests and recovery is not None else None
@@ -1203,7 +1408,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 action, view = _take_turn(system, idx, st, llm=llm, run_id=run_id, window=window,
                                           stop_on_overflow=standalone, on_event=on_event, handoff=handoff, context=context,
                                           flat_map=flat_map, tool_mode=options.tool_mode, show_map=options.show_map,
-                                          recovery=recovery)
+                                          recovery=recovery, trace=trace, trigger=last_action)
         except BudgetExhausted:
             if not isinstance(llm, CallBudget) or not llm.split:
                 raise
@@ -1246,6 +1451,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 context.board.invalidate(dirty_paths, context.reader(idx.graph), step=st.steps)
             dirty_paths.clear()
         a = action.args
+        t_tool = trace.now() if trace is not None else 0
         # Orchestrator assistance is not a usable reply from the main model.
         unusable = advisory is not None
         if path_error:
@@ -1271,6 +1477,10 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                     on_action(action, summary)
                 if recovery is not None:
                     recovery.done_step = st.steps + 1
+                if trace is not None:
+                    trace.record("tool:done", "tool", dur_us=0,
+                                 args={"step": st.steps, "input": dict(action.args), "output": summary},
+                                 agent="orchestrator", trigger=f"llm_step_{st.steps + 1}")
                 return SolveOutcome(summary,
                                     {"steps": st.steps + 1, "trace": st.trace}, scratchpad=st.scratchpad)
             if manual_tests:
@@ -1385,7 +1595,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                                    user_task=user_task, recorder=recorder, step=st.steps, context=context,
                                    techniques=techniques, paged_regions=flat, recursive=recursive and advisory is None,
                                    track_file_reads=options.tool_mode and techniques.verify == "on",
-                                   on_split=options.on_split, advisory=advisory is not None)
+                                   on_split=options.on_split, advisory=advisory is not None, trace=trace)
             except LLMError as exc:
                 if not options.tool_mode:
                     raise
@@ -1398,6 +1608,25 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                        + guidance)
         if on_action is not None and not options.tool_mode:
             on_action(action, out.text if isinstance(out, ToolResult) else out)
+        if trace is not None:
+            elapsed = trace.now() - t_tool
+            obs_text = out if isinstance(out, str) else getattr(out, "text", "")
+            trigger = "verification_recheck" if recheck is not None else f"llm_step_{st.steps + 1}"
+            trace.record(f"tool:{action.action}", "tool", dur_us=elapsed,
+                         args={"step": st.steps, "obs_tokens": tokens.estimate(obs_text),
+                               "input": dict(action.args), "output": obs_text},
+                         agent="orchestrator", trigger=trigger)
+            if action.action in {"ask_region", "sweep", "consult", "delegate"}:
+                region_id = str(action.args.get("region", ""))
+                lane_name = f"expert:{region_id}" if region_id else f"expert:{action.action}"
+                lane = trace.lane(lane_name)
+                trace.instant("context_switch", "context", tid=lane,
+                              args={"from": "orchestrator", "to": lane_name, "reason": action.action},
+                              agent="orchestrator", trigger=trigger)
+                trace.record(f"expert:{action.action}", "expert", tid=lane, dur_us=elapsed,
+                             args={"step": st.steps, "region": region_id or None,
+                                   "input": dict(action.args), "output": obs_text},
+                             agent=lane_name, trigger=trigger)
         _observe(st, action, out, idx.budgets, handoff, context, sources)
         if recovery is not None and action.action in ("read", "read_file", "read_symbol"):
             text = st.observations[-1].removeprefix(_observation_head(action))
@@ -1407,6 +1636,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                     recovery.history.observe(len(st.observations) - 1, retrieved[1], st.observations[-1])
         if on_action is not None and options.tool_mode:
             on_action(action, st.observations[-1].removeprefix(_observation_head(action)))
+        last_action = action.action
         st.steps += 1
         if options.tool_mode:
             unusable_replies = unusable_replies + 1 if unusable else 0
@@ -1449,7 +1679,8 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
           protocol: ProtocolVersion | None = None, state_dir: Path | None = None,
           techniques: Techniques = Techniques(), test_isolation: Isolation | None = None,
           max_calls: int | None = None, cancelled: Event | None = None, on_action: ActionObserver | None = None,
-          max_steps: int | None = None, edit_options: EditOptions = EditOptions()) -> SolveOutcome:
+          max_steps: int | None = None, edit_options: EditOptions = EditOptions(),
+          trace: TraceRecorder | None = None) -> SolveOutcome:
     selection = techniques.with_aliases(index_profile=profile, protocol=protocol)
     idx = index
     selected = selection.for_run(default_index=idx.profile if idx else "code", multi_agent=multi_agent,
@@ -1459,22 +1690,33 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
         llm = CallBudget(llm)
     if idx is None and selected.index == "knowledge":
         idx = build_index(workdir, llm=llm, run_id=run_id, window=window, profile="knowledge",
-                          halo_tokens=halo_tokens, summaries=summaries, cards_dir=cards_dir)
+                          halo_tokens=halo_tokens, summaries=summaries, cards_dir=cards_dir,
+                          trace=trace, trigger="knowledge")
     elif idx is None and task.type in {"U1", "U2"}:
         workdir = workdir.resolve()
         idx = index_for_window(_user_graph(workdir), window)
         paths = tokens.truncate_to(repository_tools.list_paths(workdir), idx.budgets.map_max // 3)
         idx.repo_map = paths + "\n\n" + tokens.truncate_to(idx.repo_map, idx.budgets.map_max - tokens.estimate(paths))
+        trace_index(trace, idx, event="index_build", trigger="solve", window=window)
     elif idx is None:
         index_options = {"include_tests": True} if task.repo and task.repo.get("kind") == "real" else {}
         idx = build_index(workdir, llm=llm if cards_dir else None, run_id=run_id, window=window,
-                          cards_dir=cards_dir, **index_options)
+                          cards_dir=cards_dir, trace=trace, trigger="solve", **index_options)
+    if trace is not None:
+        _b = idx.budgets
+        trace.instant("budgets", "context", args={
+            "obs_keep": _b.obs_keep, "obs_max": _b.obs_max, "scratch_max": _b.scratch_max,
+            "map_max": _b.map_max, "region_cap": _b.region_cap,
+            "window": window, "index_profile": idx.profile,
+            "max_calls": getattr(llm, "limit", None), "regions": len(idx.regions),
+            "mode": "edit" if task.type not in QA_TYPES else "qa",
+        }, agent="orchestrator")
     if task.type in QA_TYPES:
         out = solve_qa(task, workdir, idx, llm=llm, run_id=run_id, window=window,
                        max_steps=max_steps,
                        multi_agent=multi_agent, on_event=on_event, stop_on_overflow=standalone,
                        recorder=recorder, techniques=selection, state_dir=state_dir, max_calls=max_calls,
-                       on_region_count=on_region_count)
+                       on_region_count=on_region_count, trace=trace)
     else:
         if on_region_count is not None:
             on_region_count(len(idx.regions))
@@ -1482,11 +1724,30 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
                          multi_agent=multi_agent, on_event=on_event, standalone=standalone, run_check=run_check,
                          recorder=recorder, techniques=selection, state_dir=state_dir, test_isolation=test_isolation,
                          max_calls=max_calls, cancelled=cancelled, on_action=on_action,
-                         max_steps=30 if max_steps is None else max_steps, edit_options=edit_options)
+                         max_steps=30 if max_steps is None else max_steps, edit_options=edit_options, trace=trace)
     shown = _flat_map(idx) if idx.knowledge is not None and selected.global_view == "off" else idx.repo_map
     out.meta.update(cards=cards_dir is not None, multi_agent=multi_agent)
     out.meta.setdefault("regions", len(idx.regions))
     out.meta.setdefault("map_tokens", tokens.estimate(shown))
     if idx.knowledge is not None:
         out.meta["index_profile"] = idx.profile
+    if trace is not None:
+        trace.instant("techniques", "config", args={
+            **dict(out.meta.get("techniques") or {}),
+            "regions": out.meta.get("regions"), "multi_agent": multi_agent,
+            "qa": task.type in QA_TYPES, "sweep_min_regions": SWEEP_MIN_REGIONS,
+            "index_profile": idx.profile,
+        }, agent="orchestrator")
+        steps = out.meta.get("trace") or []
+        counts: dict[str, int] = {}
+        for step in steps:
+            name = step.get("action", "?")
+            counts[name] = counts.get(name, 0) + 1
+        read_actions = {"read", "read_symbol", "grep", "callers", "impact", "expand", "read_java"}
+        read_tokens = sum(int(step.get("tokens") or 0) for step in steps if step.get("action") in read_actions)
+        trace.instant("navigation", "navigation", args={
+            "steps": len(steps), "action_counts": counts,
+            "expand": counts.get("expand", 0), "ask_region": counts.get("ask_region", 0),
+            "sweep": counts.get("sweep", 0), "read_tokens": read_tokens,
+        }, agent="orchestrator")
     return out

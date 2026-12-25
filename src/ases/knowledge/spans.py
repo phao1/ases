@@ -106,7 +106,13 @@ class SourceReader:
                 path = None
             unlimited = (self.graph is not None and name in self.graph.files
                          and (self.large_python or name.endswith(".java")))
-            text = read_source(path, max_bytes=None if unlimited else MAX_SOURCE_BYTES,
+            oversized = False
+            if path is not None and path.suffix != ".java":
+                try:
+                    oversized = path.stat().st_size > MAX_SOURCE_BYTES
+                except OSError:
+                    oversized = False
+            text = read_source(path, max_bytes=None if (unlimited or oversized) else MAX_SOURCE_BYTES,
                                normalize_newlines=False) if path is not None else None
             self.files[name] = SourceFile.from_text(name, text) if text is not None else None
         file = self.files[name]

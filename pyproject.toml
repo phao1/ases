@@ -26,3 +26,5 @@ ases = ["agents/*.ts"]
 testpaths = ["tests"]
 addopts = "-q --basetemp=.pytest_tmp"
 pythonpath = ["src"]
+# Collect both Test-prefixed and XTest-style test classes (e.g. AddressTest).
+python_classes = ["Test*", "*Test"]

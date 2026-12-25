@@ -24,6 +24,7 @@ from ases.core.handoff_context import evidence_addresses, expert_answer_claims, 
 from ases.core.messages import ContextMessage, Coverage, ProtocolVersion
 from ases.core.recursive_expert import SplitExpert
 from ases.core.source_blocks import Block, Sources
+from ases.core.trace import TraceRecorder, prompt_budget
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient
 from ases.java_source import read_java
 from ases.knowledge.sources import read_index_source, source_path
@@ -163,28 +164,32 @@ def unread_region(idx: Index, region: Region, reason: str, *, for_sweep: bool) -
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: Literal[False] = False,
                recorder: HandoffRecorder | None = None, step: int = 0,
-               protocol: Literal["v1"] = "v1", verify: bool = True, recursive: bool = False) -> str: ...
+               protocol: Literal["v1"] = "v1", verify: bool = True, recursive: bool = False,
+               on_split: Callable[[], None] | None = None, trace: TraceRecorder | None = None) -> str: ...
 
 
 @overload
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: Literal[True],
                recorder: HandoffRecorder | None = None, step: int = 0,
-               protocol: Literal["v1"] = "v1", recursive: bool = False) -> RegionAnswer: ...
+               protocol: Literal["v1"] = "v1", recursive: bool = False,
+               on_split: Callable[[], None] | None = None, trace: TraceRecorder | None = None) -> RegionAnswer: ...
 
 
 @overload
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: bool = False, recorder: HandoffRecorder | None = None,
                step: int = 0, protocol: Literal["v2"], request_limit: int = 3,
-               recursive: bool = False) -> RegionAnswer: ...
+               recursive: bool = False, verify: bool = True, on_split: Callable[[], None] | None = None,
+               trace: TraceRecorder | None = None) -> RegionAnswer: ...
 
 
 def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, llm: LLMClient,
                run_id: str, window: int, for_sweep: bool = False,
                recorder: HandoffRecorder | None = None, step: int = 0,
                protocol: ProtocolVersion = "v1", request_limit: int = 3, verify: bool = True,
-               recursive: bool = False, on_split: Callable[[], None] | None = None) -> str | RegionAnswer:
+               recursive: bool = False, on_split: Callable[[], None] | None = None,
+               trace: TraceRecorder | None = None) -> str | RegionAnswer:
     region = next((r for r in idx.regions if r.id == region_id), None)
     if region is None:
         known = ", ".join(r.id for r in idx.regions)
@@ -201,7 +206,7 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         try:
             message = expert_messages.ask(idx, workdir, region, question, llm=llm, run_id=run_id,
                                           window=window, output=EXPERT_OUTPUT, request_limit=request_limit,
-                                          for_sweep=for_sweep, recorder=recorder, step=step)
+                                          for_sweep=for_sweep, recorder=recorder, step=step, trace=trace)
         except ContextOverflow as exc:
             return RegionAnswer({}, str(exc) or "region too large for the window")
         except BudgetExhausted:
@@ -271,18 +276,67 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     context = f"expert:{region_id}"
     call_run_id = f"{run_id}.expert"
     started = time.time() if recorder is not None else None
+    role = "sweep" if for_sweep else "ask_region"
+    lane = trace.lane(f"expert:{region_id}") if trace is not None else 1
+    t_compose = trace.now() if trace is not None else 0
+    expert_system = system
+    expert_user = user
+    if trace is not None:
+        trace.record("expert_compose", "expert", dur_us=trace.now() - t_compose, args={
+            "region": region_id, "loaded_addresses": [str(a) for a in shown],
+            "unseen": skipped, "total_tokens": tokens.estimate(system) + tokens.estimate(user),
+            "segments": [{"kind": "system", "tokens": tokens.estimate(system)},
+                         {"kind": "source", "tokens": used},
+                         {"kind": "question", "tokens": tokens.estimate(question)}]},
+            agent=context, tid=lane)
+    prompt_tokens = tokens.estimate(system) + tokens.estimate(user)
+    budget = prompt_budget(prompt_tokens, window, EXPERT_OUTPUT)
+    expert_input = [{"role": "system", "content": expert_system},
+                    {"role": "user", "content": expert_user}]
+    if not budget["ok"]:
+        if trace is not None:
+            trace.record("expert_llm_call", "llm", dur_us=0, args={
+                "run_id": call_run_id, "region": region_id, "round": 1,
+                "input": expert_input, "output": "", "error": "preflight_overflow", **budget},
+                agent=context, trigger=role, tid=lane)
+        failure = "predicted context overflow"
+        return RegionAnswer({}, failure) if for_sweep else f"Expert for {region_id} failed: {failure}."
+    t_llm = trace.now() if trace is not None else 0
     try:
         res = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
                        run_id=call_run_id, window=window, max_tokens=EXPERT_OUTPUT,
                        json_mode=True)
     except ContextOverflow:
+        if trace is not None:
+            trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
+                "run_id": call_run_id, "region": region_id, "round": 1, "input": expert_input,
+                "output": "", "error": "context_overflow", **budget},
+                agent=context, trigger=role, tid=lane)
         failure = "region too large for the window"
         return RegionAnswer({}, failure) if for_sweep else f"Expert for {region_id} failed: {failure}."
     except BudgetExhausted:
+        if trace is not None:
+            trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
+                "run_id": call_run_id, "region": region_id, "round": 1, "input": expert_input,
+                "output": "", "error": "budget_exhausted", **budget},
+                agent=context, trigger=role, tid=lane)
         if not isinstance(llm, CallBudget) or not llm.split:
             raise
         message = unread_region(idx, region, "call cap or gateway budget reached", for_sweep=for_sweep)
         return split_answer(message, protocol, for_sweep=for_sweep, verify=verify)
+    if trace is not None:
+        usage = getattr(res, "usage", {}) or {}
+        trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
+            "run_id": call_run_id,
+            "region": region_id,
+            "prompt_tokens": usage.get("prompt_tokens", prompt_tokens),
+            "completion_tokens": usage.get("completion_tokens", tokens.estimate(res.text)),
+            "round": 1,
+            "input": expert_input,
+            "output": res.text,
+            "window": budget["window"], "max_tokens": budget["max_tokens"],
+            "reasoning_reserve": budget["reasoning_reserve"]},
+            agent=context, trigger=role, tid=lane)
     if recorder is not None:
         recorder.record("load", step=step, ts=started, src="repository", dst=context,
                         call_run_id=call_run_id, addresses=shown, unseen=map(Address, skipped))

@@ -12,6 +12,7 @@ from ases import tokens
 from ases.core.context_sources import log_address, region_source_address, source_addresses
 from ases.core.handoff import Address as LogAddress, HandoffRecorder
 from ases.core.messages import Claim, ContextMessage, Coverage
+from ases.core.trace import TraceRecorder, prompt_budget
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
@@ -71,7 +72,7 @@ def expert_system(idx: Index, for_sweep: bool) -> str:
 
 def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMClient, run_id: str,
         window: int, output: int, request_limit: int, for_sweep: bool, recorder: HandoffRecorder | None,
-        step: int) -> ContextMessage:
+        step: int, trace: TraceRecorder | None = None) -> ContextMessage:
     system = expert_system(idx, for_sweep)
     view = idx.knowledge
     room = window - output - 300 - tokens.estimate(system)
@@ -127,14 +128,53 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
         address = Address.parse(value)
         return reader.covered(address, coverage.get(reader.coverage_key(address), ()))
 
-    def invoke(new: list[str], suffix: str = "") -> ContextMessage:
+    def invoke(new: list[str], suffix: str = "", round_num: int = 1) -> ContextMessage:
         unseen = [value for value in region_addresses if not seen(value)]
         user = "".join(parts) + question_text + suffix
         if unseen:
             user += tokens.truncate_to(f"\n\nFiles not shown in full: {', '.join(unseen)}", room - tokens.estimate(user))
+        lane = trace.lane(f"expert:{region.id}") if trace is not None else 1
+        t_compose = trace.now() if trace is not None else 0
+        if trace is not None:
+            trace.record("expert_compose", "expert", dur_us=trace.now() - t_compose, args={
+                "region": region.id, "loaded_addresses": list(delivered.keys()),
+                "unseen": unseen, "total_tokens": tokens.estimate(system) + tokens.estimate(user),
+                "round": round_num},
+                agent=f"expert:{region.id}", tid=lane)
         started = time.time() if recorder is not None else None
-        reply = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                         run_id=expert_run, window=window, max_tokens=output, json_mode=True)
+        prompt_tokens = tokens.estimate(system) + tokens.estimate(user)
+        budget = prompt_budget(prompt_tokens, window, output)
+        expert_input = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        if not budget["ok"]:
+            if trace is not None:
+                trace.record("expert_llm_call", "llm", dur_us=0, args={
+                    "run_id": expert_run, "region": region.id, "round": round_num,
+                    "input": expert_input, "output": "", "error": "preflight_overflow", **budget},
+                    agent=f"expert:{region.id}", trigger=f"round_{round_num}", tid=lane)
+            raise ContextOverflow("predicted context overflow")
+        t_llm = trace.now() if trace is not None else 0
+        try:
+            reply = llm.chat(expert_input, run_id=expert_run, window=window, max_tokens=output, json_mode=True)
+        except (ContextOverflow, BudgetExhausted, LLMError, OSError, RecursionError) as exc:
+            if trace is not None:
+                trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
+                    "run_id": expert_run, "region": region.id, "round": round_num,
+                    "input": expert_input, "output": "", "error": type(exc).__name__, **budget},
+                    agent=f"expert:{region.id}", trigger=f"round_{round_num}", tid=lane)
+            raise
+        if trace is not None:
+            usage = getattr(reply, "usage", {}) or {}
+            trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
+                "run_id": expert_run,
+                "region": region.id,
+                "prompt_tokens": usage.get("prompt_tokens", prompt_tokens),
+                "completion_tokens": usage.get("completion_tokens", tokens.estimate(reply.text)),
+                "round": round_num,
+                "input": expert_input,
+                "output": reply.text,
+                "window": budget["window"], "max_tokens": budget["max_tokens"],
+                "reasoning_reserve": budget["reasoning_reserve"]},
+                agent=f"expert:{region.id}", trigger=f"round_{round_num}", tid=lane)
         if recorder is not None:
             addresses = []
             for value in new:
@@ -155,7 +195,7 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
                 break
             parts.append(row)
             remaining -= cost
-    first = invoke(list(loaded))
+    first = invoke(list(loaded), round_num=1)
     pending = [value for value in dict.fromkeys(first.requests) if not seen(value)]
     first = replace(first, requests=pending)
     if not pending or request_limit <= 0:
@@ -175,7 +215,7 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
         recorder.record("query", step=step, src=src, dst="repository", call_run_id=expert_run,
                         addresses=map(log_address, added))
     try:
-        second = invoke(added, suffix)
+        second = invoke(added, suffix, round_num=2)
     except (BudgetExhausted, ContextOverflow, LLMError):
         return first
     requests = [value for value in dict.fromkeys([*pending, *second.requests]) if not seen(value)]

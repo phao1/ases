@@ -26,6 +26,7 @@ from ases.core.handoff import HandoffRecorder
 from ases.core.messages import PROTOCOLS
 from ases.core.source_metrics import source_steps
 from ases.core.techniques import SPLIT_MODES, Techniques
+from ases.core.trace import TraceRecorder
 from ases.eval_opencode import OpenCodeRun, streaming_adapter
 from ases.gateway.client import BudgetExhausted, ContextOverflow, ProxyClient
 from ases.gateway.proxy import Upstream, make_server
@@ -33,7 +34,7 @@ from ases.index import codegraph
 from ases.knowledge import PROFILES
 from ases.ledger import Ledger
 from ases.model_options import add_model_args, profile_from_args
-from ases.models import ModelProfile
+from ases.models import ModelProfile, model_identity
 from ases.paths import windows_filename
 from ases.privacy import SecretRedactor
 from ases.repository import excluded
@@ -132,7 +133,7 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
                     edit_options: orchestrator.EditOptions = orchestrator.EditOptions(),
                     reply_redactor: SecretRedactor | None = None, multi_agent: bool = True,
                     on_region_count: Callable[[int], None] | None = None,
-                    opencode: OpenCodeRun | None = None) -> orchestrator.SolveOutcome:
+                    opencode: OpenCodeRun | None = None, trace: TraceRecorder | None = None) -> orchestrator.SolveOutcome:
     if opencode and upstream:
         upstream = streaming_adapter(upstream, opencode=opencode)
     redactors = {"redactor": redact, "reply_redactor": reply_redactor} if reply_redactor is not None else {}
@@ -152,7 +153,7 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
             omit = profile.private_paths()
             if edit_options.show_map:
                 index = index_cache.load_or_build(workdir, state_dir, run_id=run_id, window=window,
-                                                  profile=selected.index, omit=omit)
+                                                  profile=selected.index, omit=omit, trace=trace, trigger="solve")
             else:
                 index = orchestrator.Index(codegraph.CodeGraph(workdir), "", [], orchestrator.Budgets.for_window(window),
                                            omit=omit)
@@ -163,7 +164,7 @@ def solve_workspace(task: Task, workdir: Path, state_dir: Path, *, window: int,
                                       index=index, on_event=emit, standalone=True, recorder=recorder,
                                       techniques=techniques, state_dir=state_dir, max_calls=max_calls, on_action=on_action,
                                       max_steps=max_steps, edit_options=edit_options, multi_agent=multi_agent,
-                                      on_region_count=on_region_count)
+                                      on_region_count=on_region_count, trace=trace)
         finally:
             server.shutdown()
             thread.join()
@@ -228,14 +229,19 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
             attempt = time.time()
             ledger.set_attempt_start(run_id, attempt)
             ledger.set_run_caps(run_id, budget.c_task_caps(0))
+            trace = TraceRecorder(state_dir / "traces" / f"{run_id}.json", run_id, window=args.window,
+                                  protocol=args.protocol or "", redact=redact.text, ledger=ledger,
+                                  model_info=model_identity(profile))
             outcome = exc = None
             try:
                 outcome = solve_workspace(task, workdir, state_dir, window=args.window, techniques=args.techniques,
                                           max_calls=args.max_calls, profile=profile, key=key, redact=redact,
                                           ledger=ledger, run_id=run_id, emit=emit, pi_bin=args.pi_bin,
-                                          node_bin=args.node_bin)
+                                          node_bin=args.node_bin, trace=trace)
             except Exception as error:
                 exc = error
+            finally:
+                trace.finalize(outcome="ok" if outcome is not None and not outcome.meta.get("error") else "error")
             entries = ledger.entries(run_id, family=True, since=attempt)
             summary = ledger.summary(run_id, family=True, since=attempt)
             status, message = _status(exc, outcome, entries, summary, budget, args.window, priced=profile.has_price)
