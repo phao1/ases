@@ -27,7 +27,11 @@
     - `index`：索引决策事件（`event`=index_build/index_rebuild/index_cache_hit、`trigger`、`files`/`symbols`、`regions` 明细、knowledge `tree_nodes`/`tree_depth`），由 `build_index` 与 `index_cache.load_or_build` 发射。
     - `lead_triage`：sweep 领队 LLM 调用的 `input`/`output`/`dur` 与 `kept`/`dropped`/`invented`/`error`。
     - `decision_parse`：`_llm_action` 解析失败回退（`reason`/`output_head`）。
-13. 仍属计划内、未在本次实现：`ases trace view`（P2 单文件 HTML）。
+13. **专家 LLM 失败可见 + 预算预检（v1.3）**：
+    - 三处专家 LLM 调用（`experts.ask_region`、`expert_messages.invoke`、`consult._ask`）改为在 `try/except` 内记录 `expert_llm_call`：**失败也发事件**，带 `error`（`context_overflow`/`budget_exhausted`/异常类型）、`input`、`output=""`、`dur` 与预算字段；经 ledger 归因时优先挂 `rejected`/`status>=400` 条目（`finalize` 的 enrich 现已回填 `status`）。
+    - **调用前预算预检**：`trace.prompt_budget(prompt_tokens, window, max_tokens)` 校验 `prompt + max_tokens + ASES_REASONING_RESERVE <= window`；超限则**不发网关**、直接返回失败并记 `expert_llm_call`（`error="preflight_overflow"`，含 `prompt_tokens/window/max_tokens/reasoning_reserve/prompt_limit`），避免长时间/大 token 撞上下文墙。
+    - 根因说明：网关 `max_tokens` 仅约束可见输出，**reasoning/thinking token 游离在预算之外**，可能把调用推到上下文墙（曾现 30 分钟/110K token、400 rejected）。`ASES_REASONING_RESERVE` 提供运维预留余量；彻底修复仍需网关/模型侧对 reasoning token 计量与限流。
+14. 仍属计划内、未在本次实现：`ases trace view`（P2 单文件 HTML）。
 
 ---
 

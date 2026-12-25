@@ -18,7 +18,7 @@ from ases.core.context_sources import log_address
 from ases.core.handoff import HandoffRecorder
 from ases.core.messages import Claim, ContextMessage, Coverage
 from ases.core.sweep import Candidate, expert_concurrency, lead_batches, merge_candidates, reduce_candidates
-from ases.core.trace import TraceRecorder
+from ases.core.trace import TraceRecorder, prompt_budget
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.knowledge.address import Address
 from ases.knowledge.spans import SourceReader
@@ -128,22 +128,39 @@ class _Session:
                 "unseen": chunk.unseen, "total_tokens": tokens.estimate(_SYSTEM) + tokens.estimate(user),
                 "round": number},
                 agent=f"expert:consult:{chunk.region}", tid=lane)
+        prompt_tokens = tokens.estimate(_SYSTEM) + tokens.estimate(user)
+        budget = prompt_budget(prompt_tokens, self.window, self.output)
+        expert_input = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}]
+        if not budget["ok"]:
+            if self.trace is not None:
+                self.trace.record("expert_llm_call", "llm", dur_us=0, args={
+                    "run_id": call_run, "region": chunk.region, "round": number,
+                    "input": expert_input, "output": "", "error": "preflight_overflow", **budget},
+                    agent=f"expert:consult:{chunk.region}", trigger=f"consult_round_{number}", tid=lane)
+            return ContextOverflow("predicted context overflow")
         t_llm = self.trace.now() if self.trace is not None else 0
         try:
-            reply = self.llm.chat([{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}],
-                                  run_id=call_run, window=self.window, max_tokens=self.output, json_mode=True)
+            reply = self.llm.chat(expert_input, run_id=call_run, window=self.window,
+                                  max_tokens=self.output, json_mode=True)
         except (BudgetExhausted, ContextOverflow, LLMError, OSError, RecursionError) as exc:
+            if self.trace is not None:
+                self.trace.record("expert_llm_call", "llm", dur_us=self.trace.now() - t_llm, args={
+                    "run_id": call_run, "region": chunk.region, "round": number,
+                    "input": expert_input, "output": "", "error": type(exc).__name__, **budget},
+                    agent=f"expert:consult:{chunk.region}", trigger=f"consult_round_{number}", tid=lane)
             return exc
         if self.trace is not None:
             usage = getattr(reply, "usage", {}) or {}
             self.trace.record("expert_llm_call", "llm", dur_us=self.trace.now() - t_llm, args={
                 "run_id": call_run,
                 "region": chunk.region,
-                "prompt_tokens": usage.get("prompt_tokens", tokens.estimate(_SYSTEM) + tokens.estimate(user)),
+                "prompt_tokens": usage.get("prompt_tokens", prompt_tokens),
                 "completion_tokens": usage.get("completion_tokens", tokens.estimate(reply.text)),
                 "round": number,
-                "input": [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}],
-                "output": reply.text},
+                "input": expert_input,
+                "output": reply.text,
+                "window": budget["window"], "max_tokens": budget["max_tokens"],
+                "reasoning_reserve": budget["reasoning_reserve"]},
                 agent=f"expert:consult:{chunk.region}", trigger=f"consult_round_{number}", tid=lane)
 
         if self.recorder is not None:

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from contextlib import contextmanager
@@ -31,6 +32,26 @@ from typing import Callable, Iterator
 SCHEMA = "ases.trace/v1"
 _CREDENTIAL = re.compile(r"\b(?:sk-[\w-]{6,}|Bearer[ \t]+[\w./+=-]+)", re.I)
 _LOG = logging.getLogger(__name__)
+
+
+def reasoning_reserve() -> int:
+    """Extra tokens reserved for hidden reasoning/thinking beyond ``max_tokens``.
+
+    Gateway ``max_tokens`` only bounds visible output; reasoning tokens are spent outside that
+    budget and can push a call into a context wall. Operators can set
+    ``ASES_REASONING_RESERVE`` (tokens) so the preflight guard leaves headroom."""
+    try:
+        return max(0, int(os.environ.get("ASES_REASONING_RESERVE", "0")))
+    except (TypeError, ValueError):
+        return 0
+
+
+def prompt_budget(prompt_tokens: int, window: int, max_tokens: int) -> dict:
+    """Preflight budget for one LLM call: prompt + output + reasoning reserve vs the window."""
+    reserve = reasoning_reserve()
+    limit = window - max_tokens - reserve
+    return {"prompt_tokens": prompt_tokens, "window": window, "max_tokens": max_tokens,
+            "reasoning_reserve": reserve, "prompt_limit": limit, "ok": prompt_tokens <= limit}
 
 
 def redact_credentials(text: str) -> str:
@@ -208,9 +229,20 @@ class TraceRecorder:
             if not entries:
                 continue
             taken = used.setdefault(run_id, set())
+
+            def _rejected(entry: dict) -> bool:
+                status = entry.get("status")
+                return bool(entry.get("rejected")) or (isinstance(status, int) and status >= 400)
+
             prompt_tokens = event.args.get("prompt_tokens")
-            target = next((i for i, entry in enumerate(entries)
-                           if i not in taken and entry.get("prompt_tokens") == prompt_tokens), None)
+            target = None
+            # Failed calls carry an ``error``; prefer the matching gateway rejection entry.
+            if event.args.get("error"):
+                target = next((i for i, entry in enumerate(entries)
+                               if i not in taken and _rejected(entry)), None)
+            if target is None:
+                target = next((i for i, entry in enumerate(entries)
+                               if i not in taken and entry.get("prompt_tokens") == prompt_tokens), None)
             if target is None:
                 target = next((i for i, entry in enumerate(entries)
                                if i not in taken and entry.get("prompt_tokens") is not None), None)
@@ -225,6 +257,7 @@ class TraceRecorder:
             args["cost_usd"] = entry.get("cost_usd")
             args["secs"] = entry.get("secs")
             args["rejected"] = entry.get("rejected")
+            args["status"] = entry.get("status")
             if entry.get("prompt_tokens") is not None:
                 args["prompt_tokens"] = entry["prompt_tokens"]
             if entry.get("completion_tokens") is not None:

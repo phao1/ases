@@ -763,3 +763,66 @@ def test_decision_parse_event_on_invalid_output(tmp_path):
     recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     parse = [r for r in recs if r["name"] == "decision_parse"]
     assert parse and parse[0]["args"]["reason"]
+
+
+# -- A: failed expert LLM calls must still be visible in the trace --------
+
+def test_expert_llm_failure_emits_event_with_error(tmp_path):
+    from ases.core import orchestrator
+    from ases.core.experts import ask_region
+    from ases.index.partition import Region
+    from ases.gateway.client import ContextOverflow
+
+    (tmp_path / "m.py").write_text("def f():\n    return 1\n", encoding="utf-8", newline="\n")
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="run", window=6000, profile="code")
+    idx.regions = [Region("r0", ["m.py"], 30000)]
+
+    class Boom:
+        def chat(self, *args, **kwargs):
+            raise ContextOverflow("context window exceeded")
+
+    trace = TraceRecorder(tmp_path / "traces" / "run.json", "run", window=6000, protocol="v2")
+    ask_region(idx, tmp_path, "r0", "q", llm=Boom(), run_id="run", window=6000, trace=trace, step=0)
+    trace.finalize("ok")
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    fails = [r for r in recs if r["name"] == "expert_llm_call"]
+    assert fails and fails[0]["args"]["error"] == "context_overflow"
+    assert fails[0]["args"]["output"] == "" and fails[0]["args"]["input"]
+
+
+def test_expert_preflight_overflow_blocks_call(tmp_path, monkeypatch):
+    from ases.core import orchestrator
+    from ases.core.experts import ask_region
+    from ases.index.partition import Region
+    from ases.gateway.client import FakeClient
+
+    monkeypatch.setenv("ASES_REASONING_RESERVE", "100000000")
+    (tmp_path / "m.py").write_text("def f():\n    return 1\n", encoding="utf-8", newline="\n")
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="run", window=6000, profile="code")
+    idx.regions = [Region("r0", ["m.py"], 30000)]
+    client = FakeClient(["should-not-be-used"])
+    trace = TraceRecorder(tmp_path / "traces" / "run.json", "run", window=6000, protocol="v2")
+    ask_region(idx, tmp_path, "r0", "q", llm=client, run_id="run", window=6000, trace=trace, step=0)
+    trace.finalize("ok")
+    assert client.calls == []  # the preflight guard blocked the gateway call entirely
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    fails = [r for r in recs if r["name"] == "expert_llm_call"]
+    assert fails and fails[0]["args"]["error"] == "preflight_overflow"
+    assert fails[0]["args"]["reasoning_reserve"] == 100000000
+
+
+def test_failed_llm_call_attaches_rejected_ledger_entry(tmp_path):
+    class _Ledger:
+        def entries(self, run_id):
+            return [{"run_id": run_id, "prompt_tokens": 110270, "completion_tokens": 0, "status": 400,
+                     "rejected": True, "model": "m", "cache_hit": 0, "cache_miss": 110270,
+                     "cost_usd": 0.0, "secs": 1800}]
+
+    trace = TraceRecorder(tmp_path / "run.json", "run", ledger=_Ledger())
+    trace.record("expert_llm_call", "llm", dur_us=5,
+                 args={"run_id": "run.expert", "error": "context_overflow", "prompt_tokens": 123,
+                       "input": [], "output": ""}, agent="expert:r0")
+    trace.finalize("ok")
+    event = json.loads(trace.spans_path.read_text(encoding="utf-8"))["steps"][0]["expert_llm"][0]
+    assert event["rejected"] is True and event["status"] == 400
+    assert event["prompt_tokens"] == 110270

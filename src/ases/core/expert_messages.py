@@ -12,7 +12,7 @@ from ases import tokens
 from ases.core.context_sources import log_address, region_source_address, source_addresses
 from ases.core.handoff import Address as LogAddress, HandoffRecorder
 from ases.core.messages import Claim, ContextMessage, Coverage
-from ases.core.trace import TraceRecorder
+from ases.core.trace import TraceRecorder, prompt_budget
 from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
@@ -142,19 +142,38 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
                 "round": round_num},
                 agent=f"expert:{region.id}", tid=lane)
         started = time.time() if recorder is not None else None
+        prompt_tokens = tokens.estimate(system) + tokens.estimate(user)
+        budget = prompt_budget(prompt_tokens, window, output)
+        expert_input = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        if not budget["ok"]:
+            if trace is not None:
+                trace.record("expert_llm_call", "llm", dur_us=0, args={
+                    "run_id": expert_run, "region": region.id, "round": round_num,
+                    "input": expert_input, "output": "", "error": "preflight_overflow", **budget},
+                    agent=f"expert:{region.id}", trigger=f"round_{round_num}", tid=lane)
+            raise ContextOverflow("predicted context overflow")
         t_llm = trace.now() if trace is not None else 0
-        reply = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                         run_id=expert_run, window=window, max_tokens=output, json_mode=True)
+        try:
+            reply = llm.chat(expert_input, run_id=expert_run, window=window, max_tokens=output, json_mode=True)
+        except (ContextOverflow, BudgetExhausted, LLMError, OSError, RecursionError) as exc:
+            if trace is not None:
+                trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
+                    "run_id": expert_run, "region": region.id, "round": round_num,
+                    "input": expert_input, "output": "", "error": type(exc).__name__, **budget},
+                    agent=f"expert:{region.id}", trigger=f"round_{round_num}", tid=lane)
+            raise
         if trace is not None:
             usage = getattr(reply, "usage", {}) or {}
             trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
                 "run_id": expert_run,
                 "region": region.id,
-                "prompt_tokens": usage.get("prompt_tokens", tokens.estimate(system) + tokens.estimate(user)),
+                "prompt_tokens": usage.get("prompt_tokens", prompt_tokens),
                 "completion_tokens": usage.get("completion_tokens", tokens.estimate(reply.text)),
                 "round": round_num,
-                "input": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                "output": reply.text},
+                "input": expert_input,
+                "output": reply.text,
+                "window": budget["window"], "max_tokens": budget["max_tokens"],
+                "reasoning_reserve": budget["reasoning_reserve"]},
                 agent=f"expert:{region.id}", trigger=f"round_{round_num}", tid=lane)
         if recorder is not None:
             addresses = []
