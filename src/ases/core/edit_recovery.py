@@ -146,8 +146,6 @@ class EditRecovery:
     focused_turns: int = 0
     history: ReadHistory | None = None
     behavior: BehaviorCheck | None = None
-    behavior_offer_step: int = 0
-    behavior_followup_step: int = 0
     after_focus_left: int = 0
     after_focus_turns: int = 0
     after_focus_cutoffs: int = 0
@@ -166,6 +164,7 @@ class EditRecovery:
     verified_test_step: int = 0
     _passed_command: str = field(default="", init=False, repr=False)
     checkpoints: list[VerificationAttempt] = field(default_factory=list)
+    early_verification: dict[str, int | str] | None = None
     early_finish_step: int = 0
     done_step: int = 0
     repeated_read: bool = False
@@ -184,23 +183,14 @@ class EditRecovery:
         self.edited = edited
         self.step_limit = limit
         self.steps_left = limit - used
+        if self.finish_by is not None and self.finish_by - now <= 900:
+            self.remaining = max(0, int(self.finish_by - now))
+            self.closing_turns += 1
         self._schedule_verification(used)
         if self.step_closing:
             self.step_closing_turns += 1
             if self.done_only and self.steps_left > 2 and not self.early_finish_step:
                 self.early_finish_step = used + 1
-        if self.finish_by is not None and self.finish_by - now <= 900:
-            self.remaining = max(0, int(self.finish_by - now))
-            self.closing_turns += 1
-        # A suite checkpoint can defer the offer, but consumes the adjacent
-        # follow-up slot. Only a change or test receipt on the offer step counts.
-        if (self.behavior is not None and not self.behavior.first_run_step
-                and edited and 0 < self.last_change_step <= used and self.steps_left > 2
-                and not self.verify_now and not self.closing and not self.cutoffs):
-            if not self.behavior_offer_step:
-                self.behavior_offer_step = used + 1
-            elif used == self.behavior_offer_step and used in (self.last_change_step, self.last_test_step):
-                self.behavior_followup_step = used + 1
         if self.focused:
             self.focused_turns += 1
 
@@ -211,10 +201,6 @@ class EditRecovery:
     @property
     def verify_now(self) -> bool:
         return bool(self.checkpoints and self.checkpoints[-1].step == self.step_limit - self.steps_left + 1)
-
-    @property
-    def behavior_now(self) -> bool:
-        return self.step_limit - self.steps_left + 1 in (self.behavior_offer_step, self.behavior_followup_step)
 
     def recheck(self) -> Action | None:
         """Reuse only a known passing literal, never arbitrary shell arguments."""
@@ -227,11 +213,20 @@ class EditRecovery:
         phase = self._verification_phase(used)
         if not phase or self.verify_now:
             return
+        step_phase = self._step_phase(used)
+        early_remaining = self.remaining if phase == 2 and step_phase < 2 else None
         if self.checkpoints:
             last = self.checkpoints[-1]
             # Give repairs a normal turn between offers, unless only test + done remain.
             if last.step == used and self.steps_left > 2:
                 return
+            if early_remaining is not None and last.phase == 1:
+                # The clock cannot renew an existing patch's retry allowance
+                # or skip the interval after a change across the phase boundary.
+                if last.step > self.last_change_step:
+                    phase = last.phase
+                elif self.steps_left > 2 and used + 1 - last.step < _RECHECK_INTERVAL:
+                    return
             # A late partial-check trigger lasts one turn. Keep its pending retry
             # in that phase, never return to an earlier phase.
             phase = max(phase, last.phase)
@@ -248,6 +243,17 @@ class EditRecovery:
                     # never the latest edit, and preserve the last test slot.
                     return
         self.checkpoints.append(VerificationAttempt(used + 1, phase))
+        if early_remaining is not None and phase == 2 and self.early_verification is None:
+            # After the halfway point the same slot was already due in phase 1.
+            # Do not count a phase promotion as an earlier test.
+            trigger = "soft_finish_with_phase1" if step_phase == 1 else "soft_finish"
+            self.early_verification = {"trigger": trigger, "step": used + 1, "remaining_s": early_remaining}
+
+    def _step_phase(self, used: int) -> int:
+        span = min(self.step_limit, _VERIFICATION_SPAN)
+        if used * 5 >= span * 4:
+            return 2
+        return 1 if used * 2 >= span else 0
 
     def _verification_phase(self, used: int) -> int:
         """Use ordinary step slots and always leave room for done."""
@@ -265,11 +271,8 @@ class EditRecovery:
                 return 0
             if self.last_test_result == "unsupported" and used >= span - 10 and self.last_test_step == used:
                 return 3
-        # At 50% and 80% of the verification span, skip missed phases rather than
-        # spending several turns in a row when the first edit arrives late.
-        if used * 5 >= span * 4:
-            return 2
-        return 1 if used * 2 >= span else 0
+        # Time closing and 80% of the verification span share one second phase.
+        return 2 if self.remaining is not None else self._step_phase(used)
 
     @property
     def closing(self) -> bool:
@@ -468,10 +471,10 @@ class EditRecovery:
         result = {}
         if self.behavior is not None:
             result["behavior_check"] = self.behavior.telemetry()
-            result["behavior_offer_step"] = self.behavior_offer_step
-            result["behavior_followup_step"] = self.behavior_followup_step
         if self.step_limit and self.finish_by is not None:
             result["verification_checkpoints"] = [asdict(check) for check in self.checkpoints]
+            if self.early_verification is not None:
+                result["early_verification"] = self.early_verification.copy()
             result.update({f"turns_{kind}": self.turn_counts[kind] for kind in TURN_KINDS})
             if self.last_test_step:
                 result.update(last_test_step=self.last_test_step, last_test_result=self.last_test_result)

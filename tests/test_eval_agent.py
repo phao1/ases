@@ -738,6 +738,40 @@ def test_extended_budget_keeps_early_verification_and_reserves_actual_last_turns
     assert state.done_only and state.early_finish_step == 391
 
 
+@pytest.mark.parametrize("elapsed,step,phase", [(3599.99, 101, 1), (3600, 99, 2)])
+def test_soft_finish_advances_suite_in_standard_edit_loop(mock_attempt, monkeypatch, elapsed, step, phase):
+    _standard_scout(monkeypatch)
+    clock = Mock(wraps=eval_agent.time)
+    clock.monotonic.return_value = 1000
+    monkeypatch.setattr(eval_agent, "time", clock)
+    monkeypatch.setattr(orchestrator, "time", clock)
+
+    def advance_clock(number, body):
+        # The next prepare() sees the boundary, with no sleep or extra model call.
+        if number == 98:
+            clock.monotonic.return_value += elapsed
+
+    def react(body):
+        if [t["function"]["name"] for t in body["tools"]] == ["Bash"]:
+            return _suite()
+        return _done() if "1 passed" in _user(body) else read
+
+    read = _function("Read", file="value.py")
+    requests, events, _ = mock_attempt(
+        [*[read] * 88, _edit(), *[read] * 9, *[react] * 4], inspect=advance_clock)
+    assert "Verification checkpoint" in _user(requests[step - 1])
+    assert requests[step]["tools"] == requests[0]["tools"]
+    stats = events[-1]["ases"]
+    if phase == 2:
+        assert stats["early_verification"] == {"trigger": "soft_finish", "step": 99, "remaining_s": 900}
+    else:
+        assert "early_verification" not in stats
+    assert stats["verification_checkpoints"] == [
+        {"step": step, "phase": phase, "bash_only": True, "outcome": "passed"}]
+    assert (stats["last_change_step"], stats["verified_test_step"], stats["done_step"]) == (89, step, step + 1)
+    assert stats["calls"]["main"] == len(requests) == step + 1 and stats["step_limit"] == 400
+
+
 @pytest.fixture
 def named_pytest_project(tmp_path, monkeypatch):
     # Nested pytest must not inherit this repository's -q when --basetemp
@@ -770,7 +804,6 @@ def test_public_behavior_check_drives_repairs_without_certifying_done(mock_attem
     assert "passed at step 6" in _user(requests[6])
     assert "Cannot finish yet" in _user(requests[7])
     stats = events[-1]["ases"]
-    assert stats["behavior_offer_step"] == 0  # Already anchored before the first edit.
     assert stats["behavior_check"] == {"first_run_step": 1, "first_failed_step": 1,
                                        "first_pass_after_failure_step": 6, "current_pass_step": 6}
     assert stats["verified_test_step"] == 8 and stats["done_step"] == 9
@@ -778,40 +811,8 @@ def test_public_behavior_check_drives_repairs_without_certifying_done(mock_attem
     assert (tmp_path / "test_api.py").read_text() == test
 
 
-def test_behavior_offer_reaches_the_model_and_records_a_real_red_green_case(mock_attempt, monkeypatch, named_pytest_project):
-    tmp_path = named_pytest_project
-    _standard_scout(monkeypatch)
-    (tmp_path / "api.py").write_text("from value import value\n\ndef amount():\n    return value\n")
-    test = "from api import amount\n\ndef test_amount():\n    assert amount() == 2\n"
-    check = _function("Bash", command="python -m pytest -v test_api.py::test_amount")
-
-    def use_offer(body):
-        assert [m["role"] for m in body["messages"][-3:]] == ["assistant", "tool", "user"]
-        assert "test_amount" in body["messages"][-3]["tool_calls"][0]["function"]["arguments"]
-        assert "Created test_api.py" in _user(body)
-        offer = body["messages"][-1]["content"]
-        assert "Behavior checkpoint" in offer and "by name" in offer
-        return check
-
-    requests, events, _ = mock_attempt([
-        _edit(old="not present"), _function("Write", file="test_api.py", content=test), use_offer,
-        _edit(), check, _done("focused only"), _function("Bash", command="python -m pytest -v"), _done(),
-    ])
-    assert requests[2]["tools"] == requests[0]["tools"]
-    assert requests[3]["messages"][-1]["role"] == "tool"
-    assert "failed at step 3" in _user(requests[3]) and "Rerun" in _user(requests[4])
-    assert "Cannot finish yet" in _user(requests[6])
-    assert sum("Behavior checkpoint" in body["messages"][-1]["content"] for body in requests) == 1
-    stats = events[-1]["ases"]
-    assert stats["behavior_offer_step"] == 3
-    assert stats["behavior_check"] == {"first_run_step": 3, "first_failed_step": 3,
-                                       "first_pass_after_failure_step": 5, "current_pass_step": 5}
-    assert stats["last_change_step"] == 4 and stats["verified_test_step"] == 7
-    assert stats["calls"]["main"] == stats["done_step"] == len(requests) == 8
-
-
 @pytest.mark.parametrize("create_test", [True, False], ids=["create", "quiet"])
-def test_behavior_followup_can_run_the_prepared_case(mock_attempt, monkeypatch, named_pytest_project, create_test):
+def test_named_case_after_preparation_still_requires_full_suite(mock_attempt, monkeypatch, named_pytest_project, create_test):
     _standard_scout(monkeypatch)
     (named_pytest_project / "api.py").write_text("def amount():\n    return 1\n")
     connect = _edit(file="api.py", old="return 1", new="from value import value\n    return value")
@@ -826,49 +827,17 @@ def test_behavior_followup_can_run_the_prepared_case(mock_attempt, monkeypatch, 
         connect, prepare, check, _edit(), check, _done("focused only"),
         _function("Bash", command="python -m pytest -v"), _done(),
     ])
-    assert "Behavior checkpoint" in requests[1]["messages"][-1]["content"]
-    followup = requests[2]["messages"]
-    assert [m["role"] for m in followup[-3:]] == ["assistant", "tool", "user"]
-    assert ("Created test_api.py" if create_test else "1 failed") in followup[-2]["content"]
-    assert "Behavior follow-up" in followup[-1]["content"] and "Bash" in followup[-1]["content"]
+    assert "public entry" in _user(requests[1])
+    assert [m["role"] for m in requests[2]["messages"][-2:]] == ["assistant", "tool"]
+    assert ("Created test_api.py" if create_test else "1 failed") in requests[2]["messages"][-1]["content"]
     assert requests[2]["tools"] == requests[0]["tools"]
-    assert not any("Behavior follow-up" in body["messages"][-1]["content"] for body in requests[3:])
     assert "failed at step 3" in _user(requests[3]) and "Rerun" in _user(requests[4])
     assert "Cannot finish yet" in _user(requests[6])
     stats = events[-1]["ases"]
-    assert (stats["behavior_offer_step"], stats["behavior_followup_step"]) == (2, 3)
     assert stats["behavior_check"] == {"first_run_step": 3, "first_failed_step": 3,
                                        "first_pass_after_failure_step": 5, "current_pass_step": 5}
     assert stats["last_change_step"] == 4 and stats["verified_test_step"] == 7
     assert stats["calls"]["main"] == stats["done_step"] == len(requests) == 8
-
-
-def test_truncated_behavior_offer_does_not_pin_or_rearm_after_another_edit(mock_attempt, monkeypatch):
-    _standard_scout(monkeypatch)
-    requests, events, _ = mock_attempt([
-        _edit(), _reasoning_limit(), _edit(old="value = 2", new="value = 3"), _suite(), _done(),
-    ])
-    assert "Behavior checkpoint" in requests[1]["messages"][-1]["content"]
-    assert not any("Behavior checkpoint" in body["messages"][-1]["content"] for body in requests[2:])
-    assert "replace applied" in _user(requests[1])
-    assert requests[3]["messages"][-1]["role"] == "tool"
-    stats = events[-1]["ases"]
-    assert not any(stats["behavior_check"].values())
-    assert stats["behavior_offer_step"] == 2 and stats["done_step"] == 5
-    assert stats["behavior_followup_step"] == 0
-
-
-def test_late_first_edit_defers_behavior_offer_to_free_turn_without_blocking_done(mock_attempt, monkeypatch):
-    _standard_scout(monkeypatch)
-    read = _function("Read", file="value.py")
-    requests, events, _ = mock_attempt([*[read] * 99, _edit(), _suite(), _done()])
-    assert "Verification checkpoint" in _user(requests[100])
-    assert [t["function"]["name"] for t in requests[100]["tools"]] == ["Bash"]
-    assert "Behavior checkpoint" in requests[101]["messages"][-1]["content"]
-    assert requests[101]["tools"] == requests[0]["tools"]
-    stats = events[-1]["ases"]
-    assert stats["verified_test_step"] == 101 and stats["behavior_offer_step"] == stats["done_step"] == 102
-    assert not any(stats["behavior_check"].values())
 
 
 def test_missing_behavior_evidence_prompts_before_first_suite_checkpoint(mock_attempt, monkeypatch):
@@ -880,7 +849,6 @@ def test_missing_behavior_evidence_prompts_before_first_suite_checkpoint(mock_at
     assert "no focused failure was recorded" in _user(requests[22])
     assert requests[0]["tools"] == requests[20]["tools"]
     stats = events[-1]["ases"]
-    assert stats["behavior_followup_step"] == 23
     assert stats["verified_test_step"] == 22 and requests[22]["tools"] == requests[0]["tools"]
     assert not any(stats["behavior_check"].values())
     assert stats["verification_checkpoints"] == [] and stats["done_step"] == 23
@@ -983,10 +951,8 @@ def test_late_edit_retries_only_missed_verifications_in_the_main_loop(mock_attem
         assert "Verification checkpoint" in _user(body)
         assert [t["function"]["name"] for t in body["tools"]] == ["Bash"]
     assert "replace applied" in _user(requests[155]) and "replace applied" in _user(requests[162])
-    # A rejected tool has no replay pair. The next ordinary turn can take
-    # the offer in its existing user message, unless recovering a cutoff.
+    # A rejected tool has no replay pair.
     assert [m["role"] for m in requests[156]["messages"]] == ["system", "user"]
-    assert ("Behavior checkpoint" in _user(requests[156])) == (first_miss == "unknown_tool")
     assert requests[154]["messages"][-1]["role"] == "tool"
     assert requests[163]["messages"][-1]["role"] == "tool"
     assert "Retry:" in _user(requests[157]) and "Retry:" in _user(requests[162])
@@ -1313,7 +1279,6 @@ def test_current_passing_suite_reserves_ten_steps_but_still_requires_done(mock_a
     for body in requests[3:]:
         assert [tool["function"]["name"] for tool in body["tools"]] == ["done"]
         assert "Local tests passed at step 2" in _user(body)
-        assert all("Behavior checkpoint" not in m["content"] for m in body["messages"] if m["role"] == "user")
     assert not (tmp_path / "blocked.py").exists()
     assert events[-1]["result"] == "Checked"
     stats = eval_trace.parse_records(events)["summary"]["ases"]

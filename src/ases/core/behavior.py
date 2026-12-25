@@ -17,21 +17,6 @@ _MISSING = (
     "No failing behavior example recorded. Exercise the public entry point now with one named test "
     "and verbose output if feasible. If blocked, note why and implement the smallest complete path."
 )
-BEHAVIOR_OFFER = (
-    "Behavior checkpoint. Exercise ONE required input through the real public entry point. "
-    "For diagnosis, call Bash now from the root with a direct verbose command selecting one test by name "
-    "(e.g. pytest -v path/test_file.py::test_name or go test -v -run '^TestName$' ./pkg). "
-    "Use the project's runner and actual names. No pipes. If missing, add one focused regression test "
-    "if allowed. Never manufacture a failure. After a failure, fix the path and rerun the identical command. "
-    "If infeasible, continue the task. A separate unfiltered full suite pass is still required for done."
-)
-BEHAVIOR_FOLLOWUP = (
-    "Behavior follow-up. No single named result was recorded. If ready to finish with a verified suite, "
-    "prioritize done. Otherwise, if feasible, use Bash now from the root to run one public behavior test "
-    "by its exact name. Use direct verbose output showing the case name and status, without pipes or quiet "
-    "flags. Never manufacture a failure. If it fails, fix the path and rerun the identical command. "
-    "A focused pass alone cannot certify done."
-)
 
 # Recognize individual runner events, not suite totals or a model's assertion.
 # Only an explicitly selected case can become the anchor for subsequent turns.
