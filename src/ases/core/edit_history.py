@@ -56,9 +56,10 @@ class ReadHistory:
         return [r.reference() if (r := self.reads.get(i)) and r.fold else text
                 for i, text in enumerate(observations, offset)]
 
-    def delivered(self, observations: list[str], offset: int) -> None:
-        self.end = offset + len(observations)
-        for i, text in enumerate(observations, offset):
+    def delivered(self, observations: list[str], offset: int, indices: list[int] | None = None) -> None:
+        self.end = max(indices) + 1 if indices else offset + len(observations)
+        positions = indices if indices is not None else range(offset, self.end)
+        for i, text in zip(positions, observations, strict=True):
             if not (r := self.reads.get(i)):
                 continue
             if r.fold and text == r.reference():

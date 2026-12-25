@@ -216,7 +216,7 @@ class ProtocolRun:
     def delivered(self, view: PromptView, step: int, ts: float, *, graph: CodeGraph | None = None) -> None:
         grep_reader = None
         grep_spans: dict[str, list[Span]] = defaultdict(list)
-        for position, text in enumerate(view.observations, view.offset):
+        for position, text in view.indexed():
             obs = self._observations.get(position)
             if obs is None or not text.startswith(obs.heading):
                 continue

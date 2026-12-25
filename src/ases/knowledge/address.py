@@ -73,6 +73,8 @@ class Address:
         if not isinstance(value, str):
             raise ValueError("Address must be a string")
         text = value.strip()
+        if text.lower().startswith("ctx:"):
+            raise ValueError("Context addresses are not project sources")
         head = text.split(":", 1)[0].lower() if ":" in text else ""
         if head == "sym":
             symbol = unquote(text[len(text.split(":", 1)[0]) + 1:].strip(), errors="strict")

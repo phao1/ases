@@ -76,6 +76,7 @@ class HandoffEvent:
     addresses: tuple[Address, ...] = ()
     claims: tuple[Claim, ...] = ()
     unseen: tuple[Address, ...] = ()
+    context_address: str | None = None
 
     @classmethod
     def from_json(cls, line: str) -> HandoffEvent:
@@ -117,7 +118,7 @@ class HandoffRecorder:
     def record(self, kind: EventKind, *, step: int, src: str, dst: str,
                call_run_id: str | None = None, ts: float | None = None,
                addresses: Iterable[Address] = (), claims: Iterable[Claim] = (),
-               unseen: Iterable[Address] = ()) -> None:
+               unseen: Iterable[Address] = (), context_address: str | None = None) -> None:
         if not self._enabled:
             return
 
@@ -141,6 +142,8 @@ class HandoffRecorder:
             ],
             "unseen": locations(unseen),
         }
+        if context_address is not None:
+            data["context_address"] = self.redact(context_address)
         line = json.dumps(data, ensure_ascii=True, separators=(",", ":")) + "\n"
         with self._lock:
             if self._enabled:

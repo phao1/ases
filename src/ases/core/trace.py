@@ -29,6 +29,9 @@ from pathlib import Path
 from threading import Lock
 from typing import Callable, Iterator
 
+from ases.context import Archive, ContextSpace
+from ases.core.context_cost import attribute
+
 SCHEMA = "ases.trace/v1"
 _CREDENTIAL = re.compile(r"\b(?:sk-[\w-]{6,}|Bearer[ \t]+[\w./+=-]+)", re.I)
 _LOG = logging.getLogger(__name__)
@@ -37,8 +40,7 @@ _LOG = logging.getLogger(__name__)
 def reasoning_reserve() -> int:
     """Extra tokens reserved for hidden reasoning/thinking beyond ``max_tokens``.
 
-    Gateway ``max_tokens`` only bounds visible output; reasoning tokens are spent outside that
-    budget and can push a call into a context wall. Operators can set
+    Some upstreams do not reliably limit hidden reasoning with ``max_tokens`` alone. Operators can set
     ``ASES_REASONING_RESERVE`` (tokens) so the preflight guard leaves headroom."""
     try:
         return max(0, int(os.environ.get("ASES_REASONING_RESERVE", "0")))
@@ -119,6 +121,10 @@ class TraceRecorder:
         self._model_info = model_info
         self._lock = Lock()
         self._events: list[TraceEvent] = []
+        root = path.parent.parent if path.parent.name == "traces" else path.parent
+        self.space = ContextSpace(Archive(root, self.redact))
+        self._prompt_segments: list[dict] = []
+        self._stable_prefix: dict = {}
         self._lanes: dict[str, int] = {}
         self._next_lane = 1
         self._enabled = True
@@ -183,8 +189,44 @@ class TraceRecorder:
     def record(self, name: str, cat: str, *, tid: int = 1, dur_us: int | None = None,
                args: dict | None = None, agent: str | None = None, trigger: str | None = None) -> None:
         """Emit a span (``X`` when ``dur_us`` is given, else an instant ``i``)."""
-        self._emit(name, cat, "X" if dur_us is not None else "i", tid, self.now(), dur_us,
-                   self._tag(args, agent, trigger))
+        payload = self._tag(args, agent, trigger)
+        if name == "compose":
+            self._prompt_segments = payload.get("segments", [])
+            self._stable_prefix = payload.get("stable_prefix", {})
+        if name in {"llm_call", "expert_llm_call", "lead_triage"} and payload.get("request_id"):
+            self._join_request(payload, tid, self._prompt_segments if name == "llm_call" else [])
+        self._emit(name, cat, "X" if dur_us is not None else "i", tid, self.now(), dur_us, payload)
+
+    def _join_request(self, args: dict, tid: int, segments: list[dict]) -> None:
+        # The gateway commits the ledger before releasing the response. Match by id, never by
+        # completion order: two experts may have the same region, token count and run id.
+        if self._ledger is None:
+            return
+        try:
+            entry = next((row for row in reversed(self._ledger.entries(args["run_id"]))
+                          if row.get("request_id") == args["request_id"]), None)
+            if entry is None:
+                return
+            args.update({k: entry[k] for k in ("model", "cache_hit", "cache_miss", "cost_usd", "secs",
+                                                "rejected", "status", "prompt_tokens", "completion_tokens")
+                         if k in entry})
+            if not (manifest := entry.get("context")):
+                return
+            args["context"] = manifest
+            args["attribution"] = attribute(entry, args.get("input", []), segments)
+            link = {"request_id": args["request_id"], "agent": args.get("agent")}
+            self.instant("context.output", "context", tid=tid, args={**link, **manifest})
+            self.instant("context.cache", "context", tid=tid, args={
+                **link, **manifest["prefix"], "reported": manifest["cache_reported"],
+                "prompt_prefix": self._stable_prefix if segments else {},
+                "cache_hit": entry["cache_hit"], "cache_miss": entry["cache_miss"]})
+            if manifest["reasoning_overflow"]:
+                args["error"] = "reasoning_overflow"
+                self.instant("reasoning_overflow", "context", tid=tid, args={
+                    **link, "addresses": [c["address"] for c in manifest["chunks"]],
+                    "tokens": manifest["reasoning_tokens"], "limit": manifest["reasoning_limit"]})
+        except Exception:  # malformed/legacy telemetry must not affect solving
+            return
 
     def instant(self, name: str, cat: str, *, tid: int = 1, args: dict | None = None,
                 agent: str | None = None, trigger: str | None = None) -> None:
@@ -218,12 +260,13 @@ class TraceRecorder:
         if self._ledger is None:
             return
         events = [event for event in self._events
-                  if event.name in {"llm_call", "expert_llm_call"} and event.args.get("run_id")]
+                  if event.name in {"llm_call", "expert_llm_call"} and event.args.get("run_id")
+                  and not event.args.get("request_id") and event.args.get("error") != "preflight_overflow"]
         used: dict[str, set[int]] = {}
         for event in sorted(events, key=lambda e: e.ts):
             run_id = event.args.get("run_id")
             try:
-                entries = self._ledger.entries(run_id)
+                entries = [row for row in self._ledger.entries(run_id) if not row.get("request_id")]
             except Exception:  # noqa: BLE001 - enrichment is best effort, never fatal
                 continue
             if not entries:
@@ -326,7 +369,20 @@ def build_span_tree(events: list[TraceEvent], run: dict | None = None) -> dict:
             section["prompt"] = event.args.get("segments") and {
                 "window": event.args.get("window"), "budget": event.args.get("budget"),
                 "total_tokens": event.args.get("total_tokens"), "segments": event.args.get("segments", []),
-                "offset": event.args.get("offset", 0), "dur_us": event.dur} or section["prompt"]
+                "offset": event.args.get("offset", 0), "stable_prefix": event.args.get("stable_prefix"),
+                "dur_us": event.dur} or section["prompt"]
+        elif event.name.startswith("context.") or event.name == "reasoning_overflow":
+            event_data = {"name": event.name, **event.args}
+            if event.name == "context.handoff":
+                event_data["requests"] = [
+                    {"request_id": call["request_id"], "archive_id": call["context"]["archive_id"],
+                     "partial": call["context"]["partial"],
+                     "addresses": [item["address"] for item in call["context"]["chunks"]]}
+                    for call in (*section["expert_llm"], *section.get("lead", []))
+                    if call.get("request_id") and call.get("context")]
+            section.setdefault("context", []).append(event_data)
+        elif event.name == "lead_triage":
+            section.setdefault("lead", []).append(event.args)
         elif event.name == "evict":
             section["evicts"].append(event.args)
         elif event.name == "load":

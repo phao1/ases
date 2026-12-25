@@ -13,7 +13,8 @@ from ases.core.context_sources import log_address, region_source_address, source
 from ases.core.handoff import Address as LogAddress, HandoffRecorder
 from ases.core.messages import Claim, ContextMessage, Coverage
 from ases.core.trace import TraceRecorder, prompt_budget
-from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
+from ases.gateway.output import call_scope
+from ases.gateway.client import ReasoningOverflow, BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.knowledge.address import Address
 from ases.knowledge.headings import Span
 from ases.knowledge.logs import LogRange
@@ -154,18 +155,19 @@ def ask(idx: Index, workdir: Path, region: Region, question: str, *, llm: LLMCli
             raise ContextOverflow("predicted context overflow")
         t_llm = trace.now() if trace is not None else 0
         try:
-            reply = llm.chat(expert_input, run_id=expert_run, window=window, max_tokens=output, json_mode=True)
+            with call_scope(src) as request_id:
+                reply = llm.chat(expert_input, run_id=expert_run, window=window, max_tokens=output, json_mode=True)
         except (ContextOverflow, BudgetExhausted, LLMError, OSError, RecursionError) as exc:
             if trace is not None:
                 trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
-                    "run_id": expert_run, "region": region.id, "round": round_num,
-                    "input": expert_input, "output": "", "error": type(exc).__name__, **budget},
+                    "run_id": expert_run, "request_id": request_id, "region": region.id, "round": round_num,
+                    "input": expert_input, "output": "", "error": ("reasoning_overflow" if isinstance(exc, ReasoningOverflow) else type(exc).__name__), **budget},
                     agent=f"expert:{region.id}", trigger=f"round_{round_num}", tid=lane)
             raise
         if trace is not None:
             usage = getattr(reply, "usage", {}) or {}
             trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
-                "run_id": expert_run,
+                "run_id": expert_run, "request_id": request_id,
                 "region": region.id,
                 "prompt_tokens": usage.get("prompt_tokens", prompt_tokens),
                 "completion_tokens": usage.get("completion_tokens", tokens.estimate(reply.text)),

@@ -21,6 +21,9 @@ from ases.gateway.chat import (
     BUDGET_EXHAUSTED_MESSAGE, budget_error, completion_from_sse, context_error, encode_request, estimate_completion,
     estimate_prompt, json_object, profile_request, reply_truncated, response_usage, token_count, usable_usage,
 )
+from ases.gateway.output import (
+    ACTIVE, PRODUCER_HEADER, REQUEST_HEADER, OutputMeter, expert_call, prefix_manifest, reasoning_limit,
+)
 from ases.ledger import Ledger
 from ases.models import ModelProfile, parse_base_url
 from ases.privacy import SecretRedactor
@@ -65,13 +68,25 @@ def _request_upstream(connection: http.client.HTTPConnection, method: str, path:
     try:
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
-        return response.status, response.getheaders(), response.read()
+        response_headers = response.getheaders()
+        meter = ACTIVE.get()
+        streaming = any(k.lower() == "content-type" and "text/event-stream" in v.lower()
+                        for k, v in response_headers)
+        if (meter and 200 <= response.status < 300 and hasattr(response, "readline")
+                and (streaming or json_object(body or b"").get("stream"))):
+            try:
+                return response.status, response_headers, meter.read_sse(response)
+            finally:
+                if hasattr(response, "close"):
+                    response.close()
+        return response.status, response_headers, response.read()
     finally:
         connection.close()
 
 
 def _https_upstream(method: str, path: str, body: bytes | None, headers: dict) -> _Response:
-    connection = http.client.HTTPSConnection(config.UPSTREAM_HOST, timeout=600)
+    meter = ACTIVE.get()
+    connection = http.client.HTTPSConnection(config.UPSTREAM_HOST, timeout=180 if meter and meter.expert else 600)
     return _request_upstream(connection, method, path, body, headers)
 
 
@@ -96,7 +111,11 @@ def _url_upstream(url: str, profile: ModelProfile | None = None) -> Upstream:
             options["context"] = context
 
     def forward(method: str, path: str, body: bytes | None, headers: dict) -> _Response:
-        connection = connection_type(host, port, **options)
+        meter = ACTIVE.get()
+        settings = dict(options)
+        if meter and meter.expert:
+            settings["timeout"] = min(180, settings["timeout"])
+        connection = connection_type(host, port, **settings)
         return _request_upstream(connection, method, prefix + path.removeprefix("/v1"), body, headers)
 
     return forward
@@ -123,7 +142,8 @@ _MAX_BYTES_PER_TOKEN = 10
 _FUSED_GROUPS = {"C", "C1", "R"}
 _TASK_FAMILY = re.compile(r"((?:A|B0?|C1?|R)-.+-r[0-9]+)(?:\.[A-Za-z0-9_]+)?")
 _RETRY_STATUSES = {429, 502, 503, 504}
-_PRIVATE_REQUEST_HEADERS = _HOP_HEADERS | {"authorization", "host", "accept-encoding"}
+_PRIVATE_REQUEST_HEADERS = _HOP_HEADERS | {"authorization", "host", "accept-encoding",
+                                        REQUEST_HEADER.lower(), PRODUCER_HEADER.lower()}
 
 
 def _family(run_id: str) -> str:
@@ -348,6 +368,8 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                            request: dict) -> tuple[_Response, bytes | None, int, bool]:
             attempts = backoffs = 0
             dropped_json = False
+            meter = ACTIVE.get()
+            retries = min(1, max_retries) if meter and meter.expert else max_retries
             while True:
                 with upstream_slot() as admitted:
                     if not admitted:
@@ -362,7 +384,8 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                 if custom and status == 400 and "response_format" in request and b"response_format" in payload.lower():
                     without_json.set()
                     continue
-                if status not in _RETRY_STATUSES or backoffs == max_retries or budget_error(status, payload):
+                if (status not in _RETRY_STATUSES or backoffs == retries or budget_error(status, payload)
+                        or meter and meter.interrupted):
                     return response, body, attempts - 1, dropped_json
                 delay = _retry_delay(headers, backoffs)
                 backoffs += 1
@@ -411,7 +434,7 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
             else:
                 self._forward(run_id, window, path)
 
-        def _prepare_request(self, window: int) -> _Request:
+        def _prepare_request(self, window: int, *, expert: bool) -> _Request:
             raw = None
             invalid_body = False
             if self.command == "POST":
@@ -422,6 +445,9 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
 
             request = json_object(raw) if raw else {}
             streaming = request.get("stream") is True
+            # A non-streaming expert client still benefits from early upstream termination.
+            if expert and "messages" in request and not (profile and "stream" in profile.drop_params):
+                request["stream"] = True
             prompt_estimate = 0
             if job and not isinstance(request.get("messages"), list):
                 invalid_body = True
@@ -465,7 +491,7 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
             ts = time.time()
             started = time.monotonic()
             post = self.command == "POST"
-            request = self._prepare_request(window)
+            request = self._prepare_request(window, expert=expert_call(run_id))
             priced_model = request.model if request.model is not None else config.MODEL
             priced = profile.has_price if profile is not None else priced_model in config.PRICING
             maximum = None
@@ -499,6 +525,14 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
             pre_rejected = post and 0 < window < request.preflight_tokens
             raw = request.body
             retries, dropped_json = 0, False
+            expert = expert_call(run_id)
+            meter = OutputMeter(reasoning_limit(expert=expert), expert=expert)
+            request_id = self.headers.get(REQUEST_HEADER, "")
+            if not re.fullmatch("[a-f0-9]{32}", request_id):
+                request_id = ""
+            producer = self.headers.get(PRODUCER_HEADER, "")
+            if not re.fullmatch("[a-zA-Z0-9:_.-]{1,96}", producer):
+                producer = "expert" if meter.expert else "orchestrator"
             if was_cancelled:
                 response = _cancelled_response()
             elif budget_exhausted:
@@ -508,26 +542,46 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
             elif pre_rejected:
                 response = _overflow(window, request.preflight_tokens)
             else:
-                response, raw, retries, dropped_json = self._call_upstream(path, raw, request.fields)
+                token = ACTIVE.set(meter if post and isinstance(request.fields.get("messages"), list) else None)
+                try:
+                    response, raw, retries, dropped_json = self._call_upstream(path, raw, request.fields)
+                finally:
+                    ACTIVE.reset(token)
 
             # Buffer the entire response so even SSE can be rejected before any bytes reach the client.
             status, _, payload = response
             usage = response_usage(payload)
             success = post and 200 <= status < 300
-            unmetered = success and (not usage or (job or custom or estimate_unmetered) and not usable_usage(usage))
-            estimated = (custom or estimate_unmetered) and unmetered
-            prompt_tokens = token_count(usage, "prompt_tokens", request.estimated_prompt if estimated else 0)
+            if (success or meter.interrupted) and isinstance(request.fields.get("messages"), list):
+                meter.finish(payload if success else b"")
+            partial = meter.overflow or meter.interrupted
+            if meter.interrupted:
+                usage = meter.usage
+            unmetered = ((success or partial)
+                         and (not usage or (job or custom or estimate_unmetered or partial or expert) and not usable_usage(usage)))
+            estimated = (custom or estimate_unmetered or partial or expert) and unmetered
+            prompt_estimate = request.estimated_prompt
+            if (partial or expert) and estimated and not prompt_estimate:
+                prompt_estimate = estimate_prompt(request.fields)
+            prompt_tokens = token_count(usage, "prompt_tokens", prompt_estimate if estimated else 0)
             completion_tokens = token_count(usage, "completion_tokens", -1)
             if completion_tokens < 0:
-                completion_tokens = estimate_completion(payload) if estimated else 0
+                completion_tokens = (meter.reasoning + meter.visible if partial else
+                                     estimate_completion(payload) if estimated else 0)
             used = prompt_tokens + completion_tokens
             # Window invariant: everything the model holds (input + generated output) fits in W.
             upstream_overflow = custom and context_error(status, payload)
             rejected = pre_rejected or upstream_overflow or 0 < window < used
-            if rejected and not pre_rejected:
+            if meter.interrupted:
+                response = _error(502, "Incomplete upstream event stream", "upstream_error", "invalid_stream")
+            elif meter.overflow:
+                rejected = True
+                response = _error(422, "Reasoning token limit exceeded", "reasoning_overflow", "reasoning_overflow")
+            elif rejected and not pre_rejected:
                 response = _overflow(window, max(window + 1, request.estimated_prompt + 1, used)
                                      if upstream_overflow else used)
-            if success and not rejected and profile is not None and profile.stream_only and not request.streaming:
+            if (success and not partial and not rejected and not request.streaming
+                    and (meter.expert or profile is not None and profile.stream_only)):
                 if not json_object(payload):
                     completion = completion_from_sse(payload, usage)
                     if completion:
@@ -571,6 +625,21 @@ def make_server(port: int, key: str | None, ledger: Ledger, budget_usd: float, *
                     "peak": peak,
                     "secs": time.monotonic() - started,
                 }
+                if request_id:
+                    entry["request_id"] = request_id
+                if (request_id or meter.expert or meter.reasoning or meter.incremental or meter.interrupted
+                        or payload.lstrip().startswith(b"data:") or _fused(run_id)) and isinstance(messages, list):
+                    entry["context"] = meter.manifest(
+                        ledger.path.parent, redact, request.fields, run_id, producer,
+                        partial=partial or rejected or reply_truncated(payload))
+                    entry["context"]["prefix"] = prefix_manifest(request.fields)
+                    entry["context"]["output_cost_usd"] = (
+                        profile.cost_usd(0, 0, completion_tokens, peak=peak) if profile is not None else
+                        config.cost_usd(priced_model, 0, 0, completion_tokens, peak=peak))
+                    entry["context"]["cache_reported"] = bool(
+                        {"prompt_cache_hit_tokens", "prompt_cache_miss_tokens"} & usage.keys()
+                        or isinstance(usage.get("prompt_tokens_details"), dict)
+                        and "cached_tokens" in usage["prompt_tokens_details"])
                 if written := token_count(usage, "cache_creation_input_tokens"):
                     entry["cache_write"] = min(written, cache_miss)
                 if budget_exhausted and not was_cancelled:

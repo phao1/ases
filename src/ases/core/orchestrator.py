@@ -33,6 +33,7 @@ from ases.core.answer_review import AUDIT_TYPES, AnswerReview, Disputes
 from ases.core.bash import BashResult
 from ases.core.call_budget import CallBudget, account
 from ases.core.consult import CONSULT_TOOL, consult
+from ases.core.context_sources import log_address
 from ases.core.edit_opening import OpeningReport, opening_review
 from ases.core.edit_recovery import SUITE_GUIDANCE, EditRecovery
 from ases.core.expert_messages import STRUCTURED_ADDRESSES
@@ -49,8 +50,10 @@ from ases.core.review_source import ReviewSource
 from ases.core.sweep import sweep
 from ases.core.techniques import Techniques
 from ases.core.trace import TraceRecorder
+from ases.core.working_set import WorkingSet
 from ases.gateway.chat import estimate_prompt
-from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
+from ases.gateway.output import call_scope
+from ases.gateway.client import ReasoningOverflow, BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.index import codegraph, partition, repomap
 from ases.java_source import decode_java, normalize_newlines
 from ases.knowledge import IndexProfile, resolve
@@ -456,15 +459,16 @@ class LoopState:
     trace: list[dict] = field(default_factory=list)
     obs_actions: list[str] = field(default_factory=list)
     evicted: set[int] = field(default_factory=set)
+    working: WorkingSet = field(default_factory=WorkingSet)
 
 
 def _compose_segments(system: str, the_map: str, st: LoopState, obs: list[str], kept: list[int],
                       board: object | None, map_shrunk: bool, window: int, budget: int, *,
                       offset: int = 0) -> dict:
     """Token account for one assembled prompt (segment-attributed; sums to ``total_tokens``)."""
-    items = [{"index": index, "global_index": offset + i, "tokens": tokens.estimate(text), "kept": True,
+    items = [{"index": index, "global_index": index, "tokens": tokens.estimate(text), "kept": True,
               "action": st.obs_actions[index] if index < len(st.obs_actions) else ""}
-             for i, (index, text) in enumerate(zip(kept, obs))]
+             for index, text in zip(kept, obs, strict=True)]
     segments = [
         {"kind": "system", "tokens": tokens.estimate(system), "kept": True},
         {"kind": "map", "tokens": tokens.estimate(the_map), "kept": True, "truncated": map_shrunk},
@@ -486,9 +490,11 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
              view: PromptView | None = None, context: ProtocolRun | None = None,
              tool_mode: bool = False, recovery: EditRecovery | None = None,
              trace: TraceRecorder | None = None) -> list[dict]:
-    """Assemble the prompt under budget: drop old observations, then shrink the map."""
+    """Preserve cited observations under the selected policy and enforce the final wire budget."""
     budget = window - MAX_OUTPUT - 200
-    obs = st.observations[-b.obs_keep:]
+    working = st.working
+    working.sync(st.observations, st.obs_actions)
+    limit = b.obs_keep
     the_map = repo_map
     board_budget = min(window // 6, b.obs_max)
     board = context.board.render(board_budget) if context is not None else None
@@ -497,24 +503,27 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                                  or recovery.closing or recovery.repeated_read):
         instruction = recovery.instruction()
         if recovery.compact:
-            # Keep a contiguous suffix so handoff evidence still matches what
-            # the model sees. Do not mutate history or drop the original task.
-            obs = obs[-(len(recovery.streak) + 2):]
+            # Keep the recovery anchor and any pinned observations, retaining their source indices.
+            limit = min(limit, len(recovery.streak) + 2)
     if recovery is not None and recovery.behavior is not None and not recovery.verify_now and not recovery.closing:
         guidance = recovery.behavior.guidance(st.steps, recovery.last_change_step,
                                              suite_passed=recovery.verified_test_step == st.steps)
         if guidance:
             instruction += " " + guidance
     history = recovery.history if recovery is not None and not recovery.compact else None
-    kept = list(range(len(st.observations) - len(obs), len(st.observations)))
+    kept = working.choose(limit, st.scratchpad, board.text if board else "")
+    obs = [st.observations[i] for i in kept]
+    catalog_budget = 0 if tool_mode else min(300, budget // 12)
+    initial = set(kept)
     started = trace.now() if trace is not None else 0
     if trace is not None:
         # Only report observations that leave the working set this step (not the whole backlog).
-        for index in range(len(st.observations) - len(obs)):
-            if index in st.evicted:
+        for index in range(len(st.observations)):
+            if index in initial or index in st.evicted:
                 continue
             st.evicted.add(index)
-            trace.record("evict", "context", args={"index": index, "reason": "fifo_obs_keep",
+            trace.record("evict", "context", args={"index": index, "address": str(working.keys[index]),
+                                                   "reason": "lru" if working.space.addressed else "fifo_obs_keep",
                                                    "tokens": tokens.estimate(st.observations[index]),
                                                    "action": st.obs_actions[index] if index < len(st.obs_actions) else ""},
                          agent="orchestrator")
@@ -524,52 +533,61 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this
         # keeps the provider's prefix cache valid from one step to the next.
-        user = ((f"# Repository map\n{the_map}\n\n" if the_map is not None else "") + f"# Task\n{st.task_text}\n\n"
-                + "".join(f"# Observation {i + 1} (most recent last)\n{o}\n\n" for i, o in enumerate(obs))
+        catalog, summaries = working.catalog(kept, catalog_budget)
+        prefix = (f"# Repository map\n{the_map}\n\n" if the_map is not None else "") + f"# Task\n{st.task_text}\n\n"
+        user = (prefix + "".join(f"# Observation {i + 1} (most recent last)\n{o}\n\n" for i, o in enumerate(obs))
                 + (f"# BOARD\n{board.text}\n\n" if board is not None else "")
-                + f"# SCRATCHPAD (yours, from last turn)\n{st.scratchpad or '(empty)'}\n\n"
+                + catalog + f"# SCRATCHPAD (yours, from last turn)\n{st.scratchpad or '(empty)'}\n\n"
                 + f"# Step {st.steps + 1}. {instruction}")
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if _prompt_size(msgs, tool_mode=tool_mode) <= budget:
             # Fit the original suffix first. Replacing a page must not bring
             # even older, already evicted observations back into the prompt.
             if history is not None:
-                projected = history.project(obs, len(st.observations) - len(obs))
+                projected = [text if working.keys[i] in working.space.pinned else history.project([text], i)[0]
+                             for i, text in zip(kept, obs, strict=True)]
                 history = None
                 if projected != obs:
                     obs = projected
                     continue
             if view is not None:
                 view.observations = obs
-                view.offset = len(st.observations) - len(obs)
+                view.indices = kept.copy()
+                view.offset = kept[0] if kept else len(st.observations)
                 view.scratchpad = st.scratchpad
                 view.has_map = bool(the_map)
                 if board is not None:
                     view.board_claims = [entry.handoff("retained") for entry in board.entries]
             if trace is not None:
-                offset = len(st.observations) - len(obs)
+                st.evicted.difference_update(kept)
+                offset = kept[0] if kept else len(st.observations)
                 info = _compose_segments(system, the_map or "", st, obs, kept, board, map_shrunk,
                                          window, budget, offset=offset)
+                working.snapshot(info, system, the_map or "", st.task_text, board.text if board else "",
+                                 st.scratchpad or "(empty)", kept, obs, catalog, summaries, prefix, trace)
                 trace.record("compose", "context", dur_us=trace.now() - started, args=info,
                              agent="orchestrator")
                 trace.instant("window", "context",
                               args={"used": info["total_tokens"], "budget": budget, "window": window},
                               agent="orchestrator")
             return msgs
-        if len(obs) > 1:
-            dropped = kept[0]
-            obs = obs[1:]
-            kept = kept[1:]
+        victim = working.victim(kept)
+        if catalog:
+            catalog_budget = 0
+        elif len(obs) > 1 and victim is not None:
+            dropped = kept.pop(victim)
+            obs.pop(victim)
             if trace is not None and dropped not in st.evicted:
                 st.evicted.add(dropped)
-                trace.record("evict", "context", args={"index": dropped, "reason": "token_budget",
+                trace.record("evict", "context", args={"index": dropped, "address": str(working.keys[dropped]),
+                                                       "reason": "token_budget",
                                                        "tokens": tokens.estimate(st.observations[dropped]),
                                                        "action": st.obs_actions[dropped] if dropped < len(st.obs_actions) else ""},
                              agent="orchestrator")
-        elif the_map and (len(the_map) > 400 or tool_mode and not obs):
+        elif the_map and (len(the_map) > 400 or tool_mode and not obs or victim is None and obs):
             before_map = tokens.estimate(the_map)
             smaller = before_map * 2 // 3
-            the_map = tokens.truncate_to(the_map, smaller if tool_mode else max(100, smaller),
+            the_map = tokens.truncate_to(the_map, smaller if tool_mode or victim is None and obs else max(100, smaller),
                                          marker="\n[...map truncated]")
             map_shrunk = True
             if trace is not None and not map_evicted:
@@ -577,7 +595,7 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                 trace.record("evict", "context", args={"reason": "map_shrink", "before_tokens": before_map,
                                                        "after_tokens": tokens.estimate(the_map)},
                              agent="orchestrator")
-        elif obs and tokens.estimate(obs[0]) > 200:
+        elif obs and victim is not None and tokens.estimate(obs[0]) > 200:
             before_obs = tokens.estimate(obs[0])
             idx0 = kept[0]
             obs = [tokens.truncate_to(obs[0], max(200, tokens.estimate(obs[0]) // 2))]
@@ -588,12 +606,13 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                                                        "after_tokens": tokens.estimate(obs[0]),
                                                        "action": st.obs_actions[idx0] if idx0 < len(st.obs_actions) else ""},
                              agent="orchestrator")
-        elif obs:
-            dropped = kept[0]
+        elif obs and victim is not None:
+            dropped = kept.pop(0)
             obs = []
             if trace is not None and dropped not in st.evicted:
                 st.evicted.add(dropped)
-                trace.record("evict", "context", args={"index": dropped, "reason": "token_budget",
+                trace.record("evict", "context", args={"index": dropped, "address": str(working.keys[dropped]),
+                                                       "reason": "token_budget",
                                                        "tokens": tokens.estimate(st.observations[dropped]),
                                                        "action": st.obs_actions[dropped] if dropped < len(st.obs_actions) else ""},
                              agent="orchestrator")
@@ -605,6 +624,8 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                               args={"reason": "board_budget", "budget": board_budget},
                               agent="orchestrator")
         else:
+            if trace is not None:
+                trace.instant("context.overflow", "context", args={"budget": budget, **working.space.account()})
             raise PromptOverflow("Task and instructions exceed the available context window")
 
 
@@ -615,15 +636,23 @@ def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int,
                 trigger: str | None = None) -> Action:
     started = trace.now() if trace is not None else 0
     try:
-        res = llm.chat(msgs, run_id=run_id, window=window, max_tokens=MAX_OUTPUT, json_mode=not tool_mode)
-    except ContextOverflow:
-        if stop_on_overflow:
-            raise
+        with call_scope(agent) as request_id:
+            res = llm.chat(msgs, run_id=run_id, window=window, max_tokens=MAX_OUTPUT, json_mode=not tool_mode)
+    except (ContextOverflow, ReasoningOverflow) as exc:
         if trace is not None:
             trace.record("llm_call", "llm", dur_us=trace.now() - started,
-                         args={"overflow": True, "input": msgs},
+                         args={"overflow": True, "input": msgs, "run_id": run_id, "request_id": request_id,
+                               "error": "reasoning_overflow" if isinstance(exc, ReasoningOverflow) else "context_overflow"},
                          agent=agent, trigger=trigger)
+        if stop_on_overflow or isinstance(exc, ReasoningOverflow):
+            raise
         return Action("invalid", {"error": "context overflow; observations were trimmed"})
+    except (LLMError, BudgetExhausted, OSError, RecursionError) as exc:
+        if trace is not None:
+            trace.record("llm_call", "llm", dur_us=trace.now() - started,
+                         args={"run_id": run_id, "request_id": request_id, "input": msgs,
+                               "error": type(exc).__name__}, agent=agent, trigger=trigger)
+        raise
     if on_delivered is not None:
         on_delivered()
     if trace is not None:
@@ -631,7 +660,7 @@ def _llm_action(llm: LLMClient, msgs: list[dict], *, run_id: str, window: int,
         prompt_tokens = usage.get("prompt_tokens",
                                   tokens.estimate("".join(str(m.get("content", "")) for m in msgs)))
         trace.record("llm_call", "llm", dur_us=trace.now() - started, args={
-            "run_id": run_id,
+            "run_id": run_id, "request_id": request_id,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": usage.get("completion_tokens", tokens.estimate(getattr(res, "text", ""))),
             "cache_hit": usage.get("prompt_cache_hit_tokens"),
@@ -693,7 +722,7 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
     if view is not None:
         def delivered() -> None:
             if history is not None:
-                history.delivered(view.observations, view.offset)
+                history.delivered(view.observations, view.offset, view.indices)
             if context is not None:
                 context.delivered(view, st.steps, started, graph=idx.graph)
             if handoff is not None:
@@ -731,7 +760,7 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
 
 def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budgets",
              handoff: OrchestratorHandoff | None = None, context: ProtocolRun | None = None,
-             sources: source_trace.SourceTrace | None = None) -> None:
+             sources: source_trace.SourceTrace | None = None, trace: TraceRecorder | None = None) -> None:
     heading = _observation_head(action)
     if isinstance(result, ToolResult):
         if context is not None:
@@ -745,7 +774,21 @@ def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budget
     )
     if handoff is not None and not tracked_by_protocol:
         handoff.observe(len(st.observations), action.action, heading, result if isinstance(result, ToolResult) else None)
-    st.observations.append(tokens.truncate_to(heading + text, b.obs_max))
+    st.working.sync(st.observations, st.obs_actions)
+    projected_budget = b.obs_max
+    if st.working.space.addressed and action.action in {"ask_region", "consult", "sweep", "delegate"}:
+        projected_budget = min(projected_budget, 768)
+    rendered = tokens.truncate_to(heading + text, projected_budget)
+    item = st.working.observe(len(st.observations), action.action, rendered, action.args, full=heading + text)
+    if trace is not None:
+        trace.instant("context.handoff" if item.kind == "agent" else "context.observe", "context",
+                      args={**item.metadata(), "step": st.steps, "projected_tokens": tokens.estimate(rendered),
+                            "archive_id": trace.space.archive.id if trace.space.archive else None,
+                            "truncated": rendered != item.content}, agent=action.action)
+    if item.kind == "agent" and handoff is not None:
+        handoff.recorder.record("claim", step=st.steps, src=action.action, dst="orchestrator",
+                                context_address=str(item.address), addresses=map(log_address, map(str, item.refs)))
+    st.observations.append(rendered)
     st.obs_actions.append(action.action)
     # A truncated pattern or selector can replay a different grep. Keep these arguments as JSON.
     args = (action.args.copy() if action.action == "grep" else
@@ -800,10 +843,12 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                  step: int = 0, context: ProtocolRun | None = None, techniques: Techniques = Techniques(),
                  file_tools: bool = False, recursive: bool = False, track_file_reads: bool = False,
                  on_split: Callable[[], None] | None = None, advisory: bool = False,
-                 trace: TraceRecorder | None = None) -> str | ToolResult | None:
+                 trace: TraceRecorder | None = None, working: WorkingSet | None = None) -> str | ToolResult | None:
     a, g = action.args, idx.graph
     view = idx.knowledge
     budget = idx.budgets.obs_max - tokens.estimate(_observation_head(action))
+    if action.action == "recall" and working is not None and working.space.addressed:
+        return working.recall(a, budget, trace)
     remaining = llm.remaining(1) if isinstance(llm, CallBudget) and llm.split else None
     if (remaining == 0 and action.action == "ask_region" and multi_agent):
         return "Expert call cap reached. No additional source was read."
@@ -1022,6 +1067,8 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
     elif multi_agent and not knowledge:
         task_text += f"\n\n(Regions for ask_region — {region_list})"
     st = LoopState(task_text=task_text)
+    if trace is not None:
+        st.working.space = trace.space
     handoff = OrchestratorHandoff(recorder, has_regions=bool(region_list) and (paged or multi_agent)) if recorder else None
     sweep_meta: dict[str, int] = {}
     last_action = "task_start"
@@ -1060,6 +1107,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                 sources.explicit = action.args.get("evidence")
                 if user_task:
                     sources.derivation = deriv
+            st.working.finish({**action.args, "value": value, "derivation": deriv}, trace)
             rendered, text = _format_answer(task, value, deriv)
             if user_task and deriv and review_meta.get("conflicts", {}).get("found"):
                 text = f"{text}\n\n{deriv}"
@@ -1097,7 +1145,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
             if not max_steps:
                 step_limit = 20 + 2 * sweep_meta["sweep_batches"]
         else:
-            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
+            out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent, working=st.working,
                                paged_regions=paged or flat, user_task=user_task, recorder=recorder, step=st.steps,
                                context=context, techniques=techniques, file_tools=file_tools, recursive=recursive,
                                trace=trace)
@@ -1123,7 +1171,7 @@ def _solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: 
                              args={"step": st.steps, "region": region_id or None,
                                    "input": dict(action.args), "output": obs_text},
                              agent=lane_name, trigger=trigger)
-        _observe(st, action, out, idx.budgets, handoff, context, sources)
+        _observe(st, action, out, idx.budgets, handoff, context, sources, trace)
         last_action = action.action
         st.steps += 1
     return SolveOutcome("ANSWER=none", {"steps": st.steps, "trace": st.trace, "error": "step limit", **sweep_meta},
@@ -1353,6 +1401,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
         system += STRUCTURED_ADDRESSES
     workers = 0
     st = LoopState(task_text=task.prompt)
+    if trace is not None:
+        st.working.space = trace.space
     handoff = OrchestratorHandoff(recorder) if recorder is not None else None
     last_ok = True
     if not manual_tests:
@@ -1373,6 +1423,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     unusable_replies = 0
 
     def refresh_changed(paths: set[str]) -> None:
+        st.working.invalidate(paths)
         if options.recovery is not None and options.recovery.history is not None:
             options.recovery.history.changed(paths)
         try:
@@ -1468,6 +1519,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             if ok and (edited or user_task or refused_done):
                 if user_task:
                     st.trace.append({"step": st.steps, "action": "done"})
+                st.working.finish(a, trace)
                 summary = str(a.get("summary", "done"))
                 if sources is not None:
                     sources.explicit = a.get("evidence")
@@ -1591,7 +1643,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
             out = f"{reason}. Call exactly one listed function per turn. Use done when the task is complete."
         else:
             try:
-                out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent,
+                out = _common_tool(action, idx, workdir, llm, run_id, window, multi_agent, working=st.working,
                                    user_task=user_task, recorder=recorder, step=st.steps, context=context,
                                    techniques=techniques, paged_regions=flat, recursive=recursive and advisory is None,
                                    track_file_reads=options.tool_mode and techniques.verify == "on",
@@ -1627,7 +1679,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                              args={"step": st.steps, "region": region_id or None,
                                    "input": dict(action.args), "output": obs_text},
                              agent=lane_name, trigger=trigger)
-        _observe(st, action, out, idx.budgets, handoff, context, sources)
+        _observe(st, action, out, idx.budgets, handoff, context, sources, trace)
         if recovery is not None and action.action in ("read", "read_file", "read_symbol"):
             text = st.observations[-1].removeprefix(_observation_head(action))
             if retrieved := source_trace.retrieved(action, text, idx.graph):

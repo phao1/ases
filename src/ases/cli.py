@@ -61,6 +61,28 @@ def _ledger(args: argparse.Namespace) -> int:
     return 0
 
 
+def _context_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--root", type=Path, required=True, help="State or experiment directory")
+    parser.add_argument("--archive", required=True)
+    parser.add_argument("--address", required=True)
+    parser.add_argument("--page", type=int, help="Explicitly expand one page of redacted text (1-based)")
+
+
+def _context(args: argparse.Namespace) -> int:
+    from ases.context import Archive, page_text
+    try:
+        row = Archive.read(args.root, args.archive, args.address)
+        text = row.pop("content")
+        if args.page is not None:
+            row["page"] = args.page
+            row["text"] = page_text(text, args.page, 768)
+        print(json.dumps(row, ensure_ascii=False))
+        return 0
+    except (OSError, KeyError, ValueError):
+        print("Context segment or page unavailable", file=sys.stderr)
+        return 2
+
+
 def _formal_report_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--protocol", required=True, type=Path)
     parser.add_argument("--root", required=True, type=Path)
@@ -101,6 +123,7 @@ def _index(args: argparse.Namespace) -> None:
         print(graph.to_json())
 
 
+register("context", "Inspect a local context segment", _context_args, _context)
 register("proxy", "Run the metering gateway", _proxy_args, _proxy)
 register("ledger", "Report gateway usage and cost", _ledger_args, _ledger)
 register("formal-report", "Evaluate a formal ECC protocol", _formal_report_args, _formal_report)

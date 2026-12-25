@@ -25,7 +25,8 @@ from ases.core.messages import ContextMessage, Coverage, ProtocolVersion
 from ases.core.recursive_expert import SplitExpert
 from ases.core.source_blocks import Block, Sources
 from ases.core.trace import TraceRecorder, prompt_budget
-from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient
+from ases.gateway.output import call_scope
+from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError, ReasoningOverflow
 from ases.java_source import read_java
 from ases.knowledge.sources import read_index_source, source_path
 from ases.knowledge.spans import SourceReader, SourceSpan
@@ -207,6 +208,8 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
             message = expert_messages.ask(idx, workdir, region, question, llm=llm, run_id=run_id,
                                           window=window, output=EXPERT_OUTPUT, request_limit=request_limit,
                                           for_sweep=for_sweep, recorder=recorder, step=step, trace=trace)
+        except ReasoningOverflow:
+            return RegionAnswer({}, "reasoning_overflow")
         except ContextOverflow as exc:
             return RegionAnswer({}, str(exc) or "region too large for the window")
         except BudgetExhausted:
@@ -303,13 +306,24 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
         return RegionAnswer({}, failure) if for_sweep else f"Expert for {region_id} failed: {failure}."
     t_llm = trace.now() if trace is not None else 0
     try:
-        res = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                       run_id=call_run_id, window=window, max_tokens=EXPERT_OUTPUT,
-                       json_mode=True)
+        with call_scope(context) as request_id:
+            res = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                           run_id=call_run_id, window=window, max_tokens=EXPERT_OUTPUT,
+                           json_mode=True)
+    except (LLMError, OSError, RecursionError) as exc:
+        reason = "reasoning_overflow" if isinstance(exc, ReasoningOverflow) else type(exc).__name__
+        if trace is not None:
+            trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
+                "run_id": call_run_id, "request_id": request_id, "region": region_id, "round": 1,
+                "input": expert_input, "output": "", "error": reason, **budget},
+                agent=context, trigger=role, tid=lane)
+        if not isinstance(exc, ReasoningOverflow):
+            raise
+        return RegionAnswer({}, reason) if for_sweep else f"Expert for {region_id} failed: {reason}."
     except ContextOverflow:
         if trace is not None:
             trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
-                "run_id": call_run_id, "region": region_id, "round": 1, "input": expert_input,
+                "run_id": call_run_id, "request_id": request_id, "region": region_id, "round": 1, "input": expert_input,
                 "output": "", "error": "context_overflow", **budget},
                 agent=context, trigger=role, tid=lane)
         failure = "region too large for the window"
@@ -317,7 +331,7 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     except BudgetExhausted:
         if trace is not None:
             trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
-                "run_id": call_run_id, "region": region_id, "round": 1, "input": expert_input,
+                "run_id": call_run_id, "request_id": request_id, "region": region_id, "round": 1, "input": expert_input,
                 "output": "", "error": "budget_exhausted", **budget},
                 agent=context, trigger=role, tid=lane)
         if not isinstance(llm, CallBudget) or not llm.split:
@@ -327,7 +341,7 @@ def ask_region(idx: "Index", workdir: Path, region_id: str, question: str, *, ll
     if trace is not None:
         usage = getattr(res, "usage", {}) or {}
         trace.record("expert_llm_call", "llm", dur_us=trace.now() - t_llm, args={
-            "run_id": call_run_id,
+            "run_id": call_run_id, "request_id": request_id,
             "region": region_id,
             "prompt_tokens": usage.get("prompt_tokens", prompt_tokens),
             "completion_tokens": usage.get("completion_tokens", tokens.estimate(res.text)),

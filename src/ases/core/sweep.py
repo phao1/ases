@@ -18,7 +18,8 @@ from ases.core.experts import RegionAnswer, ask_region, plan_split, split_answer
 from ases.core.handoff import Claim, HandoffRecorder
 from ases.core.handoff_context import evidence_addresses, sweep_claims
 from ases.core.messages import ContextMessage, ProtocolVersion
-from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
+from ases.gateway.output import call_scope
+from ases.gateway.client import ReasoningOverflow, BudgetExhausted, ContextOverflow, LLMClient, LLMError
 
 if TYPE_CHECKING:
     from ases.core.orchestrator import Index
@@ -136,7 +137,7 @@ def reduce_candidates(batch: list[Candidate], payload: str, llm: LLMClient, run_
     def _emit(reply_text: str, error: str | None, kept: int, dropped: set[str], invented: int) -> None:
         if trace is None:
             return
-        args = {"run_id": lead_run, "kept": kept, "dropped": sorted(dropped), "invented": invented,
+        args = {"run_id": lead_run, "request_id": request_id, "kept": kept, "dropped": sorted(dropped), "invented": invented,
                 "input": [{"role": "system", "content": system}, {"role": "user", "content": payload}],
                 "output": reply_text}
         if error:
@@ -145,9 +146,10 @@ def reduce_candidates(batch: list[Candidate], payload: str, llm: LLMClient, run_
                      agent="lead", trigger="sweep")
 
     try:
-        reply = llm.chat([{"role": "system", "content": system},
-                          {"role": "user", "content": payload}],
-                         run_id=lead_run, window=window, max_tokens=output, json_mode=True)
+        with call_scope("lead") as request_id:
+            reply = llm.chat([{"role": "system", "content": system},
+                              {"role": "user", "content": payload}],
+                             run_id=lead_run, window=window, max_tokens=output, json_mode=True)
         data = json.loads(reply.text)
     except ContextOverflow:
         _emit("", "context overflow", 0, set(), 0)
@@ -155,7 +157,7 @@ def reduce_candidates(batch: list[Candidate], payload: str, llm: LLMClient, run_
     except (BudgetExhausted, LLMError, OSError, ValueError, RecursionError) as exc:
         if stop_on_budget and isinstance(exc, BudgetExhausted):
             raise
-        _emit("", type(exc).__name__, 0, set(), 0)
+        _emit("", "reasoning_overflow" if isinstance(exc, ReasoningOverflow) else type(exc).__name__, 0, set(), 0)
         return _LeadDecision(error=type(exc).__name__)
     keep = data.get("keep") if isinstance(data, dict) else None
     drop = data.get("drop") if isinstance(data, dict) else None

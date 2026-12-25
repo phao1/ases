@@ -20,6 +20,7 @@ from ases import config, platform, tokens
 from ases.agents.pi import LocalPiRunner
 from ases.bench.runners import infra_error
 from ases.bench.schema import QA_TYPES, Task
+from ases.context import ContextSpace, references
 from ases.core import index_cache, orchestrator
 from ases.core.edit_opening import SCOUT_HEADING
 from ases.core.handoff import HandoffRecorder
@@ -66,6 +67,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     solve.add_argument("--node-bin", default="node")
     solve.add_argument("--state-dir", type=Path)
     solve.add_argument("--session-id")
+    solve.add_argument("--context-policy", choices=("fifo", "addressed"),
+                       default=os.getenv("ASES_CONTEXT_POLICY", "addressed"))
+    solve.add_argument("--skill", action="append", default=[], metavar="NAME=TEXT")
+    solve.add_argument("--memory", action="append", default=[], metavar="KEY=TEXT")
     solve.add_argument("--budget-usd", "--budget", type=float, default=2.0)
     solve.add_argument("--max-calls", type=int, default=300)
     solve.add_argument("--events", default="-", metavar="-|FILE")
@@ -86,25 +91,59 @@ def _read_prompt(args: argparse.Namespace, profile: ModelProfile) -> str:
     return prompt
 
 
-def _with_history(prompt: str, turns: list[Turn], window: int) -> str:
+def _with_history(prompt: str, turns: list[Turn], window: int, *, space: ContextSpace | None = None) -> str:
     header = "## Previous turns\n"
     template = "User: {}\nAssistant: {}\nScratchpad: {}\n\n"
     labels = tokens.estimate(template.format("", "", ""))
     remaining = window // 20 - tokens.estimate(header)
-    blocks = []
-    for turn in reversed(turns):
-        if remaining <= labels + 3:
+    blocks = {}
+    order = list(reversed(range(len(turns))))
+    previous = []
+    pinned = set()
+    if space is not None:
+        for i, turn in enumerate(turns, 1):
+            body = template.format(turn.prompt, turn.final_message, turn.scratchpad)
+            previous.append(space.put("user", str(i), body, producer="session", refs=references(body)).address)
+        current = space.put("user", str(len(turns) + 1), prompt, producer="user", refs=references(prompt))
+        if space.addressed:
+            pinned = space.dependencies(prompt) & set(previous)
+            space.pinned.update(pinned)
+            order.sort(key=lambda i: (previous[i] in pinned, space.access[previous[i]]), reverse=True)
+    for i in order:
+        turn = turns[i]
+        keep = bool(previous and previous[i] in pinned)
+        if remaining <= labels + 3 and not keep:
             break
         fields = (turn.prompt, turn.final_message, turn.scratchpad)
         block = template.format(*fields)
-        if tokens.estimate(block) > remaining:
+        if tokens.estimate(block) > remaining and not keep:
             limit = (remaining - labels) // 3
             block = template.format(*(tokens.truncate_to(value, limit) for value in fields))
-        blocks.append(block)
+        blocks[i] = block
         remaining -= tokens.estimate(block)
-    if not blocks:
+    summary = ""
+    if space is not None:
+        dropped = [a for i, a in enumerate(previous) if i not in blocks]
+        space.turns = []
+        space.history_index = []
+        if space.addressed and dropped:
+            # The summary remains addressable even when the history slice is completely full.
+            item = space.compact(f"turn1-{len(turns)}", dropped, min(128, max(16, window // 100)))
+            space.history_index.append(item.address)
+            if remaining >= item.tokens + 24:
+                space.turns.append(item.address)
+                summary = f"Earlier turns ({item.address}): {item.content}\n"
+        for i in sorted(blocks):
+            address = previous[i]
+            if blocks[i] != space.segments[address].content:
+                address = space.put("summary", f"turn{i + 1}", blocks[i], originals=[address],
+                                    refs=space.segments[address].refs).address
+                space.history_index.append(address)
+            space.turns.append(address)
+        space.turns.append(current.address)
+    if not blocks and not summary:
         return prompt
-    return header + "".join(reversed(blocks)) + "## Current request\n" + prompt
+    return header + summary + "".join(blocks[i] for i in sorted(blocks)) + "## Current request\n" + prompt
 
 
 def _load_session(path: Path, *, resume: bool) -> list[Turn]:
@@ -174,7 +213,8 @@ def _status(exc: Exception | None, outcome: orchestrator.SolveOutcome | None, en
             summary: dict, budget: config.Budget, window: int, *, priced: bool) -> tuple[int, str]:
     if isinstance(exc, orchestrator.PromptOverflow):
         return 4, str(exc)
-    if isinstance(exc, ContextOverflow) or summary["rejected"]:
+    overflow = sum(bool(entry.get("context", {}).get("reasoning_overflow")) for entry in entries)
+    if isinstance(exc, ContextOverflow) or summary["rejected"] > overflow:
         return 4, f"A request exceeded the {window}-token context window"
     if (isinstance(exc, BudgetExhausted) or any(entry.get("budget_exhausted") for entry in entries)
             or summary["n_calls"] > budget.per_c_run_calls or priced and summary["cost_usd"] > budget.per_c_run_usd):
@@ -221,8 +261,6 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
             platform.lock_file(lock)
             turns = _load_session(session, resume=args.session_id is not None)
             qa = args.mode == "qa"
-            task = Task(session_id, "T2" if qa else "T3", repo_seed=0, repo_tokens=0,
-                        prompt=_with_history(prompt, turns, args.window), tools_mode="readonly" if qa else "full")
             budget = config.Budget(per_c_run_usd=args.budget_usd, per_c_run_calls=args.max_calls)
             ledger = Ledger(state_dir / "ledger.jsonl")
             run_id = f"C-solve-{uuid4().hex}-r0"
@@ -234,6 +272,22 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
                                   model_info=model_identity(profile))
             outcome = exc = None
             try:
+                trace.space.addressed = args.context_policy == "addressed"
+                if not trace.space.addressed and (args.skill or args.memory):
+                    raise ValueError("Skill and memory lookup need --context-policy addressed")
+                for kind in ("skill", "memory"):
+                    for entry in getattr(args, kind):
+                        name, sep, text = entry.partition("=")
+                        if not sep or not text or not re.fullmatch(r"[\w.-]{1,80}", name):
+                            raise ValueError(f"Expected --{kind} NAME=TEXT")
+                        trace.space.put(kind, name, redact.text(text), producer="user", version=kind == "skill")
+                task = Task(session_id, "T2" if qa else "T3", repo_seed=0, repo_tokens=0,
+                            prompt=_with_history(prompt, turns, args.window, space=trace.space),
+                            tools_mode="readonly" if qa else "full")
+                trace.instant("context.history", "context", args={
+                    "turns": [trace.space.segments[a].metadata() for a in trace.space.turns],
+                    "summaries": [trace.space.segments[a].metadata() for a in trace.space.history_index],
+                    "policy": args.context_policy, "pinned": sorted(map(str, trace.space.pinned))})
                 outcome = solve_workspace(task, workdir, state_dir, window=args.window, techniques=args.techniques,
                                           max_calls=args.max_calls, profile=profile, key=key, redact=redact,
                                           ledger=ledger, run_id=run_id, emit=emit, pi_bin=args.pi_bin,

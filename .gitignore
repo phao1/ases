@@ -8,6 +8,7 @@ eval-platform.json
 __pycache__/
 *.pyc
 runs/
+context-segments/
 workspaces/
 .DS_Store
 *.log

@@ -19,7 +19,8 @@ from ases.core.handoff import HandoffRecorder
 from ases.core.messages import Claim, ContextMessage, Coverage
 from ases.core.sweep import Candidate, expert_concurrency, lead_batches, merge_candidates, reduce_candidates
 from ases.core.trace import TraceRecorder, prompt_budget
-from ases.gateway.client import BudgetExhausted, ContextOverflow, LLMClient, LLMError
+from ases.gateway.output import call_scope
+from ases.gateway.client import ReasoningOverflow, BudgetExhausted, ContextOverflow, LLMClient, LLMError
 from ases.knowledge.address import Address
 from ases.knowledge.spans import SourceReader
 
@@ -140,19 +141,20 @@ class _Session:
             return ContextOverflow("predicted context overflow")
         t_llm = self.trace.now() if self.trace is not None else 0
         try:
-            reply = self.llm.chat(expert_input, run_id=call_run, window=self.window,
-                                  max_tokens=self.output, json_mode=True)
+            with call_scope(src) as request_id:
+                reply = self.llm.chat(expert_input, run_id=call_run, window=self.window,
+                                      max_tokens=self.output, json_mode=True)
         except (BudgetExhausted, ContextOverflow, LLMError, OSError, RecursionError) as exc:
             if self.trace is not None:
                 self.trace.record("expert_llm_call", "llm", dur_us=self.trace.now() - t_llm, args={
-                    "run_id": call_run, "region": chunk.region, "round": number,
-                    "input": expert_input, "output": "", "error": type(exc).__name__, **budget},
+                    "run_id": call_run, "request_id": request_id, "region": chunk.region, "round": number,
+                    "input": expert_input, "output": "", "error": ("reasoning_overflow" if isinstance(exc, ReasoningOverflow) else type(exc).__name__), **budget},
                     agent=f"expert:consult:{chunk.region}", trigger=f"consult_round_{number}", tid=lane)
             return exc
         if self.trace is not None:
             usage = getattr(reply, "usage", {}) or {}
             self.trace.record("expert_llm_call", "llm", dur_us=self.trace.now() - t_llm, args={
-                "run_id": call_run,
+                "run_id": call_run, "request_id": request_id,
                 "region": chunk.region,
                 "prompt_tokens": usage.get("prompt_tokens", prompt_tokens),
                 "completion_tokens": usage.get("completion_tokens", tokens.estimate(reply.text)),

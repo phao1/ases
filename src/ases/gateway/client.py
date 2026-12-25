@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
 from ases import config
+from ases.gateway.output import CALL, PRODUCER_HEADER, REQUEST_HEADER
 from ases.gateway.chat import (REPLY_TRUNCATED_HINT, budget_error, completion_from_sse, json_object,
                                response_usage, strip_thinking, token_count)
 
@@ -26,6 +27,12 @@ class BudgetExhausted(RuntimeError):
 
 class LLMError(RuntimeError):
     status: int | None = None
+
+
+class ReasoningOverflow(LLMError):
+    """The gateway stopped a completion at the reasoning limit."""
+
+    status = 422
 
 
 class ReplyTruncated(LLMError):
@@ -120,6 +127,9 @@ class ProxyClient:
         req = urllib.request.Request(url, data=json.dumps({"model": self.model, **body}).encode(), method="POST",
                                      headers={"Content-Type": "application/json",
                                               "Authorization": "Bearer dummy"})
+        if call := CALL.get():
+            req.add_header(REQUEST_HEADER, call[0])
+            req.add_header(PRODUCER_HEADER, call[1])
         try:
             with self._opener.open(req, timeout=self.timeout_s) as resp:
                 return resp.read()
@@ -129,6 +139,8 @@ class ProxyClient:
             payload = data.decode(errors="replace")
             error = json_object(data).get("error")
             code = error.get("code") if isinstance(error, dict) else None
+            if exc.code == 422 and code == "reasoning_overflow":
+                raise ReasoningOverflow("reasoning_overflow") from None
             if exc.code == 400 and code == "context_length_exceeded":
                 raise ContextOverflow(payload) from None
             if budget_error(exc.code, data):

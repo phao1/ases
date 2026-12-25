@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import textwrap
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator
 
 from ases.core.context_sources import log_address
 from ases.core.handoff import Address, Claim, HandoffRecorder
@@ -126,6 +126,12 @@ class PromptView:
     scratchpad: str = ""
     has_map: bool = False
     board_claims: list[Claim] = field(default_factory=list)
+    indices: list[int] | None = None
+
+    def indexed(self) -> Iterator[tuple[int, str]]:
+        if self.indices is None:
+            return enumerate(self.observations, self.offset)
+        return zip(self.indices, self.observations, strict=True)
 
 
 @dataclass
@@ -171,7 +177,7 @@ class OrchestratorHandoff:
                 self.recorder.record("load", step=step, ts=ts, src=f"index:{name}", dst="orchestrator",
                                      addresses=(Address("map"),))
                 self.seen_directories.add(name)
-        for i, text in enumerate(view.observations, view.offset):
+        for i, text in view.indexed():
             if (obs := self.observations.get(i)) is None or not text.startswith(obs.heading):
                 continue
             body = text[len(obs.heading):]
@@ -199,7 +205,7 @@ class OrchestratorHandoff:
 
     def finish(self, view: PromptView, step: int, claims: tuple[Claim, ...]) -> None:
         retained = [*text_claims(view.scratchpad), *view.board_claims]
-        for i, text in enumerate(view.observations, view.offset):
+        for i, text in view.indexed():
             if (obs := self.observations.get(i)) is not None and text.startswith(obs.heading):
                 retained.extend(obs.claims(text))
         self.recorder.record("claim", step=step, src="orchestrator", dst=FINAL_CONTEXT, claims=retained)
