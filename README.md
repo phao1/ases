@@ -20,6 +20,7 @@
 | [docs/10-公司内部运行指南.md](docs/10-公司内部运行指南.md) | **换成自己的模型、不用 Docker 怎么跑** |
 | [公司平台配对实验](docs/17-公司平台配对实验.md) | 同模型比较 ASES 200K 和 OpenCode 1M、逐项消融、查看证据和下载反馈 |
 | [Desktop 单轮优化](docs/20-Desktop单轮优化.md) | DSH 用 Browser Use 下载原始记录、本机分析、回传脱敏结论，核对 eval 分支改动并复测 |
+| [Desktop Loop v3 · DSH 启动与续跑](docs/desktop-loop/V3.md) | 同一候选并行评测多个独立任务，逐个归档，收齐后串行优化。EXP-004 沿用 v2 |
 | [Desktop Loop v2](docs/desktop-loop/README.md) · [DeepSeek / DSH 启动提示词](docs/desktop-loop/DSH-START.md) | 五题配对、断点恢复、回归自动诊断和单项纠正。先接续首周期，后续周期单独授权 |
 | [评测平台单文件与 Docker 运行指南](docs/15-评测平台二进制.md) | 构建可上传的 ASES，验证容器内改题，提交一题并查看产物 |
 | [docs/14-Windows运行说明.md](docs/14-Windows运行说明.md) | **在 Windows 电脑上怎么装、怎么跑** |
