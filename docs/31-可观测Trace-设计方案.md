@@ -31,7 +31,11 @@
     - 三处专家 LLM 调用（`experts.ask_region`、`expert_messages.invoke`、`consult._ask`）改为在 `try/except` 内记录 `expert_llm_call`：**失败也发事件**，带 `error`（`context_overflow`/`budget_exhausted`/异常类型）、`input`、`output=""`、`dur` 与预算字段；经 ledger 归因时优先挂 `rejected`/`status>=400` 条目（`finalize` 的 enrich 现已回填 `status`）。
     - **调用前预算预检**：`trace.prompt_budget(prompt_tokens, window, max_tokens)` 校验 `prompt + max_tokens + ASES_REASONING_RESERVE <= window`；超限则**不发网关**、直接返回失败并记 `expert_llm_call`（`error="preflight_overflow"`，含 `prompt_tokens/window/max_tokens/reasoning_reserve/prompt_limit`），避免长时间/大 token 撞上下文墙。
     - 根因说明：网关 `max_tokens` 仅约束可见输出，**reasoning/thinking token 游离在预算之外**，可能把调用推到上下文墙（曾现 30 分钟/110K token、400 rejected）。`ASES_REASONING_RESERVE` 提供运维预留余量；彻底修复仍需网关/模型侧对 reasoning token 计量与限流。
-14. 仍属计划内、未在本次实现：`ases trace view`（P2 单文件 HTML）。
+14. **决策层与导航指标（v1.4）**：
+    - `decision`：每步 LLM 决策事件——`step`、`action`、`args`（截断）、`scratchpad`（推理笔记）、`trigger`；与 `tool:*`（后果）、`llm_call.output`（原文）互补，直接给出"选了哪个动作、依据是什么"。
+    - `techniques`：run 结束发射最终解析后的 techniques（`_toggle` 结果）+ `regions`/`multi_agent`/`qa`/`sweep_min_regions`/`index_profile`，把原先只存在于 `result.meta` 的开关决策写入 trace。
+    - `navigation`：run 结束时聚合导航效率——`steps`、`action_counts`（含 `expand`/`ask_region`/`sweep`）、`read_tokens`（read/read_symbol/grep/callers/impact/expand 读入 token），落地 docs/28 E2 的"展开次数/读入 token"采集（A/B 对照实验仍待补）。
+15. 仍属计划内、未在本次实现：`ases trace view`（P2 单文件 HTML）。
 
 ---
 

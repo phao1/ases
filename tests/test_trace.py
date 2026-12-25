@@ -826,3 +826,46 @@ def test_failed_llm_call_attaches_rejected_ledger_entry(tmp_path):
     event = json.loads(trace.spans_path.read_text(encoding="utf-8"))["steps"][0]["expert_llm"][0]
     assert event["rejected"] is True and event["status"] == 400
     assert event["prompt_tokens"] == 110270
+
+
+# -- decision / techniques / navigation ------------------------------------
+
+def test_decision_event_records_action_and_scratchpad(tmp_path):
+    from ases.core import orchestrator
+    from ases.bench.schema import Task
+    from ases.gateway.client import FakeClient
+
+    (tmp_path / "m.py").write_text("def f():\n    return 1\n", encoding="utf-8", newline="\n")
+    task = Task("audit", "T1", 1, 0, "q", answer=1)
+    answer = json.dumps({"action": "answer", "scratchpad": "I read f and it returns 1", "args": {"value": 1}})
+    client = FakeClient(responder=lambda _m: answer)
+    trace = TraceRecorder(tmp_path / "traces" / "run.json", "run", window=10000, protocol="v2")
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="run", window=10000)
+    orchestrator.solve_qa(task, tmp_path, idx, llm=client, run_id="run", window=10000, trace=trace)
+    trace.finalize("ok")
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    decisions = [r for r in recs if r["name"] == "decision"]
+    assert decisions and decisions[0]["args"]["action"] == "answer"
+    assert decisions[0]["args"]["scratchpad"].startswith("I read f")
+    assert decisions[0]["args"]["step"] == 0 and decisions[0]["args"]["trigger"] == "task_start"
+
+
+def test_techniques_and_navigation_events(tmp_path):
+    from ases.core import orchestrator
+    from ases.bench.schema import Task
+    from ases.gateway.client import FakeClient
+
+    (tmp_path / "m.py").write_text("def f():\n    return 1\n", encoding="utf-8", newline="\n")
+    task = Task("audit", "T1", 1, 0, "q", answer=1)
+    answer = json.dumps({"action": "answer", "scratchpad": "", "args": {"value": 1}})
+    client = FakeClient(responder=lambda _m: answer)
+    idx = orchestrator.build_index(tmp_path, llm=None, run_id="run", window=10000)
+    trace = TraceRecorder(tmp_path / "traces" / "run.json", "run", window=10000)
+    orchestrator.solve(task, tmp_path, llm=client, pi=None, run_id="run", window=10000, index=idx, trace=trace)
+    trace.finalize("ok")
+    recs = [json.loads(line) for line in trace.jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    tech = [r for r in recs if r["name"] == "techniques"]
+    nav = [r for r in recs if r["name"] == "navigation"]
+    assert tech and "protocol" in tech[0]["args"] and tech[0]["args"]["sweep_min_regions"] >= 1
+    assert nav and nav[0]["args"]["steps"] >= 1 and nav[0]["args"]["action_counts"].get("answer", 0) >= 1
+    assert isinstance(nav[0]["args"]["read_tokens"], int)

@@ -27,7 +27,7 @@ from ases.agents.isolation import Isolation
 from ases.agents.kernels import Kernel
 from ases.bench.real.suite import check_repair
 from ases.bench.schema import QA_TYPES, SYNTHDOCS_TYPES, Task
-from ases.config import Budget
+from ases.config import Budget, SWEEP_MIN_REGIONS
 from ases.core import repository_tools, tools
 from ases.core.answer_review import AUDIT_TYPES, AnswerReview, Disputes
 from ases.core.call_budget import CallBudget, account
@@ -607,6 +607,14 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
                 handoff.prompt(view, st.steps, started)
     action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow,
                          on_delivered=delivered, trace=trace, agent="orchestrator", trigger=trigger)
+    if trace is not None and action.action != "invalid":
+        trace.instant("decision", "decision", args={
+            "step": st.steps,
+            "action": action.action,
+            "args": {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()},
+            "scratchpad": action.scratchpad,
+            "trigger": trigger,
+        }, agent="orchestrator", trigger=trigger)
     _action_event(on_event, action)
     _remember(st, action, idx.budgets)
     if handoff is not None and isinstance(action.scratchpad, str):
@@ -632,7 +640,8 @@ def _observe(st: LoopState, action: Action, result: str | ToolResult, b: "Budget
     # A truncated pattern or selector can replay a different grep. Keep these arguments as JSON.
     args = (action.args.copy() if action.action == "grep" else
             {k: (v if len(str(v)) < 300 else str(v)[:300]) for k, v in action.args.items()})
-    st.trace.append({"step": st.steps, "action": action.action, "args": args})
+    st.trace.append({"step": st.steps, "action": action.action, "args": args,
+                     "tokens": tokens.estimate(heading + text)})
 
 
 def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_id: str,
@@ -1364,4 +1373,23 @@ def solve(task: Task, workdir: Path, *, llm: LLMClient, pi: Kernel | None, run_i
     out.meta.setdefault("map_tokens", tokens.estimate(shown))
     if idx.knowledge is not None:
         out.meta["index_profile"] = idx.profile
+    if trace is not None:
+        trace.instant("techniques", "config", args={
+            **dict(out.meta.get("techniques") or {}),
+            "regions": out.meta.get("regions"), "multi_agent": multi_agent,
+            "qa": task.type in QA_TYPES, "sweep_min_regions": SWEEP_MIN_REGIONS,
+            "index_profile": idx.profile,
+        }, agent="orchestrator")
+        steps = out.meta.get("trace") or []
+        counts: dict[str, int] = {}
+        for step in steps:
+            name = step.get("action", "?")
+            counts[name] = counts.get(name, 0) + 1
+        read_actions = {"read", "read_symbol", "grep", "callers", "impact", "expand", "read_java"}
+        read_tokens = sum(int(step.get("tokens") or 0) for step in steps if step.get("action") in read_actions)
+        trace.instant("navigation", "navigation", args={
+            "steps": len(steps), "action_counts": counts,
+            "expand": counts.get("expand", 0), "ask_region": counts.get("ask_region", 0),
+            "sweep": counts.get("sweep", 0), "read_tokens": read_tokens,
+        }, agent="orchestrator")
     return out
