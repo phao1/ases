@@ -68,6 +68,19 @@ class ConsultResult:
     text: str
     entries: tuple[Entry, ...] = ()
     calls: int = 0
+    stats: dict[str, int] = field(default_factory=dict)
+
+
+def _bounded(plan: tuple[ConsultRound, ...], cap: int | None) -> tuple[ConsultRound, ...]:
+    """Keep early dependencies. Co-read the tail instead of dropping its sources."""
+    if cap is None or len(plan) <= cap:
+        return plan
+    tail = plan[cap - 1:]
+    scope = ",".join(phase.scope for phase in tail)
+    instructions = "\n".join(f"- [{phase.scope}] {phase.ask}" for phase in tail)
+    ask = ("Consider these steps together using the sources available here. "
+           "Report missing dependencies instead of assuming earlier findings.\n" + instructions)
+    return (*plan[:cap - 1], ConsultRound(scope, ask))
 
 
 def _plan(rounds: object) -> tuple[ConsultRound, ...]:
@@ -107,6 +120,9 @@ class _Session:
     step: int
     trace: TraceRecorder | None = None
     calls: int = 0
+    replies: int = 0
+    premises_sent: int = 0
+    premises_available: int = 0
     stopped: bool = False
     failures: list[str] = field(default_factory=list)
 
@@ -230,6 +246,9 @@ class _Session:
             self.calls += len(batch)
             for chunk, result in zip(batch, pool.map(ask, batch), strict=True):
                 if isinstance(result, ContextMessage):
+                    self.replies += 1
+                    self.premises_sent += len(shown)
+                    self.premises_available += len(previous)
                     messages.append(result)
                 else:
                     self.failures.append(f"Round {number} {chunk.region}/{chunk.part}: {type(result).__name__}")
@@ -270,17 +289,27 @@ class _Session:
 def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, llm: LLMClient, run_id: str,
             window: int, observation_budget: int, board: Blackboard, max_calls: int,
             recorder: HandoffRecorder | None = None, step: int = 0, omit: tuple[Path, ...] = (),
-            allow_nodes: bool = True, trace: TraceRecorder | None = None) -> ConsultResult:
+            allow_nodes: bool = True, trace: TraceRecorder | None = None,
+            round_cap: int | None = None) -> ConsultResult:
     """Post each round in source order, then pass its claims to the next round within the window."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Consult requires a nonempty question.")
+    if round_cap is not None and (type(round_cap) is not int or not 1 <= round_cap <= 3):
+        raise ValueError("Expert round cap must be 1, 2 or 3.")
     if max_calls <= 0:
-        return ConsultResult(tokens.truncate_to("Consult call limit reached.", observation_budget))
+        return ConsultResult(tokens.truncate_to("Consult call limit reached.", observation_budget),
+                             stats={"blocked": 1} if round_cap is not None else {})
     plan = _plan(rounds)
     selections = [scoped_regions(idx, phase.scope, allow_nodes=allow_nodes) for phase in plan]
     for phase, regions in zip(plan, selections, strict=True):
         if not regions:
             raise ValueError(f"No indexed source matches consult scope {phase.scope!r}.")
+    # Validate each original scope before union: a missing input must remain an error.
+    audit = plan is _AUDIT_ROUNDS
+    requested = len(plan)
+    plan = _bounded(plan, round_cap)
+    if len(plan) < requested:
+        selections = [*selections[:len(plan) - 1], scoped_regions(idx, plan[-1].scope, allow_nodes=allow_nodes)]
     concurrency = min(expert_concurrency(), max_calls)
     view = idx.knowledge
     reader = SourceReader(workdir, idx.graph, omit=(*omit, *(view.omit if view else ())), large_python=view is None,
@@ -297,9 +326,21 @@ def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, 
                 break
             completed += 1
 
-    dropped = session.reduce_audit(entries, question) if plan is _AUDIT_ROUNDS and not session.stopped else set()
+    expert_calls = session.calls
+    dropped = session.reduce_audit(entries, question) if audit and not session.stopped else set()
+    stats = {}
+    if round_cap is not None:
+        stats = {"requested": requested, "planned": len(plan), "completed": completed,
+                 "expert_calls": expert_calls, "expert_replies": session.replies,
+                 "lead_calls": session.calls - expert_calls, "failures": len(session.failures),
+                 "premises_sent": session.premises_sent, "premises_available": session.premises_available}
+        if trace is not None:
+            trace.instant("consult_plan", "expert", args={"step": step, "cap": round_cap, **stats},
+                          agent="expert:consult")
     entries = tuple(board.entries[entry.id] for entry in entries if entry.item not in dropped)
     summary = f"Consult completed {completed}/{len(plan)} expert rounds ({session.calls} calls). See board for all claims."
+    if requested > len(plan):
+        summary += f" Combined the last {requested - len(plan) + 1} steps into one round."
     if dropped:
         summary += "\nDropped by lead: " + ", ".join(sorted(dropped))
     if session.failures:
@@ -307,5 +348,5 @@ def consult(idx: Index, workdir: Path, question: str, rounds: object = None, *, 
     header = tokens.truncate_to(summary, observation_budget // 2, marker="…")
     detail = _as_message(entries, "consult").render(observation_budget - tokens.estimate(header + "\n"), trace=trace)
     if tokens.estimate(header + "\n" + detail) > observation_budget:
-        return ConsultResult(header, calls=session.calls)
-    return ConsultResult(header + "\n" + detail, _shown(detail, entries), session.calls)
+        return ConsultResult(header, calls=session.calls, stats=stats)
+    return ConsultResult(header + "\n" + detail, _shown(detail, entries), session.calls, stats)

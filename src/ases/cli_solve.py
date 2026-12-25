@@ -266,7 +266,7 @@ def _turn(args: argparse.Namespace, key: str | None, stream: TextIO,
                      "calls": summary["n_calls"], "cost_usd": summary["cost_usd"],
                      "max_delivered_tokens": summary["max_delivered_tokens"], "window": args.window}
         if outcome.meta.get("protocol") == "v2":
-            meta = {key: outcome.meta[key] for key in ("protocol", "unverified_items", "conflicts", "verification")
+            meta = {key: outcome.meta[key] for key in ("protocol", "unverified_items", "conflicts", "verification", "consult_plans")
                     if key in outcome.meta}
             completed.update(run_id=run_id, meta=meta)
         if "split" in outcome.meta:

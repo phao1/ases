@@ -102,6 +102,7 @@ class ProtocolRun:
         self._generations: dict[str, int] = {}
         self._observations: dict[int, _Observation] = {}
         self.consult_calls = 0
+        self.consult_plans: list[dict[str, int]] = []
 
     def reader(self, graph: CodeGraph | None) -> SourceReader:
         return SourceReader(self.root, graph, omit=self.omit, large_python=self.large_python, strict_lines=True,

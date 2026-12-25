@@ -12,11 +12,15 @@ from ases.knowledge.address import PROFILES, IndexProfile
 
 Toggle = Literal["auto", "on", "off"]
 SplitMode = Literal["auto", "static", "question"]
+RoundLimit = Literal["auto", "1", "2", "3"]
 SPLIT_MODES = ("auto", "static", "question")
 _OPTIONS = {"index": ("auto", *PROFILES), "protocol": ("auto", *PROTOCOLS),
             "split": SPLIT_MODES,
             **dict.fromkeys(("consult", "sweep", "verify", "global_view", "recursive", "resolve"),
                             ("auto", "on", "off"))}
+
+# An exploratory CLI control, outside the frozen formal protocol and Portal menu.
+_CLI_OPTIONS = {**_OPTIONS, "consult_rounds": ("auto", "1", "2", "3")}
 
 
 @dataclass(frozen=True)
@@ -30,11 +34,14 @@ class Techniques:
     recursive: Toggle = "auto"
     resolve: Toggle = "auto"
     split: SplitMode = "auto"
+    consult_rounds: RoundLimit = "auto"
 
     def __post_init__(self) -> None:
-        for name, options in _OPTIONS.items():
+        for name, options in _CLI_OPTIONS.items():
             if getattr(self, name) not in options:
                 raise ValueError(f"{name} must be one of {', '.join(options)}")
+        if self.consult_rounds != "auto" and (self.protocol == "v1" or self.consult == "off"):
+            raise ValueError("consult_rounds requires protocol=v2 and consult=on")
         if self.consult == "on" and self.protocol == "v1":
             raise ValueError("consult=on requires protocol=v2")
         if self.global_view == "on" and self.index == "code":
@@ -51,7 +58,7 @@ class Techniques:
         if not isinstance(value, Mapping):
             raise ValueError("techniques must be an object")
         for name in value:
-            if name not in _OPTIONS:
+            if name not in _CLI_OPTIONS:
                 raise ValueError(f"Unknown technique {name!r}")
         return cls(**value)
 
@@ -86,6 +93,8 @@ class Techniques:
                 multi_agent: bool, qa: bool, regions: int = 0) -> Techniques:
         index = default_index if self.index == "auto" else self.index
         protocol = default_protocol if self.protocol == "auto" else self.protocol
+        if self.consult_rounds != "auto" and not multi_agent:
+            raise ValueError("consult_rounds requires helper agents (group C)")
         if self.consult == "on" and not multi_agent:
             raise ValueError("consult=on requires helper agents (group C)")
         if self.sweep == "on" and not (qa and multi_agent):
@@ -105,7 +114,7 @@ class Techniques:
     def to_dict(self) -> dict[str, str]:
         values = asdict(self)
         # Older result rows omit the new switches when they use their defaults.
-        for name in ("recursive", "resolve", "split"):
+        for name in ("recursive", "resolve", "split", "consult_rounds"):
             if values[name] == "auto":
                 del values[name]
         return values

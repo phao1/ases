@@ -91,6 +91,8 @@ def _conditions() -> tuple[tuple[str, TaskType], ...]:
 
 
 def _selected_techniques(requested: Techniques) -> dict[tuple[str, TaskType], Techniques]:
+    if requested.consult_rounds != "auto":
+        raise ValueError("consult_rounds is restricted to exploratory runs")
     selected = {}
     for group, kind in _conditions():
         task = Task("techniques", kind, 0, 0, "")

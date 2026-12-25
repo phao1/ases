@@ -1,0 +1,14 @@
+{
+  "direction": "07-consult",
+  "suite": "cross",
+  "source": "synthdocs/cross/tasks.jsonl",
+  "type": "T8",
+  "fixed": "protocol=v2,index=knowledge,consult=on",
+  "variable": "consult_rounds",
+  "arms": [
+    "3",
+    "2",
+    "1"
+  ],
+  "test": "test_consult_rounds.py"
+}

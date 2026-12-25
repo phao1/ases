@@ -820,10 +820,16 @@ def _common_tool(action: Action, idx: Index, workdir: Path, llm: LLMClient, run_
                                  window=window, observation_budget=budget, board=context.board,
                                  max_calls=remaining if remaining is not None else limit - context.consult_calls,
                                  recorder=recorder, step=step,
+                                 round_cap=(int(techniques.consult_rounds)
+                                            if techniques.consult_rounds != "auto" else None),
                                  omit=context.omit, allow_nodes=view is None or techniques.global_view == "on",
                                  trace=trace)
             except ValueError as exc:
+                if techniques.consult_rounds != "auto":
+                    context.consult_plans.append({"invalid": 1})
                 return f"Consult: {exc}"
+            if result.stats:
+                context.consult_plans.append(result.stats)
             context.consult_calls += result.calls
             return ToolResult(result.text, entries=result.entries)
         if action.action == "ask_region" and multi_agent:
@@ -966,6 +972,8 @@ def solve_qa(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, run_id: s
                            context.board.entries.values() if context else ())
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
+        if selected.consult_rounds != "auto":
+            outcome.meta["consult_plans"] = context.consult_plans
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
     if split is not None:
@@ -1252,6 +1260,8 @@ def solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ker
                            context.board.entries.values() if context else ())
     if context is not None:
         outcome.meta["protocol"] = selected.protocol
+        if selected.consult_rounds != "auto":
+            outcome.meta["consult_plans"] = context.consult_plans
     outcome.meta["tools_version"] = TOOLS_VERSION
     outcome.meta["techniques"] = selected.to_dict()
     return outcome
