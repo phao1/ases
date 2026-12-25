@@ -810,6 +810,39 @@ def test_behavior_offer_reaches_the_model_and_records_a_real_red_green_case(mock
     assert stats["calls"]["main"] == stats["done_step"] == len(requests) == 8
 
 
+@pytest.mark.parametrize("create_test", [True, False], ids=["create", "quiet"])
+def test_behavior_followup_can_run_the_prepared_case(mock_attempt, monkeypatch, named_pytest_project, create_test):
+    _standard_scout(monkeypatch)
+    (named_pytest_project / "api.py").write_text("def amount():\n    return 1\n")
+    connect = _edit(file="api.py", old="return 1", new="from value import value\n    return value")
+    test = "from api import amount\n\ndef test_amount():\n    assert amount() == 2\n"
+    if create_test:
+        prepare = _function("Write", file="test_api.py", content=test)
+    else:
+        (named_pytest_project / "test_api.py").write_text(test)
+        prepare = _function("Bash", command="python -m pytest -q test_api.py::test_amount")
+    check = _function("Bash", command="python -m pytest -v test_api.py::test_amount")
+    requests, events, _ = mock_attempt([
+        connect, prepare, check, _edit(), check, _done("focused only"),
+        _function("Bash", command="python -m pytest -v"), _done(),
+    ])
+    assert "Behavior checkpoint" in requests[1]["messages"][-1]["content"]
+    followup = requests[2]["messages"]
+    assert [m["role"] for m in followup[-3:]] == ["assistant", "tool", "user"]
+    assert ("Created test_api.py" if create_test else "1 failed") in followup[-2]["content"]
+    assert "Behavior follow-up" in followup[-1]["content"] and "Bash" in followup[-1]["content"]
+    assert requests[2]["tools"] == requests[0]["tools"]
+    assert not any("Behavior follow-up" in body["messages"][-1]["content"] for body in requests[3:])
+    assert "failed at step 3" in _user(requests[3]) and "Rerun" in _user(requests[4])
+    assert "Cannot finish yet" in _user(requests[6])
+    stats = events[-1]["ases"]
+    assert (stats["behavior_offer_step"], stats["behavior_followup_step"]) == (2, 3)
+    assert stats["behavior_check"] == {"first_run_step": 3, "first_failed_step": 3,
+                                       "first_pass_after_failure_step": 5, "current_pass_step": 5}
+    assert stats["last_change_step"] == 4 and stats["verified_test_step"] == 7
+    assert stats["calls"]["main"] == stats["done_step"] == len(requests) == 8
+
+
 def test_truncated_behavior_offer_does_not_pin_or_rearm_after_another_edit(mock_attempt, monkeypatch):
     _standard_scout(monkeypatch)
     requests, events, _ = mock_attempt([
@@ -822,6 +855,7 @@ def test_truncated_behavior_offer_does_not_pin_or_rearm_after_another_edit(mock_
     stats = events[-1]["ases"]
     assert not any(stats["behavior_check"].values())
     assert stats["behavior_offer_step"] == 2 and stats["done_step"] == 5
+    assert stats["behavior_followup_step"] == 0
 
 
 def test_late_first_edit_defers_behavior_offer_to_free_turn_without_blocking_done(mock_attempt, monkeypatch):
@@ -846,6 +880,8 @@ def test_missing_behavior_evidence_prompts_before_first_suite_checkpoint(mock_at
     assert "no focused failure was recorded" in _user(requests[22])
     assert requests[0]["tools"] == requests[20]["tools"]
     stats = events[-1]["ases"]
+    assert stats["behavior_followup_step"] == 23
+    assert stats["verified_test_step"] == 22 and requests[22]["tools"] == requests[0]["tools"]
     assert not any(stats["behavior_check"].values())
     assert stats["verification_checkpoints"] == [] and stats["done_step"] == 23
 

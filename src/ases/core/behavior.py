@@ -25,6 +25,13 @@ BEHAVIOR_OFFER = (
     "if allowed. Never manufacture a failure. After a failure, fix the path and rerun the identical command. "
     "If infeasible, continue the task. A separate unfiltered full suite pass is still required for done."
 )
+BEHAVIOR_FOLLOWUP = (
+    "Behavior follow-up. No single named result was recorded. If ready to finish with a verified suite, "
+    "prioritize done. Otherwise, if feasible, use Bash now from the root to run one public behavior test "
+    "by its exact name. Use direct verbose output showing the case name and status, without pipes or quiet "
+    "flags. Never manufacture a failure. If it fails, fix the path and rerun the identical command. "
+    "A focused pass alone cannot certify done."
+)
 
 # Recognize individual runner events, not suite totals or a model's assertion.
 # Only an explicitly selected case can become the anchor for subsequent turns.

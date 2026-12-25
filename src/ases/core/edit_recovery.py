@@ -147,6 +147,7 @@ class EditRecovery:
     history: ReadHistory | None = None
     behavior: BehaviorCheck | None = None
     behavior_offer_step: int = 0
+    behavior_followup_step: int = 0
     after_focus_left: int = 0
     after_focus_turns: int = 0
     after_focus_cutoffs: int = 0
@@ -191,12 +192,15 @@ class EditRecovery:
         if self.finish_by is not None and self.finish_by - now <= 900:
             self.remaining = max(0, int(self.finish_by - now))
             self.closing_turns += 1
-        # Use the first free main turn after a real change. A suite checkpoint
-        # can defer this offer. Rebuilding a prompt or editing again cannot renew it.
-        if (self.behavior is not None and not self.behavior.first_run_step and not self.behavior_offer_step
+        # A suite checkpoint can defer the offer, but consumes the adjacent
+        # follow-up slot. Only a change or test receipt on the offer step counts.
+        if (self.behavior is not None and not self.behavior.first_run_step
                 and edited and 0 < self.last_change_step <= used and self.steps_left > 2
                 and not self.verify_now and not self.closing and not self.cutoffs):
-            self.behavior_offer_step = used + 1
+            if not self.behavior_offer_step:
+                self.behavior_offer_step = used + 1
+            elif used == self.behavior_offer_step and used in (self.last_change_step, self.last_test_step):
+                self.behavior_followup_step = used + 1
         if self.focused:
             self.focused_turns += 1
 
@@ -210,7 +214,7 @@ class EditRecovery:
 
     @property
     def behavior_now(self) -> bool:
-        return self.behavior_offer_step == self.step_limit - self.steps_left + 1
+        return self.step_limit - self.steps_left + 1 in (self.behavior_offer_step, self.behavior_followup_step)
 
     def recheck(self) -> Action | None:
         """Reuse only a known passing literal, never arbitrary shell arguments."""
@@ -465,6 +469,7 @@ class EditRecovery:
         if self.behavior is not None:
             result["behavior_check"] = self.behavior.telemetry()
             result["behavior_offer_step"] = self.behavior_offer_step
+            result["behavior_followup_step"] = self.behavior_followup_step
         if self.step_limit and self.finish_by is not None:
             result["verification_checkpoints"] = [asdict(check) for check in self.checkpoints]
             result.update({f"turns_{kind}": self.turn_counts[kind] for kind in TURN_KINDS})

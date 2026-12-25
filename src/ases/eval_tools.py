@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from ases import tokens
 from ases.abilities import ALL
-from ases.core.behavior import BEHAVIOR_OFFER
+from ases.core.behavior import BEHAVIOR_FOLLOWUP, BEHAVIOR_OFFER
 from ases.core.edit_recovery import OUTPUT_LIMIT, REASONING_LIMIT, TOOL_LIMIT, EditRecovery, reply_category
 from ases.core.edit_recovery import SUITE_COMMANDS as _SUITE_COMMANDS
 from ases.gateway.chat import estimate_prompt
@@ -225,13 +225,13 @@ class EvalToolClient(ProxyClient):
         # that is unavailable in this request's tool schema.
         request_messages = list(messages) if verify_now else [*messages, *self.exchange.previous]
         if recovery.behavior_now:
-            # Keep the ordinary tools and the full edit arguments (which may
-            # contain the new test name). Put the one-turn request after them.
+            # Keep the ordinary tools and the preceding receipt, including any new test name.
+            hint = BEHAVIOR_FOLLOWUP if recovery.behavior_followup_step else BEHAVIOR_OFFER
             if self.exchange.previous:
-                request_messages.append({"role": "user", "content": BEHAVIOR_OFFER})
+                request_messages.append({"role": "user", "content": hint})
             else:
                 last = request_messages[-1]
-                request_messages[-1] = {**last, "content": last["content"] + "\n\n" + BEHAVIOR_OFFER}
+                request_messages[-1] = {**last, "content": last["content"] + "\n\n" + hint}
         body = {"model": self.model, "messages": request_messages, "tools": tools,
                 "parallel_tool_calls": False, "max_tokens": MAX_OUTPUT, "temperature": temperature, "stream": False}
         # The next ordinary main turn consumes the retry. Never exceed the
