@@ -738,8 +738,9 @@ def test_extended_budget_keeps_early_verification_and_reserves_actual_last_turns
     assert state.done_only and state.early_finish_step == 391
 
 
-@pytest.mark.parametrize("elapsed,step,phase", [(3599.99, 101, 1), (3600, 99, 2)])
-def test_soft_finish_advances_suite_in_standard_edit_loop(mock_attempt, monkeypatch, elapsed, step, phase):
+@pytest.mark.parametrize("elapsed", [3599.99, 3600])
+def test_soft_finish_preserves_standard_step_checkpoints(mock_attempt, monkeypatch, elapsed):
+    step = 101
     _standard_scout(monkeypatch)
     clock = Mock(wraps=eval_agent.time)
     clock.monotonic.return_value = 1000
@@ -762,14 +763,49 @@ def test_soft_finish_advances_suite_in_standard_edit_loop(mock_attempt, monkeypa
     assert "Verification checkpoint" in _user(requests[step - 1])
     assert requests[step]["tools"] == requests[0]["tools"]
     stats = events[-1]["ases"]
-    if phase == 2:
-        assert stats["early_verification"] == {"trigger": "soft_finish", "step": 99, "remaining_s": 900}
-    else:
-        assert "early_verification" not in stats
+    assert "early_verification" not in stats
     assert stats["verification_checkpoints"] == [
-        {"step": step, "phase": phase, "bash_only": True, "outcome": "passed"}]
+        {"step": step, "phase": 1, "bash_only": True, "outcome": "passed"}]
     assert (stats["last_change_step"], stats["verified_test_step"], stats["done_step"]) == (89, step, step + 1)
     assert stats["calls"]["main"] == len(requests) == step + 1 and stats["step_limit"] == 400
+
+
+@pytest.mark.parametrize("code,kind", [(3, "pytest_internal"), (-6, "signal"), (1, "test_failure")])
+def test_closing_recovers_real_suite_receipt_in_main_requests(mock_attempt, monkeypatch, code, kind):
+    _standard_scout(monkeypatch)
+    clock = Mock(wraps=eval_agent.time)
+    clock.monotonic.return_value = 1000
+    monkeypatch.setattr(eval_agent, "time", clock)
+    monkeypatch.setattr(orchestrator, "time", clock)
+
+    def enter_closing(number, body):
+        if number == 3:
+            clock.monotonic.return_value += 3600
+
+    failed = BashResult("1 failed" if code == 1 else "runner stopped", returncode=code)
+    results = iter([failed, _PY_PASS, failed, failed, _PY_PASS])
+    monkeypatch.setattr(eval_agent, "run_bash", lambda *a, **kw: next(results))
+    read = _function("Read", file="value.py")
+    requests, events, _ = mock_attempt([
+        _edit(), _suite(), _function("Bash", command="pytest tests/unit"),
+        read, _done("too early"), _suite(), read, _edit(old="value = 2", new="value = 3"),
+        _suite(), read, _edit(old="value = 3", new="value = 4"), _suite(), _done(),
+    ], inspect=enter_closing)
+    # Inspect serialized upstream bodies including replay, not just the state or prompt builder.
+    turns = [i for i, body in enumerate(requests, 1) if "Diagnose now" in _user(body)]
+    assert turns == [4, 10]
+    for step in turns:
+        body = requests[step - 1]
+        assert body["tools"] == requests[0]["tools"]
+        assert f"pytest exit {code}" in _user(body).rsplit("# Step ", 1)[1]
+    assert "Cannot finish yet" in _user(requests[5]) and f"pytest exit {code}" in _user(requests[5])
+    stats = events[-1]["ases"]
+    assert stats["verification_checkpoints"] == [] and stats["rejected_done"] == 1
+    assert stats["first_suite_receipt"]["step"] == 2
+    assert [(r["change_step"], r["suite_step"], r["step"], r["kind"], r["action"])
+            for r in stats["suite_recoveries"]] == [(1, 2, 4, kind, "explore"), (8, 9, 10, kind, "explore")]
+    assert (stats["last_change_step"], stats["verified_test_step"], stats["done_step"]) == (11, 12, 13)
+    assert stats["calls"]["main"] == len(requests) == 13 and stats["step_limit"] == 400
 
 
 @pytest.fixture

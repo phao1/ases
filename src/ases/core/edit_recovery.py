@@ -129,6 +129,39 @@ class VerificationAttempt:
         return self.outcome in TEST_RESULTS and self.outcome != "unsupported"
 
 
+@dataclass(frozen=True)
+class SuiteFailure:
+    """A completed full-suite invocation on unchanged files. No output or paths."""
+
+    step: int
+    runner: str
+    returncode: int
+
+    @property
+    def kind(self) -> str:
+        if self.returncode < 0:
+            return "signal"
+        if self.runner == "pytest":
+            if self.returncode == 3:
+                return "pytest_internal"
+            if self.returncode == 1:
+                return "test_failure"
+        return "nonzero"
+
+    def summary(self) -> str:
+        return f"Last confirmed full-suite failure at step {self.step} ({self.runner} exit {self.returncode}, {self.kind})."
+
+    def guidance(self) -> str:
+        focus = {
+            "signal": "Locate where the process stopped and inspect the last diagnostic before the signal.",
+            "pytest_internal": "Trace the first internal error through test setup, collection or execution.",
+            "test_failure": "Trace the first failing test, setup or teardown error. Compare expected and actual if relevant.",
+            "nonzero": "Locate the first error and distinguish a test failure from a runner problem.",
+        }[self.kind]
+        return (f"{self.summary()} Diagnose now with one focused action. {focus} "
+                "Do not weaken tests. Verify the repair with the full suite before done.")
+
+
 @dataclass
 class EditRecovery:
     """One per attempt. Only an actual length stop can trigger a recovery expert."""
@@ -164,7 +197,11 @@ class EditRecovery:
     verified_test_step: int = 0
     _passed_command: str = field(default="", init=False, repr=False)
     checkpoints: list[VerificationAttempt] = field(default_factory=list)
-    early_verification: dict[str, int | str] | None = None
+    _failure: SuiteFailure | None = None
+    _guided: set[tuple[str, int]] = field(default_factory=set)
+    first_suite_receipt: dict[str, int | str] | None = None
+    suite_recoveries: list[dict[str, int | str]] = field(default_factory=list)
+    rejected_done: int = 0
     early_finish_step: int = 0
     done_step: int = 0
     repeated_read: bool = False
@@ -183,14 +220,14 @@ class EditRecovery:
         self.edited = edited
         self.step_limit = limit
         self.steps_left = limit - used
-        if self.finish_by is not None and self.finish_by - now <= 900:
-            self.remaining = max(0, int(self.finish_by - now))
-            self.closing_turns += 1
         self._schedule_verification(used)
         if self.step_closing:
             self.step_closing_turns += 1
             if self.done_only and self.steps_left > 2 and not self.early_finish_step:
                 self.early_finish_step = used + 1
+        if self.finish_by is not None and self.finish_by - now <= 900:
+            self.remaining = max(0, int(self.finish_by - now))
+            self.closing_turns += 1
         if self.focused:
             self.focused_turns += 1
 
@@ -213,20 +250,11 @@ class EditRecovery:
         phase = self._verification_phase(used)
         if not phase or self.verify_now:
             return
-        step_phase = self._step_phase(used)
-        early_remaining = self.remaining if phase == 2 and step_phase < 2 else None
         if self.checkpoints:
             last = self.checkpoints[-1]
             # Give repairs a normal turn between offers, unless only test + done remain.
             if last.step == used and self.steps_left > 2:
                 return
-            if early_remaining is not None and last.phase == 1:
-                # The clock cannot renew an existing patch's retry allowance
-                # or skip the interval after a change across the phase boundary.
-                if last.step > self.last_change_step:
-                    phase = last.phase
-                elif self.steps_left > 2 and used + 1 - last.step < _RECHECK_INTERVAL:
-                    return
             # A late partial-check trigger lasts one turn. Keep its pending retry
             # in that phase, never return to an earlier phase.
             phase = max(phase, last.phase)
@@ -243,17 +271,6 @@ class EditRecovery:
                     # never the latest edit, and preserve the last test slot.
                     return
         self.checkpoints.append(VerificationAttempt(used + 1, phase))
-        if early_remaining is not None and phase == 2 and self.early_verification is None:
-            # After the halfway point the same slot was already due in phase 1.
-            # Do not count a phase promotion as an earlier test.
-            trigger = "soft_finish_with_phase1" if step_phase == 1 else "soft_finish"
-            self.early_verification = {"trigger": trigger, "step": used + 1, "remaining_s": early_remaining}
-
-    def _step_phase(self, used: int) -> int:
-        span = min(self.step_limit, _VERIFICATION_SPAN)
-        if used * 5 >= span * 4:
-            return 2
-        return 1 if used * 2 >= span else 0
 
     def _verification_phase(self, used: int) -> int:
         """Use ordinary step slots and always leave room for done."""
@@ -271,8 +288,11 @@ class EditRecovery:
                 return 0
             if self.last_test_result == "unsupported" and used >= span - 10 and self.last_test_step == used:
                 return 3
-        # Time closing and 80% of the verification span share one second phase.
-        return 2 if self.remaining is not None else self._step_phase(used)
+        # At 50% and 80% of the verification span, skip missed phases rather than
+        # spending several turns in a row when the first edit arrives late.
+        if used * 5 >= span * 4:
+            return 2
+        return 1 if used * 2 >= span else 0
 
     @property
     def closing(self) -> bool:
@@ -291,9 +311,37 @@ class EditRecovery:
             return False, "No files have changed."
         if self.verified:
             return True, ""
+        if self.closing and self._failure:
+            return False, self._failure.summary()
         if self.last_test_step > self.last_change_step and self.last_test_result != "passed":
             return False, f"Last local check at step {self.last_test_step}: {self.last_test_result}."
+        if self.closing and self.last_passed_test_step:
+            return False, f"The suite pass at step {self.last_passed_test_step} is no longer valid for the current patch."
         return False, "No valid passing test record for the current patch."
+
+    def _observe_suite(self, step: int, cmd: str, result: BashResult, workdir: Path | None) -> None:
+        # The gate records the latest *attempt*, even for subsets. Keep a separate
+        # receipt for diagnosis using exactly the gate's command-scope predicate.
+        if (self.finish_by is None or not 0 < self.last_change_step < step
+                or result.changed or result.returncode is None
+                or _passed_suite(cmd, "", workdir) is None):
+            return
+        if self.first_suite_receipt is None:
+            self.first_suite_receipt = {"step": step, "change_step": self.last_change_step,
+                                        "outcome": self.last_test_result, "returncode": result.returncode}
+        if self.last_test_result == "passed":
+            self._failure = None
+        elif result.returncode:
+            program = _CD.sub("", cmd, count=1).split()[0]
+            runner = "pytest" if program in ("python", "python3") else program
+            self._failure = SuiteFailure(step, runner, result.returncode)
+
+    def _pending_diagnosis(self) -> SuiteFailure | None:
+        failure = self._failure
+        if (failure and self.closing and self.edited and not self.verified and not self.verify_now
+                and self.steps_left > 2 and (failure.runner, failure.returncode) not in self._guided):
+            return failure
+        return None
 
     def observe_bash(self, step: int, command: object, result: BashResult, *, workdir: Path | None = None) -> None:
         cmd = command.strip() if isinstance(command, str) else ""
@@ -317,6 +365,7 @@ class EditRecovery:
                 self.last_test_result = "passed"
             if self.verify_now and self.checkpoints[-1].step == step:
                 self.checkpoints[-1].outcome = self.last_test_result
+            self._observe_suite(step, cmd, result, workdir)
             if self.last_test_result == "passed":
                 self._passed_command = cmd if cmd in SUITE_COMMANDS else ""
                 self.last_passed_test_step = self.verified_test_step = step
@@ -329,6 +378,8 @@ class EditRecovery:
 
     def changed(self, step: int) -> None:
         self.last_change_step = step
+        self._failure = None
+        self._guided.clear()
         if self.behavior is not None:
             self.behavior.changed(step)
         self.verified_test_step = 0
@@ -343,6 +394,15 @@ class EditRecovery:
         self.recent_reads = [*self.recent_reads[-5:], address[:160]]
 
     def record(self, action: Action) -> None:
+        # Only a returned main turn consumes the offer. Prompt fitting can
+        # repeat, and automatic suite reruns never call record().
+        if failure := self._pending_diagnosis():
+            self._guided.add((failure.runner, failure.returncode))
+            self.suite_recoveries.append({
+                "step": self.step_limit - self.steps_left + 1, "change_step": self.last_change_step,
+                "suite_step": failure.step, "runner": failure.runner, "returncode": failure.returncode,
+                "kind": failure.kind, "action": "done" if action.action == "done" else _turn_kind(action),
+            })
         self.repeated_read = False
         if self.verify_now and action.action == "invalid":
             check = self.checkpoints[-1]
@@ -425,6 +485,8 @@ class EditRecovery:
             if not self.edited:
                 guidance = ("No edit recorded. Use the evidence already gathered to make the smallest correct change. "
                             "Reserve turns for the full test suite and done. Do not repeat broad searches.")
+            elif failure := self._pending_diagnosis():
+                guidance = failure.guidance()
             elif not self.verified:
                 guidance = "Avoid expanding scope. Reserve time for verification and done. " + SUITE_GUIDANCE
             else:
@@ -473,8 +535,11 @@ class EditRecovery:
             result["behavior_check"] = self.behavior.telemetry()
         if self.step_limit and self.finish_by is not None:
             result["verification_checkpoints"] = [asdict(check) for check in self.checkpoints]
-            if self.early_verification is not None:
-                result["early_verification"] = self.early_verification.copy()
+            result["rejected_done"] = self.rejected_done
+            if self.first_suite_receipt:
+                result["first_suite_receipt"] = self.first_suite_receipt.copy()
+            if self.suite_recoveries:
+                result["suite_recoveries"] = [item.copy() for item in self.suite_recoveries]
             result.update({f"turns_{kind}": self.turn_counts[kind] for kind in TURN_KINDS})
             if self.last_test_step:
                 result.update(last_test_step=self.last_test_step, last_test_result=self.last_test_result)

@@ -1274,6 +1274,7 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 return SolveOutcome(summary,
                                     {"steps": st.steps + 1, "trace": st.trace}, scratchpad=st.scratchpad)
             if manual_tests:
+                recovery.rejected_done += 1
                 out = f"Cannot finish yet. {detail} {SUITE_GUIDANCE}"
             else:
                 out = ("Cannot finish: " + ("tests are failing.\n" + detail if not ok
