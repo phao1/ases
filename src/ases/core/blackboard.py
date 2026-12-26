@@ -276,8 +276,13 @@ class Blackboard:
         hint = f"\nUse board query for more ({total} active entries)."
         capacity = budget_tokens - tokens.estimate(footer + hint + "\n")
         metrics = Counter()
+        # The registered control (prefix) keeps counting address-bearing rows only. Evidence widens
+        # the trigger to every active row, because a long claim without addresses also loses its
+        # item, confidence, basis, rules and refutation link to prefix truncation.
+        widened = handoff == "evidence"
         if handoff != "auto":
-            metrics["handoff_active"] = sum(bool(e.addresses) for e in self.entries.values() if e.status in _ACTIVE)
+            metrics["handoff_active"] = sum(
+                bool(e.addresses) or widened for e in self.entries.values() if e.status in _ACTIVE)
         if capacity <= 0:
             return BoardView(tokens.truncate_to(footer, budget_tokens, marker=""), handoff_metrics=dict(metrics))
         signal_room = min(capacity, max(24, capacity // 3)) if total else capacity
@@ -296,9 +301,10 @@ class Blackboard:
             full = _row(entry)
             limit = min(130, capacity - 1)
             row = tokens.truncate_to(full, limit, marker="…")
-            limited = row != full and bool(entry.addresses)
+            counted = bool(entry.addresses) or widened
+            limited = row != full and counted
             pointer = False
-            if limited and handoff == "evidence":
+            if limited and widened:
                 row = _row(entry, detail_limit=limit)
                 if not row:
                     pointer = True
@@ -312,12 +318,12 @@ class Blackboard:
             if not row.startswith(entry.id) or cost > capacity:
                 break
             rows.append(row)
-            if handoff != "auto" and entry.addresses:
+            if handoff != "auto" and counted:
                 metrics["handoff_rows"] += 1
                 metrics["handoff_limited"] += int(limited)
-                metrics["handoff_packed"] += int(limited and handoff == "evidence" and not pointer)
+                metrics["handoff_packed"] += int(limited and widened and not pointer)
                 metrics["handoff_query_only"] += int(pointer)
-            if limited and handoff == "evidence":
+            if limited and widened:
                 # The row delivered an item or just an excerpt. Never attest the full claim for an excerpt.
                 if not pointer and entry.item.strip():
                     visible.append(entry)
