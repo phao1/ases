@@ -245,21 +245,28 @@ class AnswerReview:
                 break
             name = first_name[key]
             prompt = self._verification_prompt(name, active)
+            bound = False
             if self.bind_items:
                 witnesses = (e.addresses for e in sorted(active, key=_priority, reverse=True))
                 blocks = item_blocks(self.source.reader, name, witnesses, self.source.room(VERIFY_ITEM, prompt))
+                if blocks:
+                    bound = True
+                    # Bind the verdict to a fresh declaration-backed claim. Do not
+                    # promote an unrelated witness just because its item name matched.
+                    entry = None
+                else:
+                    # A missing or oversized declaration must not silently disable
+                    # review. Use the control source-check path for this item only.
+                    blocks, entry = self._item_sources(name, active)
                 if not blocks:
                     stats["no_target"] += 1
                     stats["not_called"] -= 1
                     continue
-                # Bind the verdict to a fresh declaration-backed claim. Do not
-                # promote an unrelated witness just because its item name matched.
-                entry = None
             else:
                 blocks, entry = self._item_sources(name, active)
                 if not blocks:
                     continue
-            system = VERIFY_ITEM if self.bind_items else _VERIFY
+            system = VERIFY_ITEM if bound else _VERIFY
             data, called = self.source.ask(system, prompt, blocks, "verify", reserve=0)
             checked += called
             status = data.get("verdict")
@@ -270,7 +277,11 @@ class AnswerReview:
                 if status not in ("verified", "refuted"):
                     stats["undecided"] += 1
                     continue
-                address = proof_address(blocks[0], data.get("line"), data.get("quote"))
+                if bound:
+                    address = proof_address(blocks[0], data.get("line"), data.get("quote"))
+                else:
+                    proof = excerpt(data.get("quote"), blocks)
+                    address = proof.address if proof is not None else None
                 if address is None:
                     stats["invalid_proof"] += 1
                     continue
