@@ -115,19 +115,18 @@ TIMEOUT = BashResult("untrusted output", timed_out=True)
     (SUITE, BashResult("no summary", returncode=0)),
     (SUITE, BashResult("changed", frozenset({"generated"}), timed_out=True)),
 ])
-def test_only_executor_timeout_of_an_unchanged_full_suite_can_trigger(cmd, result):
+def test_only_executor_timeout_of_an_unchanged_full_suite_is_recorded(cmd, result):
     state = EditRecovery(finish_by=4500)
     state.changed(1)
     state.observe_bash(2, cmd, result)
     state.prepare(3600, True, used=2, limit=400)
-    assert not state.timeout_guidance() and "Diagnose" not in state.instruction()
     assert state.check_completion()[0] == (result is PASS)
     state.record(Action("read", {}))
     assert "suite_timeout_steps" not in state.telemetry()
     assert "suite_recoveries" not in state.telemetry()
 
 
-def test_timeout_survives_subset_and_refitting_and_is_consumed_once_per_runner_on_this_patch():
+def test_timeout_observations_survive_subsets_and_edits_without_scheduling_recovery():
     state = EditRecovery(finish_by=4500)
     state.changed(1)
     state.observe_bash(2, "cd . && pytest -q 2>&1", TIMEOUT)
@@ -136,26 +135,22 @@ def test_timeout_survives_subset_and_refitting_and_is_consumed_once_per_runner_o
     state.prepare(3500, True, used=4, limit=400)
     assert not state.closing and not state.verify_now
     assert state.last_test_result == "unsupported" and not state.check_completion()[0]
-    for _ in range(2):
-        assert "full pytest suite at step 2" in state.timeout_guidance()
-        assert "untrusted" not in state.timeout_guidance()
     state.record(Action("read", {}))
     state.observe_bash(6, SUITE, TIMEOUT)
     state.prepare(3600, True, used=6, limit=400)
-    assert not state.timeout_guidance() and not state.check_completion()[0]
+    assert not state.check_completion()[0]
     state.record(Action("read", {}))
     state.changed(8)
     state.observe_bash(9, SUITE, TIMEOUT)
     state.prepare(3610, True, used=9, limit=400)
-    assert "step 9" in state.timeout_guidance()
     state.record(Action("read", {}))
     assert "untrusted" not in str(state.telemetry())
-    assert [e["step"] for e in state.telemetry()["suite_recoveries"]] == [5, 10]
+    assert "suite_recoveries" not in state.telemetry()
     assert state.telemetry()["suite_timeout_steps"] == [2, 6, 9]
 
 
 @pytest.mark.parametrize("settled", [PASS, FAIL, None])
-def test_new_full_result_or_edit_clears_pending_timeout(settled):
+def test_only_new_full_pass_after_timeout_can_certify_done(settled):
     state = EditRecovery(finish_by=4500)
     state.changed(1)
     state.observe_bash(2, SUITE, TIMEOUT)
@@ -164,10 +159,9 @@ def test_new_full_result_or_edit_clears_pending_timeout(settled):
     else:
         state.observe_bash(3, SUITE, settled)
     state.prepare(3600, True, used=3, limit=400)
-    assert not state.timeout_guidance()
     assert state.check_completion()[0] == (settled is PASS)
     state.observe_bash(4, "pytest tests/unit", PASS)
-    assert not state.timeout_guidance() and not state.check_completion()[0]
+    assert not state.check_completion()[0]
 
 
 def test_rejected_command_does_not_trigger_and_real_timeout_preserves_checkpoint_semantics():
@@ -178,40 +172,40 @@ def test_rejected_command_does_not_trigger_and_real_timeout_preserves_checkpoint
     state.checkpoints[-1].outcome = "command_rejected"
     state.record(Action("invalid", {}))
     state.prepare(3610, True, used=101, limit=400)
-    assert not state.timeout_guidance() and not state.suite_timeout_steps
+    assert not state.suite_timeout_steps
     state.prepare(3620, True, used=102, limit=400)
     assert state.verify_now and "Retry:" in state.instruction()
     state.observe_bash(103, SUITE, TIMEOUT)
-    assert state.checkpoints[-1].outcome == "unknown" and not state.timeout_guidance()
+    assert state.checkpoints[-1].outcome == "unknown"
     state.prepare(3630, True, used=103, limit=400)
-    assert "step 103" in state.timeout_guidance() and not state.verify_now
+    assert state.suite_timeout_steps == [103] and not state.verify_now
     assert "first_suite_receipt" not in state.telemetry()
     assert not state.check_completion()[0]
 
 
-def test_timeout_waits_for_ordinary_turn_and_preserves_final_test_and_done_slots():
+def test_timeout_preserves_checkpoint_and_final_test_and_done_slots():
     state = EditRecovery(finish_by=4500)
     state.changed(88)
     state.observe_bash(99, SUITE, TIMEOUT)
     state.observe_bash(100, "pytest tests/unit", PASS)
     state.prepare(3600, True, used=100, limit=400)
-    assert state.verify_now and not state.timeout_guidance()
+    assert state.verify_now
     state.checkpoints[-1].outcome = "command_rejected"
     state.record(Action("invalid", {}))
     state.prepare(3610, True, used=101, limit=400)
-    assert "step 99" in state.timeout_guidance()
     state.record(Action("read", {}))
-    assert state.telemetry()["suite_recoveries"][0]["suite_step"] == 99
+    assert "suite_recoveries" not in state.telemetry()
     state.changed(397)
     state.observe_bash(398, SUITE, TIMEOUT)
     state.prepare(4490, True, used=398, limit=400)
-    assert not state.timeout_guidance() and not state.check_completion()[0]
+    assert state.suite_timeout_steps == [99, 398]
+    assert not state.check_completion()[0]
 
 
-def test_timeout_before_edit_or_outside_standard_path_does_not_arm_recovery():
+def test_timeout_before_edit_or_outside_standard_path_is_not_counted():
     for state in (EditRecovery(), EditRecovery(finish_by=4500)):
         if state.finish_by is None:
             state.changed(1)
         state.observe_bash(2, SUITE, TIMEOUT)
         state.prepare(3600, True, used=2, limit=400)
-        assert not state.timeout_guidance() and not state.suite_timeout_steps
+        assert not state.suite_timeout_steps

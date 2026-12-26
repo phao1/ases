@@ -204,6 +204,23 @@ class ProtocolRun:
             return line_start, line_end
         return (start, end) if start < end else None
 
+    def visible_reads(self, view: PromptView) -> dict[str, tuple[Span, ...]]:
+        """Original rows in this fitted main prompt, before committing any delivery."""
+        visible: dict[str, list[Span]] = defaultdict(list)
+        for position, text in enumerate(view.observations, view.offset):
+            obs = self._observations.get(position)
+            if not obs or obs.action not in ("read", "read_symbol", "read_file") or not text.startswith(obs.heading):
+                continue
+            result = obs.result
+            if result.virtual or obs.generation != self._generations.get(result.path, 0):
+                continue
+            body = text[len(obs.heading):]
+            if result.text.startswith(body.removesuffix("\n[...truncated]")):
+                _, spans = result.delivered_spans(body)
+                if spans:
+                    visible[result.path].extend(spans)
+        return {path: merge_spans(rows) for path, rows in visible.items()}
+
     def delivered(self, view: PromptView, step: int, ts: float, *, graph: CodeGraph | None = None) -> None:
         grep_reader = None
         grep_spans: dict[str, list[Span]] = defaultdict(list)

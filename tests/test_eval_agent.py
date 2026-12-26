@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -666,6 +667,215 @@ def _standard_scout(monkeypatch, steps=None):
     monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", lambda *a, **kw: "Investigate value.py")
 
 
+def _plan_project(tmp_path, monkeypatch):
+    _standard_scout(monkeypatch)
+    (tmp_path / "api.py").write_text("from amounts import adjust\n\ndef quote(n):\n    return adjust(n)\n")
+    (tmp_path / "amounts.py").write_text("def adjust(n):\n    return n + 1\n\ndef unrelated():\n    return 7\n")
+    (tmp_path / "test_quote.py").write_text("from api import quote\n\ndef test_quote():\n    assert quote(1) == 3\n")
+    return ["run", "--model", "myai/model", "Fix the quote result in api.py for positive inputs."]
+
+
+def test_cross_module_plan_in_the_actual_edit_request(mock_attempt, monkeypatch, tmp_path, named_pytest_project):
+    argv = _plan_project(tmp_path, monkeypatch)
+    if not platform.WINDOWS:
+        monkeypatch.setattr(eval_agent, "run_bash", run_bash)
+    pad = {}
+
+    def inspect(number, body):
+        if match := re.search(r"\[path-[0-9a-f]{12}\]", _user(body)):
+            pad["scratchpad"] = "Apply " + match[0]
+
+    requests, events, _ = mock_attempt([
+        _function("Read", file="api.py"), _function("Read", file="amounts.py"),
+        lambda body: _edit(file="amounts.py", old="n + 1", new="n + 2", **pad), _suite(), _done(),
+    ], argv=argv, inspect=inspect)
+    assert len(requests) == 5
+    plans = [(step, _user(body)) for step, body in enumerate(requests, 1) if "# Cross-module plan" in _user(body)]
+    assert len(plans) == 1
+    step, prompt = plans[0]
+    assert step == 2 and "sym:api.quote" in prompt and "sym:amounts.adjust" in prompt
+    assert "test_quote.py" in prompt and argv[-1] in prompt and "return adjust(n)" in prompt
+    assert (tmp_path / "amounts.py").read_text().startswith("def adjust(n):\n    return n + 2")
+    record = events[-1]["ases"]
+    plan = record["cross_module_plan"]
+    assert plan["plan_step"] == step and plan["source_verified"] is True
+    assert plan["first_change_step"] == plan["adopt_step"] == record["last_change_step"] == 3
+    assert plan["read_steps"] == [2, 3] and plan["item"] in pad["scratchpad"]
+    edit, = [block for event in events if event["type"] == "assistant"
+             for block in event["message"]["content"] if block.get("name") == "Edit"]
+    args = edit["input"]
+    receipt = json.dumps([plan["item"], args["file"], args["old"], args["new"]], separators=(",", ":"))
+    assert hashlib.sha256(receipt.encode()).hexdigest() == plan["edit_digest"]
+    assert any(block.get("tool_use_id") == edit["id"] and "replace applied" in block["content"]
+               for event in events if event["type"] == "user" for block in event["message"]["content"])
+    assert record["verified_test_step"] == 4 and record["done_step"] == 5
+    assert record["calls"]["main"] == len(requests)
+    assert "return adjust" not in json.dumps(plan)
+    assert all(body["max_tokens"] == eval_tools.MAX_OUTPUT for body in requests)
+
+
+@pytest.mark.parametrize("shared_line", [False, True])
+def test_java_plan_on_first_edit_needs_an_unambiguous_member(mock_attempt, monkeypatch, tmp_path, shared_line):
+    _standard_scout(monkeypatch)
+    (tmp_path / "Entry.java").write_text(
+        "package shop;\npublic class Entry {\n    public String label() { return Labels.format(); }\n}\n")
+    joiner = " " if shared_line else "\n"
+    (tmp_path / "Labels.java").write_text(
+        'package shop;\npublic class Labels {\n    public static String format() { return "old"; }' + joiner +
+        '    public static String unrelated() { return "other"; }\n}\n')
+
+    def change(body):
+        prompt = _user(body)
+        assert "sym:shop.Entry.label" in prompt and "sym:shop.Labels.format" in prompt
+        assert "Downstream contract [read]" in prompt and "replace failed" in prompt
+        tag = re.search(r"\[path-[0-9a-f]{12}\]", prompt)[0]
+        return _edit(file="Labels.java", old='"other"' if shared_line else '"old"', new='"new"', scratchpad=tag)
+
+    requests, events, _ = mock_attempt([
+        _function("Read", file="Labels.java"), _edit(old="missing"),
+        _function("Read", file="Entry.java"), change, _suite(), _done(),
+    ], argv=["run", "--model", "myai/model", "Correct Entry.label."])
+    record = events[-1]["ases"]["cross_module_plan"]
+    assert sum("# Cross-module plan" in _user(body) for body in requests) == 1
+    assert record["plan_step"] == record["first_change_step"] == 4
+    assert record["read_steps"] == [4, 4]
+    assert record["source_verified"] is not shared_line
+    assert record["adopt_step"] == (0 if shared_line else 4)
+
+
+def test_plan_survives_unrelated_edit_but_does_not_certify_completion(mock_attempt, monkeypatch, tmp_path):
+    argv = _plan_project(tmp_path, monkeypatch)
+    tag = ""
+
+    def remember(number, body):
+        nonlocal tag
+        if match := re.search(r"\[path-[0-9a-f]{12}\]", _user(body)):
+            tag = match[0]
+
+    requests, events, _ = mock_attempt([
+        _function("read_symbol", symbol="api.quote"),
+        _function("read", address="sym:amounts.adjust"), _edit(),
+        lambda body: _edit(file="amounts.py", old="n + 1", new="n + 2", scratchpad=tag),
+        _suite(), _edit(old="value = 2", new="value = 3"), _done(), _suite(), _done(),
+    ], argv=argv, inspect=remember)
+    stats = events[-1]["ases"]
+    plan = stats["cross_module_plan"]
+    assert plan["source_verified"] and plan["read_steps"] == [2, 3]
+    assert (plan["plan_step"], plan["first_change_step"], plan["adopt_step"]) == (2, 3, 4)
+    assert (stats["last_change_step"], stats["verified_test_step"], stats["done_step"]) == (6, 8, 9)
+    assert stats["rejected_done"] == 1 and "Cannot finish yet" in _user(requests[7])
+
+
+@pytest.mark.parametrize("case", ["no_overview", "no_verify", "single", "unrelated", "wrong_scout",
+                                  "ambiguous", "partial", "after_edit", "tight", "closing", "clipped"])
+def test_plan_fallback_preserves_original_turns(mock_attempt, monkeypatch, tmp_path, case):
+    argv = _plan_project(tmp_path, monkeypatch)
+    first = _function("Read", file="api.py")
+    if case in ("no_overview", "no_verify"):
+        _lock_window(monkeypatch, 200_000, opencode="scout", abilities=list(abilities.without(case[3:])))
+    elif case == "single":
+        (tmp_path / "api.py").write_text("def adjust(n): return n\n\ndef quote(n): return adjust(n)\n")
+    elif case == "unrelated":
+        # The other file exports the right spelling but the call has no resolved edge.
+        (tmp_path / "api.py").write_text("def quote(n, adjust): return adjust(n)\n")
+    elif case == "wrong_scout":
+        argv[-1] = "Update value.py"
+        monkeypatch.setattr(eval_opencode.OpenCodeRun, "run", lambda *a, **kw: "Change api.quote in api.py")
+    elif case == "ambiguous":
+        (tmp_path / "other.py").write_text((tmp_path / "api.py").read_text())
+        argv[-1] = "Fix quote."
+    elif case == "partial":
+        first = _function("Read", file="api.py", end_line=3)
+    elif case == "clipped":
+        # A fitted observation lost a line, although Read returned the full source.
+        compose = orchestrator._compose
+
+        def clipped(*args, **kwargs):
+            messages = compose(*args, **kwargs)
+            view = kwargs["view"]
+            for i, text in enumerate(view.observations):
+                if "return adjust(n)" in text:
+                    shortened = text.partition("return adjust(n)")[0] + "\n[...truncated]"
+                    view.observations[i] = shortened
+                    messages[1]["content"] = messages[1]["content"].replace(text, shortened)
+            return messages
+
+        monkeypatch.setattr(orchestrator, "_compose", clipped)
+    elif case == "after_edit":
+        first = _function("Write", file="new.py", content="value = 1")
+    elif case == "tight":
+        # Simulate a full request at the final serialized size check. No eviction to fit the plan.
+        def size(body):
+            return 200_000 if "# Cross-module plan" in str(body.get("messages")) else estimate_prompt(body)
+        monkeypatch.setattr(eval_tools, "estimate_prompt", size)
+    elif case == "closing":
+        monkeypatch.setattr(eval_agent, "_SOFT_FINISH_S", 800)
+    requests, events, _ = mock_attempt([
+        first, _function("Read", file="api.py" if case == "after_edit" else "amounts.py"),
+        _edit(), _suite(), _done(),
+    ], argv=argv)
+    assert len(requests) == 5
+    assert all("# Cross-module plan" not in _user(body) and argv[-1] in _user(body) for body in requests)
+    stats = events[-1]["ases"]
+    if case in ("no_overview", "no_verify"):
+        assert "cross_module_plan" not in stats
+    else:
+        plan = stats["cross_module_plan"]
+        assert plan["plan_step"] == plan["adopt_step"] == 0
+        assert plan["first_change_step"] == (1 if case == "after_edit" else 3)
+
+
+@pytest.mark.parametrize("case", ["wrong_item", "same_file", "comment", "unread", "failed", "stale", "rejected",
+                                  "overflow", "diverged"])
+def test_plan_adoption_requires_delivered_version_and_effective_edit(mock_attempt, monkeypatch, tmp_path, case):
+    argv = _plan_project(tmp_path, monkeypatch)
+    tag = ""
+
+    def inspect(number, body):
+        nonlocal tag
+        if match := re.search(r"\[path-[0-9a-f]{12}\]", _user(body)):
+            tag = match[0]
+
+    def apply(body):
+        old, new = "n + 1", "n + 2"
+        if case == "same_file":
+            old = (tmp_path / "amounts.py").read_text()
+            new = old.replace("return 7", "return 8")
+        elif case == "comment":
+            new = "n + 1  # note"
+        elif case == "failed":
+            old = "not present"
+        elif case == "diverged":
+            # The other endpoint changed after the last delivered source read.
+            (tmp_path / "api.py").write_text("def quote(n): return 0\n")
+        return _edit(file="amounts.py", old=old, new=new, scratchpad="other" if case == "wrong_item" else tag)
+
+    turns = [_function("Read", file="api.py"), _function("Read", file="amounts.py")]
+    if case == "unread":
+        turns[1] = _function("Read", file="amounts.py", end_line=1)
+    elif case == "stale":
+        turns.append(_edit(file="api.py", old="adjust(n)", new="adjust(n + 1)"))
+    elif case == "rejected":
+        turns.insert(1, (500, {"error": {"message": "unavailable"}}))
+    elif case == "overflow":
+        turns.insert(1, (400, {"error": {"code": "context_length_exceeded", "message": "context window exceeded"}}))
+    turns.append(apply)
+    if case == "failed":
+        turns.append(_edit())
+    requests, events, _ = mock_attempt([*turns, _suite(), _done()], argv=argv, inspect=inspect)
+    plan = events[-1]["ases"]["cross_module_plan"]
+    assert tag and sum("# Cross-module plan" in _user(body) for body in requests) == 1
+    assert "edit_digest" not in plan
+    if case in ("rejected", "overflow"):
+        assert plan["plan_step"] is plan["adopt_step"] is plan["source_verified"] is None
+    else:
+        assert plan["plan_step"] == 2 and not plan["source_verified"] and not plan["adopt_step"]
+        assert plan["first_change_step"] == (4 if case == "failed" else 3)
+        assert plan["stale_step"] == (0 if case == "failed" else 3)
+        if case == "unread":
+            assert plan["read_steps"] == [2, 0]
+
+
 def test_standard_scout_can_repair_a_failed_recheck_after_step_200(mock_attempt, monkeypatch, tmp_path):
     _standard_scout(monkeypatch)
     read = _function("Read", file="value.py")
@@ -783,7 +993,7 @@ def named_pytest_project(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(platform.WINDOWS, reason="The Bash tool requires POSIX process groups")
-def test_real_suite_timeout_reaches_one_ordinary_main_request(mock_attempt, monkeypatch, named_pytest_project):
+def test_real_suite_timeout_is_reported_without_directing_main_requests(mock_attempt, monkeypatch, named_pytest_project):
     _standard_scout(monkeypatch)
     # Restore the real executor for this temporary pytest project, including the full command.
     monkeypatch.setattr(eval_agent, "run_bash", run_bash)
@@ -797,25 +1007,21 @@ def test_real_suite_timeout_reaches_one_ordinary_main_request(mock_attempt, monk
         _edit(), full, subset, _done("too early"), full, _function("Read", file="value.py"),
         _edit(old="value = 2", new="value = 3"), _suite(), _done(),
     ])
-    # Inspect serialized upstream messages. Only the active instruction is an offer.
-    instructions = [_user(body).rsplit("# Step ", 1)[1] for body in requests]
-    assert [i for i, text in enumerate(instructions, 1) if "Diagnose the delay" in text] == [3]
-    assert "full pytest suite at step 2" in instructions[2]
+    # The tool result remains visible. The rejected T8 intervention must not be present.
+    assert all("Diagnose the delay" not in _user(body) for body in requests)
     assert requests[2]["tools"] == requests[0]["tools"]
     assert "Bash timed out after 1 second" in _user(requests[3]) and "1 passed" in _user(requests[3])
     assert "Cannot finish yet" in _user(requests[4])
     stats = events[-1]["ases"]
     assert stats["suite_timeout_steps"] == [2, 5]
-    assert stats["suite_recoveries"] == [
-        {"step": 3, "change_step": 1, "suite_step": 2, "runner": "pytest", "kind": "suite_timeout",
-         "action": "test"}]
+    assert "suite_recoveries" not in stats
     assert stats["rejected_done"] == 1 and stats["verification_checkpoints"] == []
     assert (stats["last_change_step"], stats["verified_test_step"], stats["done_step"]) == (7, 8, 9)
     assert stats["calls"]["main"] == len(requests) == 9 and stats["step_limit"] == 400
 
 
 @pytest.mark.parametrize("timed_out", [False, True])
-def test_checkpoint_diagnosis_depends_only_on_executor_receipt(mock_attempt, monkeypatch, timed_out):
+def test_checkpoint_timeout_affects_only_telemetry(mock_attempt, monkeypatch, timed_out):
     _standard_scout(monkeypatch)
     # Identical tool text and no exit status. Only one actually hit the Bash deadline.
     result = BashResult("Bash timed out after 600 seconds (exit code -9).", timed_out=timed_out)
@@ -827,9 +1033,9 @@ def test_checkpoint_diagnosis_depends_only_on_executor_receipt(mock_attempt, mon
     assert stats["verification_checkpoints"] == [
         {"step": 101, "phase": 1, "bash_only": True, "outcome": "unknown"}]
     assert requests[101]["tools"] == requests[0]["tools"]
-    turns = [i for i, body in enumerate(requests, 1) if "Diagnose the delay" in _user(body)]
-    assert turns == ([102] if timed_out else [])
-    assert [r["step"] for r in stats.get("suite_recoveries", [])] == turns
+    assert all("Diagnose the delay" not in _user(body) for body in requests)
+    assert stats.get("suite_timeout_steps", []) == ([101] if timed_out else [])
+    assert "suite_recoveries" not in stats
     assert stats["verified_test_step"] == 103 and stats["done_step"] == 104
 
 

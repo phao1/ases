@@ -34,6 +34,7 @@ from ases.core.bash import BashResult
 from ases.core.call_budget import CallBudget, account
 from ases.core.consult import CONSULT_TOOL, consult
 from ases.core.edit_opening import OpeningReport, opening_review
+from ases.core.edit_plan import EditPlan
 from ases.core.edit_recovery import SUITE_GUIDANCE, EditRecovery
 from ases.core.expert_messages import STRUCTURED_ADDRESSES
 from ases.core.experts import ask_region
@@ -433,8 +434,6 @@ def _compose(system: str, repo_map: str | None, st: LoopState, window: int, b: "
                                              suite_passed=recovery.verified_test_step == st.steps)
         if guidance:
             instruction += " " + guidance
-    if recovery is not None and (diagnosis := recovery.timeout_guidance()):
-        instruction += " " + diagnosis
     history = recovery.history if recovery is not None and not recovery.compact else None
     while True:
         # Stable parts first, append-only observations next, the rewritten scratchpad last: this
@@ -550,6 +549,8 @@ def _take_turn(system: str, idx: Index, st: LoopState, *, llm: LLMClient, run_id
         repo_map = (idx.repo_map if flat_map is None else flat_map) if show_map else None
         msgs = _compose(system, repo_map, st, compose_window,
                         idx.budgets, view=view, context=context, tool_mode=tool_mode, recovery=recovery)
+        if recovery and recovery.plan and view:
+            recovery.plan.prepare(st.steps + 1, view, ordinary=not (recovery.closing or recovery.verify_now))
         started = time.time() if view is not None else 0.0
         try:
             action = _llm_action(llm, msgs, run_id=run_id, window=window, stop_on_overflow=stop_on_overflow,
@@ -1173,6 +1174,8 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
     unusable_replies = 0
 
     def refresh_changed(paths: set[str]) -> None:
+        if paths and recovery and recovery.plan and recovery.last_change_step == st.steps + 1:
+            recovery.plan.changed(st.steps + 1, paths, action)
         if options.recovery is not None and options.recovery.history is not None:
             options.recovery.history.changed(paths)
         try:
@@ -1191,6 +1194,10 @@ def _solve_edit(task: Task, workdir: Path, idx: Index, *, llm: LLMClient, pi: Ke
                 context.invalidate(paths, graph, step=st.steps)
 
     recovery = options.recovery
+    if (manual_tests and options.tool_mode and options.show_map and not flat and idx.knowledge
+            and recovery and recovery.finish_by is not None and context and techniques.verify == "on"
+            and techniques.global_view == "on"):
+        recovery.plan = EditPlan(idx.knowledge, task.prompt, context)
     while st.steps < max_steps:
         if recovery is not None:
             recovery.prepare(time.monotonic(), edited, used=st.steps, limit=max_steps)

@@ -12,6 +12,7 @@ from ases import tokens
 from ases.core.bash import BashResult
 from ases.core.behavior import BehaviorCheck
 from ases.core.edit_history import ReadHistory
+from ases.core.edit_plan import EditPlan
 from ases.core.protocol import Action
 from ases.index.partition import Region
 
@@ -129,14 +130,6 @@ class VerificationAttempt:
         return self.outcome in TEST_RESULTS and self.outcome != "unsupported"
 
 
-@dataclass(frozen=True)
-class SuiteTimeout:
-    """Bash hit its own deadline on a full suite. This never certifies a pass."""
-
-    step: int
-    runner: str
-
-
 @dataclass
 class EditRecovery:
     """One per attempt. Only an actual length stop can trigger a recovery expert."""
@@ -153,6 +146,7 @@ class EditRecovery:
     focused: bool = False
     focused_turns: int = 0
     history: ReadHistory | None = None
+    plan: EditPlan | None = field(default=None, repr=False)
     behavior: BehaviorCheck | None = None
     after_focus_left: int = 0
     after_focus_turns: int = 0
@@ -172,11 +166,8 @@ class EditRecovery:
     verified_test_step: int = 0
     _passed_command: str = field(default="", init=False, repr=False)
     checkpoints: list[VerificationAttempt] = field(default_factory=list)
-    _timeout: SuiteTimeout | None = None
-    _guided: set[str] = field(default_factory=set)
     suite_timeout_steps: list[int] = field(default_factory=list)
     first_suite_receipt: dict[str, int | str] | None = None
-    suite_recoveries: list[dict[str, int | str]] = field(default_factory=list)
     rejected_done: int = 0
     early_finish_step: int = 0
     done_step: int = 0
@@ -292,36 +283,16 @@ class EditRecovery:
         return False, "No valid passing test record for the current patch."
 
     def _observe_suite(self, step: int, cmd: str, result: BashResult, workdir: Path | None) -> None:
-        # Use the existing command-scope check independently of the output.
-        # A subset may update last_test_result but cannot settle a full-suite timeout.
         if (self.finish_by is None or not 0 < self.last_change_step < step
                 or result.changed or _passed_suite(cmd, "", workdir) is None):
             return
         if result.returncode is None:
             if result.timed_out:
-                program = _CD.sub("", cmd, count=1).split()[0]
-                runner = "pytest" if program in ("python", "python3") else program
-                self._timeout = SuiteTimeout(step, runner)
                 self.suite_timeout_steps.append(step)
             return
-        self._timeout = None
         if self.first_suite_receipt is None:
             self.first_suite_receipt = {"step": step, "change_step": self.last_change_step,
                                         "outcome": self.last_test_result, "returncode": result.returncode}
-
-    def _pending_diagnosis(self) -> SuiteTimeout | None:
-        if (self._timeout and self._timeout.runner not in self._guided and self.edited
-                and not self.verified and not self.verify_now and self.steps_left > 2):
-            return self._timeout
-        return None
-
-    def timeout_guidance(self) -> str:
-        if timeout := self._pending_diagnosis():
-            return (f"Bash timed out running the full {timeout.runner} suite at step {timeout.step}. "
-                    "Diagnose the delay now with one bounded action. Use the last progress to locate "
-                    "slow collection, setup, a test or blocked I/O before retrying. "
-                    "Keep the tests intact. A focused check cannot replace a full pass before done.")
-        return ""
 
     def observe_bash(self, step: int, command: object, result: BashResult, *, workdir: Path | None = None) -> None:
         cmd = command.strip() if isinstance(command, str) else ""
@@ -358,8 +329,6 @@ class EditRecovery:
 
     def changed(self, step: int) -> None:
         self.last_change_step = step
-        self._timeout = None
-        self._guided.clear()
         if self.behavior is not None:
             self.behavior.changed(step)
         self.verified_test_step = 0
@@ -374,15 +343,6 @@ class EditRecovery:
         self.recent_reads = [*self.recent_reads[-5:], address[:160]]
 
     def record(self, action: Action) -> None:
-        # Only a returned main turn consumes the offer. Prompt fitting can
-        # repeat, and automatic suite reruns never call record().
-        if timeout := self._pending_diagnosis():
-            self._guided.add(timeout.runner)
-            self.suite_recoveries.append({
-                "step": self.step_limit - self.steps_left + 1, "change_step": self.last_change_step,
-                "suite_step": timeout.step, "runner": timeout.runner, "kind": "suite_timeout",
-                "action": "done" if action.action == "done" else _turn_kind(action),
-            })
         self.repeated_read = False
         if self.verify_now and action.action == "invalid":
             check = self.checkpoints[-1]
@@ -509,6 +469,8 @@ class EditRecovery:
 
     def telemetry(self) -> dict:
         result = {}
+        if self.plan is not None:
+            result["cross_module_plan"] = self.plan.telemetry()
         if self.behavior is not None:
             result["behavior_check"] = self.behavior.telemetry()
         if self.step_limit and self.finish_by is not None:
@@ -518,8 +480,6 @@ class EditRecovery:
                 result["first_suite_receipt"] = self.first_suite_receipt.copy()
             if self.suite_timeout_steps:
                 result["suite_timeout_steps"] = self.suite_timeout_steps.copy()
-            if self.suite_recoveries:
-                result["suite_recoveries"] = [item.copy() for item in self.suite_recoveries]
             result.update({f"turns_{kind}": self.turn_counts[kind] for kind in TURN_KINDS})
             if self.last_test_step:
                 result.update(last_test_step=self.last_test_step, last_test_result=self.last_test_result)

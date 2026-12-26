@@ -232,6 +232,22 @@ class EvalToolClient(ProxyClient):
             room = self.context_window - estimate_prompt(body) - _CONTEXT_MARGIN
             if room > MAX_OUTPUT:
                 body["max_tokens"] = recovery.extended_output = min(self.recovery_output, room)
+        # The ordinary prompt (including the latest error, replay and output
+        # reservation) always wins. Never recompose to make room for a plan.
+        plan = recovery.plan
+        included = False
+        if (plan and plan.proposal and len(messages) == 2
+                and not (verify_now or recovery.done_only or recovery.closing)):
+            user = request_messages[1]
+            before, separator, tail = user["content"].rpartition("\n# Step ")
+            if separator and user["role"] == "user":
+                extra = {**user, "content": before + plan.proposal + "\n" + separator + tail}
+                proposed = {**body, "messages": [request_messages[0], extra, *request_messages[2:]]}
+                if (estimate_prompt({"messages": proposed["messages"][:2]}) + max_tokens + 200 <= window
+                        and estimate_prompt(proposed) + body["max_tokens"] + _CONTEXT_MARGIN <= self.context_window):
+                    body = proposed
+                    included = True
+                    plan.sending()
         started = monotonic()
         try:
             result = self.complete(body, run_id=run_id, window=window)
@@ -240,9 +256,13 @@ class EvalToolClient(ProxyClient):
             choice = result.raw["choices"][0]
             if choice.get("finish_reason") == "length":
                 raise ReplyTruncated.from_choice(choice, result.usage)
+            if plan and isinstance(choice.get("message"), dict):
+                plan.delivered(included)
         except LLMError as exc:
             self.exchange.previous = []
             if isinstance(exc, ReplyTruncated):
+                if plan:
+                    plan.delivered(included)
                 if exc.reasoning_only:
                     recovery.reasoning_wait_ms += round((monotonic() - started) * 1000)
                     if exc.output_tokens > 0:
