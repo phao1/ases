@@ -63,6 +63,7 @@ class ToolResult:
     locations: tuple[tuple[LogAddress, Span], ...] | None = None
     grep: GrepResult | None = None
     revisions: tuple[tuple[str, int], ...] = ()
+    query: bool = False
 
     @classmethod
     def source(cls, file: SourceFile | LogRange, page: SourcePage) -> ToolResult:
@@ -168,7 +169,7 @@ class ProtocolRun:
                 if type(page) is not int or page < 1 or not isinstance(label, str):
                     raise ValueError("Query requires a positive page number and a text filter.")
                 view = self.board.query(label, page, budget)
-                return ToolResult(view.text, entries=view.entries, revisions=view.revisions)
+                return ToolResult(view.text, entries=view.entries, revisions=view.revisions, query=True)
             entry_id, reason = args.get("id"), args.get("reason", "")
             if not isinstance(reason, str) or (entry_id is not None and not isinstance(entry_id, str)):
                 raise ValueError("Provide a text id and reason.")
@@ -216,6 +217,59 @@ class ProtocolRun:
                 return "board"
         return ""
 
+    def _visible_paths(self, obs: _Observation, text: str) -> set[str]:
+        """Paths whose current contents are visible in one observation of this prompt."""
+        if not text.startswith(obs.heading):
+            return set()
+        body = text[len(obs.heading):]
+        paths: set[str] = set()
+        if obs.result.path and obs.result.rows and obs.result.delivered_spans(body)[1]:
+            paths.add(obs.result.path)
+        if obs.result.grep is not None:
+            paths.update(hit.path for _, hit in obs.result.grep.delivered(body))
+        return paths
+
+    def _refreshed(self, obs: _Observation, position: int, observations: list[str], offset: int) -> bool:
+        """Whether later, current observations already cover the stale snapshot's scope."""
+        if obs.result.grep is not None:
+            needed = {path for path, generation in obs.grep_generations.items()
+                      if self._generations.get(path, 0) != generation}
+        elif obs.result.path:
+            needed = {obs.result.path}
+        else:
+            needed = set()
+        if needed:
+            seen: set[str] = set()
+            for j, text in enumerate(observations, offset):
+                if j <= position:
+                    continue
+                other = self._observations.get(j)
+                if other is None or self._obsolete(other):
+                    continue
+                seen.update(self._visible_paths(other, text))
+            return needed <= seen
+        if obs.result.query or obs.result.revisions or obs.result.entries:
+            needed_entries = {key for key, version in obs.result.revisions
+                              if self.board.entries[key].version != version}
+            for prior in obs.result.entries:
+                current = self.board.entries[prior.id]
+                if current.version != prior.version and current.status in {"stale", "refuted", "conflict"}:
+                    needed_entries.add(prior.id)
+            for j, text in enumerate(observations, offset):
+                if j <= position:
+                    continue
+                other = self._observations.get(j)
+                if other is None or other.action != "board" or not other.result.query or self._obsolete(other):
+                    continue
+                if not text.startswith(other.heading):
+                    continue
+                body = text[len(other.heading):]
+                revisions = dict(other.result.revisions)
+                if not needed_entries or all(key in body and revisions.get(key) == self.board.entries[key].version
+                                             for key in needed_entries):
+                    return True
+        return False
+
     def project(self, observations: list[str], offset: int) -> tuple[list[str], dict[int, str]]:
         """Guard whole snapshots. Never splice lines into an apparent fresh tool response."""
         projected = observations.copy()
@@ -227,9 +281,14 @@ class ProtocolRun:
                 continue
             obsolete[i] = kind
             if self.consistency == "fresh":
-                path = json.dumps(obs.result.path, ensure_ascii=False)
-                hint = f"reread {path}" if kind == "source" else "rerun grep" if kind == "grep" else "query BOARD"
-                message = f"[Stale {kind} snapshot. Please {hint}.]"
+                if self._refreshed(obs, i, observations, offset):
+                    # The model already has current evidence for the affected scope. Keep the
+                    # old copy hidden, but stop asking for a check that has been performed.
+                    message = f"[Stale {kind} snapshot; refreshed below.]"
+                else:
+                    path = json.dumps(obs.result.path, ensure_ascii=False)
+                    hint = f"reread {path}" if kind == "source" else "rerun grep" if kind == "grep" else "query BOARD"
+                    message = f"[Stale {kind} snapshot. Please {hint}.]"
                 # A replacement is not evidence and carries no tool heading.
                 room = min(120, tokens.estimate(text) - 1)
                 if tokens.estimate(message) > room:
