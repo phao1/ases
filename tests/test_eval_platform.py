@@ -1148,6 +1148,12 @@ def test_dsh_package_matches_read_only_desktop_check(serve_portal, monkeypatch, 
 
 
 def test_portal_raw_logs_archive_is_local_read_only_and_unclipped(eval_endpoint, serve_portal, monkeypatch):
+    from ases import eval_mock
+
+    artifacts = eval_mock._attempt_artifacts
+    traces = [("trace", "trace.jsonl", '{"name":"compose","args":{"step":1}}\n'),
+              ("trace", "trace.spans.json", '{"steps":[{"step":1,"context":[]}]}\n')]
+    monkeypatch.setattr(eval_mock, "_attempt_artifacts", lambda run, attempt: artifacts(run, attempt) + traces)
     monkeypatch.setattr(eval_tasks, "_POLL", .02)
     with eval_endpoint(speed=200, auth_token=_CREDENTIAL) as (url, mock), \
             serve_portal(eval_platform=EvalPlatform(url, token=_CREDENTIAL)) as request:
@@ -1177,6 +1183,12 @@ def test_portal_raw_logs_archive_is_local_read_only_and_unclipped(eval_endpoint,
             assert run["evaluation_id"] == snapshot["rounds"][0]["evaluation_id"]
             assert "判题完成" in archive.read(run["path"] + "run.log").decode()
             folder = run["attempts"][0]["path"]
+            indexed = run["attempts"][0]["trace"]
+            assert len(indexed) == 2
+            for file, (_, name, body) in zip(indexed, traces):
+                assert file["path"].startswith("trace/" + folder) and file["path"].endswith("-" + name)
+                assert file["status"] == "ok" and file["bytes"] == len(body.encode()) > 32
+                assert archive.read(file["path"]) == body.encode()
             assert json.loads(archive.read(folder + "tests.json"))
             for name in ("rounds.json", "model-io/turns.json", "model-io/turns-incremental.json"):
                 body = archive.read(folder + name)

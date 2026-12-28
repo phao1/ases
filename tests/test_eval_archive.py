@@ -45,6 +45,7 @@ def test_paired_archive_keeps_partial_files_and_continues_with_other_groups():
         assert "反证" in archive.read("DSH-RETURN.md").decode()
         assert "DSH-EVIDENCE.txt" not in archive.namelist()
         first, second = [row["attempts"][0]["path"] for row in manifest["runs"]]
+        assert all(row["attempts"][0]["trace"] == [] for row in manifest["runs"])
         assert first == "group-01-ases/round-1-run-111/attempt-2/"
         assert second == "group-02-opencode/round-1-run-222/attempt-2/"
         assert archive.read(first + "001-agent_log.log") == b"\xff\x00\n"
@@ -109,3 +110,57 @@ def test_attempt_archives_trace_artifacts_with_suffixes():
         assert archive.read("trace/" + first + "003-trace.spans.json") == b'{"steps":[]}'
         assert first + "002-trace.jsonl" not in archive.namelist()
         assert not any("artifact.txt" in name for name in archive.namelist())
+
+
+def test_raw_zip_trace_index_is_per_attempt_and_keeps_unavailable_rows():
+    stem = "C-eval-" + "a" * 32 + "-r0"
+
+    def stream(eid, record, *, aid, item):
+        if record == "attempts":
+            yield b'[{"id":1},{"id":2}]'
+        elif record == "artifacts" and item is None:
+            yield json.dumps([
+                {"id": 1, "kind": "agent_log", "name": "trace.jsonl"},
+                {"id": 2, "filename": "traces/" + stem + ".jsonl"},
+                {"id": 3, "kind": "trace", "name": "older.jsonl", "historical": True},
+                {"id": 4, "kind": "binary", "name": "trace.spans.json"},
+            ]).encode()
+        elif record == "model-io" and item is None:
+            yield json.dumps([stem + ".spans.json", "turns.json", "events.jsonl"]).encode()
+        elif record == "model-io" and item.endswith(".spans.json") and aid == "2":
+            raise EvalPlatformError("unavailable", http_status=404)
+        elif item is not None:
+            assert item not in (3, 4)
+            yield f"{eid}-{aid}-{item}".encode()
+        else:
+            yield b"[]"
+
+    client, tasks = Mock(), Mock()
+    client.archive_chunks.side_effect = stream
+    tasks.get.side_effect = lambda name: dict(id=name, rounds=[
+        dict(rep=i, evaluation_id=int(name) * 10 + i) for i in (1, 2)])
+    tasks.round_connection.side_effect = lambda name, rep: (client, int(name) * 10 + rep)
+    target = BytesIO()
+    eval_archive.write_archive(target, tasks, {"id": "pair", "arms": [{"id": "1"}, {"id": "2"}]})
+    with ZipFile(target) as archive:
+        assert archive.testzip() is None
+        paths = archive.namelist()
+        assert len(paths) == len(set(paths))
+        manifest = json.loads(archive.read("manifest.json"))
+        assert len(manifest["runs"]) == 4 and len(manifest["issues"]) == 4
+        for run in manifest["runs"]:
+            assert len(run["attempts"]) == 2
+            for attempt in run["attempts"]:
+                folder, aid = attempt["path"], attempt["attempt_id"]
+                prefix = f'{run["evaluation_id"]}-{aid}-'.encode()
+                assert archive.read(folder + "001-agent_log.log") == prefix + b"1"
+                assert archive.read(folder + "model-io/003.jsonl") == prefix + b"events.jsonl"
+                events, spans = attempt["trace"]
+                assert events["path"] == f"trace/{folder}002-trace.jsonl"
+                assert archive.read(events["path"]) == prefix + b"2"
+                assert spans["path"] == f"trace/{folder}004-trace.spans.json"
+                if aid == "2":
+                    assert spans["status"] == "unavailable" and spans["path"] not in paths
+                else:
+                    assert spans["status"] == "ok"
+                    assert archive.read(spans["path"]) == prefix + (stem + ".spans.json").encode()

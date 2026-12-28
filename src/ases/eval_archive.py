@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from itertools import chain
 from typing import BinaryIO
@@ -27,6 +28,9 @@ DSH 本机分析先读 DSH-ANALYSIS.md，按 DSH-RETURN.md 整理结论。若有
    等文件来自当前产物清单；若平台同时归档了最新本地 trace（`traces/*.jsonl` 原始事件流与
    `*.spans.json` 结构化 span 树），会统一归集到顶层 `trace/` 目录下，按
    `trace/<组>/<轮>/<答题>/` 与答题目录同构，文件名为 `NNN-trace.jsonl`/`NNN-trace.spans.json`。
+   manifest.json 中 runs[].attempts[].trace 列出对应路径和下载状态。空列表表示清单中未找到
+   可识别的 trace，请同时核对 issues。执行侧需在临时目录清理前归档这两份文件，可将
+   ASES_TRACE_DIR 指向本次作答专属的持久产物目录。下载时不会从工具或模型日志推测 trace。
    tests.json 为用例明细。对照补丁、失败用例和最后的程序结束事件。
 4. rounds.json 与 model-io 可能记录同一批请求，不能叠加计算。分析时分别说明平台、含缓存和不含缓存的
    Token 口径，区分平台耗时、程序耗时与并行请求累计耗时。
@@ -44,6 +48,16 @@ _INDEX_BYTES = 16 * 1024 * 1024
 _ARTIFACT_NAMES = {"agent_log": "agent_log.log", "patch": "patch.diff", "grade": "grade.json",
                    "test_stdout": "test_stdout.log", "test_stderr": "test_stderr.log",
                    "trace": "trace.jsonl"}
+
+
+def _is_trace(kind: str, name: str) -> bool:
+    """Accept explicit trace artifacts or exact recorder names on untyped transports."""
+    if kind.casefold() == "trace":
+        return True
+    if kind.casefold() not in {"artifact", "other", "file", "model-io"}:
+        return False
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return re.fullmatch(r"(?:trace|c-eval-[0-9a-f]{32}-r0)\.(?:jsonl|spans\.json)", base) is not None
 
 
 def _artifact_filename(kind: str, name: str, index: int) -> str:
@@ -132,10 +146,11 @@ class _Writer:
         for i, artifact in enumerate(current, 1):
             if artifact["kind"] in ("cli_package", "binary") or _settings_file(artifact["name"]):
                 continue
-            filename = _artifact_filename(artifact["kind"], artifact["name"], i)
+            trace = _is_trace(artifact["kind"], artifact["name"])
+            filename = _artifact_filename("trace" if trace else artifact["kind"], artifact["name"], i)
             # Trace is bulky and analysed on its own, so gather it under a dedicated top-level
             # ``trace/`` tree that mirrors the group/round/attempt path instead of mixing it in.
-            target = f"trace/{folder}" if artifact["kind"] == "trace" else folder
+            target = f"trace/{folder}" if trace else folder
             self.fetch(client, eid, f"{target}{filename}", "artifacts", aid=aid,
                        item=artifact["id"], name=artifact["name"])
         for record in ("tests", "rounds"):
@@ -146,6 +161,10 @@ class _Writer:
             self.issue(folder + "model-io.json", "invalid_or_duplicate_filename")
         for i, name in enumerate(names, 1):
             if _settings_file(name):
+                continue
+            if _is_trace("model-io", name):
+                filename = _artifact_filename("trace", name, len(current) + i)
+                self.fetch(client, eid, f"trace/{folder}{filename}", "model-io", aid=aid, item=name, name=name)
                 continue
             extension = "jsonl" if name.endswith(".jsonl") else "json" if name.endswith(".json") else "log"
             filename = name if name in ("turns.json", "turns-incremental.json") else f"{i:03}.{extension}"
@@ -185,8 +204,11 @@ class _Writer:
             # Never use a remote filename, task name or arbitrary ID as a ZIP path.
             number = aid if aid.isascii() and aid.isdigit() and len(aid) <= 20 else f"index-{len(seen)}"
             path = f"{folder}attempt-{number}/"
-            attempts.append({"path": path, "attempt_id": aid})
+            start = len(self.files)
             self.attempt(client, eid, aid, path)
+            trace = [{"path": f["path"], "status": f["status"], "bytes": f["bytes"]}
+                     for f in self.files[start:] if f["path"].startswith("trace/")]
+            attempts.append({"path": path, "attempt_id": aid, "trace": trace})
         if not attempts:
             self.issue(folder, "no_current_attempts")
 
