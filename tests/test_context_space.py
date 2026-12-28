@@ -11,6 +11,7 @@ from ases.core import orchestrator as orch
 from ases.core.edit_history import ReadHistory
 from ases.core.handoff import Address as Span
 from ases.core.handoff_context import PromptView
+from ases.core.protocol_run import ProtocolRun, ToolResult
 from ases.core.trace import TraceRecorder
 from ases.core.working_set import WorkingSet
 from ases.gateway.client import FakeClient
@@ -79,6 +80,14 @@ def _replay(root, addressed):
     last = json.loads(trace.spans_path.read_text())["steps"][-1]
     evidence, = [e for e in last["context"] if e["name"] == "context.evidence"]
     return view, evidence, last
+
+
+def test_edit_plan_uses_original_indices_after_evicting_an_unpinned_read(tmp_path):
+    context = ProtocolRun(tmp_path, None, omit=(), large_python=True)
+    for index, path in enumerate(("entry.py", "unused.py", "downstream.py")):
+        context.observe(index, "read", "[read]\n", ToolResult("x", path, rows=((1, (0, 1)),)))
+    view = PromptView(observations=["[read]\nx"] * 2, indices=[0, 2])
+    assert context.visible_reads(view) == {"entry.py": ((0, 1),), "downstream.py": ((0, 1),)}
 
 
 def test_paired_d4_d6_replay_and_absolute_evidence_indices(tmp_path):

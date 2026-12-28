@@ -12,6 +12,7 @@ from ases import tokens
 from ases.core.bash import BashResult
 from ases.core.behavior import BehaviorCheck
 from ases.core.edit_history import ReadHistory
+from ases.core.edit_plan import EditPlan
 from ases.core.protocol import Action
 from ases.index.partition import Region
 
@@ -129,39 +130,6 @@ class VerificationAttempt:
         return self.outcome in TEST_RESULTS and self.outcome != "unsupported"
 
 
-@dataclass(frozen=True)
-class SuiteFailure:
-    """A completed full-suite invocation on unchanged files. No output or paths."""
-
-    step: int
-    runner: str
-    returncode: int
-
-    @property
-    def kind(self) -> str:
-        if self.returncode < 0:
-            return "signal"
-        if self.runner == "pytest":
-            if self.returncode == 3:
-                return "pytest_internal"
-            if self.returncode == 1:
-                return "test_failure"
-        return "nonzero"
-
-    def summary(self) -> str:
-        return f"Last confirmed full-suite failure at step {self.step} ({self.runner} exit {self.returncode}, {self.kind})."
-
-    def guidance(self) -> str:
-        focus = {
-            "signal": "Locate where the process stopped and inspect the last diagnostic before the signal.",
-            "pytest_internal": "Trace the first internal error through test setup, collection or execution.",
-            "test_failure": "Trace the first failing test, setup or teardown error. Compare expected and actual if relevant.",
-            "nonzero": "Locate the first error and distinguish a test failure from a runner problem.",
-        }[self.kind]
-        return (f"{self.summary()} Diagnose now with one focused action. {focus} "
-                "Do not weaken tests. Verify the repair with the full suite before done.")
-
-
 @dataclass
 class EditRecovery:
     """One per attempt. Only an actual length stop can trigger a recovery expert."""
@@ -178,6 +146,7 @@ class EditRecovery:
     focused: bool = False
     focused_turns: int = 0
     history: ReadHistory | None = None
+    plan: EditPlan | None = field(default=None, repr=False)
     behavior: BehaviorCheck | None = None
     after_focus_left: int = 0
     after_focus_turns: int = 0
@@ -197,10 +166,8 @@ class EditRecovery:
     verified_test_step: int = 0
     _passed_command: str = field(default="", init=False, repr=False)
     checkpoints: list[VerificationAttempt] = field(default_factory=list)
-    _failure: SuiteFailure | None = None
-    _guided: set[tuple[str, int]] = field(default_factory=set)
+    suite_timeout_steps: list[int] = field(default_factory=list)
     first_suite_receipt: dict[str, int | str] | None = None
-    suite_recoveries: list[dict[str, int | str]] = field(default_factory=list)
     rejected_done: int = 0
     early_finish_step: int = 0
     done_step: int = 0
@@ -311,37 +278,21 @@ class EditRecovery:
             return False, "No files have changed."
         if self.verified:
             return True, ""
-        if self.closing and self._failure:
-            return False, self._failure.summary()
         if self.last_test_step > self.last_change_step and self.last_test_result != "passed":
             return False, f"Last local check at step {self.last_test_step}: {self.last_test_result}."
-        if self.closing and self.last_passed_test_step:
-            return False, f"The suite pass at step {self.last_passed_test_step} is no longer valid for the current patch."
         return False, "No valid passing test record for the current patch."
 
     def _observe_suite(self, step: int, cmd: str, result: BashResult, workdir: Path | None) -> None:
-        # The gate records the latest *attempt*, even for subsets. Keep a separate
-        # receipt for diagnosis using exactly the gate's command-scope predicate.
         if (self.finish_by is None or not 0 < self.last_change_step < step
-                or result.changed or result.returncode is None
-                or _passed_suite(cmd, "", workdir) is None):
+                or result.changed or _passed_suite(cmd, "", workdir) is None):
+            return
+        if result.returncode is None:
+            if result.timed_out:
+                self.suite_timeout_steps.append(step)
             return
         if self.first_suite_receipt is None:
             self.first_suite_receipt = {"step": step, "change_step": self.last_change_step,
                                         "outcome": self.last_test_result, "returncode": result.returncode}
-        if self.last_test_result == "passed":
-            self._failure = None
-        elif result.returncode:
-            program = _CD.sub("", cmd, count=1).split()[0]
-            runner = "pytest" if program in ("python", "python3") else program
-            self._failure = SuiteFailure(step, runner, result.returncode)
-
-    def _pending_diagnosis(self) -> SuiteFailure | None:
-        failure = self._failure
-        if (failure and self.closing and self.edited and not self.verified and not self.verify_now
-                and self.steps_left > 2 and (failure.runner, failure.returncode) not in self._guided):
-            return failure
-        return None
 
     def observe_bash(self, step: int, command: object, result: BashResult, *, workdir: Path | None = None) -> None:
         cmd = command.strip() if isinstance(command, str) else ""
@@ -378,8 +329,6 @@ class EditRecovery:
 
     def changed(self, step: int) -> None:
         self.last_change_step = step
-        self._failure = None
-        self._guided.clear()
         if self.behavior is not None:
             self.behavior.changed(step)
         self.verified_test_step = 0
@@ -394,15 +343,6 @@ class EditRecovery:
         self.recent_reads = [*self.recent_reads[-5:], address[:160]]
 
     def record(self, action: Action) -> None:
-        # Only a returned main turn consumes the offer. Prompt fitting can
-        # repeat, and automatic suite reruns never call record().
-        if failure := self._pending_diagnosis():
-            self._guided.add((failure.runner, failure.returncode))
-            self.suite_recoveries.append({
-                "step": self.step_limit - self.steps_left + 1, "change_step": self.last_change_step,
-                "suite_step": failure.step, "runner": failure.runner, "returncode": failure.returncode,
-                "kind": failure.kind, "action": "done" if action.action == "done" else _turn_kind(action),
-            })
         self.repeated_read = False
         if self.verify_now and action.action == "invalid":
             check = self.checkpoints[-1]
@@ -485,8 +425,6 @@ class EditRecovery:
             if not self.edited:
                 guidance = ("No edit recorded. Use the evidence already gathered to make the smallest correct change. "
                             "Reserve turns for the full test suite and done. Do not repeat broad searches.")
-            elif failure := self._pending_diagnosis():
-                guidance = failure.guidance()
             elif not self.verified:
                 guidance = "Avoid expanding scope. Reserve time for verification and done. " + SUITE_GUIDANCE
             else:
@@ -531,6 +469,8 @@ class EditRecovery:
 
     def telemetry(self) -> dict:
         result = {}
+        if self.plan is not None:
+            result["cross_module_plan"] = self.plan.telemetry()
         if self.behavior is not None:
             result["behavior_check"] = self.behavior.telemetry()
         if self.step_limit and self.finish_by is not None:
@@ -538,8 +478,8 @@ class EditRecovery:
             result["rejected_done"] = self.rejected_done
             if self.first_suite_receipt:
                 result["first_suite_receipt"] = self.first_suite_receipt.copy()
-            if self.suite_recoveries:
-                result["suite_recoveries"] = [item.copy() for item in self.suite_recoveries]
+            if self.suite_timeout_steps:
+                result["suite_timeout_steps"] = self.suite_timeout_steps.copy()
             result.update({f"turns_{kind}": self.turn_counts[kind] for kind in TURN_KINDS})
             if self.last_test_step:
                 result.update(last_test_step=self.last_test_step, last_test_result=self.last_test_result)
