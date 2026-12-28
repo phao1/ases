@@ -44,6 +44,7 @@ def summary(state: dict) -> dict:
                                        calls_per_arm=auth["identity"]["max_calls"],
                                        reserved_usd=str(Decimal(str(auth["per_arm"])) * state["reserved"]))
     return dict(version=6, control=state["control"], base=BASE, state=state["state"], active=state["active"],
+                failure=state.get("failure"),
                 reserved=state["reserved"], limits=limits, plans=state["plans"], arms=state["arms"],
                 decisions=state["decisions"], heads=state["heads"], changes_left=state["changes"] - len(state["tickets"]),
                 dispatched=state["dispatched"], pending=tickets.summary({**state, "auth": None})["pending"])
@@ -180,7 +181,7 @@ def _integrity(state: dict) -> None:
 
 
 def reconcile(state: dict) -> None:
-    """Only ingest the original attempt. Failure leaves the reservation and dispatch marker intact."""
+    """Consume the original dispatch only. A terminal error is never a scored arm."""
     require(state["active"] is not None, "nothing_pending")
     stage, group = state["active"]
     _integrity(state)
@@ -190,6 +191,12 @@ def reconcile(state: dict) -> None:
     arm = worker(state, "audit", stage, group=group, plan=plan, auth=state["auth"])
     require(digest == _digest(stage, group, row_id), "artifact_drift")
     arm["digest"] = digest
+    if "failure" in arm["metrics"]:
+        require(arm["metrics"]["failure"]["code"] == "reply_truncated"
+                and arm["metrics"]["success"] is None and "funnel" not in arm, "invalid_failure")
+        state.update(active=None, state="RUNTIME_ERROR", failure=dict(stage=stage, group=group, **arm))
+        save(state)
+        return
     data = state["arms"][stage]
     data[group] = arm
     state.update(active=None, state="AUTHORIZED")
@@ -231,5 +238,5 @@ def run(state: dict) -> None:
             save(state)
             worker(state, "dispatch", stage, group=group, plan=state["plans"][stage], auth=auth)
             reconcile(state)
-        if state["state"] != "AUTHORIZED":
-            return
+            if state["state"] != "AUTHORIZED":
+                return

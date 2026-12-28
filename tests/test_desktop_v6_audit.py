@@ -2,24 +2,26 @@
 
 import json
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from ases.bench import cli_run, runners
 from ases.bench.schema import Task, write_jsonl
-from ases.core import index_cache
+from ases.core import index_cache, orchestrator
 from ases.core.messages import Claim, ContextMessage
 from ases.core.orchestrator import build_index
 from ases.core.techniques import Techniques
-from ases.gateway.client import FakeClient
+from ases.gateway.client import FakeClient, ReplyTruncated
 from ases.index.partition import Region
 from ases.ledger import Ledger
 from ases.models import ModelProfile
 from scripts.desktop_v6_audit import BASE, FLAGS, Hold, audit_arm
 from scripts import desktop_v6_worker as worker
+from scripts.desktop_loop_v6 import command
 
 
 @pytest.fixture
@@ -39,9 +41,10 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setenv("ASES_C_RUN_CALLS", "60")
     monkeypatch.setenv("ASES_C_RUN_USD", "0.15")
 
-    def execute(group="C", *, ask=True, correct=True, limit=False, guard=False):
-        folder = tmp_path / group
-        path = tmp_path / "tasks.jsonl"
+    def execute(group="C", *, ask=True, correct=True, limit=False, guard=False, cutoff=0, legacy=False):
+        root = tmp_path / "probe" if legacy else tmp_path
+        folder = root / group
+        path = root / "tasks.jsonl"
         task = Task("public-test", "T2" if guard else "T6", 2002, 900_000, "private task", "readonly",
                     answer=2 if guard else None, meta={} if guard else {"violations": ["left.cap"]})
         write_jsonl(path, [task])
@@ -60,11 +63,18 @@ def run(tmp_path, monkeypatch):
             value = 2 if guard else ["left.cap"]
             replies.append(json.dumps(dict(action="answer", value=value if correct else [])))
 
+        if cutoff:
+            replies = replies[:2 if ask else 0] + [json.dumps({"action": "read", "address": "right.py"})] * cutoff
+
         class Metered(FakeClient):
             def chat(self, messages, *, run_id, window, **kwargs):
+                truncated = cutoff == len(self.calls) + 1
                 ledger.record(dict(run_id=run_id, model="test", ts=time.time(), window=window, status=200,
                                    rejected=False, prompt_tokens=200, completion_tokens=20, cache_hit=150,
-                                   cache_miss=50, cost_usd=.001, secs=.01))
+                                   cache_miss=50, cost_usd=.001, secs=.01, max_tokens=kwargs["max_tokens"],
+                                   **({"reply_truncated": True} if truncated else {})))
+                if truncated:
+                    raise ReplyTruncated(reasoning_only=True, output_tokens=20)
                 return super().chat(messages, run_id=run_id, window=window, **kwargs)
 
         # Exercise cli_run, run_many, run_one and handoff persistence without binding any port.
@@ -84,11 +94,37 @@ def run(tmp_path, monkeypatch):
         monkeypatch.setattr(cli_run, "run_git", lambda cmd, *a, **kw: SimpleNamespace(
             stdout=BASE if cmd == "rev-parse" else ""))
         monkeypatch.setattr(cli_run, "write_report", lambda exp: None)
+        if legacy:
+            # Exercise the unmodified B exception path with only the old delivery
+            # observer enabled. No editing of the result or fabrication of a trace.
+            original_qa = orchestrator._solve_qa
+            capture = worker.capture
+
+            @contextmanager
+            def original_capture():
+                with capture() as prompts, patch.object(orchestrator, "_solve_qa", original_qa):
+                    yield prompts
+
+            monkeypatch.setattr(worker, "capture", original_capture)
         auth = dict(profile="sample", per_arm=.1, identity=worker.fingerprint(profile))
-        assert worker.execute(dict(op="dispatch", folder=str(tmp_path), plan=plan, group=group, auth=auth)) == {}
+        assert worker.execute(dict(op="dispatch", folder=str(root), plan=plan, group=group, auth=auth)) == {}
         receipt = json.loads((folder / "delivery.json").read_bytes())
-        assert len(receipt["prompts"]) == len(replies) - int(ask)
-        assert json.loads((folder / "results.jsonl").read_bytes())["error"] == ("step limit" if limit else "")
+        row = json.loads((folder / "results.jsonl").read_bytes())
+        if cutoff:
+            assert row["error"] == repr(ReplyTruncated()) and not row["success"] and row["answer_text"] == ""
+            if legacy:
+                assert not {"terminal", "index_profile", "steps", "trace", "multi_agent", "cards"} & row["meta"].keys()
+                state = dict(version=6, base=BASE, state="PENDING_AUDIT", reserved=2,
+                             active=["probe", group], dispatched=[["probe", group]], auth=auth,
+                             plans={"probe": plan}, arms={"probe": {}}, decisions={})
+                (tmp_path / "board.json").write_text(json.dumps(state), encoding="utf-8")
+            else:
+                info = worker.execute(dict(op="audit", folder=str(root), plan=plan, group=group, auth=auth))
+                assert set(info) == {"metrics"} and info["metrics"]["success"] is None
+                assert info["metrics"]["failure"]["code"] == "reply_truncated"
+        else:
+            assert len(receipt["prompts"]) == len(replies) - int(ask)
+            assert row["error"] == ("step limit" if limit else "")
         return lambda: audit_arm(folder, plan, group, "sample", .1, "test")
     return execute
 
@@ -112,6 +148,23 @@ def test_unused_expert_and_step_limit_do_not_create_a_win(run):
 
 def test_numeric_guard_regraded(run):
     assert run(guard=True)()[2]["success"] is True
+
+
+@pytest.mark.parametrize("group,cutoff,steps,role", [
+    ("C1", 14, 13, "main"), ("C1", 1, 0, "main"), ("C", 2, 0, "expert"), ("C", 3, 1, "main"),
+])
+def test_terminal_cutoff_is_not_a_malformed_artifact(run, tmp_path, group, cutoff, steps, role):
+    check = run(group, ask=group == "C", cutoff=cutoff)
+    row, _, metrics = check()
+    assert row.meta["steps"] == len(row.meta["trace"]) == steps
+    assert row.meta["index_profile"] == "knowledge" and row.meta["multi_agent"] is (group == "C")
+    assert not row.meta["cards"] and "grade_detail" not in row.meta
+    assert metrics["success"] is None and metrics["calls"] == cutoff
+    failure = metrics["failure"]
+    assert failure["code"] == "reply_truncated" and failure["role"] == role
+    assert failure["reasoning_only"] and failure["completion_tokens"] == 20
+    prompts = json.loads((tmp_path / group / "delivery.json").read_bytes())["prompts"]
+    assert len(prompts) == failure["delivered_turns"] == steps + int(role == "expert")
 
 
 @pytest.mark.parametrize("edit", [
@@ -184,4 +237,80 @@ def test_frozen_configuration_even_before_second_arm(tmp_path, run, edit):
     settings.update(edit)
     path.write_text(json.dumps(settings), encoding="utf-8")
     with pytest.raises(Hold):
+        check()
+
+
+def test_read_only_inspection_of_legacy_cutoff_keeps_incomplete_fields_unknown(tmp_path, run, monkeypatch):
+    check = run("C1", ask=False, cutoff=14, legacy=True)
+    with pytest.raises(Hold, match="reply_truncated_without_trace"):
+        check()
+    monkeypatch.setattr(worker, "select_profile", lambda *args: pytest.fail("profile lookup"))
+    monkeypatch.setattr(cli_run, "make_server", lambda *args, **kw: pytest.fail("server start"))
+
+    def snapshot():
+        return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    result = command(["inspect-failure", "--archive", str(tmp_path)])
+    assert snapshot() == before
+    assert result["read_only"] and result["state"] == "RUNTIME_ERROR"
+    m = result["metrics"]
+    assert m["calls"] == 14 and m["success"] is None
+    assert m["failure"] == dict(code="reply_truncated", role="main", delivered_turns=13,
+                                completed_steps=None, requested_output_limit=1500, completion_tokens=20,
+                                reasoning_only=None, has_tool_call=None)
+    assert "sample" not in json.dumps(result)
+    assert "private task" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("edit", ["absent", "old", "unmetered", "bogus", "answer", "success", "delivery", "trace"])
+def test_legacy_failure_requires_independent_consistent_evidence(tmp_path, run, edit):
+    run("C1", ask=False, cutoff=3, legacy=True)
+    folder = tmp_path / "probe/C1"
+    if edit == "delivery":
+        receipt = folder / "delivery.json"
+        data = json.loads(receipt.read_bytes())
+        data["prompts"].pop()
+        receipt.write_text(json.dumps(data), encoding="utf-8")
+    elif edit in ("answer", "success", "trace"):
+        path = folder / "results.jsonl"
+        data = json.loads(path.read_bytes())
+        if edit == "trace":
+            data["meta"]["trace"] = []
+        else:
+            data.update({"success": True} if edit == "success" else {"answer_text": "invented"})
+        write_jsonl(path, [data])
+    else:
+        path = folder / "ledger.jsonl"
+        calls = list(map(json.loads, path.read_bytes().splitlines()))
+        if edit in ("absent", "old"):
+            calls[-1].pop("reply_truncated")
+            if edit == "old":
+                calls[0]["reply_truncated"] = True
+        elif edit == "bogus":
+            calls[-1]["reply_truncated"] = "true"
+        else:
+            calls[-1]["unmetered"] = True
+        write_jsonl(path, calls)
+    with pytest.raises(Hold):
+        command(["inspect-failure", "--archive", str(tmp_path)])
+
+
+def test_terminal_usage_must_match_ledger(run, tmp_path):
+    check = run("C1", ask=False, cutoff=2)
+    path = tmp_path / "C1/results.jsonl"
+    row = json.loads(path.read_bytes())
+    row["meta"]["terminal"]["output_tokens"] += 1
+    write_jsonl(path, [row])
+    with pytest.raises(Hold, match="cutoff_mismatch"):
+        check()
+
+
+def test_success_with_truncated_main_call_is_not_admitted(tmp_path, run):
+    check = run("C1", ask=False)
+    path = tmp_path / "C1/ledger.jsonl"
+    row = json.loads(path.read_bytes())
+    row["reply_truncated"] = True
+    write_jsonl(path, [row])
+    with pytest.raises(Hold, match="conflicting_outcome"):
         check()

@@ -23,6 +23,8 @@ def command(argv: list[str] | None = None) -> dict:
     initialize.add_argument("--changes", type=int, default=0)
     commands.add_parser("plan", help="freeze all three development tasks offline")
     commands.add_parser("status", help="read the last durable checkpoint")
+    commands.add_parser("inspect-failure", help="diagnose an archived cutoff without writing or dispatching").add_argument(
+        "--archive", type=Path, required=True, help="original runs/desktop-loop/v6 directory")
     auth = commands.add_parser("authorize", help="bind a named local profile and caps without submitting")
     auth.add_argument("--profile", required=True)
     auth.add_argument("--per-arm", type=float, required=True)
@@ -37,6 +39,9 @@ def command(argv: list[str] | None = None) -> dict:
         if name == "receive":
             sub.add_argument("--receipt", required=True, type=Path)
     args = parser.parse_args(argv)
+    if args.op == "inspect-failure":
+        from .desktop_v6_worker import inspect_failure
+        return inspect_failure(args.archive)
     if control.STORE.resolve() != control.STORE:
         raise ValueError("redirected_store")
     if args.op == "status":

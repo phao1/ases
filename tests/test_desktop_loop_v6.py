@@ -270,3 +270,43 @@ def test_profile_is_frozen_and_local_settings_are_not_returned(monkeypatch):
     profile = replace(profile, free=True, context_window=64000)
     with pytest.raises(ValueError, match="profile_unavailable_or_incompatible"):
         worker.execute(request)
+
+
+@pytest.mark.parametrize("stage,group,count,credit", [
+    ("probe", "C1", 1, 0), ("probe", "C", 2, 1), ("replicate", "C1", 3, 2), ("guard", "C", 6, 5)
+])
+def test_runtime_cutoff_ends_pilot_without_counting_or_replaying(pilot, stage, group, count, credit):
+    _authorize()
+    metrics = _result()["metrics"]
+    metrics.update(success=None, failure=dict(code="reply_truncated", role="main", completed_steps=4,
+                                            delivered_turns=4, requested_output_limit=1500, completion_tokens=1500))
+    pilot["decisions"][stage, group] = {"metrics": metrics}
+    result = command(["run"])
+    assert result["state"] == "RUNTIME_ERROR" and result["active"] is None
+    assert result["reserved"] == count + count % 2
+    assert len(pilot["sent"]) == len(result["dispatched"]) == count
+    assert sum(map(len, result["arms"].values())) == credit
+    assert stage not in result["decisions"] and group not in result["arms"][stage]
+    assert result["failure"]["group"] == group and result["failure"]["stage"] == stage
+    assert command(["status"]) == result
+    report = (ctl.STORE / "report.md").read_text("utf-8")
+    assert "ReplyTruncated" in report and "不评分" in report
+    for args in (["run"], ["reconcile", "--idle"]):
+        with pytest.raises(ValueError):
+            command(args)
+    assert len(pilot["sent"]) == count
+
+
+def test_uncertain_dispatch_reconciles_to_unscored_failure_once(pilot):
+    _authorize()
+    pilot["fail"] = True
+    with pytest.raises(RuntimeError):
+        command(["run"])
+    pilot["decisions"]["probe", "C1"] = dict(metrics=dict(
+        success=None, calls=1, tokens=500, seconds=1, usd=0,
+        failure=dict(code="reply_truncated", role="main", completed_steps=0,
+                     delivered_turns=0, requested_output_limit=None, completion_tokens=200)))
+    result = command(["reconcile", "--idle"])
+    assert result["state"] == "RUNTIME_ERROR" and result["reserved"] == 2
+    assert result["arms"] == {"probe": {}} and result["decisions"] == {}
+    assert pilot["sent"] == [("probe", "C1")]

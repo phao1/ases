@@ -83,29 +83,55 @@ def _run(folder: Path, plan: dict, group: str, auth: dict) -> None:
     atomic_write_text(target / "delivery.json", json.dumps(record, allow_nan=False) + "\n", mode=0o600)
 
 
-def _audit(folder: Path, plan: dict, group: str, auth: dict, model: str) -> dict:
+def _audit(folder: Path, plan: dict, group: str, auth: dict, model: str, *, inspect: bool = False) -> dict:
     tasks = _inputs(folder, plan)
     path = folder / group
     args = (auth["profile"], auth["per_arm"], model)
-    row, events, metrics = audit_arm(path, plan, group, *args)
+    row, events, metrics = audit_arm(path, plan, group, *args, inspect=inspect)
     receipt = path / "delivery.json"
     record = json.loads(receipt.read_bytes())
     prompts = record["prompts"]
+    failure = metrics.get("failure")
+    turns = failure["delivered_turns"] if failure else row.meta["steps"]
     if (receipt.is_symlink() or record["run_id"] != row.run_id or record["base"] != BASE
             or record["profile"] != auth["identity"]["digest"] or record["tasks_sha256"] != plan["tasks_sha256"]
-            or [r["step"] for r in prompts] != list(range(row.meta["steps"]))):
+            or not isinstance(prompts, list) or len(prompts) != turns
+            or any(type(r["step"]) is not int or r["step"] != i or not isinstance(r["entries"], list)
+                   for i, r in enumerate(prompts))):
         raise Hold("bad_delivery_log")
+    if failure:
+        return dict(metrics=metrics)
     solo = None
     if group == "C":
-        solo, _, _ = audit_arm(folder / "C1", plan, "C1", *args)
+        solo, _, control = audit_arm(folder / "C1", plan, "C1", *args)
+        if "failure" in control:
+            raise Hold("failed_control")
     task, = read_tasks(tasks)
     with TemporaryDirectory(dir=folder) as work:
         repo = prepare_workdir(task, Path(work) / "src")
         counts = funnel(task, repo, events, row, prompts, solo=solo)
     if counts["expert_calls"] != metrics["expert_calls"] or counts["truth_items"] != plan["evidence_items"]:
         raise Hold("funnel_mismatch")
-    metrics["step_limit"] = bool(row.error)
+    metrics["step_limit"] = row.error == "step limit"
     return dict(metrics=metrics, funnel=counts)
+
+
+def inspect_failure(archive: Path) -> dict:
+    """Read a pending R6 failure in place. Never open the controller or resolve a model profile."""
+    from scripts.desktop_v6_report import ARMS, STAGES
+
+    archive = archive.resolve()
+    state = json.loads((archive / "board.json").read_bytes())
+    if (state["version"] != 6 or state["base"] != BASE or state["state"] != "PENDING_AUDIT"
+            or not state["active"] or state["dispatched"].count(state["active"]) != 1):
+        raise Hold("no_pending_archive")
+    stage, group = state["active"]
+    if stage not in STAGES or group not in ARMS or group in state["arms"][stage] or stage in state["decisions"]:
+        raise Hold("unexpected_archive")
+    folder = archive / stage
+    model = json.loads((folder / group / "exp.json").read_bytes())["model"]
+    result = _audit(folder, state["plans"][stage], group, state["auth"], model, inspect=True)
+    return dict(state="RUNTIME_ERROR", read_only=True, stage=stage, group=group, metrics=result["metrics"])
 
 
 def execute(request: dict) -> dict:

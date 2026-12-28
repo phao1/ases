@@ -26,6 +26,8 @@ def _gap(c: dict) -> tuple[str, str | None]:
 def decide(stage: str, arms: dict) -> dict:
     solo, team = (arms[g] for g in ARMS)
     a, b = solo["metrics"], team["metrics"]
+    if any("failure" in m or type(m["success"]) is not bool for m in (a, b)):
+        raise ValueError("unscored_arm")
     s, c = solo["funnel"], team["funnel"]
     delta = {key: b[key] - a[key] for key in _COSTS}
     delta.update({key: c[key] - s[key] for key in _COUNTS})
@@ -58,6 +60,17 @@ def report(state: dict) -> str:
              "两组均为 200K。C1 为单主控，C 可调用区域专家。差值取 C 减 C1。",
              "原文规模按实际投递的源码行去重估算。跨窗只说明累计覆盖量，不能证明任务必须使用大窗口。",
              "各阶段独立保留。筛选结果不能直接用于晋级或推算正式评测成功率。"]
+    if item := state.get("failure"):
+        metrics = item["metrics"]
+        reason = metrics["failure"]
+        lines += ["", "## 运行终止 · ReplyTruncated",
+                  f"{item['stage']} / {item['group']} 的 {reason['role']} 调用输出被截断，未产生可用答案。"
+                  "本阶段不评分、不计算协作收益，不再派发。",
+                  f"计入 {metrics['calls']} 次模型调用、{metrics['tokens']} Token，"
+                  f"耗时 {metrics['seconds']:.3f} 秒，账本费用 {metrics['usd']:.6f} 美元。",
+                  f"完成 {reason['completed_steps']} 步，成功送达主控 {reason['delivered_turns']} 次。"
+                  f"最后一次请求输出上限 {reason['requested_output_limit'] or '未知'}，"
+                  f"实际输出 {reason['completion_tokens']} Token。"]
     for stage, plan in state["plans"].items():
         lines += ["", f"## {stage}", "",
                   f"共有 {plan['regions']} 区，主要证据 {plan['evidence_items']} 项分布在 "

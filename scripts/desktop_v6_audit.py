@@ -15,12 +15,14 @@ from ases.core.grep import TOOLS_VERSION
 from ases.core.handoff import HandoffEvent
 from ases.core.handoff_context import FINAL_CONTEXT
 from ases.core.techniques import Techniques
+from ases.gateway.client import ReplyTruncated
 from ases.ledger import Ledger, summarize
 
 BASE = "67bd6d1faf9a90d2c1e3b38c02e6cf5a832a311d"
 FLAGS = "index=knowledge,protocol=v2,global_view=on,split=static,consult=off,sweep=off,recursive=off,verify=on,resolve=auto"
 _TECH = Techniques.from_flags([FLAGS])
 _WINDOW = 200_000
+_CUTOFF = repr(ReplyTruncated())
 
 
 class Hold(ValueError):
@@ -47,8 +49,10 @@ def _read(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def _rows(path: Path) -> list[dict]:
+def _rows(path: Path, *, allow_empty: bool = False) -> list[dict]:
     data = _read(path)
+    if allow_empty and data == b"":
+        return []
     _require(data.endswith(b"\n"), "incomplete_log")
     rows = [json.loads(line, object_pairs_hook=_object) for line in data.splitlines() if line.strip()]
     _require(all(isinstance(row, dict) for row in rows), "invalid_log")
@@ -94,26 +98,45 @@ def _task(path: Path, plan: dict, group: str, profile: str, per_arm: float, mode
     return task
 
 
-def _result(path: Path, task: Task, group: str, regions: int) -> RunResult:
+def _result(path: Path, task: Task, group: str, regions: int, *, inspect: bool) -> RunResult:
     only, = _rows(path / "results.jsonl")
     row = RunResult(**only)
     meta = row.meta
     _require(row.group == group and row.task_id == task.id and row.run_id == f"{group}-{task.id}-r0"
              and type(row.success) is bool and isinstance(row.answer_text, str), "unexpected_result")
+    cutoff = row.error == _CUTOFF
+    if inspect:
+        _require(cutoff, "not_terminal_cutoff")
+    if cutoff:
+        _require(not row.success and not row.answer_text and "grade_detail" not in meta, "conflicting_outcome")
+    else:
+        _require("terminal" not in meta and row.error in ("", "step limit"), "runtime_error")
     effective = _TECH.for_run(multi_agent=group == "C", qa=True, regions=regions)
     _require(meta["git_commit"] == BASE and meta["protocol"] == "v2" and meta["tools_version"] == TOOLS_VERSION
-             and meta["index_profile"] == "knowledge" and meta["multi_agent"] is (group == "C") and not meta["cards"]
              and meta["techniques"] == effective.to_dict() and type(meta["window"]) is int and meta["window"] == _WINDOW
              and type(meta["regions"]) is int and meta["regions"] == regions
              and not effective.automatic_review(regions) and not any(k in meta for k in
                      ("max_llm_calls", "max_cost_usd", "conflicts", "verification", "sweep_batches")),
              "effective_drift")
+    if cutoff and "terminal" not in meta:
+        # R6 lost all solve-return fields when an exception escaped. Diagnose
+        # the old record only, never regenerate these fields or admit it as an arm.
+        _require(inspect, "reply_truncated_without_trace")
+        _require(not {"index_profile", "multi_agent", "cards", "steps", "trace", "error"}.intersection(meta),
+                 "incomplete_terminal")
+        return row
+    _require(meta["index_profile"] == "knowledge" and meta["multi_agent"] is (group == "C")
+             and meta["cards"] is False, "effective_drift")
     trace = meta["trace"]
-    _require(type(meta["steps"]) is int and isinstance(trace, list) and 0 < len(trace) == meta["steps"] <= 20 + regions
+    _require(type(meta["steps"]) is int and isinstance(trace, list) and len(trace) == meta["steps"]
+             and 1 <= len(trace) + int(cutoff) <= 20 + regions
              and all(type(t["step"]) is int and t["step"] == i and isinstance(t["action"], str)
                      for i, t in enumerate(trace)), "bad_trace")
-    _require(meta.get("error", "") == row.error and row.error in ("", "step limit"), "runtime_error")
-    if row.error:
+    _require(meta.get("error", "") == row.error, "runtime_error")
+    if cutoff:
+        _require(meta["terminal"]["code"] == "reply_truncated" and not any(t["action"] == "answer" for t in trace),
+                 "conflicting_outcome")
+    elif row.error:
         _require(not row.success and len(trace) == 20 + regions and row.answer_text == "ANSWER=none", "bad_limit")
     else:
         _require(trace[-1]["action"] == "answer" and grade(task, row.answer_text, path)[0] is row.success,
@@ -143,7 +166,29 @@ def _meter(path: Path, row: RunResult, model: str, per_arm: float) -> dict:
                  and _number(call["cost_usd"]) and _number(call["secs"]), "bad_usage")
     summary = summarize(calls)
     experts = sum(c["run_id"] != row.run_id for c in calls)
-    _require(len(calls) - experts == meta["steps"], "main_calls_mismatch")
+    failure = None
+    main = len(calls) - experts
+    if row.error == _CUTOFF:
+        _require(main > 0 and calls[-1].get("reply_truncated") is True, "cutoff_unconfirmed")
+        last = calls[-1]
+        expert = last["run_id"] != row.run_id
+        terminal = meta.get("terminal", {})
+        if terminal:
+            _require(main == meta["steps"] + 1, "main_calls_mismatch")
+            _require(type(terminal["reasoning_only"]) is bool and type(terminal["has_tool_call"]) is bool
+                     and not (terminal["reasoning_only"] and terminal["has_tool_call"])
+                     and type(terminal["output_tokens"]) is int
+                     and terminal["output_tokens"] == last["completion_tokens"], "cutoff_mismatch")
+        _require(last.get("max_tokens") is None or type(last["max_tokens"]) is int and last["max_tokens"] >= 0,
+                 "invalid_output_limit")
+        failure = dict(code="reply_truncated", role="expert" if expert else "main",
+                       delivered_turns=main - int(not expert), completed_steps=meta.get("steps"),
+                       requested_output_limit=last.get("max_tokens"), completion_tokens=last["completion_tokens"],
+                       reasoning_only=terminal.get("reasoning_only"), has_tool_call=terminal.get("has_tool_call"))
+    else:
+        _require(main == meta["steps"], "main_calls_mismatch")
+        _require(not any(c.get("reply_truncated") and c["run_id"] == row.run_id for c in calls),
+                 "conflicting_outcome")
     expected = ((row.n_calls, "n_calls"), (row.max_prompt_tokens, "max_prompt_tokens"),
                 (meta["accepted_max_prompt_tokens"], "max_prompt_tokens"), (row.rejected_calls, "rejected"),
                 (meta["max_delivered_tokens"], "max_delivered_tokens"), (meta["unmetered_calls"], "unmetered"),
@@ -155,24 +200,33 @@ def _meter(path: Path, row: RunResult, model: str, per_arm: float) -> dict:
     _require(_number(row.secs) and _number(row.cost_usd) and row.cost_usd == summary["cost_usd"]
              and row.cost_usd <= min(per_arm, max_cost) and row.n_calls <= max_calls, "resource_mismatch")
     tokens = summary["prompt_tokens"] + summary["completion_tokens"]
-    return dict(success=row.success, calls=row.n_calls, expert_calls=experts, tokens=tokens,
+    return dict(success=None if failure else row.success, calls=row.n_calls, expert_calls=experts, tokens=tokens,
                 noncached_tokens=tokens - summary["cache_hit"], seconds=row.secs, usd=row.cost_usd,
                 max_delivered_tokens=summary["max_delivered_tokens"], unmetered=summary["unmetered"],
-                rejected=summary["rejected"], window=_WINDOW)
+                rejected=summary["rejected"], window=_WINDOW, **({"failure": failure} if failure else {}))
 
 
-def _handoffs(path: Path, row: RunResult, experts: int) -> list[HandoffEvent]:
-    records = _rows(path / "handoffs" / f"{row.run_id}.jsonl")
+def _handoffs(path: Path, row: RunResult, metrics: dict) -> list[HandoffEvent]:
+    failure = metrics.get("failure")
+    turns = failure["delivered_turns"] if failure else row.meta["steps"]
+    experts = metrics["expert_calls"] - int(bool(failure and failure["role"] == "expert"))
+    records = _rows(path / "handoffs" / f"{row.run_id}.jsonl", allow_empty=turns == 0)
     events = [HandoffEvent.from_json(json.dumps(data)) for data in records]
     loaded = 0
     for event in events:
         _require(event.run_id == row.run_id and _number(event.ts) and event.ts >= row.meta["attempt_start"]
-                 and type(event.step) is int and 0 <= event.step < row.meta["steps"]
+                 and type(event.step) is int and 0 <= event.step < turns
                  and event.kind in ("load", "claim", "query", "answer"), "wrong_handoff")
         if event.call_run_id == row.run_id + ".expert":
-            turn = row.meta["trace"][event.step]
-            _require(row.group == "C" and turn["action"] == "ask_region", "unexpected_expert")
-            role = "expert:" + str(turn["args"]["region"])
+            _require(row.group == "C", "unexpected_expert")
+            if "trace" in row.meta:
+                _require(event.step < len(row.meta["trace"]), "unexpected_expert")
+                turn = row.meta["trace"][event.step]
+                _require(turn["action"] == "ask_region", "unexpected_expert")
+                role = "expert:" + str(turn["args"]["region"])
+            else:
+                role = event.dst if event.kind == "load" else event.src
+                _require(role.startswith("expert:"), "wrong_expert")
             _require((event.kind, event.src, event.dst) in {
                 ("load", "repository", role), ("query", role, "repository"), ("claim", role, "board"),
             }, "wrong_expert")
@@ -195,13 +249,13 @@ def _handoffs(path: Path, row: RunResult, experts: int) -> list[HandoffEvent]:
 
 
 def audit_arm(path: Path, plan: dict, group: str, profile: str, per_arm: float,
-              model: str) -> tuple[RunResult, list[HandoffEvent], dict]:
+              model: str, *, inspect: bool = False) -> tuple[RunResult, list[HandoffEvent], dict]:
     """Return local evidence and exportable counts. An invalid arm cannot score a win."""
     try:
         task = _task(path, plan, group, profile, per_arm, model)
-        row = _result(path, task, group, plan["regions"])
+        row = _result(path, task, group, plan["regions"], inspect=inspect)
         metrics = _meter(path, row, model, per_arm)
-        return row, _handoffs(path, row, metrics["expert_calls"]), metrics
+        return row, _handoffs(path, row, metrics), metrics
     except Hold:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):

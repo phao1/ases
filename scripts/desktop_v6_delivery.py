@@ -8,17 +8,21 @@ from unittest.mock import patch
 from ases.core import orchestrator
 from ases.core.blackboard import _row
 from ases.core.protocol_run import ProtocolRun
+from ases.gateway.client import ReplyTruncated
 
 
 @contextmanager
 def capture() -> Iterator[list[dict]]:
     """Observe, never rewrite. An evicted row, a mere name or a failed chat earns no receipt."""
-    compose, deliver = orchestrator._compose, ProtocolRun.delivered
+    compose, deliver, solve = orchestrator._compose, ProtocolRun.delivered, orchestrator._solve_qa
+    loop: orchestrator.LoopState | None = None
     pending: dict[int, list[dict]] = {}
     receipts: list[dict] = []
 
-    def fitted(*args, **kwargs) -> list[dict]:
-        messages = compose(*args, **kwargs)
+    def fitted(system, repo_map, st, *args, **kwargs) -> list[dict]:
+        nonlocal loop
+        loop = st
+        messages = compose(system, repo_map, st, *args, **kwargs)
         context, view = kwargs.get("context"), kwargs.get("view")
         if context is not None and view is not None:
             text = messages[-1]["content"].partition("\n\n# SCRATCHPAD (yours, from last turn)\n")[0]
@@ -36,5 +40,21 @@ def capture() -> Iterator[list[dict]]:
         deliver(self, view, step, ts, graph=graph)
         receipts.append(dict(step=step, entries=pending.pop(id(view))))
 
-    with patch.object(orchestrator, "_compose", fitted), patch.object(ProtocolRun, "delivered", delivered):
+    def measured(*args, **kwargs) -> orchestrator.SolveOutcome:
+        nonlocal loop
+        loop = None
+        try:
+            return solve(*args, **kwargs)
+        except ReplyTruncated as exc:
+            # Let solve_qa and solve attach their actual index and technique metadata.
+            # No invented action, answer or delivery for the interrupted turn.
+            if loop is None:
+                raise
+            terminal = dict(code="reply_truncated", reasoning_only=exc.reasoning_only,
+                            has_tool_call=exc.has_tool_call, output_tokens=exc.output_tokens)
+            return orchestrator.SolveOutcome("", dict(error=repr(exc), steps=loop.steps,
+                                                       trace=list(loop.trace), terminal=terminal))
+
+    with (patch.object(orchestrator, "_compose", fitted), patch.object(ProtocolRun, "delivered", delivered),
+          patch.object(orchestrator, "_solve_qa", measured)):
         yield receipts
