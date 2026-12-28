@@ -53,7 +53,7 @@ def clean_settings(monkeypatch, tmp_path):
         monkeypatch.delenv(name, raising=False)
     for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENAI_BASE_URL", "OPENAI_API_KEY",
                  "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "ASES_MODEL", "ASES_UPSTREAM_BASE_URL",
-                 "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"):
+                 "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "ASES_TRACE_DIR"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -92,6 +92,40 @@ def test_opencode_run_applies_edits_without_external_workers(tmp_path, monkeypat
     assert client.call_args.kwargs["context_window"] == 32_000
     assert gateway.call_args.kwargs["profile"].base_url == "http://fixture.invalid/v1"
     assert gateway.call_args.args[1] == "test-credential"
+
+
+def test_run_persists_trace_under_configured_dir(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "value.js"
+    source.write_text("export const value = 1;\n", encoding="utf-8")
+    settings = tmp_path / "provider.json"
+    settings.write_text(json.dumps({"provider": {"myai": {"options": {"baseURL": "http://fixture.invalid/v1",
+                        "apiKey": "test-credential"}, "models": {"selected": {"id": "upstream-model",
+                        "limit": {"context": 32_000, "output": 1_500}}}}}}), encoding="utf-8")
+    trace_dir = tmp_path / "collected" / "traces"
+    monkeypatch.setenv("OPENCODE_CONFIG", str(settings))
+    monkeypatch.setenv("ASES_TRACE_DIR", str(trace_dir))
+    monkeypatch.setattr("sys.stdin", io.StringIO("Update the value to 2."))
+    monkeypatch.chdir(tmp_path)
+
+    actions = [("read_file", {"file": settings.name}), ("replace", {"file": source.name, "old": "= 1", "new": "= 2"}),
+               ("bash", {"command": _SUITE}), ("done", {"summary": "Updated value.js"})]
+    fake = FakeClient([json.dumps({"action": action, "args": args}) for action, args in actions])
+    monkeypatch.setattr(cli_solve, "make_server", Mock(return_value=nullcontext(Mock(server_port=1))))
+    monkeypatch.setattr(eval_agent, "EvalToolClient", Mock(return_value=fake))
+
+    assert eval_agent.main(["run", "--pure", "--format", "json", "-m", "myai/selected"]) == 0
+    capsys.readouterr()
+
+    jsonl = list(trace_dir.glob("*.jsonl"))
+    spans = list(trace_dir.glob("*.spans.json"))
+    assert len(jsonl) == 1 and len(spans) == 1
+    run_stem = jsonl[0].name[: -len(".jsonl")]
+    assert spans[0].name == run_stem + ".spans.json"
+    events = [json.loads(line) for line in jsonl[0].read_text(encoding="utf-8").splitlines()]
+    assert events and all({"name", "ph", "ts"} <= set(event) for event in events)
+    tree = json.loads(spans[0].read_text(encoding="utf-8"))
+    assert tree["run"]["run_id"] == run_stem and tree["run"]["outcome"] == "ok"
+    assert isinstance(tree["steps"], list) and tree["steps"]
 
 
 def test_inline_provider_and_env_only_routes(monkeypatch):

@@ -31,13 +31,14 @@ from ases.core.handoff_context import FINAL_CONTEXT
 from ases.core.orchestrator import EditOptions, PromptOverflow
 from ases.core.protocol import Action
 from ases.core.source_metrics import source_steps
+from ases.core.trace import TraceRecorder
 from ases.eval_provider import parse_config, with_defaults
 from ases.eval_stream import EvalStream
 from ases.eval_tools import MAX_OUTPUT, RECOVERY_OUTPUT, EvalToolClient, ToolExchange, prompt_window, tools_for
 from ases.eval_transport import attempt_transport
 from ases.gateway.client import BudgetExhausted
 from ases.ledger import Ledger, summarize
-from ases.models import ModelProfile, completion_base_url
+from ases.models import ModelProfile, completion_base_url, model_identity
 from ases.privacy import SecretRedactor
 
 MAX_STEPS = 200
@@ -250,6 +251,32 @@ def _package_settings() -> AgentSettings:
                                    data.get("time_limit_s"), data.get("knockout"))
 
 
+def _trace_dir() -> Path | None:
+    """Directory to archive this attempt's trace, or ``None`` when tracing is not requested.
+
+    An eval runner opts in by pointing ``ASES_TRACE_DIR`` at a directory it collects. Producing
+    no trace otherwise keeps a bare ``ases-agent run`` from writing (potentially very large)
+    event streams that nobody reads. Files are named ``<run>.jsonl`` and ``<run>.spans.json`` so
+    the download side (``eval_archive``) recognises them as ``trace``.
+    """
+    override = os.environ.get("ASES_TRACE_DIR", "").strip()
+    return Path(override).expanduser() if override else None
+
+
+def _open_trace(run_id: str, profile: ModelProfile, ledger: Ledger,
+                redact: SecretRedactor) -> TraceRecorder | None:
+    """Start a per-attempt trace. It is diagnostic only, so a failure must never stop the run."""
+    directory = _trace_dir()
+    if directory is None:
+        return None
+    try:
+        return TraceRecorder(directory / f"{run_id}.json", run_id,
+                             window=profile.context_window, redact=redact.text,
+                             ledger=ledger, model_info=model_identity(profile))
+    except Exception:  # tracing is a side channel; degrade silently
+        return None
+
+
 class _Output:
     def __init__(self, json_lines: bool) -> None:
         self.json_lines = json_lines
@@ -428,6 +455,8 @@ def _run(args: argparse.Namespace) -> int:
                     before = initial_paths(workdir)
             ledger = Ledger(state_dir / "ledger.jsonl")
             ledger.set_run_caps(run_id, (MAX_CALLS, None))
+            trace = _open_trace(run_id, profile, ledger, redact)
+            trace_outcome = "error"
             try:
                 result = solve_workspace(task, workdir, state_dir, window=window,
                                          techniques=abilities.techniques(selected),
@@ -442,12 +471,16 @@ def _run(args: argparse.Namespace) -> int:
                                                                 recovery_output=profile.max_output or MAX_OUTPUT),
                                          on_action=on_action, edit_options=edit, opencode=opencode,
                                          on_region_count=regions if "map" in selected else None,
-                                         reply_redactor=SecretRedactor(None, secrets=secrets))
+                                         reply_redactor=SecretRedactor(None, secrets=secrets),
+                                         trace=trace)
+                trace_outcome = "ok" if not result.meta.get("error") else "error"
                 if "source_metrics" in result.meta:
                     telemetry.update(result.meta["source_metrics"])
                     if steps := source_steps(result.meta):
                         telemetry["source_steps"] = steps
             finally:
+                if trace is not None:
+                    trace.finalize(outcome=trace_outcome)
                 telemetry.update(exchange.recovery.telemetry())
                 if opencode is not None:
                     telemetry.update(opencode_status=opencode.status, opencode_steps=opencode.steps)
