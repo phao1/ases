@@ -25,7 +25,8 @@ DSH 本机分析先读 DSH-ANALYSIS.md，按 DSH-RETURN.md 整理结论。若有
 2. 读 manifest.json，按方案、平台运行编号、答题编号找到对应文件。先检查 issues 和文件状态。
 3. 每轮的 run.log 是平台运行日志。每次答题的 agent_log、patch、grade、test_stdout
    等文件来自当前产物清单；若平台同时归档了最新本地 trace（`traces/*.jsonl` 原始事件流与
-   `*.spans.json` 结构化 span 树），会以 `trace.jsonl`/`trace.spans.json` 一并放入本次答题目录。
+   `*.spans.json` 结构化 span 树），会统一归集到顶层 `trace/` 目录下，按
+   `trace/<组>/<轮>/<答题>/` 与答题目录同构，文件名为 `NNN-trace.jsonl`/`NNN-trace.spans.json`。
    tests.json 为用例明细。对照补丁、失败用例和最后的程序结束事件。
 4. rounds.json 与 model-io 可能记录同一批请求，不能叠加计算。分析时分别说明平台、含缓存和不含缓存的
    Token 口径，区分平台耗时、程序耗时与并行请求累计耗时。
@@ -132,7 +133,10 @@ class _Writer:
             if artifact["kind"] in ("cli_package", "binary") or _settings_file(artifact["name"]):
                 continue
             filename = _artifact_filename(artifact["kind"], artifact["name"], i)
-            self.fetch(client, eid, f"{folder}{filename}", "artifacts", aid=aid,
+            # Trace is bulky and analysed on its own, so gather it under a dedicated top-level
+            # ``trace/`` tree that mirrors the group/round/attempt path instead of mixing it in.
+            target = f"trace/{folder}" if artifact["kind"] == "trace" else folder
+            self.fetch(client, eid, f"{target}{filename}", "artifacts", aid=aid,
                        item=artifact["id"], name=artifact["name"])
         for record in ("tests", "rounds"):
             self.fetch(client, eid, folder + record + ".json", record, aid=aid)

@@ -104,6 +104,8 @@ def test_attempt_archives_trace_artifacts_with_suffixes():
         assert archive.testzip() is None
         first = json.loads(archive.read("manifest.json"))["runs"][0]["attempts"][0]["path"]
         assert archive.read(first + "001-agent_log.log") == b"log"
-        assert archive.read(first + "002-trace.jsonl") == b"{}\n"
-        assert archive.read(first + "003-trace.spans.json") == b'{"steps":[]}'
+        # Trace artifacts go to a dedicated top-level ``trace/`` tree mirroring the attempt path.
+        assert archive.read("trace/" + first + "002-trace.jsonl") == b"{}\n"
+        assert archive.read("trace/" + first + "003-trace.spans.json") == b'{"steps":[]}'
+        assert first + "002-trace.jsonl" not in archive.namelist()
         assert not any("artifact.txt" in name for name in archive.namelist())
