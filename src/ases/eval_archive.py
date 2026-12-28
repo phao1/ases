@@ -24,7 +24,9 @@ DSH 本机分析先读 DSH-ANALYSIS.md，按 DSH-RETURN.md 整理结论。若有
    iteration.md 是给仓库 Agent 复核的优化迭代单，需结合原始记录验证建议。
 2. 读 manifest.json，按方案、平台运行编号、答题编号找到对应文件。先检查 issues 和文件状态。
 3. 每轮的 run.log 是平台运行日志。每次答题的 agent_log、patch、grade、test_stdout
-   等文件来自当前产物清单。tests.json 为用例明细。对照补丁、失败用例和最后的程序结束事件。
+   等文件来自当前产物清单；若平台同时归档了最新本地 trace（`traces/*.jsonl` 原始事件流与
+   `*.spans.json` 结构化 span 树），会以 `trace.jsonl`/`trace.spans.json` 一并放入本次答题目录。
+   tests.json 为用例明细。对照补丁、失败用例和最后的程序结束事件。
 4. rounds.json 与 model-io 可能记录同一批请求，不能叠加计算。分析时分别说明平台、含缓存和不含缓存的
    Token 口径，区分平台耗时、程序耗时与并行请求累计耗时。
 5. 请把平台判题与程序退出分开报告。对照同题同轮结果，引用文件路径、用例或事件编号，
@@ -39,7 +41,23 @@ empty 表示响应体为空。任务仍在运行或刚结束时，可等归档�
 # go straight to the ZIP stream without the interactive download size limit.
 _INDEX_BYTES = 16 * 1024 * 1024
 _ARTIFACT_NAMES = {"agent_log": "agent_log.log", "patch": "patch.diff", "grade": "grade.json",
-                   "test_stdout": "test_stdout.log", "test_stderr": "test_stderr.log"}
+                   "test_stdout": "test_stdout.log", "test_stderr": "test_stderr.log",
+                   "trace": "trace.jsonl"}
+
+
+def _artifact_filename(kind: str, name: str, index: int) -> str:
+    """Pick a safe archive filename for one attempt artifact.
+
+    ``trace`` artifacts arrive as separate files (``<run>.jsonl`` raw events and
+    ``<run>.spans.json`` span tree); keep their sub-type suffix so downstream analysis can tell
+    them apart, while still prefixing the ordinal to avoid collisions."""
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    if kind == "trace":
+        suffix = (".spans.json" if base.endswith(".spans.json") else
+                  ".jsonl" if base.endswith(".jsonl") else
+                  ".json" if base.endswith(".json") else ".log")
+        return f"{index:03}-trace{suffix}"
+    return f"{index:03}-{_ARTIFACT_NAMES.get(kind, 'artifact.txt')}"
 
 
 def allowed(job: dict) -> bool:
@@ -113,8 +131,8 @@ class _Writer:
         for i, artifact in enumerate(current, 1):
             if artifact["kind"] in ("cli_package", "binary") or _settings_file(artifact["name"]):
                 continue
-            filename = _ARTIFACT_NAMES.get(artifact["kind"], "artifact.txt")
-            self.fetch(client, eid, f"{folder}{i:03}-{filename}", "artifacts", aid=aid,
+            filename = _artifact_filename(artifact["kind"], artifact["name"], i)
+            self.fetch(client, eid, f"{folder}{filename}", "artifacts", aid=aid,
                        item=artifact["id"], name=artifact["name"])
         for record in ("tests", "rounds"):
             self.fetch(client, eid, folder + record + ".json", record, aid=aid)

@@ -76,3 +76,34 @@ def test_raw_logs_not_offered_for_formal_experiments_or_holdout():
     assert not eval_archive.allowed({**job, "formal": True})
     assert not eval_archive.allowed({**job, "experiment": {"formal": True}})
     assert not eval_archive.allowed({"spec": {"eval_set": "swe-bench-verified"}})
+
+
+def test_attempt_archives_trace_artifacts_with_suffixes():
+    def stream(eid, record, *, aid, item):
+        if record == "attempts":
+            yield b'{"items":[{"id":10}]}'
+        elif record == "artifacts" and item is None:
+            yield json.dumps([
+                {"id": 1, "name": "agent.log", "kind": "agent_log"},
+                {"id": 2, "name": "C1-run.jsonl", "kind": "trace"},
+                {"id": 3, "name": "C1-run.spans.json", "kind": "trace"},
+            ]).encode()
+        elif record == "artifacts":
+            yield {2: b"{}\n", 3: b'{"steps":[]}'}.get(item, b"log")
+        else:
+            yield b"[]"
+
+    client, tasks = Mock(), Mock()
+    client.archive_chunks.side_effect = stream
+    tasks.get.side_effect = lambda ident: {
+        "id": ident, "experiment_arm": {}, "rounds": [{"rep": 1, "evaluation_id": 500}]}
+    tasks.round_connection.side_effect = lambda ident, rep: (client, 500)
+    target = BytesIO()
+    eval_archive.write_archive(target, tasks, {"id": "job", "arms": [{"id": "a"}]})
+    with ZipFile(target) as archive:
+        assert archive.testzip() is None
+        first = json.loads(archive.read("manifest.json"))["runs"][0]["attempts"][0]["path"]
+        assert archive.read(first + "001-agent_log.log") == b"log"
+        assert archive.read(first + "002-trace.jsonl") == b"{}\n"
+        assert archive.read(first + "003-trace.spans.json") == b'{"steps":[]}'
+        assert not any("artifact.txt" in name for name in archive.namelist())
