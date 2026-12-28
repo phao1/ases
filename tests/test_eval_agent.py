@@ -128,6 +128,14 @@ def test_run_persists_trace_under_configured_dir(tmp_path, monkeypatch, capsys):
     assert isinstance(tree["steps"], list) and tree["steps"]
 
 
+def test_trace_dir_is_on_by_default_and_env_overrides(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASES_TRACE_DIR", raising=False)
+    state = tmp_path / "state"
+    assert eval_agent._trace_dir(state) == state / "traces"
+    monkeypatch.setenv("ASES_TRACE_DIR", str(tmp_path / "collected"))
+    assert eval_agent._trace_dir(state) == tmp_path / "collected"
+
+
 def test_inline_provider_and_env_only_routes(monkeypatch):
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"model": "myai/team/model", "provider": {
         "myai": {"options": {"baseURL": "http://proxy.invalid/prefix/v1", "apiKey": "{env:RUNNER_TEST_KEY}"}}}}))

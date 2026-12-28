@@ -251,26 +251,23 @@ def _package_settings() -> AgentSettings:
                                    data.get("time_limit_s"), data.get("knockout"))
 
 
-def _trace_dir() -> Path | None:
-    """Directory to archive this attempt's trace, or ``None`` when tracing is not requested.
+def _trace_dir(state_dir: Path) -> Path:
+    """Directory this attempt's trace is written to (collection is on by default).
 
-    An eval runner opts in by pointing ``ASES_TRACE_DIR`` at a directory it collects. Producing
-    no trace otherwise keeps a bare ``ases-agent run`` from writing (potentially very large)
-    event streams that nobody reads. Files are named ``<run>.jsonl`` and ``<run>.spans.json`` so
-    the download side (``eval_archive``) recognises them as ``trace``.
+    Files are named ``<run>.jsonl`` and ``<run>.spans.json`` so the download side
+    (``eval_archive``) recognises them as ``trace``. An eval runner that archives traces from a
+    dedicated directory can point ``ASES_TRACE_DIR`` at it; otherwise the trace is written under
+    the attempt's state directory.
     """
     override = os.environ.get("ASES_TRACE_DIR", "").strip()
-    return Path(override).expanduser() if override else None
+    return Path(override).expanduser() if override else state_dir / "traces"
 
 
-def _open_trace(run_id: str, profile: ModelProfile, ledger: Ledger,
+def _open_trace(state_dir: Path, run_id: str, profile: ModelProfile, ledger: Ledger,
                 redact: SecretRedactor) -> TraceRecorder | None:
-    """Start a per-attempt trace. It is diagnostic only, so a failure must never stop the run."""
-    directory = _trace_dir()
-    if directory is None:
-        return None
+    """Start a per-attempt trace (on by default). It is diagnostic, so a failure never stops the run."""
     try:
-        return TraceRecorder(directory / f"{run_id}.json", run_id,
+        return TraceRecorder(_trace_dir(state_dir) / f"{run_id}.json", run_id,
                              window=profile.context_window, redact=redact.text,
                              ledger=ledger, model_info=model_identity(profile))
     except Exception:  # tracing is a side channel; degrade silently
@@ -455,7 +452,7 @@ def _run(args: argparse.Namespace) -> int:
                     before = initial_paths(workdir)
             ledger = Ledger(state_dir / "ledger.jsonl")
             ledger.set_run_caps(run_id, (MAX_CALLS, None))
-            trace = _open_trace(run_id, profile, ledger, redact)
+            trace = _open_trace(state_dir, run_id, profile, ledger, redact)
             trace_outcome = "error"
             try:
                 result = solve_workspace(task, workdir, state_dir, window=window,
